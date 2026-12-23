@@ -1,0 +1,172 @@
+/// First Blood-native PE32+ writer: a self-contained Windows console executable that writes one
+/// message through KERNEL32 imports (`GetStdHandle`, `WriteFile`, `ExitProcess`) and exits 0.
+/// This is the seed for the option-2 PE linker: no CRT, no MinGW import libraries, no LLD.
+namespace binfmt
+
+priv struct Pe64CodeFixup {
+    at: u64
+    target_rva: u64
+}
+
+@inline priv fn pe64_align_up(v: u64, a: u64) -> u64 {
+    (v + a - 1u64) / a * a
+}
+
+priv fn pe64_call(mut code: std.bytes.Bytes, mut fixups: Vec<Pe64CodeFixup>, target_rva: u64) {
+    code.push_byte(0xFFu8)
+    code.push_byte(0x15u8)
+    fixups.push(Pe64CodeFixup { at: code.len(), target_rva })
+    code.push_u32_le(0u32)
+}
+
+priv fn pe64_patch_text(mut s: ByteSink, at: u64, text: str) {
+    for i in 0..text.len() {
+        let _ = s.patch_u8(at + i, text.byte(i))
+    }
+}
+
+/// Builds a complete Windows x64 console `PE32+` image whose entry point prints `message` to
+/// stdout via KERNEL32 and exits with code 0. Message bytes are passed as UTF-8.
+pub fn pe64_stdout_exe(message: str) -> Vec<u8> {
+    let imports: Vec<str> = ["GetStdHandle", "WriteFile", "ExitProcess"]
+    let dll_name: str = "KERNEL32.dll"
+    let count: u64 = imports.len()
+
+    // .idata layout relative to its section RVA: descriptor, null descriptor, ILT, DLL name,
+    // hint/name records, then the 8-byte aligned IAT.
+    let ilt_off: u64 = 40u64
+    let thunks_len: u64 = (count + 1u64) * 8u64
+    let dll_off: u64 = ilt_off + thunks_len
+    let names_start: u64 = pe64_align_up(dll_off + dll_name.len() + 1u64, 2u64)
+    let name_off: Vec<u64> = []
+    let cur: u64 = names_start
+    for nm in imports {
+        name_off.push(cur)
+        cur = cur + 2u64 + nm.len() + 1u64
+    }
+    let iat_off: u64 = pe64_align_up(cur, 8u64)
+    let idata_size: u64 = iat_off + thunks_len
+
+    // Fixed section RVAs. .rdata expands in 4 KiB pages so any message length stays in bounds.
+    let text_rva: u64 = 0x1000u64
+    let rdata_rva: u64 = 0x2000u64
+    let msg_len: u64 = message.len()
+    let idata_rva: u64 = rdata_rva + pe64_align_up(msg_len + 1u64, 0x1000u64)
+    let iat_rva: u64 = idata_rva + iat_off
+    let size_of_image: u64 = idata_rva + pe64_align_up(idata_size, 0x1000u64)
+
+    // Entry machine code (Win64 ABI: 0x38 stack bytes = shadow space + 5th arg + written DWORD).
+    let code: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let fixups: Vec<Pe64CodeFixup> = []
+    code.push_bytes(b"\x48\x83\xec\x38")       // sub rsp, 0x38
+    code.push_bytes(b"\xb9\xf5\xff\xff\xff")   // mov ecx, -11 (STD_OUTPUT_HANDLE)
+    pe64_call(mut code, mut fixups, iat_rva)   // call [GetStdHandle]
+    code.push_bytes(b"\x48\x89\xc3")           // mov rbx, rax (saved console handle)
+    code.push_byte(0x48u8)                     // lea rdx, [rip + message]
+    code.push_byte(0x8du8)
+    code.push_byte(0x15u8)
+    fixups.push(Pe64CodeFixup { at: code.len(), target_rva: rdata_rva })
+    code.push_u32_le(0u32)
+    code.push_bytes(b"\x41\xb8")               // mov r8d, message.len()
+    code.push_u32_le(msg_len.to_u32())
+    code.push_bytes(b"\x4c\x8d\x4c\x24\x28")   // lea r9, [rsp + 0x28]
+    code.push_bytes(b"\x48\xc7\x44\x24\x20\x00\x00\x00\x00") // mov qword [rsp+0x20], 0
+    code.push_bytes(b"\x48\x89\xd9")           // mov rcx, rbx
+    pe64_call(mut code, mut fixups, iat_rva + 8u64) // call [WriteFile]
+    code.push_bytes(b"\x31\xc9")               // xor ecx, ecx
+    pe64_call(mut code, mut fixups, iat_rva + 16u64) // call [ExitProcess]
+    code.push_bytes(b"\x0f\x0b")               // ud2
+    for i in 0..fixups.len() {
+        let f = fixups[i]
+        let end: u64 = text_rva + f.at + 4u64
+        let disp: i64 = f.target_rva.to_i64() - end.to_i64()
+        code.put_u32_le(f.at, disp.to_u32())
+    }
+
+    let text_raw: u64 = pe64_align_up(code.len(), 0x200u64)
+    let rdata_raw: u64 = pe64_align_up(msg_len + 1u64, 0x200u64)
+    let idata_raw: u64 = pe64_align_up(idata_size, 0x200u64)
+    let text_at: u64 = 0x200u64
+    let rdata_at: u64 = text_at + text_raw
+    let idata_at: u64 = rdata_at + rdata_raw
+    let total: u64 = idata_at + idata_raw
+
+    let s: ByteSink = ByteSink.with_capacity(total)
+    s.zeros(total)
+    let _ = s.patch_u16_le(0u64, PE_DOS_MAGIC)
+    let _ = s.patch_u32_le(0x3Cu64, 0x40u32)
+    let _ = s.patch_u32_le(0x40u64, PE_SIGNATURE)
+
+    let coff: u64 = 0x44u64
+    let _ = s.patch_u16_le(coff, PE_MACHINE_AMD64)
+    let _ = s.patch_u16_le(coff + 2u64, 3u16)
+    let _ = s.patch_u32_le(coff + 4u64, 0u32)
+    let _ = s.patch_u16_le(coff + 16u64, 240u16)
+    let _ = s.patch_u16_le(coff + 18u64, 0x0022u16)
+
+    let opt: u64 = coff + 20u64
+    let _ = s.patch_u16_le(opt, PE32_PLUS_MAGIC)
+    let _ = s.patch_u8(opt + 2u64, 1u8)
+    let _ = s.patch_u32_le(opt + 4u64, text_raw.to_u32())
+    let _ = s.patch_u32_le(opt + 8u64, (rdata_raw + idata_raw).to_u32())
+    let _ = s.patch_u32_le(opt + 16u64, text_rva.to_u32())
+    let _ = s.patch_u32_le(opt + 20u64, text_rva.to_u32())
+    let _ = s.patch_u64_le(opt + 24u64, 0x1_4000_0000u64)
+    let _ = s.patch_u32_le(opt + 32u64, 0x1000u32)
+    let _ = s.patch_u32_le(opt + 36u64, 0x200u32)
+    let _ = s.patch_u16_le(opt + 40u64, 6u16)
+    let _ = s.patch_u16_le(opt + 48u64, 6u16)
+    let _ = s.patch_u32_le(opt + 56u64, size_of_image.to_u32())
+    let _ = s.patch_u32_le(opt + 60u64, 0x200u32)
+    let _ = s.patch_u16_le(opt + 68u64, 3u16)
+    let _ = s.patch_u16_le(opt + 70u64, 0x0100u16)
+    let _ = s.patch_u64_le(opt + 72u64, 0x8_0000u64)
+    let _ = s.patch_u64_le(opt + 80u64, 0x1000u64)
+    let _ = s.patch_u64_le(opt + 88u64, 0x10_0000u64)
+    let _ = s.patch_u64_le(opt + 96u64, 0x1000u64)
+    let _ = s.patch_u32_le(opt + 108u64, 16u32)
+    let dirs: u64 = opt + 112u64
+    let _ = s.patch_u32_le(dirs + 8u64, idata_rva.to_u32())
+    let _ = s.patch_u32_le(dirs + 12u64, 40u32)
+    let _ = s.patch_u32_le(dirs + 96u64, iat_rva.to_u32())
+    let _ = s.patch_u32_le(dirs + 100u64, thunks_len.to_u32())
+
+    let table: u64 = opt + 240u64
+    pe64_patch_text(mut s, table, ".text")
+    let _ = s.patch_u32_le(table + 8u64, code.len().to_u32())
+    let _ = s.patch_u32_le(table + 12u64, text_rva.to_u32())
+    let _ = s.patch_u32_le(table + 16u64, text_raw.to_u32())
+    let _ = s.patch_u32_le(table + 20u64, text_at.to_u32())
+    let _ = s.patch_u32_le(table + 36u64, 0x6000_0020u32)
+
+    pe64_patch_text(mut s, table + 40u64, ".rdata")
+    let _ = s.patch_u32_le(table + 48u64, (msg_len + 1u64).to_u32())
+    let _ = s.patch_u32_le(table + 52u64, rdata_rva.to_u32())
+    let _ = s.patch_u32_le(table + 56u64, rdata_raw.to_u32())
+    let _ = s.patch_u32_le(table + 60u64, rdata_at.to_u32())
+    let _ = s.patch_u32_le(table + 76u64, 0x4000_0040u32)
+
+    pe64_patch_text(mut s, table + 80u64, ".idata")
+    let _ = s.patch_u32_le(table + 88u64, idata_size.to_u32())
+    let _ = s.patch_u32_le(table + 92u64, idata_rva.to_u32())
+    let _ = s.patch_u32_le(table + 96u64, idata_raw.to_u32())
+    let _ = s.patch_u32_le(table + 100u64, idata_at.to_u32())
+    let _ = s.patch_u32_le(table + 116u64, 0xC000_0040u32)
+
+    // Section payloads.
+    let _ = s.patch_bytes(text_at, code.view_of())
+    let _ = s.patch_bytes(rdata_at, std.bytes.of_str(message))
+    pe64_patch_text(mut s, idata_at + dll_off, dll_name)
+
+    // Import descriptor + ILT/IAT + hint/name records.
+    let _ = s.patch_u32_le(idata_at, (idata_rva + ilt_off).to_u32())
+    let _ = s.patch_u32_le(idata_at + 12u64, (idata_rva + dll_off).to_u32())
+    let _ = s.patch_u32_le(idata_at + 16u64, (idata_rva + iat_off).to_u32())
+    for i in 0..count {
+        let name_rva: u64 = idata_rva + name_off[i]
+        let _ = s.patch_u64_le(idata_at + ilt_off + i * 8u64, name_rva)
+        let _ = s.patch_u64_le(idata_at + iat_off + i * 8u64, name_rva)
+        pe64_patch_text(mut s, idata_at + name_off[i] + 2u64, imports[i])
+    }
+    s.into_vec()
+}
