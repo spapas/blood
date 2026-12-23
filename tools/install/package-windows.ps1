@@ -42,7 +42,11 @@ param(
     [string]$ReadmePath = "",
     [string]$UninstallScriptPath = "",
     [string]$Arch = "",
-    [string]$ShareDir = ""
+    [string]$ShareDir = "",
+    # Bundled Windows toolchain: LLVM-C.dll lands in bin\, the win-x64 directory
+    # (bin/lld-link.exe + lib/*.lib sysroot) lands in share/blood/win-x64.
+    [string]$LLVMDll = "",
+    [string]$WindowsToolchainDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -344,6 +348,36 @@ $entryMap["README.md"] = $readmeFull
 $entryMap["bin/bdev.exe"] = $bdevFull
 $entryMap["bin/blood.exe"] = $bloodFull
 $entryMap["uninstall.ps1"] = $uninstallFull
+
+if (-not [string]::IsNullOrWhiteSpace($LLVMDll)) {
+    $llvmDllFull = [System.IO.Path]::GetFullPath($LLVMDll)
+    if (-not (Test-Path -LiteralPath $llvmDllFull -PathType Leaf)) {
+        throw "Missing bundled LLVM-C.dll: '$llvmDllFull'"
+    }
+    $entryMap["bin/LLVM-C.dll"] = $llvmDllFull
+}
+
+if (-not [string]::IsNullOrWhiteSpace($WindowsToolchainDir)) {
+    $tcFull = [System.IO.Path]::GetFullPath($WindowsToolchainDir)
+    if (-not (Test-Path -LiteralPath $tcFull -PathType Container)) {
+        throw "Missing bundled Windows toolchain directory: '$tcFull'"
+    }
+    $tcLld = Join-Path $tcFull "bin\\lld-link.exe"
+    $tcLibDir = Join-Path $tcFull "lib"
+    if (-not (Test-Path -LiteralPath $tcLld -PathType Leaf)) {
+        throw "Bundled Windows toolchain is missing bin\\lld-link.exe: '$tcLld'"
+    }
+    foreach ($reqLib in @("kernel32.lib", "ucrt.lib", "msvcrt.lib")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $tcLibDir $reqLib) -PathType Leaf)) {
+            throw "Bundled Windows toolchain is missing lib\\$reqLib under '$tcFull'"
+        }
+    }
+    $tcPrefixLen = $tcFull.TrimEnd('\', '/').Length + 1
+    foreach ($tf in @(Get-ChildItem -LiteralPath $tcFull -Recurse -File -Force)) {
+        $rel = $tf.FullName.Substring($tcPrefixLen).Replace('\', '/')
+        $entryMap["share/blood/win-x64/$rel"] = $tf.FullName
+    }
+}
 
 $stdFileCount = 0
 foreach ($sf in @(Get-ChildItem -LiteralPath $stdStoreFull -Recurse -File -Force)) {

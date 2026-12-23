@@ -426,7 +426,7 @@ function Assert-BloodManifestDestinationsSafe {
         [AllowNull()]$Manifest
     )
 
-    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations")) {
+    foreach ($relDir in @("bin", "share", "share\blood", "share\blood\skill", "share\blood\migrations", "share\blood\win-x64")) {
         $fullDir = [System.IO.Path]::GetFullPath((Join-Path $Root $relDir))
         Assert-BloodDestinationPathChainSafe -Root $Root -Path $fullDir -IncludePath
     }
@@ -1500,10 +1500,16 @@ function Invoke-BloodToolchainDoctor {
     $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
     $libArch = if ($isArm64) { "arm64" } else { "x64" }
     $stdLlvmDirs = Get-BloodStandardLlvmDirs
+    $bundledTcRoot = if (-not [string]::IsNullOrWhiteSpace($InstallBinDir)) { Join-Path (Split-Path -Parent $InstallBinDir) "share\blood\win-x64" } else { "" }
+    $bundledLld = if ($bundledTcRoot) { Join-Path $bundledTcRoot "bin\lld-link.exe" } else { "" }
+    $bundledLibDir = if ($bundledTcRoot) { Join-Path $bundledTcRoot "lib" } else { "" }
+    $hasBundledLld = ($bundledLld -and (Test-Path -LiteralPath $bundledLld))
+    $hasBundledLibs = ($bundledLibDir -and (Test-Path -LiteralPath (Join-Path $bundledLibDir "kernel32.lib")) -and (Test-Path -LiteralPath (Join-Path $bundledLibDir "ucrt.lib")) -and (Test-Path -LiteralPath (Join-Path $bundledLibDir "msvcrt.lib")))
+    $hasBundledAll = ($hasBundledLld -and $hasBundledLibs)
 
     # 1. clang.exe & lld-link.exe (PATH + standard LLVM / VS BuildTools / Scoop directories)
     $clangPath = Find-BloodToolchainExecutable -ExeName "clang.exe" -EnvOverride "BLOOD_CC"
-    $lldPath = Find-BloodToolchainExecutable -ExeName "lld-link.exe"
+    $lldPath = if ($hasBundledLld) { $bundledLld } else { Find-BloodToolchainExecutable -ExeName "lld-link.exe" }
     if (-not $lldPath -and $clangPath) {
         $siblingLld = Join-Path ([System.IO.Path]::GetDirectoryName($clangPath)) "lld-link.exe"
         if (Test-Path -LiteralPath $siblingLld) { $lldPath = $siblingLld }
@@ -1534,6 +1540,7 @@ function Invoke-BloodToolchainDoctor {
     }
 
     if ($clangPath) { Write-Host "  [ok]   clang.exe     -> $clangPath" }
+    elseif ($hasBundledAll) { Write-Host "  [ok]   clang.exe     -> not needed (bundled in-process LLVM)" }
     else { Write-Host "  [warn] clang.exe     -> not found on PATH or standard LLVM/VS/Scoop directories" }
 
     if ($lldPath) { Write-Host "  [ok]   lld-link.exe  -> $lldPath" }
@@ -1542,57 +1549,64 @@ function Invoke-BloodToolchainDoctor {
     if ($llvmDll) { Write-Host "  [ok]   LLVM-C.dll    -> $llvmDll" }
     else { Write-Host "  [warn] LLVM-C.dll    -> not found (in-process codegen falls back to clang.exe)" }
 
-    # 2. Windows SDK libs (kernel32.lib + ucrt.lib) with proper numeric Version sorting
-    $sdkLibBase = "C:\Program Files (x86)\Windows Kits\10\Lib"
+    # 2/3. Windows SDK + MSVC CRT libs, or the bundled sysroot that replaces both.
     $hasWinSdk = $false
-    if (Test-Path -LiteralPath $sdkLibBase) {
-        $sdkDirs = Sort-BloodVersionDirectoriesDesc -Dirs @(Get-ChildItem -LiteralPath $sdkLibBase -Directory -ErrorAction SilentlyContinue)
-        foreach ($sdk in $sdkDirs) {
-            if ((Test-Path -LiteralPath (Join-Path $sdk.FullName "um\$libArch\kernel32.lib")) -and
-                (Test-Path -LiteralPath (Join-Path $sdk.FullName "ucrt\$libArch\ucrt.lib"))) {
-                $hasWinSdk = $true
-                Write-Host "  [ok]   Windows SDK   -> $($sdk.Name) ($libArch)"
-                break
-            }
-        }
-    }
-    if (-not $hasWinSdk) {
-        Write-Host "  [warn] Windows SDK   -> kernel32.lib / ucrt.lib ($libArch) not found"
-    }
-
-    # 3. MSVC Tools (msvcrt.lib) via vswhere + standard VS roots with proper Version sorting
     $hasMsvc = $false
-    $vsRoots = New-Object 'System.Collections.Generic.List[string]'
-    $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path -LiteralPath $vswhere) {
-        $vsInst = @(& $vswhere -all -prerelease -products * -property installationPath 2>$null)
-        foreach ($p in $vsInst) {
-            if (-not [string]::IsNullOrWhiteSpace($p)) { $vsRoots.Add($p.Trim()) }
-        }
-    }
-    foreach ($candVs in (Get-BloodVisualStudioFallbackRoots)) {
-        if (-not $vsRoots.Contains($candVs)) {
-            $vsRoots.Add($candVs)
-        }
-    }
-    foreach ($vsRoot in $vsRoots) {
-        $vcBase = Join-Path $vsRoot "VC\Tools\MSVC"
-        if (-not (Test-Path -LiteralPath $vcBase)) { continue }
-        $vcDirs = Sort-BloodVersionDirectoriesDesc -Dirs @(Get-ChildItem -LiteralPath $vcBase -Directory -ErrorAction SilentlyContinue)
-        foreach ($vc in $vcDirs) {
-            if (Test-Path -LiteralPath (Join-Path $vc.FullName "lib\$libArch\msvcrt.lib")) {
-                $hasMsvc = $true
-                Write-Host "  [ok]   MSVC Tools    -> $($vc.Name) ($libArch)"
-                break
+    if ($hasBundledLibs) {
+        $hasWinSdk = $true
+        $hasMsvc = $true
+        Write-Host "  [ok]   sysroot libs   -> $bundledLibDir (bundled; no Windows SDK / MSVC needed)"
+    } else {
+        # 2. Windows SDK libs (kernel32.lib + ucrt.lib) with proper numeric Version sorting
+        $sdkLibBase = "C:\Program Files (x86)\Windows Kits\10\Lib"
+        if (Test-Path -LiteralPath $sdkLibBase) {
+            $sdkDirs = Sort-BloodVersionDirectoriesDesc -Dirs @(Get-ChildItem -LiteralPath $sdkLibBase -Directory -ErrorAction SilentlyContinue)
+            foreach ($sdk in $sdkDirs) {
+                if ((Test-Path -LiteralPath (Join-Path $sdk.FullName "um\$libArch\kernel32.lib")) -and
+                    (Test-Path -LiteralPath (Join-Path $sdk.FullName "ucrt\$libArch\ucrt.lib"))) {
+                    $hasWinSdk = $true
+                    Write-Host "  [ok]   Windows SDK   -> $($sdk.Name) ($libArch)"
+                    break
+                }
             }
         }
-        if ($hasMsvc) { break }
-    }
-    if (-not $hasMsvc) {
-        Write-Host "  [warn] MSVC Tools    -> msvcrt.lib ($libArch) not found"
+        if (-not $hasWinSdk) {
+            Write-Host "  [warn] Windows SDK   -> kernel32.lib / ucrt.lib ($libArch) not found"
+        }
+
+        # 3. MSVC Tools (msvcrt.lib) via vswhere + standard VS roots with proper Version sorting
+        $vsRoots = New-Object 'System.Collections.Generic.List[string]'
+        $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere) {
+            $vsInst = @(& $vswhere -all -prerelease -products * -property installationPath 2>$null)
+            foreach ($p in $vsInst) {
+                if (-not [string]::IsNullOrWhiteSpace($p)) { $vsRoots.Add($p.Trim()) }
+            }
+        }
+        foreach ($candVs in (Get-BloodVisualStudioFallbackRoots)) {
+            if (-not $vsRoots.Contains($candVs)) {
+                $vsRoots.Add($candVs)
+            }
+        }
+        foreach ($vsRoot in $vsRoots) {
+            $vcBase = Join-Path $vsRoot "VC\Tools\MSVC"
+            if (-not (Test-Path -LiteralPath $vcBase)) { continue }
+            $vcDirs = Sort-BloodVersionDirectoriesDesc -Dirs @(Get-ChildItem -LiteralPath $vcBase -Directory -ErrorAction SilentlyContinue)
+            foreach ($vc in $vcDirs) {
+                if (Test-Path -LiteralPath (Join-Path $vc.FullName "lib\$libArch\msvcrt.lib")) {
+                    $hasMsvc = $true
+                    Write-Host "  [ok]   MSVC Tools    -> $($vc.Name) ($libArch)"
+                    break
+                }
+            }
+            if ($hasMsvc) { break }
+        }
+        if (-not $hasMsvc) {
+            Write-Host "  [warn] MSVC Tools    -> msvcrt.lib ($libArch) not found"
+        }
     }
 
-    if (-not $clangPath -or -not $lldPath -or -not $llvmDll) {
+    if (-not $hasBundledAll -and (-not $clangPath -or -not $lldPath -or -not $llvmDll)) {
         Write-Host "  hint:  Install LLVM 18+ (clang.exe, lld-link.exe, LLVM-C.dll):"
         Write-Host "         winget install LLVM.LLVM"
     }
@@ -1790,7 +1804,7 @@ function Invoke-BloodInstall {
             $podRel = ([string]$pod).Replace('/', '\').TrimEnd('\')
             if (-not [string]::IsNullOrWhiteSpace($podRel)) { [void]$priorOwnedDirSet.Add($podRel) }
         }
-        foreach ($extraName in @("skill", "migrations")) {
+        foreach ($extraName in @("skill", "migrations", "win-x64")) {
             $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
             if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
             $extraRel = "share\blood\$extraName"
@@ -1897,7 +1911,7 @@ function Invoke-BloodInstall {
 
             # 6e. Swap optional share\blood\{skill,migrations} directories when present in the staged archive
             $swapPhase = "share-blood-extras"
-            foreach ($extraName in @("skill", "migrations")) {
+            foreach ($extraName in @("skill", "migrations", "win-x64")) {
                 $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
                 if (-not (Test-Path -LiteralPath $stagedExtra -PathType Container)) { continue }
                 $liveExtra = Join-Path $liveShareBloodDir $extraName
