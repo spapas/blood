@@ -1,0 +1,222 @@
+/// COFF x86-64 executable link core (Blood-native PE linker track): merges `.text`, `.rdata`
+/// and `.data` sections from COFF objects, resolves global symbols and applies x64 relocations.
+/// No archives, imports, COMDAT, TLS, unwind tables or `.bss` yet; unsupported input returns None.
+namespace binfmt
+
+/// One merged output section with its RVA (starting at 0x1000, page aligned).
+@derive(Eq)
+pub struct CoffLinkedSection {
+    pub name: str
+    pub rva: u32
+    pub characteristics: u32
+    pub data: Vec<u8>
+}
+
+/// Linked flat sections and entry RVA.
+@derive(Eq)
+pub struct CoffLinkedImage {
+    pub sections: Vec<CoffLinkedSection>
+    pub entry_rva: u32
+}
+
+@derive(Copy)
+priv struct CoffPlaced {
+    priv obj: u32
+    priv sec: u32
+    priv out_idx: u32
+    priv off: u64
+}
+
+priv struct CoffGlobal {
+    priv name: str
+    priv rva: u64
+}
+
+priv fn coff_link_out_index(name: str) -> Option<u32> {
+    if name == ".text" || name.starts_with(".text$") { return .Some(0u32) }
+    if name == ".rdata" || name.starts_with(".rdata$") { return .Some(1u32) }
+    if name == ".data" || name.starts_with(".data$") { return .Some(2u32) }
+    .None
+}
+
+priv fn coff_link_skip_section(name: str, characteristics: u32) -> bool {
+    if name == ".drectve" || name == ".llvm_addrsig" || name.starts_with(".debug") { return true }
+    (characteristics & COFF_SCN_LNK_INFO) != 0u32 || (characteristics & COFF_SCN_LNK_REMOVE) != 0u32
+}
+
+priv fn coff_link_find_placed(placed: [CoffPlaced], obj: u32, sec: u32) -> Option<CoffPlaced> {
+    for p in placed {
+        if p.obj == obj && p.sec == sec { return .Some(p) }
+    }
+    .None
+}
+
+priv fn coff_link_pad(mut data: Vec<u8>, align: u64) -> bool {
+    if align <= 1u64 { return true }
+    let rem = data.len() % align
+    if rem == 0u64 { return true }
+    let pad = align - rem
+    for _ in 0..pad { data.push(0u8) }
+    true
+}
+
+priv fn coff_link_put_u32(mut v: Vec<u8>, at: u64, value: u32) -> bool {
+    if at > v.len() || 4u64 > v.len() - at { return false }
+    let _ = v.set(at, (value & 0xFFu32).to_u8()) ?? ()
+    let _ = v.set(at + 1u64, ((value >> 8u32) & 0xFFu32).to_u8()) ?? ()
+    let _ = v.set(at + 2u64, ((value >> 16u32) & 0xFFu32).to_u8()) ?? ()
+    let _ = v.set(at + 3u64, ((value >> 24u32) & 0xFFu32).to_u8()) ?? ()
+    true
+}
+
+priv fn coff_link_put_u64(mut v: Vec<u8>, at: u64, value: u64) -> bool {
+    if !coff_link_put_u32(mut v, at, (value & 0xFFFF_FFFFu64).to_u32()) { return false }
+    coff_link_put_u32(mut v, at + 4u64, (value >> 32u64).to_u32())
+}
+
+/// Links `objects` (raw COFF bytes) into flat `.text`/`.rdata`/`.data` sections and resolves
+/// `entry_symbol`. Returns `None` for unsupported sections, duplicate globals, missing symbols or
+/// relocation kinds outside ADDR32/ADDR32NB/REL32/REL32_1..5.
+pub fn link_coff_sections(objects: Vec<Vec<u8>>, entry_symbol: str) -> Option<CoffLinkedImage> {
+    let parsed: Vec<CoffObject> = Vec.with_capacity(objects.len())
+    for raw in objects.view_of() {
+        let obj = parse_coff(raw.view_of()) ?? return .None
+        parsed.push(obj)
+    }
+
+    let out_names: Vec<str> = [".text", ".rdata", ".data"]
+    let out_chars: Vec<u32> = [0x6000_0020u32, 0x4000_0040u32, 0xC000_0040u32]
+    let out_data: Vec<Vec<u8>> = []
+    for _ in 0..3u64 { out_data.push(Vec.new()) }
+
+    let placed: Vec<CoffPlaced> = []
+    for oi in 0..parsed.len() {
+        let obj = parsed[oi]
+        for si in 0..obj.sections.len() {
+            let sec = obj.sections[si]
+            if coff_link_skip_section(sec.name, sec.characteristics) { continue }
+            let Option.Some(out_idx) = coff_link_out_index(sec.name) else { return .None }
+            let Option.Some(raw) = coff_section_data(objects[oi].view_of(), sec) else { return .None }
+            let align = coff_section_align(sec.characteristics)
+            if !coff_link_pad(mut out_data[out_idx.to_u64()], align) { return .None }
+            let off = out_data[out_idx.to_u64()].len()
+            for b in raw { out_data[out_idx.to_u64()].push(b) }
+            placed.push(CoffPlaced { obj: oi.to_u32(), sec: sec.index.to_u64().to_u32(), out_idx: out_idx, off: off })
+        }
+    }
+
+    let out_rva: Vec<u32> = []
+    let next_rva: u64 = 0x1000u64
+    for i in 0..3u64 {
+        if out_data[i].len() == 0u64 {
+            out_rva.push(0u32)
+            continue
+        }
+        if out_rva.len() != i { return .None }
+        out_rva.push(next_rva.to_u32())
+        next_rva = next_rva + pe64_align_up(out_data[i].len(), 0x1000u64)
+    }
+
+    let globals: Vec<CoffGlobal> = []
+    for oi in 0..parsed.len() {
+        let obj = parsed[oi]
+        for sym in obj.symbols {
+            if sym.storage_class != COFF_SYM_CLASS_EXTERNAL || sym.section_number == 0u16 { continue }
+            let Option.Some(p) = coff_link_find_placed(placed.view_of(), oi.to_u32(), sym.section_number.to_u32()) else {
+                return .None
+            }
+            let rva: u64 = out_rva[p.out_idx.to_u64()].to_u64() + p.off + sym.value.to_u64()
+            let duplicate = false
+            for g in globals {
+                if g.name == sym.name {
+                    if g.rva != rva { return .None }
+                    duplicate = true
+                    break
+                }
+            }
+            if !duplicate { globals.push(CoffGlobal { name: sym.name.clone(), rva: rva }) }
+        }
+    }
+
+    let entry_rva: u32 = 0u32
+    let entry_found: bool = false
+    for g in globals {
+        if g.name == entry_symbol {
+            entry_rva = g.rva.to_u32()
+            entry_found = true
+            break
+        }
+    }
+    if !entry_found { return .None }
+
+    for oi in 0..parsed.len() {
+        let obj = parsed[oi]
+        for si in 0..obj.sections.len() {
+            let rel_count = obj.sections[si].relocations.len()
+            for ri in 0..rel_count {
+                let reloc = obj.sections[si].relocations[ri]
+                let Option.Some(p) = coff_link_find_placed(placed.view_of(), oi.to_u32(), (si + 1u64).to_u32()) else {
+                    continue
+                }
+                let target_rva: u64 = 0u64
+                let found_sym: bool = false
+                for sym in obj.symbols {
+                    if sym.index != reloc.symbol_index { continue }
+                    found_sym = true
+                    if sym.section_number == 0u16 {
+                        let gfound: bool = false
+                        for g in globals {
+                            if g.name == sym.name {
+                                target_rva = g.rva
+                                gfound = true
+                                break
+                            }
+                        }
+                        if !gfound { return .None }
+                    } else {
+                        let Option.Some(sp) = coff_link_find_placed(placed.view_of(), oi.to_u32(), sym.section_number.to_u32()) else {
+                            return .None
+                        }
+                        target_rva = out_rva[sp.out_idx.to_u64()].to_u64() + sp.off + sym.value.to_u64()
+                    }
+                    break
+                }
+                if !found_sym { return .None }
+                let data_idx = p.out_idx.to_u64()
+                let field_off = p.off + reloc.virtual_address.to_u64()
+                let field_rva = out_rva[data_idx].to_u64() + field_off
+                let kind = reloc.reloc_type
+                if kind == COFF_REL_AMD64_REL32 || (kind >= COFF_REL_AMD64_REL32_1 && kind <= COFF_REL_AMD64_REL32_5) {
+                    let Option.Some(addend) = u32_le(out_data[data_idx].view_of(), field_off) else { return .None }
+                    let extra: u64 = if kind == COFF_REL_AMD64_REL32 { 0u64 } else { (kind - COFF_REL_AMD64_REL32_1).to_u64() + 1u64 }
+                    let delta: i64 = target_rva.to_i64() + addend.to_i64() - (field_rva + 4u64 + extra).to_i64()
+                    if !coff_link_put_u32(mut out_data[data_idx], field_off, delta.to_u32()) { return .None }
+                } else if kind == COFF_REL_AMD64_ADDR32 || kind == COFF_REL_AMD64_ADDR32NB {
+                    let Option.Some(addend) = u32_le(out_data[data_idx].view_of(), field_off) else { return .None }
+                    let value: u64 = if kind == COFF_REL_AMD64_ADDR32NB {
+                        target_rva
+                    } else {
+                        0x1_4000_0000u64 + target_rva
+                    }
+                    let sum: u64 = value + addend.to_u64()
+                    if !coff_link_put_u32(mut out_data[data_idx], field_off, sum.to_u32()) { return .None }
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+
+    let sections: Vec<CoffLinkedSection> = Vec.with_capacity(3u64)
+    for i in 0..3u64 {
+        let data = out_data[i].clone()
+        if data.len() == 0u64 { continue }
+        sections.push(CoffLinkedSection {
+            name: out_names[i].clone()
+            rva: out_rva[i]
+            characteristics: out_chars[i]
+            data: data
+        })
+    }
+    .Some(CoffLinkedImage { sections: sections, entry_rva: entry_rva })
+}
