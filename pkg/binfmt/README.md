@@ -7,9 +7,9 @@ Pure-Blood readers and writers for native toolchain binary formats (`caps: []`, 
 - `elf64.blood` — ELF64 and `ar` archives
 - `macho64.blood`, `codesign.blood` — Mach-O 64 and ad-hoc code signatures
 - `pe.blood` — PE32 / PE32+ reader
-- `pe_writer.blood` — first Blood-native PE32+ writer (KERNEL32 console stdout stub)
+- `pe_writer.blood` — Blood-native PE32+ writer: stdout stub, generic image emitter and import-table builder
 - `coff.blood` — COFF relocatable object reader (sections, relocations, symbols, string table)
-- `coff_link.blood` — COFF x64 link core: merge `.text`/`.rdata`/`.data`, resolve globals, apply rel32/addr relocations
+- `coff_link.blood` — COFF x64 link core: merge `.text`/`.rdata`/`.data`, resolve imports, relocations and emit PE32+
 - `dwarf_line.blood` — DWARF line tables
 - `x86_isa_scan.blood` — x86-64 instruction scanning
 - `endian.blood`, `patch.blood` — endian helpers and binary patching
