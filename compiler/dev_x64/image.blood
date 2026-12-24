@@ -22,7 +22,40 @@ pub fn check_private_dir(path: str) needs { std.os.Libc } fails { blood.dev.Fall
     std.os.DirFd.close_quiet(move dir)
 }
 
+priv fn win_cache_leaf(path: str) -> str {
+    let end: u64 = path.len
+    while end > 1u64 && (path.byte(end - 1u64) == 47u8 || path.byte(end - 1u64) == 92u8) { end -= 1u64 }
+    if end == path.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+priv fn win_parent_dir(path: str) -> str {
+    let at: u64 = path.len
+    while at > 0u64 {
+        at -= 1u64
+        let b = path.byte(at)
+        if b == 47u8 || b == 92u8 {
+            if at == 0u64 { return "" }
+            let parent = path[0u64..at].clone()
+            if parent.ends_with(":") { return "" }
+            return parent
+        }
+    }
+    ""
+}
+
 pub fn cache_root(cache: str) -> str needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if std.os.windows() {
+        let leaf = win_cache_leaf(cache)
+        if leaf == "" || leaf.contains("\0") { fail decline("invalid provider cache path") }
+        let parent = win_parent_dir(leaf)
+        return provide { std.sys.SystemFs } {
+            if parent.len > 0u64 {
+                std.sys.Fs.make_dir_all(parent.clone()) ?? fail decline("create provider cache")
+            }
+            let _ = blood.dev.ensure_private_dir(leaf.clone())?
+            std.sys.Fs.resolve(leaf.clone()) ?? fail decline("resolve provider cache")
+        }
+    }
     if std.os.target_os() > 1u8 { fail decline("POSIX provider cache required") }
     // Strip trailing slashes so `lstat` in `ensure_private_dir` never follows a symlink leaf.
     let leaf = blood.dev.strip_trailing_slashes(cache)
@@ -354,6 +387,35 @@ pub fn stage(mut image: Image, units: Vec<blood.dev.DevUnit>) needs { std.os.Lib
 }
 
 priv fn stage_with_limit(mut image: Image, units: Vec<blood.dev.DevUnit>, max_unit_bytes: u64) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if std.os.windows() {
+        let _ = blood.dev.ensure_private_dir(image.root.clone())?
+        let pending: Vec<(u64, str, Vec<u8>)> = []
+        let next_len = image.bodies.len()
+        let planned: Vec<(u64, blood.Hash)> = Vec.with_capacity(units.len())
+        for u in units {
+            let slot = u.entry.slot.to_u64()
+            if slot > next_len || slot >= MAX_SLOTS { fail decline("noncontiguous edit") }
+            let raw = blood.dev.encode(u)
+            if raw.len() == 0u64 { fail decline("unit $slot is empty") }
+            if raw.len() > max_unit_bytes { fail decline("unit $slot exceeds maximum size") }
+            let id = blood.digest(UNIT_DOMAIN, raw.view_of())
+            let name = "${id.hex()}.unit"
+            pending.push((slot, name, raw))
+            planned.push((slot, id))
+            if slot == next_len { next_len += 1u64 }
+        }
+        provide { std.sys.SystemFs } {
+            for item in pending {
+                let (slot, name, raw) = item
+                std.sys.Fs.write_atomic("${image.root}/$name", raw.view_of()) ?? fail decline("write unit $slot")
+            }
+        }
+        for pair in planned {
+            let (slot, id) = pair
+            if slot == image.bodies.len() { image.bodies.push(id) } else { image.bodies[slot] = id }
+        }
+        return
+    }
     let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
     defer std.os.DirFd.close_quiet(move dir)
     let pending: Vec<(u64, str, blood.Hash, Vec<u8>)> = []
@@ -415,11 +477,38 @@ pub fn publish_launcher_digest(path: str, image: Image, domain: str) -> blood.Ha
     digest
 }
 
+priv fn read_staged_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let b: std.bytes.Bytes = provide { std.sys.SystemFs } {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes) ?? fail decline("read $path")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// Encode and atomically publish a standalone static ELF64 at `path`, returning `(Ack, digest)`
 /// under `domain` computed directly from the emitted bytes before rename (no pathname TOCTOU).
+/// On Windows the same staged units publish a static PE32+ instead.
 pub fn publish_standalone_digest(image: Image, entry_slot: u32, const_ids: Vec<blood.Hash>, path: str, domain: str) -> (Ack, blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
-    if !std.os.linux() { fail decline("standalone x64: requires Linux") }
     if path == "" { fail decline("standalone x64: empty output path") }
+    if std.os.windows() {
+        let units: Vec<blood.dev.DevUnit> = Vec.with_capacity(image.bodies.len())
+        for i in 0..image.bodies.len() {
+            let id = image.bodies[i]
+            let raw = read_staged_file("${image.root}/${id.hex()}.unit", blood.dev.MAX_PACKET_BYTES)?
+            units.push(decode_unit_bytes(raw.view_of(), id, i)?)
+        }
+        let consts: Vec<StandaloneConst> = Vec.with_capacity(const_ids.len())
+        for id in const_ids {
+            let raw = read_staged_file("${image.root}/${id.hex()}.const", blood.dev.MAX_PACKET_BYTES)?
+            if blood.digest(STANDALONE_CONST_DOMAIN, raw.view_of()) != id { fail decline("invalid const ${id.hex()}") }
+            consts.push(blood.dev.decode<StandaloneConst>(raw.view_of())?)
+        }
+        let bytes = standalone_pe_with_consts(units, consts, entry_slot)?
+        let total = bytes.len()
+        let digest = blood.digest(domain, bytes.view_of())
+        write_executable(path, bytes.view_of())?
+        return (Ack { pid: 0u32, stats: PatchStats { changed: image.bodies.len(), added: 0u64, overflow: 0u64, bytes: total } }, digest)
+    }
+    if !std.os.linux() { fail decline("standalone x64: requires Linux") }
     let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
     defer std.os.DirFd.close_quiet(move dir)
     let units: Vec<blood.dev.DevUnit> = Vec.with_capacity(image.bodies.len())
