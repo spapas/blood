@@ -5,6 +5,7 @@ const PE_STANDALONE_IMAGE_BASE: u64 = 0x1_4000_0000u64
 const PE_STANDALONE_PAGE: u64 = 0x1000u64
 const PE_START_STUB_BYTES: u64 = 20u64
 const PE_TRAP_STUB_BYTES: u64 = 17u64
+const PE_SYSTEM_THUNK_BYTES: u64 = 6u64
 const PE_STANDALONE_TEXT_RVA: u64 = 0x1000u64
 
 priv struct PeLayout {
@@ -23,6 +24,8 @@ priv struct PeLayout {
     priv const_offs: Vec<u64>
     priv const_vaddrs: Vec<u64>
     priv got_rel: u64
+    priv system_thunk_offs: Vec<u64>
+    priv system_thunk_vaddrs: Vec<u64>
 }
 
 priv fn pe_standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, entry_slot: u32) -> PeLayout fails { blood.dev.Fallback } {
@@ -52,6 +55,17 @@ priv fn pe_standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<Standalo
         trap_offs.push(text_cursor)
         trap_vaddrs.push(PE_STANDALONE_IMAGE_BASE + text_rva + text_cursor)
         text_cursor += PE_TRAP_STUB_BYTES
+    }
+    let system_thunk_offs: Vec<u64> = Vec.with_capacity(plan.system_names.len())
+    let system_thunk_vaddrs: Vec<u64> = Vec.with_capacity(plan.system_names.len())
+    for _ in 0..plan.system_names.len() {
+        text_cursor = elf_align_up(text_cursor, 16u64)
+        if text_cursor > STANDALONE_MAX_BYTES || PE_SYSTEM_THUNK_BYTES > STANDALONE_MAX_BYTES - text_cursor {
+            fail decline("standalone PE: text too large")
+        }
+        system_thunk_offs.push(text_cursor)
+        system_thunk_vaddrs.push(PE_STANDALONE_IMAGE_BASE + text_rva + text_cursor)
+        text_cursor += PE_SYSTEM_THUNK_BYTES
     }
     let text_size = text_cursor
     let rdata_rva = elf_align_up(text_rva + text_size, PE_STANDALONE_PAGE)
@@ -108,6 +122,8 @@ priv fn pe_standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<Standalo
         const_offs: const_offs
         const_vaddrs: const_vaddrs
         got_rel: got_rel
+        system_thunk_offs: system_thunk_offs
+        system_thunk_vaddrs: system_thunk_vaddrs
     }
 }
 
@@ -131,13 +147,20 @@ priv fn pe_push_trap_stub(mut text: std.bytes.Bytes, stub_va: u64, iat_va: u64) 
     text.push_byte(0x0Fu8); text.push_byte(0x0Bu8)
 }
 
+priv fn pe_push_system_thunk(mut text: std.bytes.Bytes, stub_va: u64, iat_va: u64) fails { blood.dev.Fallback } {
+    // jmp qword ptr [rip + IAT slot]
+    text.push_byte(0xFFu8); text.push_byte(0x25u8)
+    text.push_u32_le(rel32(iat_va, stub_va + 6u64)?)
+}
+
 priv fn pe_standalone_fill(
     units: Vec<blood.dev.DevUnit>,
     consts: Vec<StandaloneConst>,
     plan: StandalonePlan,
     layout: PeLayout,
     entry_slot: u32,
-    iat_va: u64,
+    exit_iat_va: u64,
+    system_iat_vaddrs: Vec<u64>,
 ) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
     let n = units.len()
     let ro_buf = std.bytes.Bytes.with_capacity(layout.rdata_len)
@@ -160,20 +183,25 @@ priv fn pe_standalone_fill(
             .Function(ti) => layout.code_vaddrs[ti]
             .Trap(tid) => layout.trap_vaddrs[tid]
             .Const(cid) => layout.const_vaddrs[cid]
+            .System(sid) => layout.system_thunk_vaddrs[sid]
         }
         ro_buf.push_u64_le(addr)
     }
     pad_bytes(mut ro_buf, layout.rdata_len - ro_buf.len(), 0u8)
 
     let text_buf = std.bytes.Bytes.with_capacity(layout.text_size)
-    pe_push_entry_stub(mut text_buf, layout, layout.code_vaddrs[entry_slot.to_u64()], iat_va)?
+    pe_push_entry_stub(mut text_buf, layout, layout.code_vaddrs[entry_slot.to_u64()], exit_iat_va)?
     for i in 0..n {
         pad_bytes(mut text_buf, layout.code_offs[i] - text_buf.len(), 0xCCu8)
         text_buf.push_bytes(units[i].code.view_of())
     }
     for t in 0..plan.trap_names.len() {
         pad_bytes(mut text_buf, layout.trap_offs[t] - text_buf.len(), 0xCCu8)
-        pe_push_trap_stub(mut text_buf, layout.trap_vaddrs[t], iat_va)?
+        pe_push_trap_stub(mut text_buf, layout.trap_vaddrs[t], exit_iat_va)?
+    }
+    for t in 0..plan.system_names.len() {
+        pad_bytes(mut text_buf, layout.system_thunk_offs[t] - text_buf.len(), 0xCCu8)
+        pe_push_system_thunk(mut text_buf, layout.system_thunk_vaddrs[t], system_iat_vaddrs[t])?
     }
 
     let occupied = Set.new<u64>()
@@ -195,12 +223,18 @@ priv fn pe_standalone_fill(
                 match r.target {
                     .Local { segment, offset } => (if segment is .Code { layout.code_vaddrs[i] } else { layout.ro_vaddrs[i] }) + offset
                     .Function(entry) => layout.code_vaddrs[entry.slot.to_u64()]
-                    .Import { name, .. } => {
-                        if plan.const_index.lookup(name) is .Some(cid) {
-                            layout.const_vaddrs[cid]
-                        } else {
-                            let tid = plan.trap_index.lookup(name) ?? fail decline("standalone PE: missing trap stub $name")
-                            layout.trap_vaddrs[tid]
+                    .Import { provider, name } => match provider {
+                        .System => {
+                            let sid = plan.system_index.lookup(name) ?? fail decline("standalone PE: missing system thunk $name")
+                            layout.system_thunk_vaddrs[sid]
+                        }
+                        .Runtime => {
+                            if plan.const_index.lookup(name) is .Some(cid) {
+                                layout.const_vaddrs[cid]
+                            } else {
+                                let tid = plan.trap_index.lookup(name) ?? fail decline("standalone PE: missing trap stub $name")
+                                layout.trap_vaddrs[tid]
+                            }
                         }
                     }
                 }
@@ -234,21 +268,37 @@ priv fn pe_standalone_fill(
     (ro_buf, text_buf)
 }
 
-/// Encode `units` plus read-only `consts` as a self-contained static Windows x86-64 PE32+
-/// executable entering `units[entry_slot]`. The entry stub calls the unit, then `ExitProcess`
-/// through a KERNEL32 import table; trap hooks exit `101` through the same IAT slot.
-pub fn standalone_pe_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> Vec<u8> fails { blood.dev.Fallback } {
-    let plan = standalone_plan(units, consts, entry_slot)?
+/// Encode `units` plus read-only `consts` as a self-contained static Windows x86-64 PE32+,
+/// resolving `.System` imports from `dlls` export lists. The entry stub calls the unit, then
+/// `ExitProcess` through KERNEL32; trap hooks exit `101` through the same IAT slot.
+pub fn standalone_pe_with_system(
+    units: Vec<blood.dev.DevUnit>,
+    consts: Vec<StandaloneConst>,
+    entry_slot: u32,
+    dlls: Vec<binfmt.Pe64DllExports>,
+) -> Vec<u8> fails { blood.dev.Fallback } {
+    let plan = standalone_plan_with(units, consts, entry_slot, true)?
     let layout = pe_standalone_layout(units, consts, plan, entry_slot)?
-    let imports: Vec<binfmt.Pe64ImportDll> = [
-        binfmt.Pe64ImportDll { dll: "KERNEL32.dll", functions: ["ExitProcess"] },
-    ]
-    let Option.Some(table) = binfmt.pe64_import_table(imports, layout.idata_rva) else {
+    let required: Vec<str> = Vec.with_capacity(1u64 + plan.system_names.len())
+    required.push("ExitProcess")
+    for name in plan.system_names {
+        if name != "ExitProcess" { required.push(name.clone()) }
+    }
+    let imports = binfmt.pe64_plan_imports(required.clone(), dlls)
+    let Option.Some(table) = binfmt.pe64_import_table(imports.clone(), layout.idata_rva) else {
         fail decline("standalone PE: import table")
     }
-    if table.slots.len() != 1u64 { fail decline("standalone PE: missing ExitProcess slot") }
-    let iat_va = PE_STANDALONE_IMAGE_BASE + table.slots[0].rva.to_u64()
-    let (ro_buf, text_buf) = pe_standalone_fill(units, consts, plan, layout, entry_slot, iat_va)?
+    let iat_by_name = Map.with_capacity<str, u64>(required.len())
+    for slot in table.slots {
+        let fn_name = imports[slot.dll_index.to_u64()].functions[slot.func_index.to_u64()].clone()
+        iat_by_name.insert(fn_name, PE_STANDALONE_IMAGE_BASE + slot.rva.to_u64())
+    }
+    let exit_iat_va = iat_by_name.get_cloned("ExitProcess") ?? fail decline("standalone PE: missing ExitProcess slot")
+    let system_iat_vaddrs: Vec<u64> = Vec.with_capacity(plan.system_names.len())
+    for name in plan.system_names {
+        system_iat_vaddrs.push(iat_by_name.get_cloned(name) ?? fail decline("standalone PE: unresolved system import $name"))
+    }
+    let (ro_buf, text_buf) = pe_standalone_fill(units, consts, plan, layout, entry_slot, exit_iat_va, system_iat_vaddrs)?
     let sections: Vec<binfmt.Pe64SectionSpec> = [
         binfmt.Pe64SectionSpec { name: ".text", rva: layout.text_rva.to_u32(), characteristics: 0x6000_0020u32, data: text_buf.into_vec() },
         binfmt.Pe64SectionSpec { name: ".rdata", rva: layout.rdata_rva.to_u32(), characteristics: 0x4000_0040u32, data: ro_buf.into_vec() },
@@ -265,4 +315,38 @@ pub fn standalone_pe_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<Stan
         tls_dir_size: 0u32
     }) else { fail decline("standalone PE: image refused") }
     pe
+}
+
+/// Read candidate system DLL export names for standalone PE `.System` imports.
+pub fn windows_system_dlls() -> Vec<binfmt.Pe64DllExports> needs { std.os.Libc } {
+    if !std.os.windows() { return [] }
+    let sysroot = provide { std.sys.SystemEnv } { std.sys.Env.var("SystemRoot") } ?? ""
+    let root = std.text.trim(sysroot)
+    let sys_dir: str = if root != "" { "$root/System32" } else { "C:/Windows/System32" }
+    let dll_names: Vec<str> = [
+        "KERNEL32.dll", "KERNELBASE.dll", "ucrtbase.dll", "bcrypt.dll", "ws2_32.dll",
+        "advapi32.dll", "user32.dll", "shell32.dll", "ole32.dll", "ntdll.dll",
+    ]
+    let dlls: Vec<binfmt.Pe64DllExports> = Vec.with_capacity(dll_names.len())
+    for name in dll_names {
+        let path = "$sys_dir/$name"
+        let bytes: Option<std.bytes.Bytes> = try {
+            .Some(provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded(path.clone(), 64u64 * 1024u64 * 1024u64)? })
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(raw) = bytes else { continue }
+        let .Some(names) = binfmt.pe_export_names(raw.view_of()) else { continue }
+        dlls.push(binfmt.Pe64DllExports { dll: name.clone(), names: names })
+    }
+    dlls
+}
+
+/// Encode `units` plus read-only `consts` as a self-contained static Windows x86-64 PE32+
+/// executable entering `units[entry_slot]`, with only the default `ExitProcess` import.
+pub fn standalone_pe_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> Vec<u8> fails { blood.dev.Fallback } {
+    let dlls: Vec<binfmt.Pe64DllExports> = [
+        binfmt.Pe64DllExports { dll: "KERNEL32.dll", names: ["ExitProcess"] },
+    ]
+    standalone_pe_with_system(units, consts, entry_slot, dlls)?
 }
