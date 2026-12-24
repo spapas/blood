@@ -1,0 +1,85 @@
+/// COFF x86-64 relocatable object writer for the shared native backend. Reuses the same
+/// [[compiler.ObjImage]] the ELF64/Mach-O writers consume and delegates byte layout to
+/// `binfmt.coff_write_object`.
+namespace compiler
+
+/// `IMAGE_REL_AMD64_*` relocation type for `kind`, or none when Windows COFF has no direct form.
+priv fn coff64_reloc_type(kind: RelocKind) -> Option<u16> {
+    match kind {
+        RelocKind.Pc32 | .Plt32 => .Some(binfmt.COFF_REL_AMD64_REL32),
+        RelocKind.Abs64 => .Some(binfmt.COFF_REL_AMD64_ADDR64),
+        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => .None,
+    }
+}
+
+/// COFF x86-64 relocations carry their addend in the field, unlike ELF RELA. Our image rules
+/// are `S + A - P`; COFF REL32 resolves `S + A + 4 - P`, so write `A + 4` into the word.
+priv fn coff64_write_addend(mut data: binfmt.ByteSink, r: RelocSite) fails { ObjError } {
+    match r.kind {
+        RelocKind.Pc32 | RelocKind.Plt32 => {
+            if r.addend < -2_147_483_652i64 || r.addend > 2_147_483_643i64 { fail ObjError.Overflow }
+            let value: u32 = (r.addend + 4i64).to_u32()
+            if !data.patch_u32_le(r.at, value) { fail ObjError.FieldOutsideSection }
+        }
+        RelocKind.Abs64 => {
+            if !data.patch_u64_le(r.at, r.addend.to_u64()) { fail ObjError.FieldOutsideSection }
+        }
+        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => fail ObjError.UnsupportedReloc
+    }
+}
+
+priv fn coff64_section_data(bytes: Vec<u8>, relocs: [RelocSite], section: ObjSection) -> Vec<u8> fails { ObjError } {
+    if bytes.len() > std.u32.MAX_U64 { fail ObjError.Overflow }
+    let out: binfmt.ByteSink = binfmt.ByteSink.with_capacity(bytes.len())
+    out.push_bytes(bytes.view_of())
+    for r in relocs {
+        if r.section != section { continue }
+        coff64_write_addend(mut out, r)?
+    }
+    out.into_vec()
+}
+
+/// Writes the COFF x86-64 object for `img`.
+pub fn coff64_object_bytes(img: ObjImage) -> Vec<u8> fails { ObjError } {
+    if !(img.target is .X86_64) { fail ObjError.UnsupportedReloc }
+    let (syms, _) = elf64_symbols(img.symbols.view_of(), img.relocs.view_of())
+    obj_check_defined_symbols(syms.view_of(), img.text.len(), img.rodata.len())?
+    let text_relocs: Vec<binfmt.CoffWriteReloc> = []
+    let rodata_relocs: Vec<binfmt.CoffWriteReloc> = []
+    for r in img.relocs.view_of() {
+        let limit: u64 = match r.section { ObjSection.Text => img.text.len(), ObjSection.Rodata => img.rodata.len() }
+        if r.at > limit || reloc_width(r.kind) > limit - r.at { fail ObjError.FieldOutsideSection }
+        let kind: u16 = coff64_reloc_type(r.kind) ?? fail ObjError.UnsupportedReloc
+        if r.addend < -2_147_483_652i64 || r.addend > 2_147_483_643i64 { fail ObjError.Overflow }
+        if r.at > std.u32.MAX_U64 { fail ObjError.Overflow }
+        let rec: binfmt.CoffWriteReloc = binfmt.CoffWriteReloc { at: r.at.to_u32(), symbol: r.symbol.clone(), reloc_type: kind }
+        if r.section is .Rodata { rodata_relocs.push(rec) } else { text_relocs.push(rec) }
+    }
+    if text_relocs.len() > 65535u64 || rodata_relocs.len() > 65535u64 { fail ObjError.Overflow }
+    let text: Vec<u8> = coff64_section_data(img.text.clone(), img.relocs.view_of(), .Text)?
+    let rodata: Vec<u8> = coff64_section_data(img.rodata.clone(), img.relocs.view_of(), .Rodata)?
+    let symbols: Vec<binfmt.CoffWriteSymbol> = Vec.with_capacity(syms.len() + 1u64)
+    for s in syms.view_of() {
+        if s.kind is ObjSymKind.Undefined {
+            symbols.push(binfmt.CoffWriteSymbol {
+                name: s.name.clone()
+                value: 0u32
+                section_number: 0u16
+                symbol_type: 0u16
+                storage_class: binfmt.COFF_SYM_CLASS_EXTERNAL
+            })
+            continue
+        }
+        if s.at > std.u32.MAX_U64 { fail ObjError.Overflow }
+        let section_number: u16 = match s.section { ObjSection.Text => 1u16, ObjSection.Rodata => 2u16 }
+        let storage: u8 = if s.kind is ObjSymKind.Local { binfmt.COFF_SYM_CLASS_STATIC } else { binfmt.COFF_SYM_CLASS_EXTERNAL }
+        let symbol_type: u16 = if s.section is .Text { 0x20u16 } else { 0u16 }
+        symbols.push(binfmt.CoffWriteSymbol { name: s.name.clone(), value: s.at.to_u32(), section_number: section_number, symbol_type: symbol_type, storage_class: storage })
+    }
+    let sections: Vec<binfmt.CoffWriteSection> = [
+        binfmt.CoffWriteSection { name: ".text", characteristics: 0x6050_0020u32, data: text, relocs: text_relocs },
+        binfmt.CoffWriteSection { name: ".rdata", characteristics: 0x4040_0040u32, data: rodata, relocs: rodata_relocs },
+    ]
+    let Option.Some(bytes) = binfmt.coff_write_object(sections, symbols) else { fail ObjError.Overflow }
+    bytes
+}

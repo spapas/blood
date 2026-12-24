@@ -41,13 +41,16 @@ struct NativeSig {
     args: Vec<NativeArg> = []
     gp: u64 = 0
     fp: u64 = 0
+    win_slot: u64 = 0
     stack: u64 = 0
     temps: u64 = 0
     env: Option<NativeLoc> = .None
     caller: Option<(NativeLoc, NativeLoc)> = .None
     overflow: bool = false
 }
-priv fn NativeSig.gprs(p: NativeSig) -> u64 { if p.on is .X86_64Linux { 6 } else { 8 } }
+priv fn NativeSig.gprs(p: NativeSig) -> u64 {
+    if p.on is .X86_64Windows { 4 } else if p.on is .X86_64Linux { 6 } else { 8 }
+}
 fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
     let .Some(at) = align_up(p.stack, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
     let .Some(sz) = align_up(size, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
@@ -56,6 +59,16 @@ fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
     at
 }
 fn NativeSig.lane(mut p: NativeSig, fp: bool, size: u64) -> NativeLoc {
+    if p.on is .X86_64Windows {
+        let slot = p.win_slot
+        p.win_slot += 1u64
+        if slot < 4u64 {
+            if fp { p.fp += 1u64; return .Fp(slot) }
+            p.gp += 1u64
+            return .Gp(slot)
+        }
+        return .Stack(p.spill(8u64, 8u64))
+    }
     if fp && p.fp < 8 { p.fp += 1; return .Fp(p.fp - 1) }
     if !fp && p.gp < p.gprs() { p.gp += 1; return .Gp(p.gp - 1) }
     let width = if p.on is .Aarch64MacOs || (p.on is .X86_64Linux && size > 8) { size } else { 8u64 }
@@ -66,14 +79,29 @@ fn NativeSig.lane(mut p: NativeSig, fp: bool, size: u64) -> NativeLoc {
 /// walks, transfers and retains complete before registers are assigned.
 fn NativeSig.offset(p: NativeSig, loc: NativeLoc) -> i32 {
     let base = native_align(p.stack, 8)
+    if p.on is .X86_64Windows {
+        let regs = 32u64 + base
+        return match loc {
+            .Stack(at) => (32u64 + at).to_i32()
+            .Gp(i) => (regs + i * 8u64).to_i32()
+            .Fp(i) => (regs + i * 8u64).to_i32()
+        }
+    }
     match loc {
         .Stack(at) => at.to_i32()
         .Gp(i) => (base + i * 8).to_i32()
         .Fp(i) => (base + (p.gp + i) * 8).to_i32()
     }
 }
+priv fn NativeSig.win64(p: NativeSig) -> bool { p.on is .X86_64Windows }
 priv fn native_sig_area_checked(p: NativeSig) -> Option<u64> {
     let base = align_up(p.stack, 8u64)?
+    if p.win64() {
+        // 32 bytes of Win64 shadow space, then stack args, then four positional register slots.
+        let slots_start = checked_add(base, 32u64)?
+        let reg_slots = checked_add(slots_start, 32u64)?
+        return align_up(reg_slots, 16u64)
+    }
     let regs = checked_add(p.gp, p.fp)?
     let reg_bytes = checked_mul(regs, 8u64)?
     let sum = checked_add(base, reg_bytes)?
@@ -152,6 +180,7 @@ fn NativeCode.signature(mut c: NativeCode, m: BirModule, abi: FnAbi, tys: Vec<u3
     let ret = if m.types[ty.to_u64()] is .Unit { NativeShape {} }
         else if exported && is_aggregate_ty(m, mut c.memo, ty) { arm_record(m, mut c.memo, ty, c.on)? }
         else { native_return(abi.ret, ty, size.size)? }
+    if c.win64() && ret.sret { fail NativeGap.Target(.Win64Aggregate) }
     let p = NativeSig { on: c.on, ret }
     if ret.sret && c.x86() { p.gp = 1 }
     for i in 0..tys.len() {
@@ -275,21 +304,26 @@ fn NativeCode.load_lane(mut c: NativeCode, r: G, base: G, at: i32, size: u64, sc
 }
 priv fn NativeCode.incoming(mut c: NativeCode, loc: NativeLoc, width: u64, scalar: Option<BirScalar>) {
     match loc {
-        .Gp(i) => if c.x86() { mov_rr(mut c.x, .Rax, x64_arg_gpr(i)) }
+        .Gp(i) => if c.x86() { mov_rr(mut c.x, .Rax, x64_arg_gpr(c.on, i)) }
             else { mov_reg(mut c.a, .X9, arm64_xreg(i.to_u32())) }
-        .Fp(i) => if c.x86() { x64_movq_gpr(mut c.x, .Rax, x64_arg_xmm(i)) }
+        .Fp(i) => if c.x86() { x64_movq_gpr(mut c.x, .Rax, x64_arg_xmm(c.on, i)) }
             else { a64_fmov_x_d(mut c.a, .X9, arm64_dreg(i.to_u32())) }
-        .Stack(at) => c.load_lane(.Acc, .Fp, 16 + at.to_i32(), width, scalar)
+        .Stack(at) => {
+            let base: i32 = if c.win64() { 48 } else { 16 }
+            c.load_lane(.Acc, .Fp, base + at.to_i32(), width, scalar)
+        }
     }
 }
 /// SysV64 callee-saved GPR corresponding to bit `i` of `CALLEE_GP_X64_MASK`.
-priv fn native_x64_callee_gpr(i: u32) -> Reg64 requires i < 5u32 {
+priv fn native_x64_callee_gpr(i: u32) -> Reg64 requires i < 7u32 {
     match i {
         0u32 => .Rbx
         1u32 => .R12
         2u32 => .R13
         3u32 => .R14
-        _ => .R15
+        4u32 => .R15
+        5u32 => .Rdi
+        _ => .Rsi
     }
 }
 
@@ -303,7 +337,7 @@ priv fn NativeCode.callee_saved(mut c: NativeCode, b: NativeBody, save: bool) {
     let fp = b.frame.callee_fp
     if gp == 0u16 && fp == 0u16 { return }
     let x86 = c.x86()
-    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    let (gp_allowed, fp_allowed) = native_callee_masks_for(x86, c.win64())
     require_native_mask((gp & (0xffffu16 ^ gp_allowed)) == 0u16 && (fp & (0xffffu16 ^ fp_allowed)) == 0u16)
     let gp_bytes = (native_callee_count(gp) * 8u64).to_i32()
     let fp_bytes = (native_callee_count(fp) * 8u64).to_i32()
@@ -350,7 +384,7 @@ fn NativeCode.callee_load_mem(mut c: NativeCode, loc: NativeSlotLoc, off: i32, s
         .Gp(bit) => {
             let b = bit.to_u32()
             if c.x86() {
-                require_native_mask(b < 5u32)
+                require_native_mask(b < 7u32)
                 x64_load_sized(mut c.x, native_x64_callee_gpr(b), .Rbp, off, size)
             } else {
                 require_native_mask(b < 10u32)
@@ -381,7 +415,7 @@ fn NativeCode.callee_store_mem(mut c: NativeCode, loc: NativeSlotLoc, off: i32, 
         .Gp(bit) => {
             let b = bit.to_u32()
             if c.x86() {
-                require_native_mask(b < 5u32)
+                require_native_mask(b < 7u32)
                 x64_store_sized(mut c.x, .Rbp, off, native_x64_callee_gpr(b), size)
             } else {
                 require_native_mask(b < 10u32)
@@ -417,7 +451,7 @@ fn NativeCode.callee_to_dst(mut c: NativeCode, b: NativeBody, loc: NativeSlotLoc
             .Gp(g) => {
                 let idx = bit.to_u32()
                 if c.x86() {
-                    require_native_mask(idx < 5u32)
+                    require_native_mask(idx < 7u32)
                     mov_rr(mut c.x, g.x(), native_x64_callee_gpr(idx))
                 } else {
                     require_native_mask(idx < 10u32)
@@ -456,7 +490,7 @@ fn NativeCode.callee_from_src(mut c: NativeCode, b: NativeBody, loc: NativeSlotL
             .Gp(g) => {
                 let idx = bit.to_u32()
                 if c.x86() {
-                    require_native_mask(idx < 5u32)
+                    require_native_mask(idx < 7u32)
                     mov_rr(mut c.x, native_x64_callee_gpr(idx), g.x())
                 } else {
                     require_native_mask(idx < 10u32)
@@ -478,7 +512,7 @@ fn NativeCode.callee_from_src(mut c: NativeCode, b: NativeBody, loc: NativeSlotL
 }
 
 fn NativeCode.prologue(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
-    if c.x86() { prologue_sysv(mut c.x, b.frame.bytes) }
+    if c.x86() { if c.win64() { prologue_win64(mut c.x, b.frame.bytes) } else { prologue_sysv(mut c.x, b.frame.bytes) } }
     else {
         stp_pre(mut c.a, .X29, .X30, .Sp, -16)
         mov_reg(mut c.a, .X29, .Sp)
@@ -486,7 +520,9 @@ fn NativeCode.prologue(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
     }
     c.callee_saved(b, true)
     if sig.ret.sret {
-        if c.x86() { c.st(.Fp, b.frame.sret, .A0) }
+        if c.x86() {
+            if c.win64() { c.st(.Fp, b.frame.sret, .A3) } else { c.st(.Fp, b.frame.sret, .A0) }
+        }
         else { str_x(mut c.a, .X8, .X29, b.frame.sret) }
     }
     for i in 0..sig.args.len() {
@@ -500,7 +536,7 @@ fn NativeCode.prologue(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
             let width = s.left(k)
             let off = at + (k * s.width).to_i32()
             if arg.lanes[k] is .Gp(j) && (width == 8 || width == 4 || width == 2 || width == 1) {
-                if c.x86() { x64_store_sized(mut c.x, base.x(), off, x64_arg_gpr(j), width) }
+                if c.x86() { x64_store_sized(mut c.x, base.x(), off, x64_arg_gpr(c.on, j), width) }
                 else { arm_store_sized(mut c.a, base.arm(), off, arm64_xreg(j.to_u32()), width) }
             } else {
                 c.incoming(arg.lanes[k], width, s.scalar)
@@ -543,14 +579,14 @@ fn NativeCode.result_lanes(mut c: NativeCode, b: NativeBody, r: u32, s: NativeSh
         } else if fp { G.Acc } else { match g { 0 => G.A0, 1 => G.A1, 2 => G.A2, _ => G.A3 } }
         if store {
             if fp {
-                if c.x86() { x64_movq_gpr(mut c.x, lane.x(), x64_arg_xmm(v)) }
+                if c.x86() { x64_movq_gpr(mut c.x, lane.x(), x64_arg_xmm(c.on, v)) }
                 else { a64_fmov_x_d(mut c.a, lane.arm(), arm64_dreg(v.to_u32())) }
             }
             c.word(lane, base, at, s.left(k), true)
         } else {
             c.load_lane(lane, base, at, s.left(k), s.scalar)
             if fp {
-                if c.x86() { x64_movq_xmm(mut c.x, x64_arg_xmm(v), lane.x()) }
+                if c.x86() { x64_movq_xmm(mut c.x, x64_arg_xmm(c.on, v), lane.x()) }
                 else { a64_fmov_d_x(mut c.a, arm64_dreg(v.to_u32()), lane.arm()) }
             }
         }
@@ -561,9 +597,9 @@ fn NativeCode.result_lanes(mut c: NativeCode, b: NativeBody, r: u32, s: NativeSh
 fn NativeCode.epilogue(mut c: NativeCode, b: NativeBody, ret: NativeShape, value: u32) fails { NativeGap } {
     let r = value
     if ret.sret {
-        c.ld(.A0, .Fp, b.frame.sret)
-        c.copy_to(b, .A0, 0, r)?
-        if c.x86() { c.mov(.Acc, .A0) }
+        if c.win64() { c.ld(.A3, .Fp, b.frame.sret) } else { c.ld(.A0, .Fp, b.frame.sret) }
+        if c.win64() { c.copy_to(b, .A3, 0, r)? } else { c.copy_to(b, .A0, 0, r)? }
+        if c.x86() { if c.win64() { c.mov(.Acc, .A3) } else { c.mov(.Acc, .A0) } }
     } else if ret.n > 0 { c.result_lanes(b, r, ret, false) }
     else if c.x86() { xor_rr(mut c.x, .Rax, .Rax) }
     c.callee_saved(b, false)
@@ -579,9 +615,15 @@ fn NativeCode.epilogue(mut c: NativeCode, b: NativeBody, ret: NativeShape, value
 /// cannot observe uninitialized or stale bytes.
 fn NativeCode.epilogue_interrupt(mut c: NativeCode, b: NativeBody, ret: NativeShape) {
     if ret.sret {
-        c.ld(.A0, .Fp, b.frame.sret)
-        c.zero(.A0, 0, ret.size)
-        if c.x86() { c.mov(.Acc, .A0) }
+        if c.win64() {
+            c.ld(.A3, .Fp, b.frame.sret)
+            c.zero(.A3, 0, ret.size)
+            c.mov(.Acc, .A3)
+        } else {
+            c.ld(.A0, .Fp, b.frame.sret)
+            c.zero(.A0, 0, ret.size)
+            if c.x86() { c.mov(.Acc, .A0) }
+        }
     } else if ret.n > 0 {
         let g = 0u64
         let v = 0u64
@@ -589,7 +631,7 @@ fn NativeCode.epilogue_interrupt(mut c: NativeCode, b: NativeBody, ret: NativeSh
             if ret.floating(k) {
                 if c.x86() {
                     c.imm(.A1, 0u64)
-                    x64_movq_xmm(mut c.x, x64_arg_xmm(v), G.A1.x())
+                    x64_movq_xmm(mut c.x, x64_arg_xmm(c.on, v), G.A1.x())
                 } else {
                     c.imm(.Acc, 0u64)
                     a64_fmov_d_x(mut c.a, arm64_dreg(v.to_u32()), G.Acc.arm())
@@ -619,15 +661,25 @@ fn NativeCode.stage(mut c: NativeCode, p: NativeSig, loc: NativeLoc, r: G, width
     else { c.st(.Sp, p.offset(loc), r) }
 }
 fn NativeCode.arguments(mut c: NativeCode, b: NativeBody, p: NativeSig, dst: u32) {
+    if c.win64() {
+        for i in 0..4u64 {
+            let at = p.offset(.Gp(i))
+            mov_r_mem(mut c.x, x64_arg_gpr(c.on, i), mem_operand(.Rsp, at))
+            let fat = p.offset(.Fp(i))
+            movsd_r_mem(mut c.x, x64_arg_xmm(c.on, i), mem_operand(.Rsp, fat))
+        }
+        if p.ret.sret { c.reg_addr(b, .A3, dst) }
+        return
+    }
     for i in 0..p.gp {
         if c.x86() && p.ret.sret && i == 0 { continue }
         let at = p.offset(.Gp(i))
-        if c.x86() { mov_r_mem(mut c.x, x64_arg_gpr(i), mem_operand(.Rsp, at)) }
+        if c.x86() { mov_r_mem(mut c.x, x64_arg_gpr(c.on, i), mem_operand(.Rsp, at)) }
         else { ldr_x(mut c.a, arm64_xreg(i.to_u32()), .Sp, at) }
     }
     for i in 0..p.fp {
         let at = p.offset(.Fp(i))
-        if c.x86() { movsd_r_mem(mut c.x, x64_arg_xmm(i), mem_operand(.Rsp, at)) }
+        if c.x86() { movsd_r_mem(mut c.x, x64_arg_xmm(c.on, i), mem_operand(.Rsp, at)) }
         else { a64_ldr_d(mut c.a, arm64_dreg(i.to_u32()), .Sp, at) }
     }
     if p.ret.sret {
@@ -700,7 +752,7 @@ priv fn NativeCode.invoke(mut c: NativeCode, b: NativeBody, callee: u32, closure
         else { ldr_x(mut c.a, .X16, .X29, b.reg(callee)); blr(mut c.a, .X16) }
     } else if c.x86() {
         let sym = x64_symbol(b.m, native_lookup_sym(mut c, b.syms, callee), callee)
-        if b.dev { c.call_sym(move sym) } else { call_sym(mut c.x, move sym) }
+        if b.dev { c.call_sym(move sym) } else { x64_call_rel(mut c.x, move sym) }
     } else if c.a.ext_syms.get_cloned(callee) is .Some(sym) { bl_sym(mut c.a, move sym) }
     else {
         let row = fn_row(c.memo.functions, callee) ?? fail NativeGap.Call(.MissingCallee)
