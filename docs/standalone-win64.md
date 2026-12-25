@@ -41,9 +41,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - TLS block at offset 64 (512 bytes), initialized with `TLS_FLAG_EXT_512`
   - `RtRoot` at offset 576
   - `tid` at offset 1600
-  - contiguous 18-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1760`),
+  - contiguous 20-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1776`),
     shared by address getters and `__blood_rt_state_get`/`__blood_rt_state_set`; heap and copy
-    deadlines initialize to `u64.MAX`
+    deadlines initialize to `u64.MAX`; slots 18 and 19 cache the standalone Win32 I/O event and
+    waitable timer handles
   - the PE entry stub runs UCRT `_set_app_type(_crt_console_app)`, `_configure_narrow_argv(1)`,
     `_initialize_narrow_environment`, then mirrors `__p___argc`, `__p___argv`, and
     `_get_initial_narrow_environment` into state slots `ARGC`, `ARGV`, and `ENVIRON` before
@@ -51,9 +52,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Standalone stubs:
   - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
-  - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.win_closesocket`,
-    `std.rt.win_fls_waitable_timer`, and `std.rt.win_fls_io_event` return zero tokens
-  - `std.rt.exit_blocking`, `std.rt.win_fls_discard_timer`, `blood_dev_arena_restore`,
+  - `std.rt.block_token_none`, `std.rt.enter_blocking`, and `std.rt.win_closesocket`
+    return zero tokens
+  - `std.rt.exit_blocking`, `blood_dev_arena_restore`,
     `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
   - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
     calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
@@ -61,6 +62,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
   `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, treats futex park/wake calls as
   single-threaded no-ops, and computes `std.rt.root_at` from `blood_dev_rt_root_address`.
+  `std.rt.win_fls_io_event` and `win_fls_waitable_timer` cache handles in state slots 18/19 via
+  `CreateEventW` / `CreateWaitableTimerExW`, and `win_fls_discard_timer` closes and clears the
+  timer handle.
 - Native Win64 lowering accepts `try_crypto_sha512_blocks`, `try_crypto_sha1_blocks`,
   `try_crypto_aes_ctr_xor`, and `try_crypto_ghash_blocks` after checking their bounds, returning
   false so `std.crypto` takes its pure-Blood fallback paths; `crc32_ieee_update` lowers to a
@@ -110,13 +114,15 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `bfd234d6` Stage Win64 allocations through C ABI
 - `8387bdba` Decline native crypto intrinsics on Win64
 - `13c2f56c` Lower CRC-32 updates natively on Win64
+- `872cde06` Implement FLS event and timer cache on Win64
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
 `repeat`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`, `Map<str, u64>`,
 `std.json.decode<std.json.Value>` / `std.json.encode`, `std.sys.SystemStdio` output, simple
 `main() -> u8` programs, captured `u64`/`bool` closure probes, `std.sys.Fs.exists`/`stat`/
-`write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree`, captured
+`write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree` and descriptor
+I/O via `Fs.open`/`write_all`/`sync`/`read_at`/`write_at`/`truncate`/`close`, captured
 `std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting,
 `std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.crypto.sha512`, `std.crypto.sha1`,
 `std.crypto.aes_gcm_seal`/`aes_gcm_open`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
