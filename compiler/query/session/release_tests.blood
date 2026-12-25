@@ -524,33 +524,6 @@ test "replay_evidence reads an uncached link without filling links or members, a
     }
 }
 
-test "decode_resident_facet borrows resident bytes without allocating" {
-    let request = image_request(blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }, .Link)
-    let wave = wave_empty(request.domains)
-    let p = member_product(blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }, .Instance)
-    let key_u64 = output_key(p, .CheckedUnit)
-    let key_vec = output_key(p, .Calls)
-    let payload: Vec<u8> = [i.to_u8() for i in 0..256u64]
-    wave.computed.insert(p, [
-        blood_core.Output { facet: .CheckedUnit, answer: .Ready(blood_core.packed(0x1234_5678_9abc_def0u64)) }
-        blood_core.Output { facet: .Calls, answer: .Ready(blood_core.packed(payload.clone())) }
-    ])
-    let allocs_before = std.perf.heap_allocs()
-    let got_u64 = decode_resident_facet<u64>(wave, key_u64)
-    assert std.perf.heap_allocs() == allocs_before
-    assert got_u64 == .Some(0x1234_5678_9abc_def0u64)
-    assert decode_resident_facet<Vec<u8>>(wave, key_vec) == .Some(payload)
-
-    let missing_p = member_product(blood_core.DefId { hi: IMAGE_WRITER, lo: 99 }, .Instance)
-    assert decode_resident_facet<u64>(wave, output_key(missing_p, .CheckedUnit)) is .None
-    wave.computed.insert(missing_p, [
-        blood_core.Output { facet: .CheckedUnit, answer: .Rejected([]) }
-        blood_core.Output { facet: .Calls, answer: .Ready([]) }
-    ])
-    assert decode_resident_facet<u64>(wave, output_key(missing_p, .CheckedUnit)) is .None
-    assert decode_resident_facet<u64>(wave, output_key(missing_p, .Calls)) is .None
-}
-
 test "decode_resident_instance_body and reach_output_edges accept payloads past the default pack cap" {
     let here = blood.Hash { a: 7331u64, b: 2u64, c: 0u64, d: 0u64 }
     let raw = InstanceBody {
@@ -576,7 +549,6 @@ test "decode_resident_instance_body and reach_output_edges accept payloads past 
     let request = image_request(blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }, .Link)
     let wave = wave_empty(request.domains)
     wave.computed.insert(p, [blood_core.Output { facet: .CheckedUnit, answer: .Ready(move checked) }])
-    assert decode_resident_facet<InstanceBody>(wave, key) is .None
     let .Some(got) = decode_resident_instance_body(wave, key) else { assert false; return }
     assert got.id == here && got.unit.body.len() == bind.MAX_PACK_BYTES
 
@@ -1429,4 +1401,136 @@ test "RowsEnvBuilder preserves ordering, dedup, cycles, own overlap, missing slo
     assert hash_env.defs[2].eq(c_hash) && !hash_env.defs[2].eq(h_xc)
     assert hash_env.defs[3].eq(h_xd)
     assert !hash_env.defs[0].eq(none_hash) && !hash_env.defs[1].eq(none_hash) && !hash_env.defs[2].eq(none_hash) && !hash_env.defs[3].eq(none_hash)
+}
+
+priv fn assert_closed_bundle_exact(got: ClosedBundle, want: ClosedBundle) {
+    cdl_assert_bundle_eq(got, want)
+    assert got.native_roots == want.native_roots
+    for i in 0..got.units.len() {
+        assert got.units[i].unit.inst_digest == want.units[i].unit.inst_digest
+    }
+}
+
+test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects mismatches" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let other_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let root = member_product(main_id, .Link)
+            let req = cdl_lazy_image_req(main_id, .Link)
+            let src = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { 19 }\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            assert cs.is_clean() && cs.reader.links.is_empty()
+            let link = cs.selected_link(root)?
+            assert cs.reader.links.is_empty() && !cs.reader.members.is_empty()
+
+            // Poison the resident `.LinkInputs` facet to prove `closed_with_link` never re-decodes
+            // it (whereas `read_dev_link` fails immediately with `LinkFrame`).
+            let .Some(saved_rows) = cs.reader.wave.computed.remove(root) else { fail NotFound {} }
+            let poisoned: Vec<blood_core.Output> = []
+            let saw_link_facet = false
+            for out in move saved_rows {
+                if out.facet is .LinkInputs {
+                    poisoned.push(blood_core.Output { facet: .LinkInputs, answer: .Ready([0xFF]) })
+                    saw_link_facet = true
+                } else {
+                    poisoned.push(move out)
+                }
+            }
+            assert saw_link_facet
+            cs.reader.wave.computed.insert(root, move poisoned)
+            assert (try read_dev_link(mut cs.reader, root)) is .Err(.LinkFrame)
+
+            let got = cs.closed_with_link(root, link)?
+            assert cs.reader.links.is_empty()
+            assert cs.closed_full.contains(root)
+
+            // Cold reference bypasses both the selection index and `close-cache` disk snapshots,
+            // and rejects `link` before `selected_link` populates `r.members`.
+            let cs_ref = cold_at_tip(req)?
+            defer cs_ref.close()
+            assert cs_ref.reader.cache.mode is .Cold && cs_ref.reader.members.is_empty()
+            assert (try cs_ref.closed_with_link(root, link)) is .Err(.Invalid)
+            assert cs_ref.reader.links.is_empty()
+            let want = cs_ref.closed(root)?
+            assert_closed_bundle_exact(got, want)
+
+            let cached = cs.closed_with_link(root, link)?
+            assert_closed_bundle_exact(cached, want)
+
+            let other_root = member_product(other_id, .Link)
+            assert (try cs.closed_with_link(other_root, link)) is .Err(.Invalid)
+
+            // Insert a `.Group` root into `selected` so rejection comes from the `.Member` guard
+            // rather than `selected_root`.
+            let group_root = blood_core.Product {
+                subject: .Group(blood_core.digest("test.closed-with-link", b"group")),
+                phase: .Link,
+            }
+            let _ = cs.selected.insert(group_root)
+            assert (try cs.closed_with_link(group_root, link)) is .Err(.Invalid)
+            let _ = cs.selected.remove(group_root)
+
+            // Malformed inputs on `root` fail `.Invalid` even with `closed_full` populated.
+            let bad_entry = link.clone()
+            bad_entry.request.roots = .Main(as_lineage(other_id))
+            assert (try cs.closed_with_link(root, bad_entry)) is .Err(.Invalid)
+
+            let bad_tests = link.clone()
+            bad_tests.request.roots = .Tests([as_lineage(main_id)])
+            assert (try cs.closed_with_link(root, bad_tests)) is .Err(.Invalid)
+
+            let bad_target = link.clone()
+            bad_target.request.target = "wasm32-unknown-unknown"
+            assert (try cs.closed_with_link(root, bad_target)) is .Err(.Invalid)
+
+            let bad_state = link.clone()
+            bad_state.request.state = .Some(main_id)
+            assert (try cs.closed_with_link(root, bad_state)) is .Err(.Invalid)
+
+            let bad_exports = link.clone()
+            bad_exports.request.exports = [as_lineage(main_id)]
+            assert (try cs.closed_with_link(root, bad_exports)) is .Err(.Invalid)
+
+            let ordered_target = CloseTarget {
+                triple: link.request.target.clone(),
+                exports: [main_id, other_id],
+            }
+            let same_order = LinkRequest {
+                exports: [as_lineage(main_id), as_lineage(other_id)], ..link.request.clone()
+            }
+            let swapped_order = LinkRequest {
+                exports: [as_lineage(other_id), as_lineage(main_id)], ..link.request.clone()
+            }
+            let short_exports = LinkRequest {
+                exports: [as_lineage(main_id)], ..link.request.clone()
+            }
+            assert close_request_matches_state_and_exports(same_order, ordered_target)
+            assert !close_request_matches_state_and_exports(swapped_order, ordered_target)
+            assert !close_request_matches_state_and_exports(short_exports, ordered_target)
+
+            let empty_units = LinkInputs { units: [], ..link.clone() }
+            assert (try cs.closed_with_link(root, empty_units)) is .Err(.Invalid)
+
+            let bad_stamp = link.clone()
+            bad_stamp.units[0].stamp = blood.Hash {
+                a: bad_stamp.units[0].stamp.a ^ 1, ..bad_stamp.units[0].stamp
+            }
+            assert (try cs.closed_with_link(root, bad_stamp)) is .Err(.Invalid)
+
+            // Non-`.Roots` scope is rejected (matching `selected_link`).
+            let saved_scope = cs.reader.scope
+            cs.reader.scope = .Workspace([])
+            assert (try cs.closed_with_link(root, link)) is .Err(.Invalid)
+            cs.reader.scope = saved_scope
+
+            cs.release_for_emit()
+            assert (try cs.closed_with_link(root, link)) is .Err(.Unavailable)
+        }
+    }
 }

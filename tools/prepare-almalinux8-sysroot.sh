@@ -81,7 +81,8 @@ command -v tar >/dev/null 2>&1 || die "tar is required to unpack the container e
 
 if [ -e "$out" ]; then
     [ -d "$out" ] || die "output path exists and is not a directory: $out"
-    [ -z "$(ls -A "$out" 2>/dev/null)" ] || die "output directory must be empty: $out"
+    entries=$(ls -A -- "$out") || die "cannot list output directory: $out"
+    [ -z "$entries" ] || die "output directory must be empty: $out"
 else
     mkdir -p "$out" || die "cannot create output directory: $out"
 fi

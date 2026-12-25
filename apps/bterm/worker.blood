@@ -73,8 +73,8 @@ priv struct DmLoopState {
     ptr_y: f32 = 0.0,
     raw_ptr_y: f32 = 0.0,
     has_ptr: bool = false,
-    pane_drag_active: bool = false,
-    titlebar_press_active: bool = false,
+    pane_buttons_down: u8 = 0u8,
+    titlebar_buttons_down: u8 = 0u8,
     first_frame: bool = true,
     open: bool = true,
     exited: bool = false,
@@ -319,6 +319,7 @@ priv fn dm_action_bytes(act: ui.terminal.PaneAction) -> u64 {
         },
         .OscExt(ext) => match ext {
             .KittyNotification { notification, .. } => dm_kitty_notif_bytes(notification),
+            .Notification { title, body } => title.len() + body.len(),
             _ => 0u64,
         },
         .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .Bell | .CwdChanged(_) | .TmuxControl(_) => 0u64,
@@ -332,6 +333,57 @@ priv fn dm_action_fits(count: u64, bytes: u64, sz: u64) -> bool {
             && sz <= dm_MAX_PENDING_UI_ACTION_BYTES - bytes)
 }
 
+priv fn osc_ext_is_queued(ext: vt.OscExtEvent) -> bool {
+    (ext is .KittyNotification) || (ext is .Notification)
+}
+
+@derive(Copy, Eq)
+priv enum OscStateChange {
+    Unhandled,
+    Unchanged,
+    Progress,
+    Pointer,
+}
+
+priv fn apply_pane_osc_state(
+    mut progress_slot: Option<PaneProgress>,
+    mut cursor_slot: Option<ui.PointerCursor>,
+    ext: vt.OscExtEvent,
+) -> OscStateChange {
+    match ext {
+        .Progress { state, progress } => {
+            let next = apply_progress(progress_slot, state, progress)
+            if next != progress_slot {
+                progress_slot = next
+                .Progress
+            } else {
+                .Unchanged
+            }
+        }
+        .PointerShape(name) => {
+            let next = apply_pointer_shape(cursor_slot, name)
+            if next != cursor_slot {
+                cursor_slot = next
+                .Pointer
+            } else {
+                .Unchanged
+            }
+        }
+        _ => .Unhandled,
+    }
+}
+
+/// Applies stateful single-pane `OSC 9;4` progress and `OSC 22` pointer-shape events directly to
+/// `app`, returning `true` when handled (so floods never occupy the bounded UI action queue).
+priv fn apply_app_osc_ext(mut app: DmApp, ext: vt.OscExtEvent) -> bool {
+    match apply_pane_osc_state(mut app.progress, mut app.pointer_cursor, ext) {
+        .Unhandled => false,
+        .Unchanged => true,
+        .Progress => { app.pane.dirty = true; true }
+        .Pointer => { app.cursor_dirty = true; true }
+    }
+}
+
 /// Attempts to enqueue (or coalesce) a single worker-produced UI action while strictly enforcing
 /// `dm_MAX_PENDING_UI_ACTIONS` and `dm_MAX_PENDING_UI_ACTION_BYTES`. A single oversized action is
 /// admitted when the queue is empty so delivery cannot deadlock; returns `.Some(act)` when full.
@@ -342,7 +394,7 @@ priv fn dm_try_queue_worker_action(
 ) -> Option<ui.terminal.PaneAction> {
     match move act {
         .OscExt(ext) => {
-            if !(ext is vt.OscExtEvent.KittyNotification { .. }) {
+            if !osc_ext_is_queued(ext) {
                 return .None
             }
             let wrapped: ui.terminal.PaneAction = ui.terminal.PaneAction.OscExt(move ext)
@@ -477,6 +529,8 @@ priv fn dm_dispatch_clipboard_slice(
     sh: ui.Window,
     now_ns: u64,
     allow_paste_request: bool,
+    clipboard_policy: BtClipboardPolicy,
+    copy_origin: CopyOrigin,
     mut deferred_ui: Vec<ui.terminal.PaneAction>,
 ) -> bool needs { ui.WindowHost, std.Log } {
     if actions.len() == 0u64 {
@@ -487,7 +541,7 @@ priv fn dm_dispatch_clipboard_slice(
     for act in move drained {
         match move act {
             .CopyText(text) => {
-                let _ = sh.clipboard_write(text)
+                single_pane_write_clipboard(sh, text, clipboard_policy, copy_origin)
             }
             .RequestPaste => {
                 if allow_paste_request {
@@ -503,7 +557,7 @@ priv fn dm_dispatch_clipboard_slice(
                         })
                         })
                         if paste_wake { need_wake = true }
-                        if dm_dispatch_clipboard_slice(mut follow_ui, shared, ui_waiting, ui_turn, sh, now_ns, false, mut deferred_ui) {
+                        if dm_dispatch_clipboard_slice(mut follow_ui, shared, ui_waiting, ui_turn, sh, now_ns, false, clipboard_policy, .Program, mut deferred_ui) {
                             need_wake = true
                         }
                     }
@@ -526,6 +580,7 @@ priv fn dm_dispatch_threaded_ui_actions(
     mut native_title: str,
     mut notif_buf: Vec<DmNotifPending>,
     allow_local_reveal: bool,
+    clipboard_policy: BtClipboardPolicy,
 ) needs { ui.WindowHost, ui.desktop.Host, std.Log } {
     if actions.len() == 0u64 {
         return
@@ -534,7 +589,7 @@ priv fn dm_dispatch_threaded_ui_actions(
     for act in move drained {
         match move act {
             .CopyText(text) => {
-                let _ = sh.clipboard_write(text)
+                single_pane_write_clipboard(sh, text, clipboard_policy, .Program)
             }
             .Bell => {
                 let _ = sh.haptic(ui.HAPTIC_GENERIC)
@@ -645,8 +700,8 @@ priv fn dm_worker_commit(
                     st.pending_copy = .Some(move text)
                 }
                 .OscExt(ext) => {
-                    if ext is vt.OscExtEvent.KittyNotification { .. } {
-                        let wrapped: ui.terminal.PaneAction = ui.terminal.PaneAction.OscExt(move ext)
+                    if !apply_app_osc_ext(mut st.app, ext) && osc_ext_is_queued(ext) {
+                        let wrapped = ui.terminal.PaneAction.OscExt(move ext)
                         if overflow_head < overflow_actions.len() {
                             overflow_actions.push(move wrapped)
                         } else if dm_try_queue_worker_action(mut st, move wrapped) is .Some(back) {
@@ -1409,34 +1464,6 @@ priv fn bt_mux_send_tx_slot(
     }
     if sent < data.len {
         bt_mux_queue_tx_bytes(mut slot, data[sent..data.len])
-    }
-}
-
-priv fn bt_mux_send_slot(
-    mut local: ui.terminal.LocalSession,
-    data: [u8],
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if data.len == 0u64 {
-        return
-    }
-    if local.has_pending_tx() {
-        let (_, flush_err) = dm_flush_local_tx_status(mut local)
-        if flush_err {
-            local.clear_tx()
-            return
-        }
-    }
-    try {
-        let _ = local.send(data)?
-    } catch {
-        err => {
-            if err.kind is std.sys.IoKind.WouldBlock {
-                dm_report_io("PTY outbound queue full", err)
-            } else {
-                dm_report_io("PTY write failed", err)
-                local.clear_tx()
-            }
-        }
     }
 }
 

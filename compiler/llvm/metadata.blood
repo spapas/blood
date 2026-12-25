@@ -14,13 +14,15 @@ pub fn module_metadata_at(base: u64) -> ModuleMetadata {
     ModuleMetadata { debug: false, mode: LocateMode.Off, nodes: Vec.new(), shared: Map.new(), locations: Map.new(), base }
 }
 /// Blood uses 0xb100 in the DWARF language user range. Profiles need just lines;
-/// symbols also describe values. The other nodes are the file and two flags every DWARF
-/// consumer reads: `Dwarf Version 4` overrides the Clang 18/21/23 CLI default, and
+/// symbols also describe values. `nameTableKind: None` omits legacy DWARF v4
+/// `.debug_pubnames`/`.debug_pubtypes` tables on ELF (Mach-O keeps its Apple tables).
+/// The other nodes are the file and two flags every DWARF consumer reads:
+/// `Dwarf Version 4` overrides the Clang 18/21/23 CLI default, and
 /// `Debug Info Version 3` is the flag LLVM's debug-info verifier keys on.
 priv fn debug_header_nodes_for(file: str, base: u64, optimized: bool, mode: LocateMode) -> Vec<str> {
     let opt: str = if optimized { "true" } else { "false" }
     let kind = if mode is .Lines { "FullDebug" } else { "LineTablesOnly" }
-    ["distinct !DICompileUnit(language: 45312, file: !${base + 1}, producer: \"blood\", isOptimized: $opt, runtimeVersion: 0, emissionKind: $kind, splitDebugInlining: false, debugInfoForProfiling: true)",
+    ["distinct !DICompileUnit(language: 45312, file: !${base + 1}, producer: \"blood\", isOptimized: $opt, runtimeVersion: 0, emissionKind: $kind, splitDebugInlining: false, debugInfoForProfiling: true, nameTableKind: None)",
      "!DIFile(filename: \"${llvm_bytes(file)}\", directory: \".\")",
      "!{i32 7, !\"Dwarf Version\", i32 4}",
      "!{i32 2, !\"Debug Info Version\", i32 3}"]
@@ -85,8 +87,10 @@ priv const COLD_PROF_MD_COUNT: u64 = 2u64
 /// emitted without threading `ModuleMetadata` or reserving `!0`/`!1`; `COLD_PROF_THEN_ROW`
 /// wraps the same payload as reserved node `!0`.
 pub const COLD_PROF_WEIGHTS: str = "!{!\"branch_weights\", i32 1, i32 10000}"
+/// Inline cold-else branch weights (weight 10000 on the hot edge, 1 on the cold edge).
+priv const COLD_PROF_ELSE_WEIGHTS: str = "!{!\"branch_weights\", i32 10000, i32 1}"
 priv const COLD_PROF_THEN_ROW: str = "!0 = ${COLD_PROF_WEIGHTS}\n"
-priv const COLD_PROF_ELSE_ROW: str = "!1 = !{!\"branch_weights\", i32 10000, i32 1}\n"
+priv const COLD_PROF_ELSE_ROW: str = "!1 = ${COLD_PROF_ELSE_WEIGHTS}\n"
 
 /// Shared `!prof` branch-weight attachment naming the reserved module nodes `!0` / `!1` for
 /// guards emitted without threading `ModuleMetadata`.
@@ -165,7 +169,7 @@ pub fn prof_suffix(mut md: ModuleMetadata, hint: Option<BirBranchWeights>) -> st
     }
 }
 /// The `!prof` suffix each block's terminator will name, interned in block order before the
-/// body is assembled (b3544 piece 4): a Branch is the only interned prof site (llvm_body,
+/// body is assembled: a Branch is the only interned prof site (llvm_body,
 /// llvm_defer), so this walk interns every node the body will reference and the assembly interns
 /// nothing. A `fails` call's check writes its weights inline (`fallible_edge_prof`).
 pub fn branch_profs(mut md: ModuleMetadata, blocks: Vec<BirBlock>) -> buf<str> {
@@ -294,7 +298,7 @@ pub enum LoopStride { CheckedPositive, Unit }
 /// of two above it, covering the small fixed tables the analysis targets, while every measured
 /// stall lives far above it (Font.inter's 11,862-entry f32 table: clang -O3 spends over 15 minutes
 /// in LoopFullUnrollPass and GVN, 3.58 s once the ask is off that one loop). LLVM honors the ask
-/// whenever it can count the trips, so the cost judgment is the emitter's to carry (b4069).
+/// whenever it can count the trips, so the cost judgment is the emitter's to carry.
 pub const UNROLL_MAX_TRIPS: u64 = 64;
 
 /// The largest body that may ask for a full unroll. The ask overrides LLVM's own cost judgment,
@@ -349,7 +353,7 @@ pub struct BlockCycles {
     on_cycle: buf<bool> = std.buf.new()
 }
 
-/// Structural caps that keep [[compiler.bounded_loop_counters]] strictly bounded on degenerate
+/// Structural caps that keep [[compiler.bounded_loop_counters_full]] strictly bounded on degenerate
 /// CFGs; exceeding any cap conservatively skips the function, loop, or remaining loops/candidates.
 priv const COUNTER_MAX_BLOCKS: u64 = 4096
 priv const COUNTER_MAX_OPS: u64 = 65536
@@ -384,8 +388,8 @@ pub fn is_nofull_push(bits: buf<u64>, flat: u64) -> bool {
     bitset_get(bits, flat)
 }
 
-/// Per-outer-iteration `@llvm.experimental.noalias.scope.decl` pair emitted at the start of
-/// block `block_idx` (the validated inner preheader inside the outer loop).
+/// Per-loop-entry `@llvm.experimental.noalias.scope.decl` pair emitted at the start of
+/// block `block_idx` (the validated loop preheader for a disjoint-slice loop).
 @derive(Copy)
 pub struct TriPreheaderScope {
     pub block_idx: u64,
@@ -393,34 +397,24 @@ pub struct TriPreheaderScope {
     pub list_j: u64,
 }
 
-/// Validated empty final outer-iteration trim (`i < llvm.usub.sat.i64(bound, 1)`) at flat op
-/// index `cmp_flat` (an unsigned `u64` `BirOp.Binary { op: BirBinOp.Lt }` in the outer header).
-@derive(Copy)
-pub struct TriOuterTrim {
-    pub cmp_flat: u64,
-    pub dst: u32,
-    pub lhs: u32,
-    pub rhs: u32,
-}
-
-/// Which triangular index (`i` vs `j`) a `body_in` memory instruction accesses `seq_slot` by.
-@derive(Eq, Copy)
-pub enum TriAliasRole {
-    OuterI,
-    InnerJ,
+/// Which sibling scope of a minted scoped-noalias pair a tagged memory instruction belongs to
+/// (scope `a` vs scope `b` for disjoint-slice loops).
+@derive(Copy, Eq)
+priv enum NoaliasScopeSide {
+    First,
+    Second,
 }
 
 /// Scoped `!alias.scope` / `!noalias` suffix attached to flat instruction `inst` inside a
-/// validated triangular inner loop.
+/// validated disjoint `BufSlice` loop.
 pub struct TriInstAlias {
     pub inst: u64,
     pub md: str,
 }
 
-/// Complete per-function triangular `i < j` scoped `noalias` and empty-tail trim plan.
+/// Complete per-function scoped `noalias` plan for disjoint `BufSlice` loops.
 pub struct TriangularNoaliasPlan {
     pub preheaders: Vec<TriPreheaderScope> = Vec.new(),
-    pub outer_trims: Vec<TriOuterTrim> = Vec.new(),
     pub insts: Vec<TriInstAlias> = Vec.new(),
 }
 
@@ -435,18 +429,18 @@ pub struct VecLitPlan {
     pub elem_ty: u32,
 }
 
-/// Mints a fresh per-loop-nest scoped-noalias domain and two sibling scope-list nodes
-/// `(list_i, list_j)` in `md` using LLVM 21's 2-operand domain / 3-operand scope shape.
-pub fn mint_triangular_noalias_scopes(mut md: ModuleMetadata) -> (u64, u64) {
+/// Mints a fresh per-loop disjoint-slice scoped-noalias domain and two sibling scope-list nodes in
+/// `md` using LLVM's 2-operand domain / 3-operand scope shape.
+priv fn mint_noalias_scope_pair(mut md: ModuleMetadata) -> (u64, u64) {
     let dom = next_node(md)
-    md.nodes.push("distinct !{!$dom, !\"blood.tri.dom\"}")
-    let si = next_node(md)
-    md.nodes.push("distinct !{!$si, !$dom, !\"blood.tri.i\"}")
-    let sj = next_node(md)
-    md.nodes.push("distinct !{!$sj, !$dom, !\"blood.tri.j\"}")
-    let li = next_node(md)
-    md.nodes.push("!{!$si}")
-    let lj = next_node(md)
-    md.nodes.push("!{!$sj}")
-    (li, lj)
+    md.nodes.push("distinct !{!$dom, !\"blood.slice.dom\"}")
+    let first = next_node(md)
+    md.nodes.push("distinct !{!$first, !$dom, !\"blood.slice.a\"}")
+    let second = next_node(md)
+    md.nodes.push("distinct !{!$second, !$dom, !\"blood.slice.b\"}")
+    let list_first = next_node(md)
+    md.nodes.push("!{!$first}")
+    let list_second = next_node(md)
+    md.nodes.push("!{!$second}")
+    (list_first, list_second)
 }

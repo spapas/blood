@@ -388,7 +388,7 @@ test "mutation P07 verified equality consumes promoted entries, loose bounds and
         let _ = execute_one(mut s, "INSERT INTO t VALUES(801,16391,'y'),(802,NULL,'z')", false, mut out)?
         assert mt_bound(s, 1, 7) == .Some(801)
         assert mt_proof(mut s, "DELETE FROM t WHERE k=7")? is .Primary
-        assert s.facts.coverage[1] == .Exact(s.pager.schema_epoch, s.pager.mutation)
+        assert coverage_matches(s.facts.coverage[1], s.pager.schema_epoch, s.pager.mutation)
         s.facts.current = .Unavailable
         assert mt_proof(mut s, "DELETE FROM t WHERE k=7")? is .Primary
         let _ = execute_one(mut s, "DELETE FROM t WHERE k=16391 RETURNING id", true, mut out)?
@@ -609,7 +609,7 @@ priv fn mt_exec(mut s: Session, sql: str) -> str needs { std.sys.Fs } fails { Er
 
 priv fn mt_cov_exact(s: Session, index_slot: u64) -> bool {
     let .Some(cat) = s.catalog else { return false }
-    index_slot < s.facts.coverage.len() && s.facts.coverage[index_slot] == .Exact(cat.epoch, s.pager.mutation)
+    index_slot < s.facts.coverage.len() && coverage_matches(s.facts.coverage[index_slot], cat.epoch, s.pager.mutation)
 }
 
 test "mutation UNIQUE certification stays exact across 5000 inserts, upserts, autoinc and savepoints" {
@@ -712,11 +712,17 @@ test "mutation UNIQUE certification rekeys across WAL autocommit and invalidates
         assert (try mt_exec(mut s, "INSERT INTO src VALUES('x1')")) is .Err(.Constraint)
         assert mt_exec(mut s, "SELECT count(*) FROM dst")? == "2\n"
 
-        // ROLLBACK never carries a certificate forward.
+        // ROLLBACK keeps a committed certificate, and drops one proved only inside the transaction.
         let _ = mt_exec(mut s, "INSERT INTO t VALUES(300, 300)")?
         assert mt_cov_exact(s, 0)
         let _ = mt_exec(mut s, "BEGIN")?
         let _ = mt_exec(mut s, "INSERT INTO t VALUES(301, 301)")?
+        let _ = mt_exec(mut s, "ROLLBACK")?
+        assert mt_cov_exact(s, 0)
+        s.facts.coverage.clear()
+        let _ = mt_exec(mut s, "BEGIN")?
+        let _ = mt_exec(mut s, "INSERT INTO t VALUES(301, 301)")?
+        assert mt_cov_exact(s, 0)
         let _ = mt_exec(mut s, "ROLLBACK")?
         assert !mt_cov_exact(s, 0)
 
@@ -1664,12 +1670,16 @@ test "mutation indexed range proof gate, coverage lifecycle and corrupt index re
             assert mt_exec(mut s, "SELECT id, c FROM t ORDER BY id")? == "1\tq\n2\tc1\n3\tc1\n4\tc1\n"
             assert mt_cov_exact(s, 1)
 
-            // ROLLBACK invalidates certification; next range DML re-certifies.
+            // ROLLBACK keeps pre-BEGIN certification (ib) and drops in-transaction certification (ia).
+            assert !mt_cov_exact(s, 0) && mt_cov_exact(s, 1)
             let _ = mt_exec(mut s, "BEGIN")?
             let _ = mt_exec(mut s, "UPDATE t SET c='rb' WHERE b BETWEEN 10 AND 20")?
+            let _ = mt_exec(mut s, "UPDATE t SET c='ra' WHERE a BETWEEN 1 AND 2")?
+            assert mt_cov_exact(s, 0) && mt_cov_exact(s, 1)
             let _ = mt_exec(mut s, "ROLLBACK")?
-            assert !mt_cov_exact(s, 1)
-            assert mt_dml_proof(mut s, "DELETE FROM t WHERE b BETWEEN 10 AND 20")? is .Primary
+            assert !mt_cov_exact(s, 0) && mt_cov_exact(s, 1)
+            assert mt_dml_proof(mut s, "DELETE FROM t WHERE a BETWEEN 1 AND 2")? is .Primary
+            assert mt_dml_proof(mut s, "DELETE FROM t WHERE b BETWEEN 10 AND 20")? is .Complete(_)
             let _ = mt_exec(mut s, "UPDATE t SET c='ok' WHERE b BETWEEN 10 AND 20")?
             assert mt_cov_exact(s, 1)
 
@@ -2538,7 +2548,8 @@ test "mutation UPDATE AS alias scoping, prepared paths, subqueries, RETURNING an
             "UPDATE items AS i SET x = j.x + 1 WHERE i.id = 1",
             "UPDATE items AS i SET x = 999 WHERE i.true = 1",
             "UPDATE items AS i SET x = 999 WHERE main.items.id = 1",
-            "UPDATE items AS i SET x = 999 WHERE main.i.id = 1",
+            "UPDATE items AS i SET x = main.items.x + 1 WHERE i.id = 1",
+            "UPDATE items AS i SET x = 999 WHERE main.items.rowid = 1",
             "UPDATE items AS j SET y = 999 WHERE c.id = 1",
             "UPDATE items AS i SET x = 999 WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = items.id)",
             "UPDATE items AS i SET x = 999 WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = j.id)",
@@ -2993,5 +3004,660 @@ test "multi-table DML keeps single-row writes in .Delta and matches full admitte
                 _ => assert false,
             }
         }
+    }
+}
+
+test "expression defaults issue #1824 open_rw reopen and unrelated table writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-1824")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/expr.db"
+
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, added INTEGER DEFAULT (unixepoch())); CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")?
+        }
+
+        // Reopen with open_rw: existing DB with DEFAULT (unixepoch()) must stay writable.
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+
+            let _ = db.exec("INSERT INTO notes VALUES (1, 'unrelated table')")?
+            let _ = db.exec("INSERT INTO items(id) VALUES (1)")?
+            let _ = db.exec("INSERT INTO items DEFAULT VALUES")?
+            let _ = db.exec("INSERT INTO items(id, added) VALUES (10, 42)")?
+
+            // Prepared INSERT marks uses_clock for clock-dependent expression defaults
+            // and picks up clock updates across reset + reuse.
+            let st = db.prepare("INSERT INTO items(id) VALUES (?)")?
+            assert st.plan.uses_clock
+            let run = try {
+                db.set_clock_wall_ns(1700000123 * 1_000_000_000)
+                st.bind(1, .Int(20))?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+                db.set_clock_wall_ns(1700000456 * 1_000_000_000)
+                st.bind(1, .Int(21))?
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+
+            // Non-clock expression default does not mark uses_clock.
+            let _ = db.exec("CREATE TABLE pure_expr(id INTEGER PRIMARY KEY, n INT DEFAULT (1 + 2))")?
+            let st_const = db.prepare("INSERT INTO pure_expr(id) VALUES (?)")?
+            assert !st_const.plan.uses_clock
+            checked_finish(move st_const, mut db)?
+
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 1")? == 1700000000
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 2")? == 1700000000
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 10")? == 42
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 20")? == 1700000123
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 21")? == 1700000456
+            assert connection_int(mut db, "SELECT count(*) FROM notes")? == 1
+
+            let _ = db.exec("UPDATE items SET added = 99 WHERE id = 10")?
+            let _ = db.exec("DELETE FROM items WHERE id = 2")?
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 10")? == 99
+            assert connection_int(mut db, "SELECT count(*) FROM items")? == 4
+        }
+
+        // Reopen read-only and verify PRAGMA table_info exposes stripped dflt_value.
+        {
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            let ti = ro.query("PRAGMA table_info(items)")?
+            assert ti.rows.len() == 2
+            assert ti.rows[1].vals[4] is .Text(b) && (std.text.from_utf8_slice(b.view_of()) ?? "") == "unixepoch()"
+        }
+    }
+}
+
+test "expression defaults evaluate per row with affinity, STRICT, UPSERT, REPLACE, triggers, and FK" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-expr-dflt-all", "")?
+        defer Database.close(move db)
+        db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, sum_v INTEGER DEFAULT (1 + 2), lo TEXT DEFAULT (lower('HI')), dt TEXT DEFAULT (datetime('now')), st TEXT DEFAULT (strftime('%s', 'now')), ct TEXT DEFAULT (CURRENT_TIMESTAMP), tok TEXT DEFAULT (lower(hex(randomblob(8)))), txt_num TEXT DEFAULT (1 + 2), int_str INTEGER DEFAULT ('4' || '2'), real_num REAL DEFAULT (1 + 2), neg_v INTEGER DEFAULT (-(1 + 2)), neg_s INTEGER DEFAULT (-'5'))")?
+        let _ = db.exec("INSERT INTO t(id) VALUES (1), (2)")?
+        assert connection_int(mut db, "SELECT sum_v FROM t WHERE id = 1")? == 3
+        assert connection_int(mut db, "SELECT int_str FROM t WHERE id = 1")? == 42
+        assert connection_int(mut db, "SELECT neg_v FROM t WHERE id = 1")? == -3
+        assert connection_int(mut db, "SELECT neg_s FROM t WHERE id = 1")? == -5
+        assert connection_int(mut db, "SELECT typeof(txt_num) = 'text' AND txt_num = '3' AND typeof(real_num) = 'real' AND lo = 'hi' AND dt = '2023-11-14 22:13:20' AND st = '1700000000' AND ct = '2023-11-14 22:13:20' AND length(tok) = 16 FROM t WHERE id = 1")? == 1
+        assert connection_int(mut db, "SELECT (SELECT tok FROM t WHERE id = 1) != (SELECT tok FROM t WHERE id = 2)")? == 1
+
+        let _ = db.exec("CREATE TABLE rep(id INTEGER PRIMARY KEY, x INTEGER NOT NULL DEFAULT (10 + 5))")?
+        let _ = db.exec("INSERT OR REPLACE INTO rep VALUES (1, NULL)")?
+        assert connection_int(mut db, "SELECT x FROM rep WHERE id = 1")? == 15
+
+        let _ = db.exec("CREATE TABLE gc(a INT DEFAULT (2 + 3) CHECK (a = 5), b INT GENERATED ALWAYS AS (a * 10) STORED)")?
+        let _ = db.exec("INSERT INTO gc DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT a * 100 + b FROM gc")? == 550
+
+        let _ = db.exec("CREATE TABLE s_ok(a INT DEFAULT (1 + 2), b TEXT DEFAULT (1 + 2)) STRICT; INSERT INTO s_ok DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT typeof(a) = 'integer' AND a = 3 AND typeof(b) = 'text' AND b = '3' FROM s_ok")? == 1
+        let _ = db.exec("CREATE TABLE s_bad(a INT DEFAULT ('not_an_int')) STRICT")?
+        assert (try db.exec("INSERT INTO s_bad DEFAULT VALUES")) is .Err(.Constraint)
+
+        let _ = db.exec("CREATE TABLE wr(k TEXT PRIMARY KEY DEFAULT ('k' || '1'), v INT DEFAULT (2 * 3)) WITHOUT ROWID; INSERT INTO wr DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT k = 'k1' AND v = 6 FROM wr")? == 1
+        let _ = db.exec("CREATE TABLE up(id INT PRIMARY KEY, v INT DEFAULT (10 + 20)); INSERT INTO up(id) VALUES (1); INSERT INTO up(id) VALUES (1) ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1")?
+        assert connection_int(mut db, "SELECT v FROM up WHERE id = 1")? == 31
+
+        let _ = db.exec("CREATE TABLE ipk(id INTEGER PRIMARY KEY DEFAULT (100 + 23), v TEXT); INSERT INTO ipk(v) VALUES ('a')")?
+        assert connection_int(mut db, "SELECT id FROM ipk")? == 1
+
+        let _ = db.exec("CREATE TABLE audit(id INTEGER PRIMARY KEY, src INT, ts INT DEFAULT (unixepoch()), tag TEXT DEFAULT ('t' || '1')); CREATE TABLE src(id INTEGER PRIMARY KEY); CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO audit(src) VALUES (new.id); END; INSERT INTO src VALUES (7)")?
+        assert connection_int(mut db, "SELECT src = 7 AND ts = 1700000000 AND tag = 't1' FROM audit")? == 1
+
+        let _ = db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES (1), (3); CREATE TABLE c(id INT PRIMARY KEY, pid INT DEFAULT (1 + 2) REFERENCES p(id) ON DELETE SET DEFAULT); INSERT INTO c VALUES (10, 1); DELETE FROM p WHERE id = 1")?
+        assert connection_int(mut db, "SELECT pid FROM c WHERE id = 10")? == 3
+    }
+}
+
+priv fn patch_exact_bytes(mut image: Vec<u8>, needle: [u8], replacement: [u8]) -> bool {
+    assert needle.len() == replacement.len()
+    if needle.len() == 0 || image.len() < needle.len() { return false }
+    let limit = image.len() - needle.len() + 1
+    for i in 0..limit {
+        let hit = for j in 0..needle.len() {
+            if image[i + j] != needle[j] { break false }
+        } else { true }
+        if hit {
+            for j in 0..needle.len() { image[i + j] = replacement[j] }
+            return true
+        }
+    }
+    false
+}
+
+test "open_rw defers 0-arg, 1-arg, and 2-arg unsupported expression defaults per column" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-1903-udf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/udf.db"
+
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE t0(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__UDF0__')); CREATE TABLE t1(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__UDF1____')); CREATE TABLE t2(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__UDF2______')); CREATE TABLE t3(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__SQLITE_SRC_ID___')); CREATE TABLE t4(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__JSONB_OBJ_CALL____')); CREATE TABLE t5(id INTEGER PRIMARY KEY, tok INT DEFAULT ('__AGG___')); CREATE TABLE t6(id INTEGER PRIMARY KEY, tok INT DEFAULT ('__ARITY_____')); CREATE TABLE t7(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__STRFTIME__')); CREATE TABLE t8(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('__CAST__')); CREATE TABLE fk_child(id INTEGER PRIMARY KEY, nid INT REFERENCES notes(id), tok TEXT DEFAULT ('__FK_UDF__')); CREATE TABLE pk_udf(id TEXT PRIMARY KEY DEFAULT ('__PK_UDF__'), v INT)")?
+        }
+
+        // Replace same-length placeholders in sqlite_schema with unevaluable SQLite-accepted defaults.
+        let raw = std.sys.Fs.read(path)?
+        assert patch_exact_bytes(mut raw, b"('__UDF0__')", b"(uuid()    )")
+        assert patch_exact_bytes(mut raw, b"('__UDF1____')", b"(my_udf(1)   )")
+        assert patch_exact_bytes(mut raw, b"('__UDF2______')", b"(my_udf(1, 2)  )")
+        assert patch_exact_bytes(mut raw, b"('__SQLITE_SRC_ID___')", b"(sqlite_source_id()  )")
+        assert patch_exact_bytes(mut raw, b"('__JSONB_OBJ_CALL____')", b"(jsonb_object('a', 1)  )")
+        assert patch_exact_bytes(mut raw, b"('__AGG___')", b"(count(*)  )")
+        assert patch_exact_bytes(mut raw, b"('__ARITY_____')", b"(length(1, 2)  )")
+        assert patch_exact_bytes(mut raw, b"('__STRFTIME__')", b"(strftime()    )")
+        assert patch_exact_bytes(mut raw, b"('__CAST__')", b"(\"cast\"(1) )")
+        assert patch_exact_bytes(mut raw, b"('__FK_UDF__')", b"(uuid()      )")
+        assert patch_exact_bytes(mut raw, b"('__PK_UDF__')", b"(uuid()      )")
+        std.sys.Fs.write(path, raw)?
+
+        let db = Database.open_rw(path)?
+        defer Database.close(move db)
+
+        let _ = db.exec("INSERT INTO notes VALUES (1, 'unrelated works')")?
+        assert connection_int(mut db, "SELECT count(*) FROM notes")? == 1
+
+        // PRAGMA table_info preserves pk=1 on TEXT PRIMARY KEY tables with deferred defaults.
+        let ti_pk = db.query("PRAGMA table_info(pk_udf)")?
+        assert ti_pk.rows.len() == 2 && ti_pk.rows[0].vals[5] is .Int(1)
+
+        // FK child table with deferred default does not block open_rw or explicit inserts.
+        let _ = db.exec("INSERT INTO fk_child(id, nid, tok) VALUES (1, 1, 'explicit')")?
+        assert (try db.exec("INSERT INTO fk_child(id, nid) VALUES (2, 1)")) is .Err(.Unsupported)
+
+        for tbl in ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"] {
+            let _ = db.exec("INSERT INTO $tbl(id, tok) VALUES (1, 'explicit')")?
+            let _ = db.exec("UPDATE $tbl SET tok = 'updated' WHERE id = 1")?
+            assert (try db.exec("INSERT INTO $tbl(id) VALUES (2)")) is .Err(.Unsupported)
+            assert (try db.exec("INSERT INTO $tbl DEFAULT VALUES")) is .Err(.Unsupported)
+            assert connection_int(mut db, "SELECT count(*) FROM $tbl")? == 1
+            let _ = db.exec("DELETE FROM $tbl WHERE id = 1")?
+            assert connection_int(mut db, "SELECT count(*) FROM $tbl")? == 0
+        }
+
+        // ALTER TABLE (ADD COLUMN and unrelated RENAME TABLE / RENAME COLUMN) works alongside deferred defaults.
+        let _ = db.exec("ALTER TABLE t0 ADD COLUMN extra INT DEFAULT 7")?
+        let _ = db.exec("INSERT INTO t0(id, tok) VALUES (1, 'ok')")?
+        assert connection_int(mut db, "SELECT extra FROM t0 WHERE id = 1")? == 7
+        let _ = db.exec("ALTER TABLE notes RENAME COLUMN body TO txt")?
+        let _ = db.exec("ALTER TABLE notes RENAME TO notes2")?
+        assert connection_int(mut db, "SELECT count(*) FROM notes2 WHERE txt = 'unrelated works'")? == 1
+
+        // Malformed stored DEFAULT (1 + ) fails open_rw with Corrupt rather than silently admitting.
+        let bad_path = "$dir/malformed.db"
+        {
+            let bdb = Database.open_rw(bad_path)?
+            defer Database.close(move bdb)
+            let _ = bdb.exec("CREATE TABLE bad(id INTEGER PRIMARY KEY, x INT DEFAULT ('__BAD__'))")?
+        }
+        let braw = std.sys.Fs.read(bad_path)?
+        assert patch_exact_bytes(mut braw, b"('__BAD__')", b"(1 +      )")
+        std.sys.Fs.write(bad_path, braw)?
+        match (try Database.open_rw(bad_path)) {
+            .Ok(bdb) => { Database.close(move bdb); assert false }
+            .Err(e) => assert e is .Corrupt,
+        }
+    }
+}
+
+test "multi-column expression defaults enforce MAX_BUFFERED_RECORD across INSERT, REPLACE, and triggers" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-expr-dflt-budget", "/")?
+        defer Database.close(move db)
+
+        // Two 35 MB defaults exceed MAX_BUFFERED_RECORD (64 MiB) and must fail fast
+        // without evaluating further columns.
+        let _ = db.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, a BLOB DEFAULT (zeroblob(35000000)), b BLOB DEFAULT (zeroblob(35000000)), c BLOB DEFAULT (zeroblob(35000000)))")?
+        assert (try db.exec("INSERT INTO big(id) VALUES (1)")) is .Err(.ResourceLimit)
+        assert (try db.exec("INSERT INTO big DEFAULT VALUES")) is .Err(.ResourceLimit)
+        let st = db.prepare("INSERT INTO big(id) VALUES (?)")?
+        let run = try {
+            st.bind(1, .Int(2))?
+            st.step(mut db)?
+        }
+        match Statement.finish(move st, mut db) {
+            .Closed | .Failed(.ResourceLimit) => (),
+            .Failed(e) => fail e,
+            .WrongOwner(still_live) => { release_statement(move still_live); fail Error.Usage }
+        }
+        assert run is .Err(.ResourceLimit)
+        assert connection_int(mut db, "SELECT count(*) FROM big")? == 0
+
+        // Trigger INSERT into multi-column large-default table fails fast with ResourceLimit.
+        let _ = db.exec("CREATE TABLE src(id INTEGER PRIMARY KEY); CREATE TRIGGER tr_big AFTER INSERT ON src BEGIN INSERT INTO big(id) VALUES (new.id); END")?
+        assert (try db.exec("INSERT INTO src VALUES (1)")) is .Err(.ResourceLimit)
+        assert connection_int(mut db, "SELECT count(*) FROM src")? == 0
+
+        // REPLACE with NOT NULL large defaults on an event/trigger table checks prepare_effect budget.
+        let _ = db.exec("CREATE TABLE rep_big(id INTEGER PRIMARY KEY, a BLOB NOT NULL DEFAULT (zeroblob(35000000)), b BLOB NOT NULL DEFAULT (zeroblob(35000000))); CREATE TABLE log(x INT); CREATE TRIGGER tr_rep AFTER INSERT ON rep_big BEGIN INSERT INTO log VALUES (new.id); END")?
+        assert (try db.exec("INSERT OR REPLACE INTO rep_big VALUES (1, NULL, NULL)")) is .Err(.ResourceLimit)
+        assert connection_int(mut db, "SELECT count(*) FROM rep_big")? == 0
+
+        // Script-mode INSERT OR REPLACE into a triggered table WITHOUT expression defaults
+        // still permits explicit 64-128 MiB rows (prepare_effect budget stays scoped).
+        let _ = db.exec("CREATE TABLE rep_lit(id INTEGER PRIMARY KEY, a BLOB, b BLOB, x INT NOT NULL DEFAULT 7); CREATE TABLE log_lit(id INT); CREATE TRIGGER tr_lit AFTER INSERT ON rep_lit BEGIN INSERT INTO log_lit VALUES (new.id); END")?
+        let _ = db.exec("INSERT OR REPLACE INTO rep_lit VALUES (1, zeroblob(35000000), zeroblob(35000000), NULL)")?
+        assert connection_int(mut db, "SELECT x FROM rep_lit WHERE id = 1")? == 7
+        assert connection_int(mut db, "SELECT count(*) FROM log_lit")? == 1
+
+        // Script-mode secondary index multiplication and STORED generated column after
+        // expression defaults also enforce MAX_BUFFERED_RECORD via write_budget.
+        let _ = db.exec("CREATE TABLE big_ix(id INTEGER PRIMARY KEY, a BLOB DEFAULT (zeroblob(35000000))); CREATE INDEX ix_big ON big_ix(a, a)")?
+        assert (try db.exec("INSERT INTO big_ix DEFAULT VALUES")) is .Err(.ResourceLimit)
+        assert connection_int(mut db, "SELECT count(*) FROM big_ix")? == 0
+
+        let _ = db.exec("CREATE TABLE big_gen(id INTEGER PRIMARY KEY, a BLOB DEFAULT (zeroblob(35000000)), b BLOB GENERATED ALWAYS AS (a) STORED)")?
+        assert (try db.exec("INSERT INTO big_gen DEFAULT VALUES")) is .Err(.ResourceLimit)
+        assert connection_int(mut db, "SELECT count(*) FROM big_gen")? == 0
+
+        // REPLACE skips obsolete provisional generated columns (and provisional index
+        // records on them) before substituting NOT NULL defaults and recomputing.
+        let _ = db.exec("CREATE TABLE rep_gen(id INTEGER PRIMARY KEY, a BLOB NOT NULL DEFAULT (zeroblob(35000000)), b BLOB GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN zeroblob(35000000) ELSE zeroblob(1) END) STORED); CREATE INDEX ix_rg ON rep_gen(b, b); CREATE TABLE log2(x INT); CREATE TRIGGER tr_rg AFTER INSERT ON rep_gen BEGIN INSERT INTO log2 VALUES (new.id); END")?
+        let _ = db.exec("INSERT OR REPLACE INTO rep_gen(id, a) VALUES (1, NULL)")?
+        assert connection_int(mut db, "SELECT length(a) + length(b) FROM rep_gen WHERE id = 1")? == 35000001
+        let st_upd = db.prepare("UPDATE OR REPLACE rep_gen SET a = NULL WHERE id = 1")?
+        let run_upd = try { assert st_upd.step(mut db)? == .Done }
+        checked_finish(move st_upd, mut db)?
+        if run_upd is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT length(a) + length(b) FROM rep_gen WHERE id = 1")? == 35000001
+
+        // UPSERT DO UPDATE and FK ON DELETE SET DEFAULT clear obsolete generated columns before recomputing.
+        let _ = db.exec("CREATE TABLE up_gen(id INTEGER PRIMARY KEY, a BLOB DEFAULT (zeroblob(35000000)), b BLOB GENERATED ALWAYS AS (CASE WHEN length(a) = 1 THEN zeroblob(35000000) ELSE zeroblob(1) END) STORED)")?
+        let _ = db.exec("INSERT INTO up_gen(id, a) VALUES (1, zeroblob(1))")?
+        let _ = db.exec("INSERT INTO up_gen(id) VALUES (1) ON CONFLICT(id) DO UPDATE SET a = excluded.a")?
+        assert connection_int(mut db, "SELECT length(a) + length(b) FROM up_gen WHERE id = 1")? == 35000001
+
+        let _ = db.exec("PRAGMA foreign_keys = ON; CREATE TABLE fp(id BLOB PRIMARY KEY); INSERT INTO fp VALUES (zeroblob(1)), (zeroblob(35000000)); CREATE TABLE fc(id INTEGER PRIMARY KEY, pid BLOB DEFAULT (zeroblob(35000000)) REFERENCES fp(id) ON DELETE SET DEFAULT, b BLOB GENERATED ALWAYS AS (CASE WHEN length(pid) = 1 THEN zeroblob(35000000) ELSE zeroblob(1) END) STORED); INSERT INTO fc(id, pid) VALUES (1, zeroblob(1))")?
+        let _ = db.exec("DELETE FROM fp WHERE length(id) = 1")?
+        assert connection_int(mut db, "SELECT length(pid) + length(b) FROM fc WHERE id = 1")? == 35000001
+
+        // Positive control: small zeroblob defaults succeed.
+        let _ = db.exec("CREATE TABLE small_blob(id INTEGER PRIMARY KEY, a BLOB DEFAULT (zeroblob(1024)), b BLOB DEFAULT (zeroblob(1024))); INSERT INTO small_blob(id) VALUES (1)")?
+        assert connection_int(mut db, "SELECT length(a) + length(b) FROM small_blob WHERE id = 1")? == 2048
+    }
+}
+
+test "short physical rows missing an expression-default column fail closed with Unsupported" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-1903-short")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/short.db"
+
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY); INSERT INTO s VALUES (1); ALTER TABLE s ADD COLUMN x INT DEFAULT (55555)")?
+        }
+
+        let raw = std.sys.Fs.read(path)?
+        assert patch_exact_bytes(mut raw, b"DEFAULT (55555)", b"DEFAULT (1 + 2)")
+        std.sys.Fs.write(path, raw)?
+
+        // Read-only queries on the short row must fail Unsupported, never fabricate NULL.
+        {
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            assert (try ro.query("SELECT x FROM s")) is .Err(.Unsupported)
+            assert (try ro.query("SELECT id, x FROM s ORDER BY x LIMIT 1")) is .Err(.Unsupported)
+        }
+        // Full writer admission rejects the short row missing an expression-default column.
+        match (try Database.open_rw(path)) {
+            .Ok(db) => { Database.close(move db); assert false }
+            .Err(e) => assert e is .Unsupported,
+        }
+    }
+}
+
+test "DELETE and UPDATE seek on constant computed keys and keep volatile or non-constant keys on scan" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/computed_key.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE d(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE wr(a TEXT, b INTEGER, v TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID; CREATE TABLE di(id INTEGER PRIMARY KEY, n INTEGER, v TEXT); CREATE INDEX ix_di_n ON di(n); CREATE TABLE nc(k TEXT PRIMARY KEY COLLATE NOCASE, v TEXT); BEGIN;")?
+            for i in 0..400 {
+                let _ = db.exec("INSERT INTO d VALUES('k$i', 'v');")?
+                let _ = db.exec("INSERT INTO wr VALUES('p$i', $i, 'v');")?
+                let _ = db.exec("INSERT INTO di VALUES($i, $i, 'v');")?
+            }
+            let _ = db.exec("INSERT INTO nc VALUES('k1', 'v'), ('k2', 'v'); COMMIT;")?
+        }
+        // Trusted writer seeks directly on TEXT PRIMARY KEY, WITHOUT ROWID PK, IPK, and INTEGER secondary index.
+        {
+            let db = Database.open_writer_trusted("/computed_key.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("BEGIN;")?
+            let r_scan0 = db.session.pager.requests
+            let _ = db.exec("UPDATE d SET v = 'noop' WHERE k = 'k' || v;")?
+            let scan_reqs = db.session.pager.requests - r_scan0
+            assert scan_reqs > 400
+
+            let r_upd0 = db.session.pager.requests
+            let _ = db.exec("UPDATE d SET v = 'w' WHERE k = 'k' || '20';")?
+            let upd_reqs = db.session.pager.requests - r_upd0
+            assert upd_reqs * 4 < scan_reqs
+
+            let r_del0 = db.session.pager.requests
+            let _ = db.exec("DELETE FROM d WHERE 'k' || '21' = k;")?
+            let del_reqs = db.session.pager.requests - r_del0
+            assert del_reqs * 4 < scan_reqs
+
+            let _ = db.exec("DELETE FROM d WHERE k = 'k' || '2' || '2';")?
+            let _ = db.exec("UPDATE d SET v = 'w' WHERE k = 'k' || 23;")?
+            assert connection_int(mut db, "SELECT count(*) FROM d WHERE v = 'w'")? == 2
+            assert connection_int(mut db, "SELECT count(*) FROM d WHERE k IN ('k21', 'k22')")? == 0
+
+            let r_wr0 = db.session.pager.requests
+            let _ = db.exec("UPDATE wr SET v = 'w' WHERE a = 'p' || '12' AND b = 10 + 2;")?
+            let _ = db.exec("DELETE FROM wr WHERE a = 'p' || '13' AND b = 10 + 3;")?
+            let wr_reqs = db.session.pager.requests - r_wr0
+            assert wr_reqs * 4 < scan_reqs
+            assert connection_int(mut db, "SELECT count(*) FROM wr WHERE v = 'w'")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM wr WHERE a = 'p13'")? == 0
+
+            let r_ipk0 = db.session.pager.requests
+            let _ = db.exec("UPDATE di SET v = 'w' WHERE id = 100 + 20;")?
+            let _ = db.exec("DELETE FROM di WHERE id = 100 + 21;")?
+            let ipk_reqs = db.session.pager.requests - r_ipk0
+            assert ipk_reqs * 4 < scan_reqs
+            assert connection_int(mut db, "SELECT count(*) FROM di WHERE id = 120 AND v = 'w'")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM di WHERE id = 121")? == 0
+
+            // Verify proof: constant computed key uses index; volatile, column-ref, NULL, and mismatched collation stay on primary scan.
+            assert mt_proof(mut db.session, "DELETE FROM d WHERE k = 'k' || '50'")? is .Bounded
+            assert mt_proof(mut db.session, "DELETE FROM d WHERE k = 'k' || v")? is .Primary
+            assert mt_proof(mut db.session, "DELETE FROM d WHERE k = 'k' || random()")? is .Primary
+            assert mt_proof(mut db.session, "DELETE FROM d WHERE k = 'k' || NULL")? is .Primary
+            assert mt_proof(mut db.session, "DELETE FROM d WHERE k = 'K' || '50' COLLATE NOCASE")? is .Primary
+            assert mt_proof(mut db.session, "DELETE FROM nc WHERE k = 'K' || '1'")? is .Bounded
+            assert mt_proof(mut db.session, "DELETE FROM di WHERE n = 100 + 50")? is .Bounded
+            assert mt_proof(mut db.session, "DELETE FROM di WHERE n = random()")? is .Primary
+            let _ = db.exec("COMMIT;")?
+        }
+        // Untrusted writer certifies once and seeks on subsequent computed-key DML (TEXT and INTEGER).
+        {
+            let db = Database.open_writer("/computed_key.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("BEGIN;")?
+            let _ = db.exec("DELETE FROM d WHERE k = 'k' || '60';")?
+            let r_u0 = db.session.pager.requests
+            let _ = db.exec("DELETE FROM d WHERE k = 'k' || '61';")?
+            let _ = db.exec("UPDATE d SET v = 'u' WHERE k = 'k' || '62';")?
+            let u_reqs = db.session.pager.requests - r_u0
+            assert u_reqs < 200
+            let _ = db.exec("DELETE FROM di WHERE n = 100 + 60;")?
+            let r_n0 = db.session.pager.requests
+            let _ = db.exec("DELETE FROM di WHERE n = 100 + 61;")?
+            let n_reqs = db.session.pager.requests - r_n0
+            assert n_reqs < 200
+            assert connection_int(mut db, "SELECT count(*) FROM d WHERE k IN ('k60', 'k61')")? == 0
+            assert connection_int(mut db, "SELECT count(*) FROM d WHERE k = 'k62' AND v = 'u'")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM di WHERE n IN (160, 161)")? == 0
+            let _ = db.exec("COMMIT;")?
+        }
+        // NULL, type affinity, collation, overflow, column-ref, and subquery parity with SQLite.
+        {
+            let db = Database.open_writer("/computed_parity.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE dt(k TEXT PRIMARY KEY, v TEXT); INSERT INTO dt VALUES ('12', 'a'), ('13', 'b'), ('k1', '1'), ('k2', 'x'), ('k3', 'y');")?
+            let _ = db.exec("DELETE FROM dt WHERE k = CAST('12' AS INTEGER);")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = '12'")? == 0
+            let _ = db.exec("DELETE FROM dt WHERE k = 10 + 3;")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = '13'")? == 0
+            let _ = db.exec("DELETE FROM dt WHERE k = 'k' || NULL;")?
+            let _ = db.exec("UPDATE dt SET v = 'bad' WHERE k = NULL || '1';")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt")? == 3
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE v = 'bad'")? == 0
+            let _ = db.exec("UPDATE dt SET v = 'hit' WHERE k = 'k' || v;")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = 'k1' AND v = 'hit'")? == 1
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = 'k2' AND v = 'x'")? == 1
+            let _ = db.exec("DELETE FROM dt WHERE k = 'K' || '2' COLLATE NOCASE;")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = 'k2'")? == 0
+            let _ = db.exec("DELETE FROM dt WHERE k = 'k' || (SELECT '3');")?
+            assert connection_int(mut db, "SELECT count(*) FROM dt WHERE k = 'k3'")? == 0
+
+            let _ = db.exec("CREATE TABLE di(id INTEGER PRIMARY KEY, n INTEGER, r REAL); CREATE INDEX ix_n ON di(n); CREATE INDEX ix_r ON di(r); INSERT INTO di VALUES (1, 12, 3.0), (9223372036854775807, 99, 4.0);")?
+            let _ = db.exec("DELETE FROM di WHERE n = '1' || '2';")?
+            assert connection_int(mut db, "SELECT count(*) FROM di WHERE id = 1")? == 0
+            let _ = db.exec("DELETE FROM di WHERE id = 9223372036854775807 + 1;")?
+            assert connection_int(mut db, "SELECT count(*) FROM di WHERE id = 9223372036854775807")? == 1
+            let _ = db.exec("DELETE FROM di WHERE id = 1 + NULL;")?
+            assert connection_int(mut db, "SELECT count(*) FROM di")? == 1
+            let _ = db.exec("DELETE FROM di WHERE r = 2 + 2;")?
+            assert connection_int(mut db, "SELECT count(*) FROM di")? == 0
+        }
+    }
+}
+
+test "mutation main-qualified alias and table refs match SQLite across DML and RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mut_main_alias.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, x INT); INSERT INTO items VALUES (1, 10), (2, 20), (3, 30);")?
+        let _ = db.exec("CREATE TABLE other(k INT); INSERT INTO other VALUES (1);")?
+        let _ = db.exec("CREATE TABLE plain(a INT, b INT); INSERT INTO plain VALUES (1, 10), (2, 20);")?
+        let _ = db.exec("CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO wr VALUES ('a', 1), ('b', 2);")?
+        // Direct UPDATE (aliased and unaliased), case-insensitive MAIN/alias, rowid pseudo-columns, WITHOUT ROWID, and DELETE.
+        let _ = db.exec("UPDATE items AS i SET x = main.i.x + 2 WHERE main.i.id = 1")?
+        let _ = db.exec("UPDATE main.items AS i SET x = MAIN.I.x + 3 WHERE MAIN.I.id = 1")?
+        let _ = db.exec("UPDATE items SET x = main.items.x + 1 WHERE main.items.id = 2")?
+        assert connection_int(mut db, "SELECT x FROM items WHERE id = 1")? == 15i64
+        assert connection_int(mut db, "SELECT x FROM items WHERE id = 2")? == 21i64
+        let _ = db.exec("UPDATE plain AS p SET b = main.p.b + main.p.rowid WHERE main.p._rowid_ = 1")?
+        assert connection_int(mut db, "SELECT b FROM plain WHERE a = 1")? == 11i64
+        assert connection_int(mut db, "SELECT b FROM plain WHERE a = 2")? == 20i64
+        let _ = db.exec("UPDATE wr AS w SET v = main.w.v + 5 WHERE main.w.k = 'a'")?
+        assert connection_int(mut db, "SELECT v FROM wr WHERE k = 'a'")? == 6i64
+        assert connection_int(mut db, "SELECT v FROM wr WHERE k = 'b'")? == 2i64
+        // Deferred subquery path (bind_write_resolved) on direct WHERE and inside EXISTS.
+        let _ = db.exec("UPDATE items AS i SET x = main.i.x + 5 WHERE main.i.id = 1 AND EXISTS (SELECT 1 FROM other AS o WHERE o.k = main.i.id)")?
+        assert connection_int(mut db, "SELECT x FROM items WHERE id = 1")? == 20i64
+        let _ = db.exec("DELETE FROM items WHERE main.items.id = 3")?
+        let _ = db.exec("DELETE FROM items WHERE main.items.id = 1 AND EXISTS (SELECT 1 FROM other AS o WHERE o.k = main.items.id)")?
+        assert connection_int(mut db, "SELECT count(*) FROM items")? == 1i64
+        assert connection_int(mut db, "SELECT id FROM items")? == 2i64
+        // Trigger UPDATE/DELETE allow main.<table> on the target while rejecting main.NEW.
+        let _ = db.exec("CREATE TABLE ev(k INT); CREATE TABLE dst(id INT, x INT); INSERT INTO dst VALUES (1, 10), (2, 20);")?
+        let _ = db.exec("CREATE TRIGGER tr_u AFTER INSERT ON ev BEGIN UPDATE dst SET x = main.dst.x + 1 WHERE main.dst.id = NEW.k; END;")?
+        let _ = db.exec("INSERT INTO ev VALUES (1);")?
+        assert connection_int(mut db, "SELECT x FROM dst WHERE id = 1")? == 11i64
+        let _ = db.exec("CREATE TRIGGER tr_d AFTER DELETE ON ev BEGIN DELETE FROM dst WHERE main.dst.id = OLD.k; END;")?
+        let _ = db.exec("DELETE FROM ev WHERE k = 1;")?
+        assert connection_int(mut db, "SELECT count(*) FROM dst")? == 1i64
+        let _ = db.exec("CREATE TRIGGER tr_bad AFTER INSERT ON ev BEGIN UPDATE dst SET x = main.NEW.k WHERE id = 2; END;")?
+        assert (try db.exec("INSERT INTO ev VALUES (2);")) is .Err(.NotFound)
+        let _ = db.exec("DROP TRIGGER tr_bad;")?
+        // Unaliased INSERT/UPDATE/DELETE RETURNING rejects main.<table>.
+        for bad_nf in [
+            "INSERT INTO items VALUES (4, 40) RETURNING main.items.id",
+            "UPDATE items SET x = 99 WHERE id = 2 RETURNING main.items.id",
+            "DELETE FROM items WHERE id = 2 RETURNING main.items.id",
+        ] {
+            assert (try db.exec(bad_nf)) is .Err(.NotFound)
+        }
+        assert connection_int(mut db, "SELECT x FROM items WHERE id = 2")? == 21i64
+        // View targets with INSTEAD OF triggers: unaliased and same-name alias accept main.<view> in SET/WHERE;
+        // distinctly aliased view UPDATEs remain `.NoMain` so mixed or WHERE `main.` refs stay rejected.
+        let _ = db.exec("CREATE TABLE vbase(id INTEGER PRIMARY KEY, x INT); INSERT INTO vbase VALUES (1, 10), (2, 20);")?
+        let _ = db.exec("CREATE VIEW vv AS SELECT id, x FROM vbase;")?
+        let _ = db.exec("CREATE TRIGGER tvu INSTEAD OF UPDATE ON vv BEGIN UPDATE vbase SET x = NEW.x WHERE id = OLD.id; END;")?
+        let _ = db.exec("CREATE TRIGGER tvd INSTEAD OF DELETE ON vv BEGIN DELETE FROM vbase WHERE id = OLD.id; END;")?
+        let _ = db.exec("UPDATE vv SET x = main.vv.x + 1 WHERE main.vv.id = 1")?
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 11i64
+        let _ = db.exec("UPDATE vv AS VV SET x = main.VV.x + 2 WHERE main.vv.id = 1")?
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 13i64
+        for bad_view in [
+            "UPDATE vv AS v SET x = main.v.x + 3 WHERE id = 1",
+            "UPDATE vv AS v SET x = main.v.x + 3 WHERE v.id = 2",
+            "UPDATE vv AS v SET x = 99 WHERE main.v.id = 2",
+            "UPDATE vv AS v SET x = 99 WHERE main.vv.id = 2",
+            "UPDATE vv AS v SET x = 99 WHERE vv.id = 2",
+            "UPDATE vv AS v SET x = main.vv.x + 1 WHERE id = 2",
+            "UPDATE vv AS v SET x = 99 WHERE id = 2 RETURNING main.v.id",
+            "UPDATE vv AS v SET x = 99 WHERE id = 2 RETURNING main.vv.id",
+            "UPDATE vv SET x = 99 WHERE id = 2 RETURNING main.vv.id",
+        ] {
+            assert (try db.exec(bad_view)) is .Err(.NotFound)
+        }
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 13i64
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 2")? == 20i64
+        // Two-part `<alias>.<col>` in discarded WHERE operands remains accepted (matching SQLite 3.55.0).
+        let _ = db.exec("UPDATE vv AS v SET x = x + 1 WHERE (0 AND v.id = 2) OR id = 1")?
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 14i64
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 2")? == 20i64
+        let _ = db.exec("UPDATE vv AS v SET x = x + 1 WHERE v.id NOT IN ()")?
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 15i64
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 2")? == 21i64
+        let _ = db.exec("DELETE FROM vv WHERE main.vv.id = 2")?
+        assert connection_int(mut db, "SELECT count(*) FROM vbase")? == 1i64
+        // Trigger UPDATE on a view target also accepts main.<view>.
+        let _ = db.exec("CREATE TRIGGER tr_vu AFTER INSERT ON ev BEGIN UPDATE vv SET x = main.vv.x + 4 WHERE main.vv.id = NEW.k; END;")?
+        let _ = db.exec("INSERT INTO ev VALUES (1);")?
+        assert connection_int(mut db, "SELECT x FROM vbase WHERE id = 1")? == 19i64
+        // FTS5 virtual table DELETE accepts main.<fts> and rejects unknown main.<other>.
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('alpha'), ('beta');")?
+        let _ = db.exec("DELETE FROM ft WHERE main.ft.body = 'alpha'")?
+        assert (try db.exec("DELETE FROM ft WHERE main.other.body = 'beta'")) is .Err(.NotFound)
+        assert connection_int(mut db, "SELECT count(*) FROM ft")? == 1i64
+        // Three-part references reject unquoted DDL_NAME_WORDS (leaving rows unchanged) and accept quoted forms.
+        let _ = db.exec("CREATE TABLE rq(id INT, \"from\" INT, \"cast\" INT, \"raise\" INT, x INT); INSERT INTO rq VALUES (1, 7, 9, 13, 11);")?
+        let _ = db.exec("CREATE TABLE \"from\"(id INT, x INT); INSERT INTO \"from\" VALUES (1, 20);")?
+        for bad_kw in [
+            "UPDATE rq AS p SET x = main.p.from",
+            "UPDATE rq AS p SET x = main.p.FROM",
+            "UPDATE rq AS p SET x = main.p.null",
+            "DELETE FROM rq WHERE main.rq.from = 7",
+            "UPDATE rq AS \"from\" SET x = main.from.x",
+            "UPDATE \"from\" SET x = main.from.x",
+            "UPDATE rq AS p SET x = main.p.x WHERE 0 AND main.p.from = 7",
+            "UPDATE rq AS p SET x = from.p.x",
+            "UPDATE rq AS p SET x = cast.p.x",
+            "UPDATE rq AS p SET x = CAST.p.x",
+            "UPDATE rq AS p SET x = raise.p.x",
+            "UPDATE rq AS p SET x = RAISE.p.x",
+            "DELETE FROM rq WHERE raise.rq.x = 1",
+            "UPDATE rq AS p SET x = foo.from.x",
+            "UPDATE rq AS p SET x = foo.p.from",
+            "UPDATE rq AS p SET x = main.from.*",
+            "UPDATE rq AS p SET x = main.p.x WHERE id = 1 RETURNING main.p.from",
+            "UPDATE rq AS p SET x = (SELECT main.rq.from)",
+        ] {
+            assert (try db.exec(bad_kw)) is .Err(.Sql { .. })
+        }
+        for bad_q in [
+            "SELECT main.rq.from FROM rq",
+            "SELECT cast.rq.x FROM rq",
+            "SELECT CAST.rq.x FROM rq",
+            "SELECT raise.rq.x FROM rq",
+            "SELECT RAISE.rq.x FROM rq",
+            "SELECT current_date.rq.x FROM rq",
+            "SELECT current_time.rq.x FROM rq",
+            "SELECT current_timestamp.rq.x FROM rq",
+        ] {
+            assert (try db.query(bad_q)) is .Err(.Sql { .. })
+        }
+        for nf_q in [
+            "SELECT \"cast\".rq.x FROM rq",
+            "SELECT \"raise\".rq.x FROM rq",
+            "SELECT [cast].rq.x FROM rq",
+            "SELECT `raise`.rq.x FROM rq",
+            "SELECT main.cast.raise FROM rq",
+        ] {
+            assert (try db.query(nf_q)) is .Err(.NotFound)
+        }
+        assert (try db.exec("UPDATE rq AS p SET x = foo.p.x")) is .Err(.NotFound)
+        assert (try db.exec("UPDATE rq AS p SET x = \"cast\".p.x")) is .Err(.NotFound)
+        assert (try db.exec("UPDATE rq AS p SET x = \"raise\".p.x")) is .Err(.NotFound)
+        assert connection_int(mut db, "SELECT main.cast.raise FROM rq AS cast")? == 13i64
+        assert connection_int(mut db, "SELECT main.raise.cast FROM rq AS raise")? == 9i64
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 11i64
+        assert connection_int(mut db, "SELECT x FROM \"from\" WHERE id = 1")? == 20i64
+        let _ = db.exec("UPDATE rq AS p SET x = main.p.\"from\" WHERE main.p.id = 1")?
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 7i64
+        let _ = db.exec("UPDATE rq AS p SET x = main.p.[from] + main.p.`from`")?
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 14i64
+        let _ = db.exec("UPDATE rq AS p SET x = main.p.cast")?
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 9i64
+        let _ = db.exec("UPDATE rq AS cast SET x = main.cast.raise")?
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 13i64
+        let _ = db.exec("UPDATE rq AS \"from\" SET x = \"main\".\"from\".\"from\" + 3 WHERE main.\"from\".id = 1")?
+        assert connection_int(mut db, "SELECT x FROM rq WHERE id = 1")? == 10i64
+        let _ = db.exec("DELETE FROM rq WHERE main.rq.\"from\" = 7")?
+        assert connection_int(mut db, "SELECT count(*) FROM rq")? == 0i64
+        let _ = db.exec("UPDATE \"from\" SET x = main.\"from\".x + 5 WHERE main.\"from\".id = 1")?
+        assert connection_int(mut db, "SELECT x FROM \"from\" WHERE id = 1")? == 25i64
+        let _ = db.exec("DELETE FROM \"from\" WHERE main.\"from\".x = 25")?
+        assert connection_int(mut db, "SELECT count(*) FROM \"from\"")? == 0i64
+    }
+}
+
+test "rollback keeps committed index coverage and drops uncommitted coverage" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/rb_cov.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE items(key TEXT PRIMARY KEY, n INTEGER NOT NULL, body BLOB NOT NULL); CREATE INDEX ix_n ON items(n); BEGIN")?
+        for i in 0..600 {
+            let _ = db.exec("INSERT INTO items VALUES('k$i', $i, zeroblob(400))")?
+        }
+        let _ = db.exec("COMMIT")?
+        // Clear coverage to compare a cold-certification write against post-ROLLBACK writes.
+        db.session.facts.coverage.clear()
+        let f0 = db.session.pager.requests
+        let _ = db.exec("UPDATE items SET n = 1001 WHERE key = 'k1'")?
+        let first_reqs = db.session.pager.requests - f0
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE items SET n = 1002 WHERE key = 'k1'; COMMIT")?
+        let c0 = db.session.pager.requests
+        let _ = db.exec("UPDATE items SET n = 1003 WHERE key = 'k1'")?
+        let commit_reqs = db.session.pager.requests - c0
+
+        // Rollback after a write preserves committed PK coverage and skips re-scanning.
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE items SET n = 9999 WHERE key = 'k1'; ROLLBACK")?
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+        let w0 = db.session.pager.requests
+        let _ = db.exec("UPDATE items SET n = 1004 WHERE key = 'k1'")?
+        let rb_reqs = db.session.pager.requests - w0
+        assert rb_reqs * 4 < first_reqs
+        assert rb_reqs <= commit_reqs + 8
+
+        // Rollback of an empty write transaction also preserves committed PK coverage.
+        let _ = db.exec("BEGIN IMMEDIATE; ROLLBACK")?
+        assert mt_cov_exact(db.session, 0)
+        let e0 = db.session.pager.requests
+        let _ = db.exec("UPDATE items SET n = 1005 WHERE key = 'k1'")?
+        let empty_rb_reqs = db.session.pager.requests - e0
+        assert empty_rb_reqs * 4 < first_reqs
+
+        // Savepoint rollback followed by full rollback restores the committed PK coverage.
+        let _ = db.exec("BEGIN IMMEDIATE; SAVEPOINT sp; UPDATE items SET n = 8888 WHERE key = 'k1'; ROLLBACK TO sp; ROLLBACK")?
+        assert mt_cov_exact(db.session, 0)
+
+        // Coverage certified only inside a rolled-back transaction is dropped.
+        let _ = db.exec("BEGIN IMMEDIATE; UPDATE items SET n = n WHERE n BETWEEN 10 AND 12")?
+        assert mt_cov_exact(db.session, 0) && mt_cov_exact(db.session, 1)
+        let _ = db.exec("ROLLBACK")?
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+
+        // Schema-changing rollback drops coverage conservatively; next write re-certifies.
+        let _ = db.exec("BEGIN IMMEDIATE; CREATE INDEX ix_tmp ON items(n); ROLLBACK")?
+        assert !mt_cov_exact(db.session, 0)
+        let _ = db.exec("UPDATE items SET n = 1006 WHERE key = 'k1'")?
+        assert mt_cov_exact(db.session, 0)
+        assert connection_int(mut db, "SELECT n FROM items WHERE key = 'k1'")? == 1006i64
     }
 }

@@ -352,7 +352,6 @@ priv fn gc_site_arg_may_take(g: blood.cfg.Cfg, ui: u64, consumer_op: u64) -> boo
 priv fn gc_value_use_may_take(
     subject: LintSubject,
     g: blood.cfg.Cfg,
-    recv_li: u64,
     ui: u64,
     mut opt_idx: GcOptionIndex,
 ) -> bool {
@@ -361,9 +360,14 @@ priv fn gc_value_use_may_take(
     let pi = blood.Ordinal.index(u.place)
     if pi >= g.places.rows.len() { return true }
     if gc_copy_safe(subject, g, g.places.rows[pi].ty, mut opt_idx.copy_cache) { return false }
-    let view_param = copy_scope_is_param(g, opt_idx.scope, recv_li)
-        && recv_li < g.locals.rows.len()
-        && g.locals.rows[recv_li].binder is blood.Binder.View
+    let view_param = if g.places.rows[pi].root is .Local { local } {
+        let li = blood.Ordinal.index(local)
+        copy_scope_is_param(g, opt_idx.scope, li)
+            && li < g.locals.rows.len()
+            && g.locals.rows[li].binder is .View
+    } else {
+        false
+    }
     let u_op = blood.Ordinal.index(u.op)
     if u_op >= g.ops.rows.len() { return true }
     if ui < opt_idx.consumers.len() {
@@ -391,8 +395,80 @@ priv fn gc_value_use_may_take(
     }
 }
 
-/// Reject rewriting to `get_view` when the receiver place may be mutated, moved, or dropped on a
-/// path from `call_op` to any remaining use, switch, or lexical scope end of the option/payload.
+priv fn gc_ensure_borrow_walk(g: blood.cfg.Cfg, mut opt_idx: GcOptionIndex) {
+    ensure_def_op(g, mut opt_idx.copy_walk)
+    if !opt_idx.borrow_walk.ready {
+        opt_idx.borrow_walk.scope = CopyBodyScope {
+            is_closure: opt_idx.scope.is_closure,
+            params: opt_idx.scope.params.clone(),
+            captures: opt_idx.scope.captures.clone(),
+        }
+        ensure_borrow_walk(g, mut opt_idx.borrow_walk)
+    }
+}
+
+/// Whether `other` may alias `recv_place` or any local origin it borrows from. Same-root locals
+/// delegate to `gc_places_overlap` so disjoint field projections stay distinct.
+priv fn gc_place_may_alias_recv(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    recv_place: blood.cfg.PlaceId,
+    recv_li: u64,
+    recv_origins: CopyOrigins,
+    other: blood.cfg.PlaceId,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    let oi = blood.Ordinal.index(other)
+    if oi >= g.places.rows.len() { return true }
+    if g.places.rows[oi].root is .Local { local } {
+        let oli = blood.Ordinal.index(local)
+        if oli == recv_li { return gc_places_overlap(g, recv_place, other) }
+        if recv_origins.unknown || copy_origins_has(recv_origins.locals, oli.to_u32()) {
+            return true
+        }
+    } else if recv_origins.unknown {
+        return true
+    }
+    copy_place_aliases(
+        subject, g,
+        mut opt_idx.copy_walk, mut opt_idx.borrow_walk,
+        mut opt_idx.copy_cache.grants, mut opt_idx.copy_cache.memo, mut opt_idx.copy_cache.root,
+        other, recv_origins,
+    )
+}
+
+/// Whether `Op.Fill { dst, .. }` may overwrite `recv_place` or an origin it borrows from.
+/// Whole-slot writes to a `Root.Temp` join slot or to a non-origin local (such as initializing
+/// `let m2 = m`) do not mutate the receiver itself; projected writes check full aliasing.
+priv fn gc_fill_may_alias_recv(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    recv_place: blood.cfg.PlaceId,
+    recv_li: u64,
+    recv_origins: CopyOrigins,
+    dst: blood.cfg.PlaceId,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    let di = blood.Ordinal.index(dst)
+    if di >= g.places.rows.len() { return true }
+    let p = g.places.rows[di]
+    if p.steps.len() == 0u64 {
+        return match p.root {
+            .Local { local } => {
+                let dli = blood.Ordinal.index(local)
+                dli == recv_li || recv_origins.unknown
+                    || copy_origins_has(recv_origins.locals, dli.to_u32())
+            }
+            .Temp => false
+            .Arena => true
+        }
+    }
+    gc_place_may_alias_recv(subject, g, recv_place, recv_li, recv_origins, dst, mut opt_idx)
+}
+
+/// Reject rewriting to `get_view` when the receiver place (or any origin it borrows from) may be
+/// mutated, moved, or dropped on a path from `call_op` to any remaining use, switch, or lexical
+/// scope end of the option/payload.
 priv fn gc_recv_mutated_while_live(
     subject: LintSubject,
     g: blood.cfg.Cfg,
@@ -413,15 +489,26 @@ priv fn gc_recv_mutated_while_live(
         opt_idx.consumers = g.use_consumers()
         opt_idx.consumers_ready = true
     }
+    gc_ensure_borrow_walk(g, mut opt_idx)
+    let recv_origins = copy_collect_origins(
+        subject, g,
+        mut opt_idx.copy_walk, mut opt_idx.borrow_walk,
+        mut opt_idx.copy_cache.grants, mut opt_idx.copy_cache.memo, mut opt_idx.copy_cache.root,
+        .Some(recv_place), .None,
+    )
     // 0 = none, 1 = receiver scope end (conflicts strictly before a live point), 2 = mutation/move.
     let is_mut = Vec.filled(on, 0u8)
     let has_mut = false
     for ui in 0..g.uses.rows.len() {
         let u = g.uses.rows[ui]
-        let mutates = if u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move {
-            gc_places_overlap(g, recv_place, u.place)
-        } else if u.how is blood.cfg.Use.Value {
-            gc_places_overlap(g, recv_place, u.place) && gc_value_use_may_take(subject, g, recv_li, ui, mut opt_idx)
+        let mutates = if u.how is .Mut | .Move {
+            gc_place_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, u.place, mut opt_idx,
+            )
+        } else if u.how is .Value {
+            gc_value_use_may_take(subject, g, ui, mut opt_idx) && gc_place_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, u.place, mut opt_idx,
+            )
         } else {
             false
         }
@@ -439,21 +526,32 @@ priv fn gc_recv_mutated_while_live(
     }
     for mi in 0..on {
         match g.ops.rows[mi] {
-            blood.cfg.Op.Fill { dst, .. } => if gc_places_overlap(g, recv_place, dst) { is_mut[mi] = 2u8; has_mut = true }
-            blood.cfg.Op.SpliceMut { site } => {
+            .Fill { dst, .. } => if gc_fill_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, dst, mut opt_idx,
+            ) {
+                is_mut[mi] = 2u8; has_mut = true
+            }
+            .SpliceMut { site } => {
                 let ui = blood.Ordinal.index(site)
-                if ui < g.uses.rows.len() && gc_places_overlap(g, recv_place, g.uses.rows[ui].place) {
+                if ui < g.uses.rows.len() && gc_place_may_alias_recv(
+                    subject, g, recv_place, recv_li, recv_origins, g.uses.rows[ui].place,
+                    mut opt_idx,
+                ) {
                     is_mut[mi] = 2u8; has_mut = true
                 }
             }
-            blood.cfg.Op.Intrinsic { row, args, .. } => {
+            .Intrinsic { row, args, .. } => {
                 let info = blood.intrinsics.row_at(row)
                 let n = args.len()
                 for j in 0..n {
-                    if blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j)) {
-                        if args[j] is blood.cfg.Arg.Site { site } {
+                    let op_kind = blood.intrinsics.operand_at(info, n, j)
+                    if blood.intrinsics.writes_elements_at(info, op_kind) {
+                        if args[j] is .Site { site } {
                             let ui = blood.Ordinal.index(site)
-                            if ui < g.uses.rows.len() && gc_places_overlap(g, recv_place, g.uses.rows[ui].place) {
+                            if ui < g.uses.rows.len() && gc_place_may_alias_recv(
+                                subject, g, recv_place, recv_li, recv_origins,
+                                g.uses.rows[ui].place, mut opt_idx,
+                            ) {
                                 is_mut[mi] = 2u8; has_mut = true
                             }
                         } else {
@@ -462,9 +560,14 @@ priv fn gc_recv_mutated_while_live(
                     }
                 }
             }
-            blood.cfg.Op.ScopeEnd { locals } => {
+            .ScopeEnd { locals } => {
                 for loc in locals {
-                    if blood.Ordinal.index(loc) == recv_li && is_mut[mi] == 0u8 { is_mut[mi] = 1u8; has_mut = true }
+                    let li = blood.Ordinal.index(loc)
+                    let drops_origin = li == recv_li || recv_origins.unknown
+                        || copy_origins_has(recv_origins.locals, li.to_u32())
+                    if drops_origin && is_mut[mi] == 0u8 {
+                        is_mut[mi] = 1u8; has_mut = true
+                    }
                 }
             }
             _ => ()

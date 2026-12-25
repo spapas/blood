@@ -236,7 +236,7 @@ pub fn StrPool.new() -> StrPool {
 }
 
 /// Keeps `free_ids` capacity >= `need` (geometrically) while `free_ids` is empty so
-/// `StrPool.release` can push freed slots without allocating (e.g. inside `@budget(max_heap_allocs: 0)`).
+/// `StrPool.release` can push freed slots without allocating (e.g. on zero-allocation paths).
 priv fn StrPool.ensure_free_cap(mut p: StrPool, need: u64) {
     if need <= p.free_cap { return }
     let want: u64 = if p.free_cap == 0u64 { 16u64 } else { p.free_cap }
@@ -330,15 +330,53 @@ pub fn StrPool.alloc_owned(mut p: StrPool, move b: std.bytes.Bytes) -> StrId fai
     }
 }
 
+priv const STR_POOL_MIN_CAP: u64 = 64
+
+/// Returns `true` when swapping a buffer of `(cap, len)` into a live `StrPool` slot would pin
+/// excess heap: `len <= cap / 2` above `STR_POOL_MIN_CAP`, or `cap > STR_POOL_MAX_REUSE_CAP`
+/// when `len <= STR_POOL_MAX_REUSE_CAP`.
+@inline
+priv fn str_buffer_is_oversized(cap: u64, len: u64) -> bool {
+    cap > STR_POOL_MIN_CAP
+        && (len <= cap / 2 || (cap > STR_POOL_MAX_REUSE_CAP && len <= STR_POOL_MAX_REUSE_CAP))
+}
+
+/// Pops a free slot and marks it live (`refs = 1`, `hash = 0`). Requires `p.free_ids.len() > 0`.
+@inline
+priv fn StrPool.claim_free_slot(mut p: StrPool) -> u32 {
+    let slot: u32 = p.free_ids.pop() ?? 0
+    let idx: u64 = slot.to_u64()
+    p.refs[idx] = 1
+    p.hashes[idx] = 0
+    slot
+}
+
 /// Fast non-failing allocation from `free_ids` (or `STR_EMPTY`).
 @inline
 pub fn StrPool.alloc_reuse_fast(mut p: StrPool, bytes: [u8]) -> Option<StrId> {
-    if bytes.len == 0 { return .Some(STR_EMPTY) }
-    if bytes.len > MAX_STR_BYTES || p.free_ids.len() == 0 { return .None }
-    let slot: u32 = p.free_ids.pop() ?? 0u32
+    if bytes.len() == 0 { return .Some(STR_EMPTY) }
+    if bytes.len() > MAX_STR_BYTES || p.free_ids.len() == 0 { return .None }
+    let slot: u32 = p.claim_free_slot()
     let idx: u64 = slot.to_u64()
-    p.bufs[idx].bytes.clear(); p.bufs[idx].bytes.push_bytes(bytes)
-    p.refs[idx] = 1u32; p.hashes[idx] = 0u64
+    p.bufs[idx].bytes.clear()
+    p.bufs[idx].bytes.push_bytes(bytes)
+    .Some(StrId.from_dyn(slot))
+}
+
+/// Non-failing, non-growing swap of `buf` into a pooled free slot.
+/// When `buf` is empty, returns `.Some(STR_EMPTY)` and leaves `buf` untouched.
+/// For non-empty `buf`, returns `.None` when `buf` exceeds `MAX_STR_BYTES`, is oversized
+/// for its length, or `free_ids` is empty; otherwise swaps `buf` with a cleared pooled
+/// buffer (`cap <= STR_POOL_MAX_REUSE_CAP`) and returns its `StrId`.
+@inline
+pub fn StrPool.try_alloc_swap(mut p: StrPool, mut buf: std.bytes.Bytes) -> Option<StrId> {
+    let len: u64 = buf.len()
+    if len == 0 { return .Some(STR_EMPTY) }
+    if len > MAX_STR_BYTES || str_buffer_is_oversized(buf.cap(), len) || p.free_ids.len() == 0 {
+        return .None
+    }
+    let slot: u32 = p.claim_free_slot()
+    std.mem.swap(mut p.bufs[slot.to_u64()].bytes, mut buf)
     .Some(StrId.from_dyn(slot))
 }
 
@@ -353,7 +391,7 @@ pub fn StrPool.alloc_bytes(mut p: StrPool, bytes: [u8]) -> StrId fails { Runtime
             if len >= STR_MAX_DYN_ID.to_u64() {
                 fail RuntimeError { msg: "string pool exhausted" }
             }
-            let cap: u64 = if bytes.len < 64 { 64 } else { bytes.len }
+            let cap: u64 = if bytes.len() < STR_POOL_MIN_CAP { STR_POOL_MIN_CAP } else { bytes.len() }
             let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
             b.push_bytes(bytes)
             p.ensure_free_cap(len + 1)
@@ -593,41 +631,6 @@ pub fn materialize_bytes(mut pool: StrPool, bytes: [u8], is_strnum: bool) -> Val
     }
 }
 
-/// Verifies reference-count balance across every dynamic slot in `p`.
-/// Saturated slots (`refs == u32.MAX`) are immortal and permit `reachable >= 0`.
-priv fn assert_str_pool_balanced(p: StrPool, reachable: [u32], allow_immortal: bool) fails { RuntimeError } {
-    if p.bufs.len() != p.refs.len() {
-        fail RuntimeError { msg: "str pool bufs/refs length mismatch" }
-    }
-    if p.hashes.len() != p.refs.len() {
-        fail RuntimeError { msg: "str pool hashes/refs length mismatch" }
-    }
-    if reachable.len != p.refs.len() {
-        fail RuntimeError { msg: "str pool reachable length mismatch" }
-    }
-    let immortals: u64 = 0
-    for i in 0..p.refs.len() {
-        let rc: u32 = p.refs[i]
-        if rc == std.u32.MAX {
-            immortals += 1
-            if !allow_immortal {
-                fail RuntimeError { msg: "unexpected immortal string slot" }
-            }
-        } else if rc != reachable[i] {
-            fail RuntimeError { msg: "str pool reference count mismatch" }
-        }
-    }
-    if immortals != p.immortal_count {
-        fail RuntimeError { msg: "str pool immortal_count mismatch" }
-    }
-    for i in 0..p.free_ids.len() {
-        let fid: u64 = p.free_ids[i].to_u64()
-        if fid >= p.refs.len() || p.refs[fid] != 0u32 {
-            fail RuntimeError { msg: "str pool free_ids contains live slot" }
-        }
-    }
-}
-
 /// Lightweight formatting argument passed into `fmt.blood` without exposing `Vm`.
 @derive(Copy, std.Eq)
 pub enum FmtArg {
@@ -803,44 +806,6 @@ pub fn eval_rel_vals_scratch(
     scratch.clear()
     format_awk_num_into(mut scratch, b.as_f64(), convfmt, enc)
     eval_rel_bytes(op, ba, scratch.view_of())
-}
-
-/// Full POSIX AWK relational comparison on materialized (non-`RecSpan`) values.
-priv fn eval_rel_vals(
-    op: RelOp,
-    a: Val,
-    b: Val,
-    pool: StrPool,
-    consts: [u8],
-    spans: [ByteSpan],
-    convfmt: [u8],
-    enc: Encoding,
-) -> bool {
-    if !a.is_str() && !b.is_str() {
-        return eval_float_rel(op, a.as_f64(), b.as_f64())
-    }
-    if a.has_str_id() && b.has_str_id() && a.str_id() == b.str_id() {
-        return eval_ord_rel(op, 0)
-    }
-    if !a.is_numeric_only() && !b.is_numeric_only() {
-        let ba: [u8] = if a.is_uninit() { "" } else { val_str_slice(a, pool, consts, spans) }
-        let bb: [u8] = if b.is_uninit() { "" } else { val_str_slice(b, pool, consts, spans) }
-        return eval_rel_bytes(op, ba, bb)
-    }
-    if a.is_int() {
-        let ibuf: [u8; 24] = [0u8; 24]
-        let st: u64 = fmt_i64_stack(a.as_i64(), mut ibuf)
-        let bb: [u8] = if b.is_uninit() { "" } else { val_str_slice(b, pool, consts, spans) }
-        return eval_rel_bytes(op, ibuf[st..24], bb)
-    }
-    if b.is_int() {
-        let ibuf: [u8; 24] = [0u8; 24]
-        let st: u64 = fmt_i64_stack(b.as_i64(), mut ibuf)
-        let ba: [u8] = if a.is_uninit() { "" } else { val_str_slice(a, pool, consts, spans) }
-        return eval_rel_bytes(op, ba, ibuf[st..24])
-    }
-    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
-    eval_rel_vals_scratch(op, a, b, pool, consts, spans, convfmt, enc, mut tmp)
 }
 
 /// Berkeley `random()` generator for AWK `rand()` (`[0, 1)`) and `srand([seed])`.

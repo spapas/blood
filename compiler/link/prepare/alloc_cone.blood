@@ -3,7 +3,7 @@
 namespace blood.link;
 
 /// Compact per-ref bitmask tags hashed into `emit_unit_scan_key_into` and read back by
-/// [[unit_local_alloc_cause]] so the scan key and decoder share one exact fact surface:
+/// [[unit_local_cones]] and [[unit_local_alloc_cause]] so scan keys and decoders share one fact:
 /// absent (`0`) means `ValueReach.No` with no inline interior mutability for a valid
 /// `DefRef.Layout`, or non-static-text for a `Unit`.
 pub const ALLOC_TAG_OWNS: u8 = 1u8
@@ -16,6 +16,24 @@ pub const ALLOC_TAG_STATIC_TEXT: u8 = 8u8
 pub struct UnitAllocFacts {
     pub local_may_alloc: bool,
     pub has_heap_budget: bool,
+}
+
+/// Per-unit local cone seeds aligned with `edges.values_view()` for [[cone_ids_from_seeds]].
+/// All three fields are required (no `false` defaults) so omitted seeds cannot silently fail open.
+@derive(Eq, Copy)
+pub struct UnitConeSeeds {
+    pub arena: bool
+    pub frame: bool
+    pub alloc: bool
+}
+
+priv const DIRTY_CONE_SEEDS: UnitConeSeeds = UnitConeSeeds { arena: true, frame: true, alloc: true }
+
+/// Whether [[cone_ids_from_seeds_in]] must verify each `edges` map key matches `vals[i].id`.
+@derive(Copy)
+priv enum SeedKeyCheck {
+    ByValueId
+    RequireKeyMatch
 }
 
 /// All four closed-bundle transitive cones computed over a single `UnitEdges` reverse graph.
@@ -92,12 +110,10 @@ priv fn nom_scan_local_types(
         if seen[tu] == gen { continue }
         seen[tu] = gen
         match types[tu] {
-            compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.RuntimeCell => {
+            .Str | .Buf | .RuntimeCell => {
                 is_owns = true; break
             }
-            compiler.BirTypeNode.Bool | compiler.BirTypeNode.Unit | compiler.BirTypeNode.Scalar
-            | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Slice | compiler.BirTypeNode.View
-            | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Closure => ()
+            .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => ()
             compiler.BirTypeNode.Array { elem, .. } => work.push(elem)
             compiler.BirTypeNode.Tuple { items } => for it in items { work.push(it) }
             compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
@@ -368,10 +384,8 @@ priv fn types_owns_buf_tables(types: [compiler.BirTypeNode], refs: [Option<DefRe
         let is_owns = false
         let is_unk = false
         match types[i] {
-            compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.RuntimeCell => { is_owns = true }
-            compiler.BirTypeNode.Bool | compiler.BirTypeNode.Unit | compiler.BirTypeNode.Scalar
-            | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Slice | compiler.BirTypeNode.View
-            | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Closure => ()
+            .Str | .Buf | .RuntimeCell => { is_owns = true }
+            .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => ()
             compiler.BirTypeNode.Array { elem, .. } => {
                 if elem.to_u64() >= nt { is_unk = true } else if elem != ui { pairs.push((elem, ui)) }
             }
@@ -605,6 +619,7 @@ priv struct RevUnitGraph {
     priv id_of: Vec<UnitId>,
     priv rev: RevCsr,
     priv missing_callee: Vec<bool>,
+    priv keys_match: bool,
 }
 
 priv fn build_rev_unit_graph(edges: Map<UnitId, UnitEdges>) -> RevUnitGraph {
@@ -646,7 +661,15 @@ priv fn build_rev_unit_graph(edges: Map<UnitId, UnitEdges>) -> RevUnitGraph {
             }
         }
     }
-    RevUnitGraph { id_of, rev: cone_build_csr(n, pairs.view_of()), missing_callee }
+    RevUnitGraph { id_of, rev: cone_build_csr(n, pairs.view_of()), missing_callee, keys_match }
+}
+
+/// Indirect closure calls (`CallFn`), callees outside `edges`, and missing/dirty local seeds fail
+/// closed. `MakeStackFn` targets alone do not execute when the closure is created (heap spills are
+/// caught locally in `unit_local_alloc_cause`, and any invoked closure crosses a `CallFn` or dirty
+/// callee).
+priv fn alloc_seed_is_dirty(e: UnitEdges, missing_callee: bool, local_alloc: bool) -> bool {
+    missing_callee || (e.indirect_calls is .CallsClosures) || local_alloc
 }
 
 priv fn seed_alloc_cone(
@@ -660,12 +683,7 @@ priv fn seed_alloc_cone(
     let queue: Vec<u32> = []
     for i in 0..n {
         let e = vals[i]
-        // Indirect closure calls (`CallFn`), callees outside `edges`, and missing local seeds fail
-        // closed. `MakeStackFn` targets alone do not execute when the closure is created (heap
-        // spills are caught locally in `unit_local_alloc_cause`, and any invoked closure crosses a
-        // `CallFn` or dirty callee).
-        let dirty = g.missing_callee[i] || (e.indirect_calls is IndirectCallUse.CallsClosures) || (local_alloc.get_cloned(e.id) ?? true)
-        if dirty {
+        if alloc_seed_is_dirty(e, g.missing_callee[i], local_alloc.get_cloned(e.id) ?? true) {
             mark[i] = true
             queue.push(i.to_u32())
         }
@@ -673,42 +691,54 @@ priv fn seed_alloc_cone(
     (mark, queue)
 }
 
-/// Returns `(step_cone, arena_cone, frame_cone, alloc_cone)` over one shared `UnitEdges` reverse
-/// graph. `arena_cone` and `frame_cone` treat `CallsClosures`, `make_fn_targets`, missing callees,
-/// and missing local seeds conservatively (and `step_cone` seeds `frame_cone`); `alloc_cone` uses
-/// [[seed_alloc_cone]] and FIFO reverse BFS so it matches [[propagate_alloc_witness]] exactly.
-pub fn cone_ids_with_alloc(
+priv fn cone_ids_from_seeds_in(
     edges: Map<UnitId, UnitEdges>,
-    local_arena: Map<UnitId, bool>,
-    local_frame: Map<UnitId, bool>,
-    local_alloc: Map<UnitId, bool>,
+    seeds: [UnitConeSeeds],
+    key_check: SeedKeyCheck,
 ) -> UnitConesResult {
-    if edges.len() == 0u64 {
+    if edges.len() == 0 {
         return UnitConesResult {
             step_cone: Set.new(), arena_cone: Set.new(), frame_cone: Set.new(), alloc_cone: Set.new(),
         }
     }
     let step_cone = step_cone_ids(edges)
-    let has_step = step_cone.len() > 0u64
+    let has_step = step_cone.len() > 0
     let g = build_rev_unit_graph(edges)
+    let keys = edges.keys_view()
     let vals = edges.values_view()
-    let n = vals.len
-    let in_arena: Vec<bool> = Vec.filled(n, false)
-    let in_frame: Vec<bool> = Vec.filled(n, false)
+    let n = vals.len()
+    let check_each_key = key_check is .RequireKeyMatch && !g.keys_match
+    // A dropped or extra slot shifts every subsequent index, so fail closed for all entries.
+    let aligned = seeds.len() == n
+    let in_arena = Vec.filled(n, false)
+    let in_frame = Vec.filled(n, false)
+    let in_alloc = Vec.filled(n, false)
     let q_arena: Vec<u32> = []
     let q_frame: Vec<u32> = []
+    let q_alloc: Vec<u32> = []
     for i in 0..n {
         let e = vals[i]
         let ui = i.to_u32()
-        let is_unknown = g.missing_callee[i] || (e.indirect_calls is IndirectCallUse.CallsClosures) || e.make_fn_targets.len() > 0u64
-        if is_unknown || (local_arena.get_cloned(e.id) ?? true) {
-            in_arena[i] = true; q_arena.push(ui)
+        let seed = if aligned && (!check_each_key || keys[i] == e.id) {
+            seeds[i]
+        } else {
+            DIRTY_CONE_SEEDS
         }
-        if is_unknown || (local_frame.get_cloned(e.id) ?? true) || (has_step && step_cone.contains(e.id)) {
-            in_frame[i] = true; q_frame.push(ui)
+        let missing = g.missing_callee[i]
+        let is_unknown = missing || (e.indirect_calls is .CallsClosures) || e.make_fn_targets.len() > 0
+        if is_unknown || seed.arena {
+            in_arena[i] = true
+            q_arena.push(ui)
+        }
+        if is_unknown || seed.frame || (has_step && step_cone.contains(e.id)) {
+            in_frame[i] = true
+            q_frame.push(ui)
+        }
+        if alloc_seed_is_dirty(e, missing, seed.alloc) {
+            in_alloc[i] = true
+            q_alloc.push(ui)
         }
     }
-    let (in_alloc, q_alloc) = seed_alloc_cone(edges, g, local_alloc)
     let no_wit: Vec<u32> = []
     let ca = cone_propagate_fifo(g.rev, mut in_arena, mut q_arena, mut no_wit, false)
     let cf = cone_propagate_fifo(g.rev, mut in_frame, mut q_frame, mut no_wit, false)
@@ -719,6 +749,42 @@ pub fn cone_ids_with_alloc(
         frame_cone: cone_mark_to_set(g.id_of, in_frame.view_of(), cf),
         alloc_cone: cone_mark_to_set(g.id_of, in_alloc.view_of(), cal),
     }
+}
+
+/// Returns `(step_cone, arena_cone, frame_cone, alloc_cone)` over one shared `UnitEdges` reverse
+/// graph using dense `seeds` aligned with `edges.values_view()` (for example indexed by the slot
+/// returned from `Map.put`). Fails closed (all three seeds `true`) for every entry when
+/// `seeds.len() != edges.len()`, and for any slot whose map key differs from `UnitEdges.id`.
+/// `arena_cone` and `frame_cone` treat `CallsClosures`, `make_fn_targets`, and missing callees
+/// conservatively (and `step_cone` seeds `frame_cone`); `alloc_cone` shares [[alloc_seed_is_dirty]]
+/// and FIFO reverse BFS with [[propagate_alloc_witness]].
+pub fn cone_ids_from_seeds(
+    edges: Map<UnitId, UnitEdges>,
+    seeds: [UnitConeSeeds],
+) -> UnitConesResult {
+    cone_ids_from_seeds_in(edges, seeds, .RequireKeyMatch)
+}
+
+// compat: expires: 2027-01-23 (#4221) delete once #2225 and #3794 merge or close and compiler/emit/shard/plan/scan.blood plus the 3 test files migrate to cone_ids_from_seeds
+/// Map-keyed counterpart to [[cone_ids_from_seeds]] sharing [[cone_ids_from_seeds_in]]: resolves
+/// each seed by `UnitEdges.id` without checking map keys against `UnitEdges.id`, and fails closed
+/// (`true`) on missing entries.
+pub fn cone_ids_with_alloc(
+    edges: Map<UnitId, UnitEdges>,
+    local_arena: Map<UnitId, bool>,
+    local_frame: Map<UnitId, bool>,
+    local_alloc: Map<UnitId, bool>,
+) -> UnitConesResult {
+    let vals = edges.values_view()
+    let seeds = Vec.with_capacity<UnitConeSeeds>(vals.len())
+    for e in vals {
+        seeds.push(UnitConeSeeds {
+            arena: local_arena.get_cloned(e.id) ?? true,
+            frame: local_frame.get_cloned(e.id) ?? true,
+            alloc: local_alloc.get_cloned(e.id) ?? true,
+        })
+    }
+    cone_ids_from_seeds_in(edges, seeds.view_of(), .ByValueId)
 }
 
 /// Shared FIFO-BFS reverse propagation returning `alloc_cone` plus each transitively dirty unit's

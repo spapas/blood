@@ -76,7 +76,27 @@ pub fn evidence_depth(env: Env, mut s: State, trait_: blood.SlotPath, want: Vec<
     evidence_depth_tr(env, mut s, trait_, nominal_sig_view(env, trait_, at)?, want, ty, w, at, depth)?
 }
 
-pub fn trait_miss(types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> blood.Rejected { reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: trait_.clone() }, scalar_arg(types, ty)]) }
+pub fn trait_miss(
+    env: Env,
+    types: blood.Types,
+    trait_: blood.SlotPath,
+    ty: blood.TyId,
+    at: blood.Site,
+) -> blood.Rejected {
+    let args: Vec<blood.DiagArg> = [.Def(trait_.clone())]
+    // A body that needs the trait without writing it (`a == b` needs `std.Eq`) can't spell the slot.
+    if call_target_name(env, trait_) is .Some(name) { args.push(.Word(name)) }
+    args.push(scalar_arg(types, ty))
+    let std_pkg = blood.PackageId.of_root("std")
+    if trait_impl_owner(
+        env.sigs, env.own, env.self_param, types, trait_, ty, env_own_pkg_id(env), env.row_pkgs,
+        std_pkg,
+    ) is .Some(owner) {
+        let generic = trait_is_generic(env.sigs, env.own, trait_)
+        args.push(blood.DiagArg.ImplOwner { owner, generic })
+    }
+    reject(at, blood.Code.TraitImpl, args)
+}
 
 priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: blood.Sig, want: Vec<blood.TyId>, ty: blood.TyId, w: Option<Wiring>, at: blood.Site, depth: u32) -> blood.EvidenceId fails { blood.Rejected, blood.Unsupported } {
     if want.len() == 0 {
@@ -101,8 +121,13 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
                 }
             } else {
                 // A parameter meets std.Discard unless it is a bare `<linear T>`, and std.Clone under its own std.Copy bound.
-                if want.len() == 0 && blood.discard_trait_sig(tr) { call_args_meet(env, mut s, [ty], CallTypeRule.Discardable, at)? }
-                else if !(want.len() == 0 && blood.clone_trait_sig(tr) && call_param_cloneable(env, index, at)?) { fail trait_miss(s.b.g.types, trait_, ty, at) }
+                if want.len() == 0 && blood.discard_trait_sig(tr) {
+                    call_args_meet(env, mut s, [ty], CallTypeRule.Discardable, at)?
+                } else if !(want.len() == 0
+                    && blood.clone_trait_sig(tr)
+                    && call_param_cloneable(env, index, at)?) {
+                    fail trait_miss(env, s.b.g.types, trait_, ty, at)
+                }
                 blood.Evidence.Impl { slot: trait_.clone(), args: [ty], inner: [] }
             }
         }
@@ -129,7 +154,9 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
             blood.Evidence.Impl { slot: trait_.clone(), args: [ty], inner: [] }
         }
         _ => {
-            let found = select_impl(env, mut s, trait_, ty, at)? ?? fail trait_miss(s.b.g.types, trait_, ty, at)
+            let found = select_impl(env, mut s, trait_, ty, want, at)? ?? {
+                fail trait_miss(env, s.b.g.types, trait_, ty, at)
+            }
             let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
             if want.len() != 0 {
                 let blood.SigNode.Impl { args, .. } = sig.node else { fail missing(at, blood.Construct.Malformed) }
@@ -139,6 +166,10 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
             }
             let inner = bound_evidence_depth(env, mut s, sig, found.slot, args_subst(found.args), w, at, depth + 1)?
             if w is .Some(reach) {
+                // A generic bound must support every operation on the substituted Self.
+                if reach.need is ImplNeed.All && nested_view(s, ty) && tr.node is blood.SigNode.Trait { ops } {
+                    for op in ops { for p in op.params { check_self_read(s, tr, p, ty, at)? } }
+                }
                 let more = impl_need_evidence(env, mut s, found.slot, sig, reach, at)?
                 inner.append_move(move more)
             }
@@ -149,6 +180,18 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
     let id: blood.EvidenceId = blood.Ordinal.of(s.b.g.evidence.len())
     s.b.g.evidence.push(e)
     id
+}
+
+/// Impl lookup ignores leading views. A bare Self argument still has to supply
+/// the pair read by an implementation for str or a slice.
+priv fn check_self_read(s: State, tr: blood.Sig, p: blood.SigParam, actual: blood.TyId, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if !(p.binder is blood.Binder.View) || !nested_view(s, actual) { return }
+    let blood.TyNode.Named { slot } = pat_node(tr.types, p.ty, at)? else { return }
+    if slot.slots.len() != 0 { return }
+    let base = blood.ty_strip_view(s.b.g.types, actual)
+    if pat_node(s.b.g.types, base, at)? is blood.TyNode.Str | blood.TyNode.Slice {
+        fail reject_mismatch(s.b.g.types, at, base, actual)
+    }
 }
 
 pub fn bound_evidence(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, sub: Subst, at: blood.Site) -> Vec<blood.EvidenceId> fails { blood.Rejected, blood.Unsupported } {
@@ -198,7 +241,9 @@ pub fn iter_step(env: Env, mut s: State, cursor: u32, reach: Wiring, origin: std
     let op = ops[index]
     if op.params.len() != 1 || !(op.params[0].binder is blood.Binder.Mut) || op.fails.len() != 0 || op.symbol is Option.Some || op.variadic_from is Option.Some || op.defaults.len() != 0 { fail missing(at, blood.Construct.TraitOpForm) }
     let self_ty = known_local_ty(mut s, cursor, at)?
-    let found = select_impl(env, mut s, path, self_ty, at)? ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: path.clone() }, scalar_arg(s.b.g.types, self_ty)])
+    let found = select_impl(env, mut s, path, self_ty, [], at)? ?? {
+        fail trait_miss(env, s.b.g.types, path, self_ty, at)
+    }
     let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
     let blood.SigNode.Impl { args: trait_args } = sig.node else { fail missing(at, blood.Construct.Malformed) }
     if trait_args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
@@ -372,43 +417,120 @@ pub fn concrete_self(s: State, ty: blood.TyId) -> bool {
     match s.b.g.types.nodes[blood.Ordinal.index(ty)] { blood.TyNode.Param { .. } => false, _ => true }
 }
 
-/// The arguments a concrete `self_ty` pins for `trait_`: the one impl of it for `self_ty` names them,
-/// so `std.Iter.next(mut it)` on a `std.Range` answers `std.Iter<u64>`.
-pub fn concrete_trait_args(env: Env, mut s: State, trait_: blood.SlotPath, self_ty: blood.TyId, at: blood.Site) -> Vec<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
-    let found = select_impl(env, mut s, trait_, self_ty, at)? ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: trait_.clone() }, scalar_arg(s.b.g.types, self_ty)])
-    let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
-    match sig.node {
-        blood.SigNode.Impl { args } => [import_inst(env, mut s, sig.types, found.slot, a, args_subst(found.args), at)? for a in args],
-        _ => fail missing(at, blood.Construct.Malformed),
+@derive(Copy)
+priv enum TraitBoundPick {
+    Unique { param: u32, bound: u32 }
+    Missing
+    Duplicate
+    Unsupported
+    Malformed
+}
+
+priv fn trait_bound_pick(env: Env, s: State, t: Target, self_ty: blood.TyId, at: blood.Site) -> TraitBoundPick fails { blood.Unsupported } {
+    let idx = blood.Ordinal.index(self_ty)
+    if idx >= s.b.g.types.nodes.len() { return .Malformed }
+    let .Param { index } = s.b.g.types.nodes[idx] else { return .Unsupported }
+    if index.to_u64() >= env.own.generics.len() { return .Malformed }
+    for generic in t.sig.generics { if generic.bounds.len() != 0 { return .Unsupported } }
+    let bounds = env.own.generics[index.to_u64()].bounds
+    let chosen: Option<u32> = .None
+    for i in 0..bounds.len() {
+        if same_path(env, bounds[i].target, t.path, at)? {
+            if chosen is .Some { return .Duplicate }
+            chosen = .Some(i.to_u32())
+        }
     }
+    match chosen {
+        .Some(bound) => .Unique { param: index, bound }
+        .None => .Missing
+    }
+}
+
+priv fn trait_bound_args(env: Env, mut s: State, param: u32, bound: u32, at: blood.Site) -> Vec<blood.TyId> fails { blood.Unsupported } {
+    let bounds = env.own.generics[param.to_u64()].bounds
+    [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, a, at)? for a in bounds[bound.to_u64()].args]
+}
+
+/// Pin a generic trait call's open type arguments from a closed `self_ty`, so later arguments such
+/// as `.Variant { .. }` receive an expected type. Missing, ambiguous, or unsupported matches wait
+/// for `trait_call_args` after argument checking so receiver mismatches keep their diagnostic.
+priv fn trait_pin_known_self(env: Env, mut s: State, t: Target, mut inf: Infer, self_ty: blood.TyId, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if concrete_self(s, self_ty) {
+        infer_sync_vars(mut s, mut inf)?
+        let open_before = open_bind_count(inf.fixed().view_of())
+        if open_before == 0 { return }
+        let cut = ty_cut(s)
+        let saved_lookups = s.impl_lookups.len()
+        let pick: ImplSelection = try {
+            defer { s.impl_lookups.truncate(saved_lookups) }
+            trait_select_and_pin(env, mut s, t.path, self_ty, mut inf, at)?
+        } catch {
+            blood.Unsupported { .. } => .Missing
+            _ => ?
+        }
+        // `infer_commit` only fails `Rejected`, and `trait_select_and_pin` calls it only when at
+        // least one non-`Fixed` slot becomes `.Fixed`, so cut back only when nothing was pinned.
+        let pinned_any = open_bind_count(inf.fixed().view_of()) < open_before
+        let .Found(matched) = pick else {
+            if !pinned_any { ty_cut_back(mut s, cut) }
+            return
+        }
+        let want = {
+            errdefer { if !pinned_any { ty_cut_back(mut s, cut) } }
+            impl_trait_args(env, mut s, matched, at)?
+        }
+        if want.len() != inf.binds.len() {
+            if !pinned_any { ty_cut_back(mut s, cut) }
+            return
+        }
+        trait_args_pin(env, mut s, mut inf, want, at)?
+        return
+    }
+    let .Unique { param, bound } = trait_bound_pick(env, s, t, self_ty, at)? else { return }
+    let cut = ty_cut(s)
+    let want = trait_bound_args(env, mut s, param, bound, at)?
+    if want.len() != inf.binds.len() {
+        ty_cut_back(mut s, cut)
+        return
+    }
+    trait_args_pin(env, mut s, mut inf, want, at)?
 }
 
 /// Pin the arguments a concrete receiver's impl names for a trait call: each one settles `inf.binds`
 /// and, when the parameter already has a checker `Infer` var, unifies that var with it too, so a
 /// return type imported before the pin cannot keep an answer the impl disagrees with.
 pub fn trait_args_pin(env: Env, mut s: State, mut inf: Infer, want: Vec<blood.TyId>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
-    if want.len() != inf.binds.len() { fail missing(at, blood.Construct.Malformed) }
+    trait_args_pin_known(env, mut s, mut inf, [Option.Some(w) for w in want], at)?
+}
+
+/// Pin every already-known trait argument in `want`, checking exact agreement with any
+/// already-fixed slot and unifying any `Bind.Var` slot with its answer.
+priv fn trait_args_pin_known(
+    env: Env, mut s: State, mut inf: Infer, move want: Vec<Option<blood.TyId>>, at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    if want.len() != inf.binds.len() { fail missing(at, .Malformed) }
     for i in 0..want.len() {
-        if inf.binds[i] is Bind.Fixed { ty } { expect_same(env, s.b.g.types, want[i], ty, Rel.Exact, at)? }
+        if want[i] is .Some(w) && inf.binds[i] is .Fixed { ty } {
+            expect_same(env, s.b.g.types, w, ty, .Exact, at)?
+        }
     }
-    infer_commit(env, mut s, mut inf, MatchState { binds: [Option.Some(w) for w in want], self_ty: inf.self_ty }, ExpectOrigin.Slot { site: at })?
+    let st = MatchState { binds: move want, self_ty: inf.self_ty }
+    infer_commit(env, mut s, mut inf, st, .Slot { site: at })?
 }
 
 pub fn trait_bound_inference(env: Env, mut s: State, t: Target, mut inf: Infer, at: blood.Site) -> blood.EvidenceId fails { blood.Rejected, blood.Unsupported } {
     let self_ty = inf.self_ty ?? fail missing(at, blood.Construct.GenericTrait)
-    let param = match s.b.g.types.nodes[blood.Ordinal.index(self_ty)] { blood.TyNode.Param { index } => index, _ => fail missing(at, blood.Construct.GenericTrait) }
-    if param.to_u64() >= env.own.generics.len() { fail missing(at, blood.Construct.Malformed) }
-    for generic in t.sig.generics { if generic.bounds.len() != 0 { fail missing(at, blood.Construct.GenericTrait) } }
-    let bounds = env.own.generics[param.to_u64()].bounds
-    let chosen: Option<u32> = .None
-    for i in 0..bounds.len() {
-        if same_path(env, bounds[i].target, t.path, at)? {
-            if chosen is Option.Some { fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: t.path.clone() }, scalar_arg(s.b.g.types, self_ty)]) }
-            chosen = Option.Some(i.to_u32())
-        }
+    let (param, index) = match trait_bound_pick(env, s, t, self_ty, at)? {
+        .Unique { param, bound } => (param, bound)
+        .Missing => fail trait_miss(env, s.b.g.types, t.path, self_ty, at)
+        .Duplicate => fail reject(at, blood.Code.TraitImpl, [
+            blood.DiagArg.Def { slot: t.path.clone() },
+            scalar_arg(s.b.g.types, self_ty),
+        ])
+        .Unsupported => fail missing(at, blood.Construct.GenericTrait)
+        .Malformed => fail missing(at, blood.Construct.Malformed)
     }
-    let index = chosen ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: t.path.clone() }, scalar_arg(s.b.g.types, self_ty)])
-    let want: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, a, at)? for a in bounds[index.to_u64()].args]
+    let want = trait_bound_args(env, mut s, param, index, at)?
     trait_args_pin(env, mut s, mut inf, want, at)?
     let eid: blood.EvidenceId = blood.Ordinal.of(s.b.g.evidence.len())
     s.b.g.evidence.push(blood.Evidence.Bound { param, bound: index })
@@ -427,18 +549,71 @@ pub fn op_raised(env: Env, mode: FailureMode, path: blood.SlotPath, op: blood.Si
     raised
 }
 
-/// Settle a generic trait call's own arguments: pinned from a concrete `Self` (`want`), or else
-/// left to the evidence its bound infers (`bound`). At most one is non-empty; both are empty for a
-/// trait without generics, whose evidence the caller looks up from `want`.
-pub fn trait_call_args(env: Env, mut s: State, t: Target, mut inf: Infer, at: blood.Site) -> (Vec<blood.TyId>, Option<blood.EvidenceId>) fails { blood.Rejected, blood.Unsupported } {
-    if t.sig.generics.len() == 0 { return ([], Option<blood.EvidenceId>.None) }
-    let want: Vec<blood.TyId> = match inf.self_ty {
-        .Some(self_ty) if concrete_self(s, self_ty) => concrete_trait_args(env, mut s, t.path, self_ty, at)?,
-        _ => [],
+/// Select an impl for `self_ty` and pin any trait arguments an open candidate already determines,
+/// re-selecting when syncing aliased inference variables closes an additional slot.
+priv fn trait_select_and_pin(
+    env: Env, mut s: State, trait_: blood.SlotPath, self_ty: blood.TyId, mut inf: Infer,
+    at: blood.Site,
+) -> ImplSelection fails { blood.Rejected, blood.Unsupported } {
+    loop {
+        let fixed = inf.fixed()
+        let open_before = open_bind_count(fixed.view_of())
+        let pick = select_impl_depth(env, mut s, trait_, self_ty, fixed, at, 0)?
+        if open_before == 0 { break pick }
+        let partial = match pick {
+            .Open(cand) => impl_open_trait_args(env, mut s, cand, at)?
+            .Found | .Missing | .Mismatch => break pick
+        }
+        if partial.len() != inf.binds.len() { fail missing(at, .Malformed) }
+        let pinned: u64 = 0
+        for i in 0..partial.len() {
+            if partial[i] is .Some && !(inf.binds[i] is .Fixed) { pinned += 1 }
+        }
+        if pinned == 0 { break pick }
+        trait_args_pin_known(env, mut s, mut inf, move partial, at)?
+        infer_sync_vars(mut s, mut inf)?
+        if open_bind_count(inf.fixed().view_of()) + pinned >= open_before { break pick }
+        continue
     }
-    if want.len() == 0 { return ([], Option.Some(trait_bound_inference(env, mut s, t, mut inf, at)?)) }
+}
+
+/// Pin the arguments determined by the impl first. Only an open impl uses the expected return type
+/// and eager defaults; it never overrides an argument already fixed by the receiver.
+pub fn trait_call_args(
+    env: Env, mut s: State, t: Target, mut inf: Infer, ret: blood.TyId,
+    expected: Option<blood.TyId>, at: blood.Site,
+) -> (Vec<blood.TyId>, Option<blood.EvidenceId>) fails { blood.Rejected, blood.Unsupported } {
+    if t.sig.generics.len() == 0 { return ([], .None) }
+    infer_sync_vars(mut s, mut inf)?
+    let .Some(self_ty) = inf.self_ty else {
+        infer_reject_own_open_lit(env, mut s, inf)?
+        fail missing(at, .GenericTrait)
+    }
+    if !concrete_self(s, self_ty) {
+        return ([], .Some(trait_bound_inference(env, mut s, t, mut inf, at)?))
+    }
+    let pick = trait_select_and_pin(env, mut s, t.path, self_ty, mut inf, at)?
+    while pick is .Open && inf.open() {
+        let before = open_bind_count(inf.fixed().view_of())
+        infer_try_solve(env, mut s, t.sig, t.path, mut inf, ret, expected, at)?
+        let progressed = open_bind_count(inf.fixed().view_of()) < before
+            || infer_default_unit_vars(mut s, mut inf)?
+            || infer_default_init_vars(env, mut s, mut inf)?
+        if !progressed || open_bind_count(inf.fixed().view_of()) >= before { break }
+        pick = trait_select_and_pin(env, mut s, t.path, self_ty, mut inf, at)?
+    }
+    let found = match move pick {
+        .Found(value) => value
+        .Missing | .Mismatch => fail trait_miss(env, s.b.g.types, t.path, self_ty, at)
+        .Open => {
+            if !inf.open() { fail missing(at, .UnboundImplParam) }
+            infer_reject_own_open_lit(env, mut s, inf)?
+            fail reject(at, .TypeArgument, [])
+        }
+    }
+    let want = impl_trait_args(env, mut s, found, at)?
     trait_args_pin(env, mut s, mut inf, want, at)?
-    (want, Option<blood.EvidenceId>.None)
+    (want, .None)
 }
 
 /// Validated trait operation call shared by eager trait calls and deferred dot resolution.
@@ -478,9 +653,26 @@ pub fn prepare_trait_call(env: Env, mut s: State, r: Request, t: Target, member:
     if self_hint is .Some(hint) { inf.self_ty = .Some(hint) }
     if written.len() == 1 { inf.self_ty = .Some(annotation(env, mut s, written[0], at)?) }
     let checked = check_call_args_defaults(env, mut s, r, t, op.params, mut inf, args, receiver, t.path, t.sig, op.defaults)?
-    let (want, bound) = trait_call_args(env, mut s, t, mut inf, at)?
-    let sub = infer_finish(env, mut s, t.sig, t.path, inf, op.ret, expected, at)?
+    if inf.self_ty is .None && expected is .Some(_) {
+        infer_try_solve(env, mut s, t.sig, t.path, mut inf, op.ret, expected, at)?
+    }
+    let ret_expected: Option<blood.TyId> = if inf.self_ty is .None && expected is .None
+        && r.ctx.elab is .Check { expected: exp_cty, origin: exp_origin }
+    {
+        let solved = trait_open_expected(env, mut s, t, inf, op.ret, exp_cty, exp_origin, at)?
+        if solved is .Some {
+            infer_try_solve(env, mut s, t.sig, t.path, mut inf, op.ret, solved, at)?
+        }
+        solved
+    } else { expected }
+    let (want, bound) = trait_call_args(env, mut s, t, mut inf, op.ret, ret_expected, at)?
+    let sub = infer_finish(env, mut s, t.sig, t.path, inf, op.ret, ret_expected, at)?
     let self_ty = subst_self(sub) ?? fail reject(at, blood.Code.TypeArgument, [])
+    for i in 0..checked.len() {
+        if i < op.params.len() && closed_ty(s, checked[i].value) is Option.Some(actual) {
+            check_self_read(s, t.sig, op.params[i], actual, site(v_origin(s, checked[i].value)))?
+        }
+    }
     // The trait's own arguments enter its op as a call's enter a generic body: an unmarked `<T>`
     // takes no linear type, whichever impl or bound answers.
     if t.sig.generics.len() != 0 { call_copied_args(env, mut s, t.sig.generics, subst_args(sub), at)? }
@@ -516,6 +708,46 @@ pub fn seal_trait_call_patch(env: Env, mut s: State, t: Target, expr: std.meta.E
     } else if open_args(env.open, expr_id) && t.sig.generics.len() != 0 && tc.bound is .None {
         seal_patch(mut s, SealPatch.TypeArgs { expr: expr_id, type_args: tc.type_args.clone() })
     }
+}
+
+/// Close an open `Named` expectation after checking a trait op's arguments when `Self` is still
+/// unresolved: softly unify `ret` (using a clone of `inf`, so argument-fixed trait parameters and
+/// concrete return arguments override nominal defaults) against `exp_cty`, then default pending
+/// unit variables before filling remaining unbound `General` nominal defaults (only when `exp_cty`
+/// was already a `Named` struct-update base before unifying). Never commits bindings to
+/// `s.elab.inf`.
+priv fn trait_open_expected(
+    env: Env, mut s: State, t: Target, inf: Infer, ret: blood.TyId,
+    exp_cty: blood.TyId, exp_origin: ExpectOrigin, at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if !sig_names_self(t.sig.types, ret) { return .None }
+    if elab_open_head_var(mut s, exp_cty) is .Some { return .None }
+    let cut = ty_cut(s)
+    let mark = InferTable.mark(mut s.elab.inf)
+    let closed: Option<blood.TyId> = .None
+    defer {
+        InferTable.rollback(mut s.elab.inf, mark)
+        if closed is .None { ty_cut_back(mut s, cut) }
+    }
+    let allow_defaults = open_expected_allows_defaults(env, mut s, exp_cty, exp_origin, at)?
+    let origin: ExpectOrigin = .Branch { site: at }
+    let probe = inf.clone()
+    let ret_cty = infer_param_cty(env, mut s, mut probe, t.sig, t.path, ret, origin)?
+    if (try elab_unify(env, mut s, exp_cty, ret_cty, .Read)).ok() is .None { return .None }
+    closed = elab_try_zonk(mut s, exp_cty)?
+    if closed is .Some { return closed }
+    if probe.open() && infer_default_unit_vars(mut s, mut probe)? {
+        closed = elab_try_zonk(mut s, exp_cty)?
+        if closed is .Some { return closed }
+    }
+    if !allow_defaults { return .None }
+    let changed = try { fill_open_nominal_defaults(env, mut s, exp_cty, at)? } catch {
+        blood.Rejected => false
+        _ => ?
+    }
+    if !changed { return .None }
+    closed = elab_try_zonk(mut s, exp_cty)?
+    closed
 }
 
 pub fn trait_call_after_receiver(env: Env, mut s: State, r: Request, t: Target, member: str, written: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, receiver: Option<u32>, self_hint: Option<blood.TyId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -568,6 +800,7 @@ pub fn impl_call(env: Env, mut s: State, r: Request, t: Target, member: str, wri
     let callable = Target { callee: t.callee, path: blood.SlotPath { slots: [] }, sig: impl_call_shape(env, t, self_id, trait_sig, path, op, at)? }
     let blood.SigNode.Fn { params } = callable.sig.node else { fail missing(at, blood.Construct.Malformed) }
     let checked = check_call_args_defaults(env, mut s, r, callable, params, mut inf, args, Option.None, path, trait_sig, op.defaults)?
+    if inf.open() { infer_reject_own_open_lit(env, mut s, inf)? }
     let impl_sub = infer_closed(inf, at)?
     let self_ty = import_inst(env, mut s, t.sig.types, t.path, self_id, impl_sub, at)?
     let sub = Subst.Concrete { args: [], self_ty: Option.Some(self_ty) }

@@ -580,10 +580,11 @@ test "object receipt keeps a shard's glue as one sealed content-addressed bundle
         let nothing = ObjShardGlue { refs: [], defs: [], support: emit_glue_empty_support() }
         assert nothing.is_empty()
         let (key, frame) = obj_shard_glue_seal(bundle.clone())
-        // The frame is the 32-byte digest head and the packed bundle, written once.
-        let body = blood.codec.pack(bundle.clone())
+        // The frame is the 32-byte v2 digest head and the zstd-compressed packed bundle.
+        let plain = blood.codec.pack(bundle.clone())
+        let body = std.compress.zstd.compress(plain.view_of())
         assert frame.len() == OBJ_RECEIPT_HEAD_BYTES + body.len()
-        assert key.eq(blood.digest("k2.obj-receipt.shard-glue.v1", body.view_of()))
+        assert key.eq(blood.digest("blood.obj-receipt.shard-glue.v2", body.view_of()))
         let head: [u8; 32] = blood.hash_to_bytes(key)
         for i: u64 in 0..OBJ_RECEIPT_HEAD_BYTES { assert frame[i] == head[i] }
         // Two shards hoisting identical glue seal to one key.
@@ -2192,15 +2193,19 @@ test "obj_receipt_glue_valid matches read_shard_glue on sealed malformed and una
         assert obj_receipt_glue_valid(obj_receipt_glue_path(receipts, empty_key), empty_key)
         assert receipts.read_shard_glue(empty_key) is Option.Some { .. }
 
-        // Sealed invalid payload that fails `unpack_bytes<ObjShardGlue>`.
-        let bogus_body: Vec<u8> = [0xffu8, 0xffu8, 0xffu8]
-        let (bogus_key, bogus_frame) = ort_seal_raw_glue(bogus_body.view_of())
+        // Sealed raw (non-zstd) payload and zstd-compressed payload failing `unpack_bytes`.
+        let bogus_body: Vec<u8> = [0xff, 0xff, 0xff]
+        let (raw_bogus_key, raw_bogus_frame) = ort_seal_raw_glue(bogus_body.view_of())
+        ort_assert_glue_rejected(receipts, good_key, good_frame, raw_bogus_key, raw_bogus_frame)?
+        let bogus_zstd = std.compress.zstd.compress(bogus_body.view_of())
+        let (bogus_key, bogus_frame) = ort_seal_raw_glue(bogus_zstd.view_of())
         ort_assert_glue_rejected(receipts, good_key, good_frame, bogus_key, bogus_frame)?
 
-        // Sealed valid body with a trailing byte appended.
-        let trailing_body = blood.codec.pack(good)
-        trailing_body.push(0u8)
-        let (trail_key, trail_frame) = ort_seal_raw_glue(trailing_body.view_of())
+        // Sealed zstd-compressed valid body with a trailing byte appended before compression.
+        let trailing_plain = blood.codec.pack(good)
+        trailing_plain.push(0)
+        let trailing_zstd = std.compress.zstd.compress(trailing_plain.view_of())
+        let (trail_key, trail_frame) = ort_seal_raw_glue(trailing_zstd.view_of())
         ort_assert_glue_rejected(receipts, good_key, good_frame, trail_key, trail_frame)?
 
         // Sealed bundle with mismatched `refs`/`defs` length.
@@ -2228,6 +2233,251 @@ test "obj_receipt_glue_valid matches read_shard_glue on sealed malformed and una
             assert obj_receipt_glue_valid(good_path, good_key)
             assert receipts.read_shard_glue(good_key) is Option.Some { .. }
         }
+    }
+}
+
+priv fn ort_zstd_sample_bundle() -> ObjShardGlue {
+    let body_text = "entry:\n"
+    for _ in 0..2000 {
+        body_text.push("  %v = add i64 1, 2\n")
+    }
+    body_text.push("  ret i32 0\n}\n")
+    let def = compiler.ir_glue_def(
+        compiler.IrGlueHead { sym: "@ort_zstd", ret: "i32", params: [] },
+        body_text, true, [], [],
+    )
+    let def_packed = blood_core.packed(def.clone())
+    let def_ref = ParGlueRef {
+        sym: "@ort_zstd",
+        def: emit_glue_def_key(def_packed.view_of()),
+    }
+    ObjShardGlue { refs: [def_ref], defs: [def], support: emit_glue_empty_support() }
+}
+
+priv fn ort_zstd_receipts(
+    dir: str,
+    leaf: str,
+) -> ObjectReceipts needs { std.os.Libc } fails { EmitFault } {
+    let objs = "$dir/$leaf"
+    emit_make_dir(objs)?
+    let receipts = ObjectReceipts.at(objs)
+    assert receipts.ensure_dir()
+    receipts
+}
+
+test "shard glue .k2g compresses at least 3x, round-trips, and copies via re-seal" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-rt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let dest_receipts = ort_zstd_receipts(dir, "dest-objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+        assert frame.len() * 3 <= plain.len()
+        assert receipts.publish_shard_glue(key, frame.view_of())
+        let .Some(loaded) = receipts.read_shard_glue(key) else { assert false; return }
+        assert blood.codec.pack(loaded) == plain
+        assert emit_receipt_copy_glue_verified(receipts, dest_receipts, key)
+        assert dest_receipts.read_shard_glue(key) is .Some
+    }
+}
+
+test "shard glue .k2g misses legacy v1 without unlinking and rejects raw v2 bodies" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-v1")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+        let v1_frame = obj_receipt_frame_head()
+        v1_frame.push_bytes(plain.view_of())
+        let v1_key = obj_receipt_seal("k2.obj-receipt.shard-glue.v1", mut v1_frame)
+        let v1_path = obj_receipt_glue_path(receipts, v1_key)
+        ort_replace(v1_path, v1_frame)?
+        assert !obj_receipt_glue_valid(v1_path, v1_key)
+        assert receipts.read_shard_glue(v1_key) is .None
+        assert std.os.exists(v1_path)?
+        let (raw_v2_key, raw_v2_frame) = ort_seal_raw_glue(plain.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, raw_v2_key, raw_v2_frame)?
+    }
+}
+
+test "shard glue .k2g rejects invalid zstd windows, sizes, and dictionary headers" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-hdr")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+
+        let wide_encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+            window_log: 23, checksum: true, content_size: .Some(plain.len()),
+        })
+        let wide_body: Vec<u8> = []
+        wide_encoder.push(plain.view_of(), mut wide_body)
+        wide_encoder.finish(mut wide_body)?
+        let wide_header = std.compress.zstd.inspect_frame_header(wide_body.view_of())?
+        assert wide_header.window == (1u64 << 23)
+        let (wide_key, wide_frame) = ort_seal_raw_glue(wide_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, wide_key, wide_frame)?
+
+        let unsized_encoder = std.compress.zstd.Encoder.new()
+        let unsized_body: Vec<u8> = []
+        unsized_encoder.push(plain.view_of(), mut unsized_body)
+        unsized_encoder.finish(mut unsized_body)?
+        let unsized_header = std.compress.zstd.inspect_frame_header(unsized_body.view_of())?
+        assert unsized_header.content_size is .None
+        let (unsized_key, unsized_frame) = ort_seal_raw_glue(unsized_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, unsized_key, unsized_frame)?
+
+        // Insert a 1-byte dict_id = 1 into the otherwise valid, checksummed single-segment frame
+        // so rejection isolates dictionary refusal rather than length mismatch or unpack failure.
+        let good_body = frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..frame.len()]
+        let good_header = std.compress.zstd.inspect_frame_header(good_body)?
+        assert good_header.single_segment
+        assert (good_body[4] & 0x03u8) == 0u8
+        let dict_body: Vec<u8> = Vec.with_capacity(good_body.len() + 1)
+        dict_body.push_bytes(good_body[0..4])
+        dict_body.push(good_body[4] | 0x01u8)
+        dict_body.push(0x01u8)
+        dict_body.push_bytes(good_body[5..good_body.len()])
+        let (dict_header, dict_len) = std.compress.zstd.scan_frame(dict_body.view_of())?
+        assert dict_len == dict_body.len()
+        assert dict_header.dict_id == 1
+        let .Some(dict_size) = dict_header.content_size else { assert false; return }
+        assert dict_size == plain.len()
+        let dict_res = try std.compress.zstd.decompress(dict_body.view_of(), plain.len())
+        assert dict_res is .Err(.UnsupportedDict)
+        assert obj_receipt_glue_decode(dict_body.view_of()) is .None
+        let (dict_key, dict_frame) = ort_seal_raw_glue(dict_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, dict_key, dict_frame)?
+
+        // In order: zero content_size, oversized content_size (64 MiB + 1 and 4 GiB), and
+        // declared/actual content_size mismatch.
+        let bad_headers: Vec<Vec<u8>> = [
+            std.compress.zstd.compress([]),
+            // 64 MiB + 1 (0x0400_0001), window_log = 22 (0x60), empty last raw block.
+            [0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x60, 0x01, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00],
+            // 4 GiB (0x1_0000_0000), window_log = 22 (0x60), empty last raw block.
+            [0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x60, 0, 0, 0, 0, 1, 0, 0, 0, 0x01, 0x00, 0x00],
+            // Declared content_size = 16, actual decoded payload = 0.
+            [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x01, 0x00, 0x00],
+        ]
+        for bad_body in bad_headers {
+            let (_, scanned_len) = std.compress.zstd.scan_frame(bad_body.view_of())?
+            assert scanned_len == bad_body.len()
+            assert obj_receipt_glue_decode(bad_body.view_of()) is .None
+            let (bad_key, bad_frame) = ort_seal_raw_glue(bad_body.view_of())
+            ort_assert_glue_rejected(receipts, key, frame, bad_key, bad_frame)?
+        }
+    }
+}
+
+test "shard glue .k2g rejects truncated, bad-checksum, and multi-frame zstd bodies" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-bounds")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let (key, frame) = obj_shard_glue_seal(ort_zstd_sample_bundle())
+        let good_body: Vec<u8> = []
+        good_body.push_bytes(frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..frame.len()])
+        let truncated = ort_prefix(good_body.clone(), good_body.len() - 1)
+        let bad_checksum = ort_flip(good_body.clone(), good_body.len() - 1)
+        let with_trailing = good_body.clone()
+        with_trailing.push(0)
+        let with_skippable = good_body.clone()
+        with_skippable.push_bytes([0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0])
+        let with_second = good_body.clone()
+        with_second.push_bytes(std.compress.zstd.compress([]).view_of())
+        for mutated in [truncated, bad_checksum, with_trailing, with_skippable, with_second] {
+            let (bad_key, bad_frame) = ort_seal_raw_glue(mutated.view_of())
+            ort_assert_glue_rejected(receipts, key, frame, bad_key, bad_frame)?
+        }
+    }
+}
+
+test "shard glue .k2g above 4 MiB uses a 4 MiB window and rejects single-segment" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-big")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let chunk = "  %tmp = add i64 123456789, 987654321\n"
+        let big_text = chunk.clone()
+        while big_text.len() <= OBJ_RECEIPT_GLUE_MAX_WINDOW {
+            big_text.push(big_text.clone())
+        }
+        let big_def = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "@ort_big", ret: "void", params: [] },
+            big_text, true, [], [],
+        )
+        let big_bundle = ObjShardGlue {
+            refs: [ParGlueRef { sym: "@ort_big", def: ort_hash(701) }],
+            defs: [big_def],
+            support: emit_glue_empty_support(),
+        }
+        let big_plain = blood.codec.pack(big_bundle.clone())
+        assert big_plain.len() > OBJ_RECEIPT_GLUE_MAX_WINDOW
+        let (big_key, big_frame) = obj_shard_glue_seal(big_bundle)
+        let big_header = std.compress.zstd.inspect_frame_header(
+            big_frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..big_frame.len()],
+        )?
+        assert !big_header.single_segment
+        assert big_header.window == OBJ_RECEIPT_GLUE_MAX_WINDOW
+        assert receipts.publish_shard_glue(big_key, big_frame.view_of())
+        let .Some(big_back) = receipts.read_shard_glue(big_key) else { assert false; return }
+        assert blood.codec.pack(big_back) == big_plain
+
+        // Rewrite the same valid, checksummed >4 MiB frame to single-segment (drop the 1-byte
+        // window descriptor and set bit 5 of FHD) so rejection isolates the 4 MiB window cap.
+        let big_body = big_frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..big_frame.len()]
+        assert big_body[4] == 0x84u8
+        assert big_body[5] == 0x60u8
+        let single_seg: Vec<u8> = Vec.with_capacity(big_body.len() - 1)
+        single_seg.push_bytes(big_body[0..4])
+        single_seg.push(0xA4u8)
+        single_seg.push_bytes(big_body[6..big_body.len()])
+        let (ss_header, ss_len) = std.compress.zstd.scan_frame(single_seg.view_of())?
+        assert ss_len == single_seg.len()
+        assert ss_header.single_segment
+        assert ss_header.window == big_plain.len()
+        assert ss_header.window > OBJ_RECEIPT_GLUE_MAX_WINDOW
+        let ss_decoded = std.compress.zstd.decompress(single_seg.view_of(), big_plain.len())?
+        assert ss_decoded == big_plain
+        assert obj_receipt_glue_decode(single_seg.view_of()) is .None
+        let (ss_key, ss_frame) = ort_seal_raw_glue(single_seg.view_of())
+        ort_assert_glue_rejected(receipts, big_key, big_frame, ss_key, ss_frame)?
+    }
+}
+
+test "shard glue .k2g packing past OBJ_RECEIPT_MAX_BYTES returns an empty refused frame" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-huge")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let huge_bytes = Vec.filled(OBJ_RECEIPT_MAX_BYTES + 1, 0x61u8)
+        let huge_text = std.Vec.into_str(move huge_bytes)?
+        let huge_def = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "@ort_huge", ret: "void", params: [] },
+            huge_text, true, [], [],
+        )
+        let huge_bundle = ObjShardGlue {
+            refs: [ParGlueRef { sym: "@ort_huge", def: ort_hash(702) }],
+            defs: [huge_def],
+            support: emit_glue_empty_support(),
+        }
+        let (huge_key, huge_frame) = obj_shard_glue_seal(huge_bundle)
+        assert huge_frame.len() == 0
+        assert !receipts.publish_shard_glue(huge_key, huge_frame.view_of())
+        assert !std.os.exists(obj_receipt_glue_path(receipts, huge_key))?
     }
 }
 
@@ -2319,9 +2569,9 @@ test "emit_ensure_real_dir creates real roots and refuses empty, file, symlink, 
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
 
         // Windows cache overrides trim trailing separators even when the host is POSIX.
-        assert emit_host_obj_cache_dir_for_host("C:\\cache\\objs\\", "C:\\LA", "", "", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\cache\\objs" }
-        assert emit_host_obj_cache_dir_for_host("C:\\Users\\dev\\\\", "C:\\LA", "", "", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\Users\\dev" }
-        assert emit_host_obj_cache_dir_for_host("", "", "C:\\Users\\dev\\\\", "/home/dev", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\Users\\dev\\.cache\\blood\\objs" }
+        assert emit_host_obj_cache_select("C:\\cache\\objs\\", blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\LA" }) is .Override("C:\\cache\\objs")
+        assert emit_host_obj_cache_select("C:\\Users\\dev\\\\", blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\LA" }) is .Override("C:\\Users\\dev")
+        assert emit_host_obj_cache_select("", blood.host.CacheEnv { flavor: .Windows, user_profile: "C:\\Users\\dev\\\\", home: "/home/dev" }) is .Default { dir: "C:\\Users\\dev\\.cache\\blood\\objs", .. }
 
         // Creates a missing nested root and returns a live directory descriptor.
         let nested = "$dir/a/b/objs"
@@ -2635,6 +2885,21 @@ test "host object receipts publish, materialize into a fresh slot, and fail clos
         assert emit_regular_file_present(obj_receipt_path(slot_rcpts, obj_receipt_key(scope, glue_kind, spec_glue)), true)
         let slot_fn = ort_read("$slot/ofn.o")?
         assert slot_fn.len() == fn_bytes.len() && emit_obj_cas_digest(slot_fn.view_of()).eq(fn_cas)
+        if !(std.os.target() is .Wasm) {
+            let h_fn = std.os.lstat("$host/ofn.o")?
+            let h_gl = std.os.lstat("$host/oglue.o")?
+            let s_fn = std.os.lstat("$slot/ofn.o")?
+            assert std.sys.stat_nlink(h_fn) == 1u64 && std.sys.stat_nlink(h_gl) == 1u64
+            assert std.sys.stat_nlink(s_fn) == 1u64
+            assert (std.sys.stat_mode(h_fn) & 0o222u16) == 0u16
+            assert (std.sys.stat_mode(h_gl) & 0o222u16) == 0u16
+            assert (std.sys.stat_mode(s_fn) & 0o200u16) != 0u16
+            if std.os.target() is .Linux | .MacOs {
+                assert (std.sys.stat_mode(h_fn) & 0o777u16) == 0o400u16
+                assert (std.sys.stat_mode(h_gl) & 0o777u16) == 0o400u16
+                assert (std.sys.stat_mode(s_fn) & 0o777u16) == 0o600u16
+            }
+        }
         let hc_again = false
         let again = emit_receipt_ask_many_tiered(slot_rcpts, slot, Option<(str, ObjectReceipts)>.None, scope, asks, Option<str>.None, false, mut Map.new<str, PgoNote>(), mut hc_again)
         assert hc_again == false

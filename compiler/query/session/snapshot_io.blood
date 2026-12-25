@@ -163,6 +163,13 @@ priv struct DeltaSnapshotHeader {
     priv std_trusted: bool
     priv key: str
     priv dispatch_unit: Option<u64>
+    priv manifest_digest: blood_core.ContentDigest
+}
+
+priv fn close_effective_target_digest(raw_digest: blood_core.ContentDigest, prop_runtime: Vec<RuntimeRoot>) -> blood_core.ContentDigest {
+    if prop_runtime.len() == 0 { return raw_digest }
+    let bytes = blood_core.packed((raw_digest, prop_runtime.clone()))
+    blood_core.digest("b2.query.close-prop-rt.v1", bytes.view_of())
 }
 
 /// Try to reuse a persisted delta close snapshot for `link`, exporting the validated manifest's
@@ -178,12 +185,12 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
         .Some(target_bytes) => {
             let td = blood_core.input_digest(target_bytes.view_of())
             let t = (try decode_answer<CloseTarget>(target_bytes.view_of())).ok() ?? return .None
-            (td, t)
+            (close_effective_target_digest(td, inputs.prop_runtime), t)
         }
         .None => return .None
     }
     if target.triple == "" || compiler.target_from_triple(target.triple) is .None { return .None }
-    if inputs.request.state != target.state || inputs.request.exports != [as_lineage(id) for id in target.exports] { return .None }
+    if !close_request_matches_state_and_exports(inputs.request, target) { return .None }
     let (std_seen, std_trusted): (Option<blood_core.ContentDigest>, bool) = match wave.parameters.get_view(pkg_meta_key("std")) {
         .Some(b) => {
             let seen = blood_core.input_digest(b.view_of())
@@ -198,7 +205,7 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
     let key = close_cache_key(env.link, inputs.request, target_digest, std_seen, cur_seal, env.index_kind)
     let mpath = close_manifest_path(env.disk_dir, key)
     if (try std.sys.Fs.lstat(mpath)).ok() is .None { return .None }
-    let .Some(manifest) = close_read_manifest(mpath) else {
+    let .Some((manifest, manifest_digest)) = close_read_manifest_with_digest(mpath) else {
         saw_corrupt = true
         return .None
     }
@@ -210,7 +217,7 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
         return .None
     }
     if manifest.target_digest != target_digest || manifest.std_meta_seen != std_seen ||
-        !close_link_req_eq(manifest.request, inputs.request) {
+        manifest.request != inputs.request {
         return .None
     }
     // Validate `total_units` and entry index before any capacity allocation on untrusted bytes.
@@ -232,7 +239,13 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
         saw_corrupt = true
         return .None
     }
-    let header = DeltaSnapshotHeader { seal: cur_seal, std_trusted, key: move key, dispatch_unit: dispatch_unit_opt }
+    let header = DeltaSnapshotHeader {
+        seal: cur_seal,
+        std_trusted,
+        key: move key,
+        dispatch_unit: dispatch_unit_opt,
+        manifest_digest,
+    }
     let res = close_try_delta_snapshot_body(mut owner, mut cache, mut wave, inputs, env, move header, mut manifest, mut saw_corrupt)
     if res is .None && !saw_corrupt {
         prior_units = std.mem.take(mut manifest.units)
@@ -263,10 +276,11 @@ priv fn close_save_snapshot_with_workers(disk_dir: str, index_kind: IndexKind, c
     if !(program.rt_mode is .Program) || !(program.entry_abi is .Program) || !(program.const_trap is .None) { return .None }
     if program.tracked.len() != 0 || !program.inst_head.eq(blood.zero_hash()) { return .None }
     let target_key = close_target_key()
-    let target_digest = match wave.parameters.get_view(target_key) {
+    let raw_target_digest = match wave.parameters.get_view(target_key) {
         .Some(b) => blood_core.input_digest(b.view_of())
         .None => return .None
     }
+    let target_digest = close_effective_target_digest(raw_target_digest, inputs.prop_runtime)
     let std_key = pkg_meta_key("std")
     let std_meta_seen: Option<blood_core.ContentDigest> = match wave.parameters.get_view(std_key) {
         .Some(b) => .Some(blood_core.input_digest(b.view_of()))
@@ -285,7 +299,7 @@ priv fn close_save_snapshot_with_workers(disk_dir: str, index_kind: IndexKind, c
         match read.selector {
             .Input(k) => {
                 if k == target_key {
-                    if read.seen != .Present(target_digest) { return .None }
+                    if read.seen != .Present(raw_target_digest) { return .None }
                 } else if k == std_key {
                     let expected: blood_core.Presence = match std_meta_seen { .Some(d) => .Present(d), .None => .Absent }
                     if read.seen != expected { return .None }
@@ -420,7 +434,7 @@ priv fn close_save_snapshot_with_workers(disk_dir: str, index_kind: IndexKind, c
         seal: close_seal_ref(cur_seal)
         target_digest, std_meta_seen
         request: inputs.request.clone()
-        entry: close_entry_to_wire(program.entry)
+        entry: program.entry.clone()
         total_units: program.units.len()
         dispatch_hash, tail_digest
         buckets: move bucket_refs
@@ -451,7 +465,10 @@ priv fn close_cleanup_paths(paths: Vec<str>) needs { std.sys.Fs } {
 /// writes content-addressed bucket/tail files first, swaps `m-$key.bin` last atomically, and only
 /// then removes obsolete bucket/tail files from the prior manifest.
 priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) needs { std.sys.Fs } {
-    let PendingCloseWrite { disk_dir, index_kind, key, cur_seal, force_rewrite, is_delta, buckets, tail, manifest } = move pending
+    let PendingCloseWrite {
+        disk_dir, index_kind, key, cur_seal, force_rewrite, is_delta, buckets, tail, manifest,
+        prior,
+    } = move pending
     if !(cur_seal.opened.state is .Clean) || !close_live_fence_holds(owner, cache_pin, guard) { return }
     let cdir = "$disk_dir/close-cache"
     match (try std.sys.Fs.lstat(cdir)).ok() {
@@ -469,7 +486,7 @@ priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood
     if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return }
     if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return }
     let mpath = close_manifest_path(disk_dir, key)
-    let old_manifest = close_read_manifest(mpath)
+    let old_manifest = close_read_manifest_head(mpath, move prior)
     if is_delta {
         let .Some(prev) = old_manifest else { return }
         if prev.seal == manifest.seal && prev.tail_digest == manifest.tail_digest && prev.buckets == manifest.buckets {

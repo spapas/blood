@@ -119,7 +119,7 @@
   (member_expr property: (identifier) @constructor))
 (implicit_variant) @constructor
 (manifest_item ["Package" "Workspace"] @constructor)
-(variant name: [(identifier) (raw_identifier)] @variant)
+(variant name: [(identifier) (raw_identifier)] @constant @variant)
 
 ;;; Attributes and pins
 (attribute) @attribute

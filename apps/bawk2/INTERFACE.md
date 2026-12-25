@@ -11,7 +11,7 @@
 7. `print "x" | getline`: parses as output-pipe redirect `print "x" | (getline)`.
 8. `length(a)` before `a[1] = 42`: returns `0` **without** promoting or committing `a`'s kind.
 
-Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` right, `||` `(6,7)` left, `&&` `(8,9)` left, `in` `(10,11)` left, `~`/`!~` `(12,13)` left-chained per rule 2, relops `(14,15)` non-assoc (`>` terminates `ExprCtx.PrintArg`), `cmd | getline` `(16,17)` left (`Full` only), implicit `CAT` `(18,19)` left, `+`/`-` `(20,21)` left, `*`/`/`/`%` `(22,23)` left, unary `!`/`+`/`-` `(_,24)`, `^` `(26,25)` right, pre-inc/dec `(_,28)`, post-inc/dec `(29,_)`, `$` `(_,30)`, primary/index/call `(31,_)`.
+Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` right, `||` `(6,7)` left, `&&` `(8,9)` left, `in` `(10,11)` left, `~`/`!~` `(12,13)` left-chained per rule 2, relops `(14,15)` non-assoc (`>` terminates `ExprCtx.PrintArg`), `cmd | getline` `(16,17)` left (`Full` only), implicit `CAT` `(18,19)` left, `+`/`-` `(20,21)` left, `*`/`/`/`%` `(22,23)` left, unary `!`/`+`/`-` `(_,24)`, `^` `(26,25)` right, post-inc/dec `(29,_)`, pre-inc/dec and `$` `(_,30)`, primary/index/call `(31,_)`.
 
 ## 2. Core Runtime & Compiler Invariants
 
@@ -28,7 +28,7 @@ Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` r
   - Before calling `concat_ids(..., consume_lhs: true)`, the caller **must** extract `let lhs = move_slot(mut dst)` so `dst` holds `Val.uninit()`. Write the returned `StrId` into `dst` without calling `replace_slot`'s release on `dst`.
   - On `RuntimeError`, `concat_ids` releases `lhs_id` iff `consume_lhs && lhs_bytes_opt is .None && lhs_id.is_dyn()`.
   - Fast in-place append runs iff `owns_lhs_dyn && refs[lhs_id] == 1 && !same_dyn`, using `std.mem.replace` to borrow `rhs_buf` without aliasing `bufs[lhs_id]`.
-- **Immortal saturation:** `refs[id] == u32.MAX` pins the slot (`immortal_count += 1` once). `assert_str_pool_balanced` permits `reachable[id] >= 0` for saturated slots when `allow_immortal` is `true`, and requires exact `refs[id] == reachable[id]` otherwise.
+- **Immortal saturation:** `refs[id] == u32.MAX` pins the slot (`immortal_count += 1` once). `assert_str_pool_balanced` (test helper in `spine_tests.blood`) permits `reachable[id] >= 0` for saturated slots when `allow_immortal` is `true`, and requires exact `refs[id] == reachable[id]` otherwise.
 
 ### `AwkArray` & `active_iters` (`array.blood`)
 - `AwkArray` owns **no** string pool; `str_id_pages` holds `StrId`s owned by `Vm.str_pool`. Every write/delete/clear accepts `mut pool: StrPool` and hashes with `Vm.sip_key` (`SipKey.hash13`).
@@ -40,7 +40,7 @@ Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` r
 - Bare-identifier call arguments path-compress to the canonical `VarRoot`. Only the frame owning `OwnedArr { id }` recycles `id` to `Vm.array_pool` on return or unwind.
 
 ### `before_record_clobber` & `OutBuf` (`vm/record.blood`, `record.blood`, `streams.blood`)
-- `Vm.before_record_clobber(detach_rec0)` runs before every backing-byte or field mutation (field store/inc, `NF` write, `$0` rebuild, `sub`/`gsub` on `$k`/`$0`, any `getline`, buffer refill/compaction, `nextfile`, opening the next input file, and `CallFn` when callee `EffectMask` sets `EFF_MAY_CLOBBER_REC`).
+- `Vm.before_record_clobber(detach_rec0)` runs before every backing-byte or field mutation (field store/inc, `NF` write, `$0` rebuild, `sub`/`gsub` on `$k`/`$0`, any `getline`, buffer refill/compaction, `nextfile`, opening the next input file, and `CallFn` when callee `EffectMask` sets `EFF_MAY_CLOBBER_REC`). `Vm.before_record_clobber(false)` and the in-bounds constant-field `sub`/`gsub` fast path share `field_clobber_ready` (`vm/record.blood`) to skip the barrier (and `vm_set_field`'s eager regex-`FS` split) when `live_rec_spans == 0`, `streams.stdout.pending_len == 0`, and `rec.saved_fs` is not a regex.
   1. Pins every `RecSpan` across active `v_regs` (O(1) skip when `live_rec_spans == 0`).
   2. Calls `streams.stdout.flush_pending_borrow(reader.buf)`.
   3. If `detach_rec0 && !rec.is_owned`, copies `$0` into `rec.owned_rec`.

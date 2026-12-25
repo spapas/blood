@@ -87,6 +87,25 @@ pub fn trap_ir(signal_safe: bool, kind: str, site: str) -> str {
     if signal_safe { SIGNAL_TRAP_IR } else { "  call void @__blood_trap_$kind(ptr $site) #1\n  unreachable\n" }
 }
 
+/// Whether `fe` emits compact wasm32 `(fn_id, expr_id)` trap calls and omits `@__blood_blame`.
+priv fn fe_compacts_wasm_traps(fe: FnEmitter) -> bool {
+    !fe.strip_blame && wasm_compact_active(fe.traps)
+}
+
+/// Emit a non-`signal_safe` `@__blood_trap_<kind>` call (or its compact wasm32 `_id` form) and
+/// trailing `unreachable` with `fe`'s active debug location.
+priv fn push_emitter_trap(mut out: str, mut fe: FnEmitter, kind: str, origin: Option<u32>) {
+    if fe_compacts_wasm_traps(fe) {
+        let (fn_id, expr_word) = intern_compact_wasm_trap(mut fe.traps, fe_blame_sym(fe), origin, kind)
+        out.push("  call void @__blood_trap_"); out.push(kind); out.push("_id(i32 "); out.push_u64(fn_id.to_u64()); out.push(", i32 "); out.push_i64(expr_word.to_i64()); out.push(") #1")
+    } else {
+        let site = emitter_site(mut fe, origin)
+        out.push("  call void @__blood_trap_"); out.push(kind); out.push("(ptr "); out.push(site); out.push(") #1")
+    }
+    push_inst_end(mut out, fe)
+    out.push("  unreachable"); push_inst_end(mut out, fe)
+}
+
 pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
     if fe.signal_safe {
         inst_push(mut out, fe, "  call void @llvm.trap()")
@@ -94,8 +113,7 @@ pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
         return
     }
     let origin: Option<u32> = match fe.at { Option.Some(value) => value.origin, Option.None => Option<u32>.None }
-    let site = emitter_site(mut fe, origin)
-    out.push("  call void @__blood_trap_"); out.push(kind); out.push("(ptr "); out.push(site); out.push(") #1"); push_inst_end(mut out, fe); out.push("  unreachable"); push_inst_end(mut out, fe)
+    push_emitter_trap(mut out, mut fe, kind, origin)
 }
 
 /// A checked op's guard edges: branch on the condition, trap on the bad label, land on the ok.
@@ -155,11 +173,36 @@ priv fn emit_mul_high(mut out: str, fe: FnEmitter, ty: str, bw: u64, l: str, r: 
     emit_ir4(mut out, fe, "  %mh_p_~n = mul ~0 %mh_l_~n, %mh_r_~n\n  %mh_h_~n = lshr ~0 %mh_p_~n, ~1\n  ~2 = trunc ~0 %mh_h_~n to ~3\n", n, wide, "${bw}", d, ty)
 }
 
-/// Low 64 bits of the GF(2) carry-less product of two u64s, through the target's
-/// clmul_u64_mode helper (pclmulqdq, pmull64, or the portable software loop).
+/// Low 64 bits of the GF(2) carry-less product of two u64s: inline `@llvm.x86.pclmulqdq` when
+/// the current function guarantees `PCLMULQDQ`, or through [[clmul_u64_mode]]'s helper.
 pub fn emit_clmul_u64(mut out: str, mut fe: FnEmitter, l: str, r: str, d: str) {
-    let mode = clmul_u64_mode(fe.target, fe.simd_isa)
-    let helper: str = push_clmul_u64_helper(mode, fe.target_attrs, mut fe.traps)
+    let mode: ClmulMode = match fe.clmul_override {
+        .Auto => clmul_u64_mode(fe.target, fe.simd_isa, fe.target_attrs)
+        .Direct => .X86PclmulDirect
+        .Software => .Software
+    }
+    let helper_mode: ClmulHelperMode = match mode {
+        .X86PclmulDirect => {
+            push_x86_pclmul_decl(mut fe.traps)
+            let n = fresh_tmp(mut fe)
+            let ins_a = "  %clm_a_~n = insertelement <2 x i64> zeroinitializer, i64 ~0, i32 0\n"
+            let ins_b = "  %clm_b_~n = insertelement <2 x i64> zeroinitializer, i64 ~0, i32 0\n"
+            let mul_t =
+                "  %clm_p_~n = call ~0 @llvm.x86.pclmulqdq(~0 %clm_a_~n, ~0 %clm_b_~n, i8 0)\n"
+            let ext_t = "  ~0 = extractelement <2 x i64> %clm_p_~n, i32 0\n"
+            emit_ir1(mut out, fe, ins_a, n, l)
+            emit_ir1(mut out, fe, ins_b, n, r)
+            emit_ir1(mut out, fe, mul_t, n, "<2 x i64>")
+            emit_ir1(mut out, fe, ext_t, n, d)
+            return
+        }
+        .X86Pclmul => .X86Pclmul
+        .ArmPmull => .ArmPmull
+        .ArmPmullLinuxProbe => .ArmPmullLinuxProbe
+        .ArmPmullWinProbe => .ArmPmullWinProbe
+        .Software => .Software
+    }
+    let helper = push_clmul_u64_helper(helper_mode, fe.target_attrs, mut fe.traps)
     inst_ir4(mut out, fe, "  ~0 = call fastcc i64 ~1(i64 ~2, i64 ~3)", d, helper, l, r)
 }
 
@@ -234,7 +277,7 @@ priv fn emit_division(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quoti
 }
 
 
-/// A NoWrap op was proved in range by lowering (b1894): no trap, and its nuw or nsw lets LLVM
+/// A NoWrap op was proved in range by lowering: no trap, and its nuw or nsw lets LLVM
 /// rely on that. A plain add would lose the no-wrap fact a checked add's continue edge gave it.
 pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands) {
     let ty: str = x.ty
@@ -311,6 +354,87 @@ pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands
 /// comptime LLVM (`fe.monotonic_contracts`) to match the BIR VM.
 pub fn is_float_arith_binop(op: BirBinOp) -> bool {
     op is BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul | BirBinOp.FloatDiv | BirBinOp.FloatRem
+}
+
+/// Source width accepted by [[emit_wasm_f16_trunc]].
+@derive(Copy)
+priv enum WasmF16Src { F32, F64 }
+
+/// Whether `op` on `sc` must be widened and explicitly rounded to binary16 on `fe.target`.
+priv fn needs_wasm_f16_round(fe: FnEmitter, sc: BirScalar, op: BirBinOp) -> bool {
+    target_is_wasm(fe.target) && sc is .F16 && is_float_arith_binop(op)
+}
+
+/// Source width when a `BirOp.Cast` must round to binary16 via [[emit_wasm_f16_trunc]] on wasm32.
+priv fn wasm_f16_trunc_src(fe: FnEmitter, kind: BirCastKind, src_sc: BirScalar, dst_sc: BirScalar) -> Option<WasmF16Src> {
+    if !target_is_wasm(fe.target) || !(kind is .FloatTrunc) || !(dst_sc is .F16) { return .None }
+    match src_sc {
+        .F32 => .Some(.F32)
+        .F64 => .Some(.F64)
+        .F16 | .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => .None
+    }
+}
+
+/// Narrow `float` or `double` to `half` on wasm32 via the runtime's pure-integer binary16 helper.
+/// LLVM 21 and earlier lower WebAssembly `half` with `PromoteFloat` (skipping rounding after
+/// arithmetic), and `InstCombine` shrinks `fptrunc(fop(fpext(a), fpext(b)))` back to `fop half`.
+/// LLVM 23 removed `llvm.convert.to.fp16`, while both wasm32 runtimes define `@__truncsfhf2` and
+/// `@__truncdfhf2` with integer bit ops, so even ThinLTO inlining cannot re-form `fop half`.
+priv fn emit_wasm_f16_trunc(mut out: str, mut fe: FnEmitter, src_w: WasmF16Src, src: str, dst: str) {
+    let (sym, sty, decl): (str, str, str) = match src_w {
+        .F32 => ("__truncsfhf2", "float", "declare i32 @__truncsfhf2(float) nounwind readnone"),
+        .F64 => ("__truncdfhf2", "double", "declare i32 @__truncdfhf2(double) nounwind readnone"),
+    }
+    fe.traps.sites.push(c_decl(sym, decl))
+    let n = fresh_tmp(mut fe)
+    emit_ir3(mut out, fe, "  %f16i_~n = call i32 @~0(~1 ~2)\n", n, sym, sty, src)
+    emit_ir0(mut out, fe, "  %f16t_~n = trunc i32 %f16i_~n to i16\n", n)
+    emit_ir1(mut out, fe, "  ~0 = bitcast i16 %f16t_~n to half\n", n, dst)
+}
+
+/// Emit one scalar `half` arithmetic op on wasm32 in `float`, then round via
+/// [[emit_wasm_f16_trunc]]. Binary32 (24-bit significand, at least `2 * 11 + 2`) cannot
+/// double-round binary16 `+`, `-`, `*`, or `/`, and `frem` is exact.
+priv fn emit_wasm_f16_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, l: str, r: str, dst: str) {
+    let inst = simple_binary(op, .Float)
+    let n = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %f16l_~n = fpext half ~0 to float\n", n, l)
+    emit_ir1(mut out, fe, "  %f16r_~n = fpext half ~0 to float\n", n, r)
+    emit_ir1(mut out, fe, "  %f16v_~n = ~0 float %f16l_~n, %f16r_~n\n", n, inst)
+    emit_wasm_f16_trunc(mut out, mut fe, .F32, "%f16v_$n", dst)
+}
+
+/// Emit one scalar `fadd`, routing wasm32 `f16` through [[emit_wasm_f16_binop]].
+priv fn emit_scalar_fadd(mut out: str, mut fe: FnEmitter, sc: BirScalar, l: str, r: str, dst: str) {
+    if needs_wasm_f16_round(fe, sc, .FloatAdd) {
+        emit_wasm_f16_binop(mut out, mut fe, .FloatAdd, l, r, dst)
+    } else {
+        emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, dst, llvm_scalar(sc), l, r)
+    }
+}
+
+/// Emit one `<W x half>` arithmetic op on wasm32 as a vector `float` op (avoiding lane-by-lane
+/// `fpext` `BUILD_VECTOR` lowering) and round each lane back via [[emit_wasm_f16_trunc]].
+priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, width: u32, lv: str, rv: str) -> str {
+    let inst = simple_binary(op, .Float)
+    let n = fresh_tmp(mut fe)
+    let vt = lane_ty_text("<", ">", "half", width)
+    let vtf = lane_ty_text("<", ">", "float", width)
+    emit_ir3(mut out, fe, "  %f16vl_~n = fpext ~0 ~1 to ~2\n", n, vt, lv, vtf)
+    emit_ir3(mut out, fe, "  %f16vr_~n = fpext ~0 ~1 to ~2\n", n, vt, rv, vtf)
+    emit_ir2(mut out, fe, "  %f16vs_~n = ~0 ~1 %f16vl_~n, %f16vr_~n\n", n, inst, vtf)
+    let sv = "%f16vs_$n"
+    let prev = "poison"
+    for k in 0..width.to_u64() {
+        let ev = "%f16ve_${n}_$k"
+        let hv = "%f16vh_${n}_$k"
+        let vv = "%f16vo_${n}_$k"
+        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", k, ev, vtf, sv)
+        emit_wasm_f16_trunc(mut out, mut fe, .F32, ev, hv)
+        emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3, i32 ~n\n", k, vv, vt, prev, hv)
+        prev = vv
+    }
+    prev
 }
 
 /// Canonicalize scalar NaN values in `raw` to the canonical quiet NaN (`0x7e00` / `0x7fc0_0000` /

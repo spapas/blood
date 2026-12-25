@@ -26,20 +26,43 @@ pub fn write_arena_scratch_reset(mut out: str, link: str, arena_release: Option<
     out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
+/// 64-byte size-prefix header ahead of each Linux/Android `mmap`-backed per-thread arena block
+/// (must match `ARENA_MMAP_HDR_BYTES` in `std/rt/arena.blood`).
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+/// `PROT_READ | PROT_WRITE` (`0x01 | 0x02`).
+priv const ARENA_MMAP_PROT_RW: i32 = 3i32
+/// Linux/Android `MAP_PRIVATE | MAP_ANONYMOUS` (`0x02 | 0x20`, cf. `compiler/llvm/llvm_crash_unwind.blood`);
+/// hardcoded for the target ABI so cross-compiling from Darwin does not emit `0x1000`.
+priv const ARENA_MMAP_FLAGS_LINUX: i32 = 34i32
+
+/// Whether `target` (Linux or Android, matching `std.os.linux()`) backs per-thread arena blocks
+/// directly with `mmap`/`munmap` instead of `posix_memalign`/`free`.
+priv fn target_uses_mmap_arena(target: LlvmTarget) -> bool {
+    target_os_tag(target) == 0u8
+}
+
+/// IR statements freeing a non-null per-thread arena block `ptr_reg` on `target`.
+pub fn arena_block_free_ir(ptr_reg: str, target: LlvmTarget) -> str {
+    if target_uses_mmap_arena(target) {
+        "  %abf_raw = getelementptr inbounds i8, ptr ${ptr_reg}, i64 -${ARENA_MMAP_HDR_BYTES}\n  %abf_tot = load i64, ptr %abf_raw, align 8\n  %abf_raw_i = ptrtoint ptr %abf_raw to i64\n  %abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n"
+    } else {
+        let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+        "  call void ${free_fn}(ptr ${ptr_reg})\n"
+    }
+}
+
 /// The runtime's one teardown of an arena block a foreign thread adopted (a callback trampoline, an
 /// `@export` that opened it, or the `--cdylib` thread-exit hook): [[write_arena_scratch_reset]]
-/// releases overflow through `std.rt.arena_release` (when linked), then the block goes, and the
-/// thread's base reads empty. When `buf_flush` is present (native
-/// `RtMode.Library`), `std.rt.buf_flush` runs afterward on both paths so arena-free foreign threads
-/// also drain their `%BufCacheExt`, free lists and owned slabs.
-pub fn write_arena_foreign_exit(mut out: str, link: str, pal: u64, target: LlvmTarget, buf_flush: Option<UnitSym>) {
-    let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
-    let flush_call: str = match buf_flush {
-        Option.Some(bf) => "  call fastcc i8 ${bf.raw}()\n"
-        Option.None => ""
-    }
+/// releases overflow through `std.rt.arena_release` (when linked), then frees the block (`munmap`
+/// via its 64-byte size prefix on Linux/Android, `_aligned_free` on Windows, `free` elsewhere), and the
+/// thread's base reads empty. Stays arena-only so callback, `@c_fn`, and `@export` returns keep
+/// the thread's warm buffer cache; `std.rt.buf_flush` runs only from
+/// `@__blood_arena_thread_dtor` and `@blood_thread_leave`.
+pub fn write_arena_foreign_exit(mut out: str, link: str, pal: u64, target: LlvmTarget) {
+    let free_ir: str = arena_block_free_ir("%base", target)
     out.push("define ${link}void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @__blood_arena_scratch_reset()\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %free_block\n")
-    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n  call void ${free_fn}(ptr %base)\n  br label %done\ndone:\n${flush_call}  ret void\n}\n\n")
+    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n")
+    out.push("${free_ir}  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
 /// `emit_fn_unit_at` for one unit of a shard: glue `shard_glue` names is already in the shard from
@@ -151,7 +174,12 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
 /// `emit_fn_unit_in_shard` once every leaf of `input` is cut for `target`. The body moves out of
 /// `input.function`, which keeps only its head (`unit_fn_head`), and the type, struct, enum and
 /// runtime tables move into the unit's module (`unit_input_module_owned`).
-priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_base: u64, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+priv fn emit_unit_on_target(
+    move input: UnitInput,
+    target: LlvmTarget,
+    metadata_base: u64,
+    mut shard_glue: Set<str>,
+) -> UnitEmission fails { Malformed, BodyGap } {
     let native_checks = has_native_checks(input.function)
     let head = unit_fn_head(input.function)
     let f = std.mem.replace<BirFunction>(mut input.function, move head)
@@ -187,17 +215,32 @@ priv fn emit_unit_on_target(move input: UnitInput, target: LlvmTarget, metadata_
         if input.optimized && cc.switch_arm_inline && !cc.cold && !fn_sym_is_crypto_or_tls(unit_sym_text(cc.syms.fn_sym)) { callee_switch_inline.push(cc.def) }
     }
     let e = Emit { memo, md: module_metadata_at(metadata_base + COLD_PROF_MD_COUNT), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    emit_unit_body_in(input, move f, m, mut e, target, metadata_base, callee_clean, move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue)?
+    emit_unit_body_in(
+        input, move f, m, mut e, target, metadata_base, callee_clean,
+        move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue,
+    )?
 }
 
 /// One unit's body, export wrapper, leaves, glue and records, written on the `e.memo` its caller
 /// settled: the unit's symbols, nominal layouts, result tags and callee escape answers
-/// (`emit_unit_on_target` for one unit, `emit_fn_unit_in_batch` for each unit of a shard batch).
+/// (`emit_unit_on_target`).
 /// `f` is the unit's function cut for `target` (`input.function` may hold only its `unit_fn_head`),
 /// `callee_clean` each callee's `clean_buf_params` by def, `callee_with_cap` each callee proved
 /// `with_capacity_empty` by def, and `native_checks` whether the uncut body runs a native test
 /// check (`has_native_checks`).
-priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, mut e: Emit, target: LlvmTarget, metadata_base: u64, callee_clean: Map<u32, u64>, move callee_with_cap: Vec<u32>, move callee_switch_inline: Vec<u32>, native_checks: bool, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+priv fn emit_unit_body_in(
+    input: UnitInput,
+    move f: BirFunction,
+    m: BirModule,
+    mut e: Emit,
+    target: LlvmTarget,
+    metadata_base: u64,
+    callee_clean: Map<u32, u64>,
+    move callee_with_cap: Vec<u32>,
+    move callee_switch_inline: Vec<u32>,
+    native_checks: bool,
+    mut shard_glue: Set<str>,
+) -> UnitEmission fails { Malformed, BodyGap } {
     reset_type_tracking(mut e.memo, TypeTracking.On)
     defer { reset_type_tracking(mut e.memo, TypeTracking.Off) }
     let ops = body_ops(f)
@@ -233,11 +276,6 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     }
     for i in 0..strings.texts.len() { strings.syms[i] = "@.qstr_${derive_hex64("b2.llvm.qstr.v1", strings.texts[i])}" }
     let scan = scan_checks_rows(f, ops)
-    let pool = print_pool(); let seen: Vec<u32> = Vec.new()
-    if scan.state.len() > 0 {
-        collect_check_prints(m, scan, mut pool, mut seen)
-        for i in 0..pool.texts.len() { pool.syms[i] = "@.p_${derive_hex64("b2.llvm.plbl.v1", pool.texts[i])}" }
-    }
     let mode = unit_locate_mode(input)
     let md_base = metadata_base + COLD_PROF_MD_COUNT
     let md_init = if locate_line_tables(mode) {
@@ -275,26 +313,75 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
     let run_decl_attrs = if input.steps is StepCount.Off { input.decl_attrs.clone() } else { "" }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, f.target_features) }
-    let run = FnEmit { ctx: FnCtx { f: move f, target, abi, ownership: move ownership, strings: move strings, recoverable_handles: input.recoverable_handles, never_static: ns_roots, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(), monotonic_contracts: input.monotonic_contracts, with_cap_defs: move with_cap_defs, switch_inline_defs: move switch_inline_defs, simd_features: eff_mask, spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name) }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan, loop_hint: LoopHint.Normal, linkage: run_linkage, call_sites: input.internal_call_sites, source: input.source.clone(), decl_attrs: run_decl_attrs }
-    let body_def = match classify_std_box_primitive_in_module(m, run.ctx.f) {
-        Option.Some(prim) => emit_std_box_primitive(mut e, mut run, m, prim)?
-        Option.None => emit_function(mut e, mut run, m)?
+    let box_prim = classify_std_box_primitive_in_module(m, f)
+    let bp_kind: ClmulBoxPrimitive = if box_prim is .Some(_) { .Present } else { .Absent }
+    let cdec = resolve_clmul_unit_decision(
+        input, m, target, f, ops.view_of(), leaf_ops.view_of(), eff_mask, eff_steps, bp_kind,
+    )
+    let spec = cdec.self_decision is .SpecializeLoop
+    let clmul_action: ClmulSelfAction = match cdec.self_decision {
+        .SpecializeLoop => .SpecializeLoop { ownership: ownership.clone() }
+        .EmitHelperTwins => .EmitHelperTwins { ownership: ownership.clone() }
+        .None => .None
     }
-    if eff_mask != 0u16 { body_def.attr_group = 16u16 + eff_mask }
-    body_def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
-    let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
+    let run = FnEmit {
+        ctx: FnCtx {
+            f: move f, target, abi, ownership: move ownership, strings: move strings,
+            recoverable_handles: input.recoverable_handles, never_static: ns_roots,
+            simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs),
+            rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(),
+            monotonic_contracts: input.monotonic_contracts,
+            with_cap_defs: move with_cap_defs, switch_inline_defs: move switch_inline_defs,
+            simd_features: eff_mask,
+            spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name),
+            frame_addr_def: unit_frame_address_def(input.callees),
+            check_mode: if unit_name_is_test_skip(input.self_sym.unit_name) { .Skip } else { .Assert },
+        },
+        key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,
+        linkage: if spec { .Internal } else { run_linkage },
+        call_sites: if spec { 0 } else { input.internal_call_sites },
+        source: input.source.clone(), decl_attrs: if spec { "" } else { run_decl_attrs },
+        precomputed_cycles: cdec.cycles,
+        clmul_override: if spec { .Direct } else { .Auto },
+        clmul_twin_callees: if spec { cdec.all_twins.clone() } else { [] },
+    }
+    let body_def = match box_prim {
+        .Some(prim) => emit_std_box_primitive(mut e, mut run, m, prim)?
+        .None => emit_function(mut e, mut run, m)?
+    }
+    if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
+    let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
+    let bodies: Vec<EmitRow> = []
+    let clmul_attr = push_clmul_unit_bodies(
+        mut e, mut run, m, move body_def, ret_sig, run_linkage,
+        cdec.all_twins, move clmul_action, mut bodies,
+    )?
     if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
         let need = unit_export_need(input, run.ctx.f, c_name)?
-        let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
+        let wrap_interns_before = e.traps.trap_interns
+        let prev_compact = e.traps.compact_wasm
+        // Scope compact emission to the export wrapper so later unit helpers stay unchanged.
+        e.traps.compact_wasm = wasm_compact_traps_on(target, e.md.mode)
+        let wrap_ir = try {
+            if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
+        } catch {
+            BodyGap { reason } => {
+                e.traps.compact_wasm = prev_compact
+                fail BodyGap { reason }
+            }
+        }
+        e.traps.compact_wasm = prev_compact
         // The wrapper is its own function: a boundary check it emits (`tramp_nonnull`, an enum tag
         // range, a slice extent, a disjoint-region promise) is the export's trap even when the
-        // inner body has none. Its `@.site_*` rows compact into the same `(fn_id, expr)` ids as
-        // the body's, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
-        let wrapper_had_trap = if wasm_compact_traps_on(target, e.md.mode) { compact_wasm_traps_in_fn(mut wrap_ir, mut e.traps) } else if target is LlvmTarget.Wasm32Unknown { traps_has_site(e.traps) } else { false }
+        // inner body has none. Under compact wasm32 release it emits the same `(fn_id, expr)` ids
+        // directly, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
         if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
-            record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, wrapper_had_trap)
+            record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, e.traps.trap_interns > wrap_interns_before)
+        }
+        if e.md.debug {
+            wrap_ir = attach_export_wrapper_debug(wrap_ir, mut e.md, input.source, c_name)
         }
         bodies.push(text_def_row("@$c_name", wrap_ir, false))
         if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
@@ -312,16 +399,25 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     // `emit_function` only reads its strings: the table `scan_unit_ops` interned comes back whole.
     strings = move run.ctx.strings
     let own_ops_len = all_ops.len()
-    let leaf_defs = emit_unit_leaves(input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)?
-    collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs, seen)
+    let clmul_leaves = ClmulLeafPlan {
+        emit_twins: cdec.emit_leaf_twins, twin_callees: cdec.all_twins,
+    }
+    let emitted_leaves = emit_unit_leaves(
+        input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs,
+        move leaf_ops, clmul_leaves, mut all_ops, mut e, mut bodies,
+    )?
+    if emitted_leaves.clmul_attr is .Needed { clmul_attr = .Needed }
+    let leaf_defs = emitted_leaves.defs
+    collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs)
     let tags = unit_glue_tags_in(m, e.memo, e.glue)?
     let helpers: Vec<EmitRow> = Vec.new()
     // A unit that fails after its glue is written leaves `shard_glue` as it was: a retry writes it again.
     let fresh_glue: Vec<str> = Vec.new()
     let glue = push_unit_glue_and_helpers(mut helpers, m, mut e.memo, e.glue, tags, refs, all_ops, flags, mut e.traps, target, shard_glue, mut fresh_glue, input.rt_mode, input.apple_objc)?
-    let printers: Vec<EmitRow> = [cstr_row(pool.syms[i], pool.texts[i]) for i in 0..pool.syms.len()]
-    push_recursive_printers(mut printers, m, mut e.memo, pool, seen)?
-    let render = UnitRender { refs, strings, bodies, glue, helpers, printers, ops: all_ops, leaf_defs, own_ops_len }
+    let render = UnitRender {
+        refs, strings, bodies, glue, helpers, ops: all_ops,
+        leaf_defs, own_ops_len, clmul_attr,
+    }
     let em = finish_fn_unit_in(input, m, mut e, mut render, native_checks)?
     for key in move fresh_glue { shard_glue.insert(move key); () }
     em
@@ -473,14 +569,11 @@ pub fn entry_test_abis_for(m: BirModule, target: LlvmTarget, tests: Vec<u32>) ->
     entry_test_abis_in(m, mut memo, tests)?
 }
 
-/// Build `EntryFailSupport` for a fallible `main` program from its stub module `m`.
-priv fn entry_program_fallible(m: BirModule, def: u32, fail_exit_sym: UnitSym, rt_syms: Vec<(u32, UnitSym)>, target: LlvmTarget) -> EntryFailSupport fails { BodyGap } {
-    entry_program_fallible_labeled(m, def, fail_exit_sym, rt_syms, target, Map.new<LayoutHash, str>())?
-}
-
-/// `entry_program_fallible` with optional canonical nominal labels (keyed by structural
-/// `LayoutHash`) so fail-exit drop glue matches the `t_<Label>_<32hex>` symbols emitted by shards.
-pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: UnitSym, rt_syms: Vec<(u32, UnitSym)>, target: LlvmTarget, nominal_labels: Map<LayoutHash, str>) -> EntryFailSupport fails { BodyGap } {
+/// Build `EntryFailSupport` for a fallible `main` program from its stub module `m`, with optional
+/// canonical nominal labels (keyed by structural `LayoutHash`) so fail-exit drop glue matches
+/// `t_<Label>_<32hex>` symbols emitted by shards, and `error_names` in failure-tag order for
+/// printing uncaught error type names (missing or empty entries print as `"unknown"`).
+pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: UnitSym, rt_syms: Vec<(u32, UnitSym)>, target: LlvmTarget, nominal_labels: Map<LayoutHash, str>, error_names: Vec<str>) -> EntryFailSupport fails { BodyGap } {
     let es = empty_emit_syms("entry")
     for lh in nominal_labels.keys_view() {
         if nominal_labels.lookup(lh) is Option.Some(lbl) { record_nominal_label(mut es.nominal_labels, lh, lbl) }
@@ -489,7 +582,7 @@ pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: Uni
     memo.arena_drops = Option<bool>.Some(true)
     begin_tracking(mut memo, target)
     let f = m.functions[fn_row_or_gap(memo.abi.functions, def)?].function
-    let fen = f.fails.clone() ?? fail BodyGap { reason: "entry_program_fallible expects a fallible entry" }
+    let fen = f.fails.clone() ?? fail BodyGap { reason: "entry_program_fallible_labeled expects a fallible entry" }
     memo.syms.result_enum_tags.insert(fen.def, "")
     memo.syms.fail_exit_syms.insert(fen.def, fail_exit_sym.raw.clone())
     for pair in rt_syms {
@@ -509,14 +602,13 @@ pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: Uni
         Option.Some(value) => Option.Some(enum_variant_type_name(value, 0))
         Option.None => Option.None
     }
-    let pool = print_pool(); let seen: Vec<u32> = Vec.new()
-    for v in 1..fen.variants.len() { collect_print_strings(m, fen.variants[v].fields[0].ty, mut pool, mut seen) }
+    let pool = print_pool()
+    collect_fail_exit_strings(fen, error_names, mut pool)
     let printer_rows: Vec<EmitRow> = [cstr_row(pool.syms[i], pool.texts[i]) for i in 0..pool.syms.len()]
-    push_recursive_printers(mut printer_rows, m, mut memo, pool, seen)?
     let printers = rows_text(printer_rows)
     let glue_ids: Vec<u32> = Vec.new()
     let fail_exit: str = ""
-    push_fail_exit(mut fail_exit, m, mut memo, mut glue_ids, pool, fen)?
+    push_fail_exit(mut fail_exit, m, mut memo, mut glue_ids, pool, fen, error_names)?
     let tags = unit_glue_tags_in(m, memo, glue_ids)?
     let glue: str = ""
     let no_glue_yet: Set<str> = Set.new()
@@ -524,7 +616,6 @@ pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: Uni
     let roots: Vec<u32> = [f.return_type]
     for v in fen.variants { for fld in v.fields { roots.push(fld.ty) } }
     for g in glue_ids { roots.push(g) }
-    for s in seen { roots.push(s) }
     for rt in m.runtime {
         if fn_row(memo.abi.functions, rt.def) is Option.Some(rrow) {
             let rf = m.functions[rrow].function
@@ -670,19 +761,36 @@ pub fn unit_input_own_module(input: UnitInput, f: BirFunction) -> BirModule {
     m
 }
 
-/// One unit's parts as their writers wrote them, each a record: `printers` are the result-print
-/// strings and recursive printers, `helpers` the private helper definitions and their globals.
-pub struct UnitRender { refs: UnitRefs, strings: StaticStrings, bodies: Vec<EmitRow>, glue: Vec<IrGlueDef> = Vec.new(), helpers: Vec<EmitRow>, printers: Vec<EmitRow>, ops: Vec<BirOp>, leaf_defs: Vec<u32>, own_ops_len: u64 = 0u64 }
+/// One unit's parts as their writers wrote them, each a record; `helpers` are the private helper
+/// definitions and their globals.
+pub struct UnitRender {
+    pub refs: UnitRefs,
+    pub strings: StaticStrings,
+    pub bodies: Vec<EmitRow>,
+    pub glue: Vec<IrGlueDef> = Vec.new(),
+    pub helpers: Vec<EmitRow>,
+    pub ops: Vec<BirOp>,
+    pub leaf_defs: Vec<u32>,
+    pub own_ops_len: u64 = 0u64,
+    priv clmul_attr: ClmulAttributeNeed = .None,
+}
 
 priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts: UnitRender, native_checks: bool) -> UnitEmission fails { BodyGap } {
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, input.function.target_features) }
-    let rows: Vec<EmitRow> = Vec.with_capacity(input.rt_decls.len() + 32u64 + parts.refs.callees.len() + parts.strings.texts.len() + parts.bodies.len() + parts.glue.len() + parts.helpers.len() + parts.printers.len() + e.md.nodes.len())
+    let rows: Vec<EmitRow> = Vec.with_capacity(input.rt_decls.len() + 32u64 + parts.refs.callees.len() + parts.strings.texts.len() + parts.bodies.len() + parts.glue.len() + parts.helpers.len() + e.md.nodes.len())
     let meta = tracked_meta(e.memo)
     push_tracked_rt_decl_rows(mut rows, input.rt_decls, meta, e.memo.abi.ptr)?
+    if native_checks && !target_is_wasm(target) && unit_name_is_test_skip(input.self_sym.unit_name) {
+        if missing_test_skip_hook_decl(input.rt_decls, input.rt_mode, target) is .Some(line) {
+            rows.push(external_global_row(TEST_SKIP_HOOK_SYM, move line))
+        }
+    }
     let rt_decl_end = rows.len()
-    check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums)?
-    let has_c_decl_op: bool = for oi in 0..parts.ops.len() { if op_may_add_c_decl(parts.ops[oi]) { break true } } else { false }
+    check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums, .AllChecked)?
+    let has_c_decl_op = for oi in 0..parts.ops.len() {
+        if op_may_add_c_decl(parts.ops[oi], target) { break true }
+    } else { false }
     let c_decls = if has_c_decl_op {
         if eff_mask != 0u16 {
             collect_unit_c_decls_with_own_isa(m, target, input.simd_isa, target_has_dotprod(target, input.target_attrs), input.target_attrs, parts.ops, parts.own_ops_len, fn_simd_isa(input.simd_isa, eff_mask), mut e.memo, input.monotonic_contracts)?
@@ -748,12 +856,18 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
         }
     }
     if e.traps.allocs.len() > 0 { move_rows_into(mut rows, sorted_defs(e.traps.allocs)) }
-    rows.append_move(std.mem.take(mut parts.printers))
     rows.append_move(std.mem.take(mut parts.bodies))
     for g in move std.mem.take(mut parts.glue) { rows.push(glue_def_row(move g)) }
     rows.append_move(std.mem.take(mut parts.helpers))
     push_unit_attr_rows(mut rows, unit_unwind_for(target, input.apple_objc, input.rt_mode), target, unit_locate_mode(input), input.target_attrs, input.sanitizer)
     if eff_mask != 0u16 { push_unit_feature_attr_row(mut rows, 16u16 + eff_mask, unit_unwind_for(target, input.apple_objc, input.rt_mode), target, unit_locate_mode(input), input.target_attrs, x86_target_feature_llvm_str(eff_mask), input.sanitizer) }
+    if parts.clmul_attr is .Needed {
+        rows.push(format_unit_attr_row(
+            CLMUL_ATTR_GROUP, unit_unwind_for(target, input.apple_objc, input.rt_mode),
+            target, unit_locate_mode(input),
+            merge_target_cpu_attrs(input.target_attrs, "+pclmul"), input.sanitizer, "",
+        ))
+    }
     rows.push(EmitRow { kind: RowKind.Named, key: "!0", text: COLD_PROF_THEN_ROW })
     rows.push(EmitRow { kind: RowKind.Named, key: "!1", text: COLD_PROF_ELSE_ROW })
     if e.md.nodes.len() > 0 || e.md.debug { move_rows_into(mut rows, metadata_rows(e.md)) }

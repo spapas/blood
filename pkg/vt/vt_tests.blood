@@ -119,6 +119,7 @@ priv fn assert_terms_equal(mut a: Terminal, mut b: Terminal) {
     assert a.scrollback_len() == b.scrollback_len() && a.viewport_offset() == b.viewport_offset()
     assert a.has_dirty() == b.has_dirty() && a.generation() == b.generation()
     assert a.primary.last_cp == b.primary.last_cp && a.alt.last_cp == b.alt.last_cp
+    assert a.primary.protected == b.primary.protected && a.alt.protected == b.alt.protected
     let rows: u64 = a.rows()
     let cols: u64 = a.cols()
     for r in 0..rows {
@@ -130,6 +131,7 @@ priv fn assert_terms_equal(mut a: Terminal, mut b: Terminal) {
             let cell_b: Cell = b.cell(r, c)
             assert cell_a.codepoint() == cell_b.codepoint() && cell_a.tag() == cell_b.tag()
             assert cell_a.width() == cell_b.width() && cell_a.has_hyperlink() == cell_b.has_hyperlink()
+            assert cell_a.is_protected() == cell_b.is_protected()
             assert a.style_at(r, c) == b.style_at(r, c)
             assert a.hyperlink_at(r, c) == b.hyperlink_at(r, c)
             assert a.grapheme_at(r, c) == b.grapheme_at(r, c)
@@ -143,6 +145,7 @@ priv fn assert_terms_equal(mut a: Terminal, mut b: Terminal) {
             let sc_b: Cell = b.scrollback_cell(sr, c)
             assert sc_a.codepoint() == sc_b.codepoint() && sc_a.tag() == sc_b.tag()
             assert sc_a.width() == sc_b.width() && sc_a.has_hyperlink() == sc_b.has_hyperlink()
+            assert sc_a.is_protected() == sc_b.is_protected()
             assert sc_a.style_id() == sc_b.style_id()
         }
     }
@@ -1030,11 +1033,15 @@ test "round 2 regressions: remap, wide-wrap scrolling, leave-alt, BCE, DECRC, an
         row: 1u64,
         col: 1u64,
         style: Style.default(),
+        protected: false,
         origin: false,
         pending_wrap: false,
         g0: .Ascii,
         g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
         active_charset: .G0,
+        single_shift: .None,
     }
     remap_saved_cursor(mut sv0, 0u64, 0u64, rmap0)
     assert sv0.row == 0u64 && sv0.col == 0u64
@@ -1228,7 +1235,7 @@ test "round 4 regressions: narrow scroll wrap, shrink trim cap, detached wrap, f
 }
 
 test "round 5 regression: height-only resize bumps row_gen when repacking drops a hyperlink" {
-    let t: Terminal = Terminal.new(9u64, 4096u64)
+    let t = Terminal.with_config(Config { scrollback: .Bytes(65_536), ..Config.new(9, 4096) })
     t.feed_str("\x1b[S\x1b[3J\x1b[1;1H")
     let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
     for i in 0..4096u64 {
@@ -1242,10 +1249,17 @@ test "round 5 regression: height-only resize bumps row_gen when repacking drops 
     assert t.hyperlink_at(7u64, 0u64) is .Some(_)
     let id7: RowId = t.row_id(7u64)
     let g7: RowGen = t.row_gen(7u64)
-    t.resize(10u64, 4096u64)
-    assert t.row_id(7u64) == id7
-    assert t.hyperlink_at(7u64, 0u64) is .None && !t.cell(7u64, 0u64).has_hyperlink()
-    assert t.row_gen(7u64) != g7
+    // Growing within the same page cap (9 -> 10, rows_cap 8) stays in place and keeps row 7 on page 1.
+    t.resize(10, 4096)
+    assert t.row_id(7) == id7
+    assert t.hyperlink_at(7, 0) is .Some(_) && t.cell(7, 0).has_hyperlink()
+    assert t.row_gen(7) == g7
+    // Crossing a page boundary (10 -> 17) raises max_pages and forces a repack from head_skip 0,
+    // pulling row 7 onto page 0 where all 4096 hyperlink slots are already full.
+    t.resize(17, 4096)
+    assert t.row_id(7) == id7
+    assert t.hyperlink_at(7, 0) is .None && !t.cell(7, 0).has_hyperlink()
+    assert t.row_gen(7) != g7
 }
 
 test "round 6 regressions: refcounted single-slot link scroll, exact-4096 reuse, and CHT pending_wrap" {
@@ -1821,4 +1835,82 @@ test "omitted-field struct defaults match constructors" {
         px_x: 0u32,
         px_y: 0u32,
     }
+}
+
+priv fn style_for_channel(channel: u64, v: u8) -> Style {
+    let c: PackedColor = match channel % 3 {
+        0 => PackedColor.rgb(v, 0, 0),
+        1 => PackedColor.rgb(0, v, 0),
+        _ => PackedColor.rgb(0, 0, v),
+    }
+    match channel / 3 {
+        0 => Style { bg: c },
+        1 => Style { fg: c },
+        _ => Style { underline_color: c },
+    }
+}
+
+priv fn count_distinct_slots(styles: [Style], mask: u64) -> u64 {
+    let seen: Vec<bool> = Vec.filled<bool>(mask + 1, false)
+    let distinct: u64 = 0
+    for s in styles {
+        let slot: u64 = hash_style(s) & mask
+        if !seen[slot] {
+            seen[slot] = true
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+test "hash_style spreads every style field across low bucket bits" {
+    for channel in 0..9 {
+        let table: StyleTable = StyleTable.new()
+        let styles: Vec<Style> = Vec.with_capacity<Style>(256)
+        for i in 0..256 {
+            let s: Style = style_for_channel(channel, i.to_u8())
+            let id: u16 = table.try_intern(s) ?? 0
+            assert id != 0
+            assert table.get(id) == s
+            assert table.try_intern(s) == .Some(id)
+            styles.push(s)
+        }
+        assert count_distinct_slots(styles.view_of(), 511) >= 160
+        let mask: u64 = table.buckets.len() - 1
+        let max_probe: u64 = 0
+        for s in styles.view_of() {
+            let pos: u64 = hash_style(s) & mask
+            let probes: u64 = 1
+            while table.entries[table.buckets[pos].to_u64()] != s {
+                pos = (pos + 1) & mask
+                probes += 1
+            }
+            if probes > max_probe { max_probe = probes }
+        }
+        assert max_probe <= 24
+    }
+    assert count_distinct_slots([
+        Style { bg: PackedColor.from_raw(COLOR_TAG_DEFAULT << 24) },
+        Style { bg: PackedColor.from_raw(COLOR_TAG_ANSI << 24) },
+        Style { bg: PackedColor.from_raw(COLOR_TAG_PALETTE << 24) },
+        Style { bg: PackedColor.from_raw(COLOR_TAG_RGB << 24) },
+    ], 511) >= 3
+    assert count_distinct_slots([
+        Style { underline: .None }, Style { underline: .Single }, Style { underline: .Double },
+        Style { underline: .Curly }, Style { underline: .Dotted }, Style { underline: .Dashed },
+    ], 511) >= 5
+    let bits: [u16; 8] = [
+        ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_BLINK,
+        ATTR_REVERSE, ATTR_HIDDEN, ATTR_STRIKE, ATTR_OVERLINE,
+    ]
+    let attr_styles: Vec<Style> = Vec.with_capacity<Style>(256)
+    for m in 0..256 {
+        let attrs: u16 = 0
+        for b in 0..8 { if (m & (1 << b)) != 0 { attrs = attrs | bits[b] } }
+        attr_styles.push(Style { attrs })
+    }
+    assert count_distinct_slots(attr_styles.view_of(), 511) >= 160
+    let bold: u64 = hash_style(Style { attrs: ATTR_BOLD }) & 2047
+    let bold_over: u64 = hash_style(Style { attrs: ATTR_BOLD | ATTR_OVERLINE }) & 2047
+    assert bold != bold_over
 }

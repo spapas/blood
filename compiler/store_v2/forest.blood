@@ -1,9 +1,9 @@
-namespace blood.store_v2;
+namespace blood.store_v2
 
 /// All addresses in a forest name immutable bytes. A miss here is *not* a
 /// negative query result. It is a demand on the host's page admission loop.
 @derive(Copy)
-pub struct Demand { address: blood_core.ContentDigest, damaged: bool = false, bulk: bool = false }
+pub struct Demand { pub address: blood_core.ContentDigest, pub damaged: bool = false }
 
 /// Sparse 64 x 64 radix directory. Routing uses a portable hash of the entire
 /// encoded key; collisions share a sorted leaf, never a logical identity.
@@ -18,7 +18,7 @@ pub struct Change { priv key: Vec<u8>, value: Option<Vec<u8>>, priv route: u64 }
 pub struct Difference { key: Vec<u8>, old: Option<Vec<u8>>, new: Option<Vec<u8>> }
 
 @derive(Eq, Copy)
-enum RouteSlot { Definitions, Bindings, Assets, Names, Candidates }
+pub enum RouteSlot { Definitions, Bindings, Assets, Names, Candidates }
 
 @derive(Copy)
 priv enum TopState { Empty, Pending, Ready, Damaged }
@@ -34,18 +34,50 @@ priv enum DirState {
 @derive(Copy)
 priv enum IndexState { Empty, Pending, Ready(Indexes), Damaged(blood_core.ContentDigest) }
 
+@derive(Copy, Eq)
+priv enum LeafState {
+    Empty
+    Pending
+    Ready { start: u64, count: u64 }
+    Damaged
+}
+
+/// Waiting slot for an absent leaf digest in `PinRoute.pending_leaves`.
+/// When two slots or trees share an absent digest, it degrades to `.Shared`
+/// and both stay `.Pending` (falling back to [[leaf_range]]).
+@derive(Copy, Eq)
+priv enum PendingLeaf {
+    One { slot: RouteSlot, index: u32 }
+    Shared
+}
+
+/// Packed byte bounds of one validated `(key, value)` cell inside a radix leaf.
+@derive(Copy)
+priv struct LeafSpan {
+    priv k_start: u32
+    priv k_end: u32
+    priv v_start: u32
+    priv v_end: u32
+}
+
 priv struct RootRoute {
     root: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     top: TopState = .Empty
     pending_mids: u64 = 0
     mids: Vec<DirState> = []
     leaves: Vec<blood_core.ContentDigest> = []
+    priv leaf_states: Vec<LeafState> = []
+    priv leaf_heads: Vec<u64> = []
+    priv leaf_spans: Vec<LeafSpan> = []
+    priv indexed_leaves: std.BTreeMap<blood_core.ContentDigest, LeafState> = std.BTreeMap.new()
 }
 
 priv struct PinRoute {
     admit_gen: u64 = 0
+    priv leaves_indexed: bool = false
     indexes_at: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     indexes_state: IndexState = .Empty
+    priv pending_leaves: std.BTreeMap<blood_core.ContentDigest, PendingLeaf> = std.BTreeMap.new()
     definitions: RootRoute = RootRoute {}
     bindings: RootRoute = RootRoute {}
     assets: RootRoute = RootRoute {}
@@ -92,14 +124,24 @@ pub fn Forest.bytes(f: Forest, h: blood_core.ContentDigest) -> [u8] from { f } f
     if f.objects.get_view(h) is .Some(bytes) { return bytes.view_of() }
     if f.ranges.get_cloned(h) is .Some((lo, hi)) { return f.backing.view_of()[lo..hi] }
     if f.std_prefix is .Some(g) {
-        if g.range(f.std_raw.view_of(), h)? is .Some((lo, hi)) { return f.std_raw.view_of()[lo..hi] }
+        if std_index_range(g, f.std_raw.view_of(), h)? is .Some((lo, hi)) {
+            return f.std_raw.view_of()[lo..hi]
+        }
     }
     fail Demand { address: h }
 }
 
 pub fn Forest.admit(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) fails { Demand } {
     if blood_core.blob_id(bytes) != h { fail Demand { address: h, damaged: true } }
+    forest_admit_verified(mut f, h, move bytes)
+}
+
+/// Package-private [[Forest.admit]] helper for bytes whose digest a caller already verified equals `h`.
+priv fn forest_admit_verified(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) {
     if !f.has(h) {
+        if f.route.pending_leaves.len() != 0 {
+            forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+        }
         f.objects.insert(h, move bytes)
         f.resident_gen += 1
     }
@@ -114,8 +156,13 @@ pub fn Forest.stage(mut f: Forest, move bytes: Vec<u8>) -> blood_core.ContentDig
 /// Deduplicate only against local `objects` (not attached backing or
 /// `std_prefix`) so a newly staged object matching an unreferenced backing
 /// page stays in `pending` until publication even if backing is later repacked.
-fn Forest.stage_at(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) -> blood_core.ContentDigest {
+pub fn Forest.stage_at(
+    mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>,
+) -> blood_core.ContentDigest {
     let before = f.objects.len()
+    if f.route.pending_leaves.len() != 0 {
+        forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+    }
     if f.objects.ensure(h, move bytes) == before {
         f.pending.push(h)
         f.resident_gen += 1
@@ -129,14 +176,8 @@ priv fn Forest.page<T: bind.Pack>(f: Forest, h: blood_core.ContentDigest) -> Vec
     blood_core.unpacked<Vec<T>>(raw) ?? fail Demand { address: h, damaged: true }
 }
 
-/// The child addresses of a resident directory page; a zero root has none.
-pub fn Forest.children(f: Forest, h: blood_core.ContentDigest) -> Vec<blood_core.ContentDigest> fails { Demand } {
-    let links: Vec<Link> = f.page(h)?
-    [link.address for link in links]
-}
-
 /// The decoded link rows of a resident directory page; a zero root has none.
-fn forest_links(f: Forest, h: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
+priv fn forest_links(f: Forest, h: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
     let links: Vec<Link> = f.page(h)?
     links
 }
@@ -152,7 +193,7 @@ priv fn Forest.seal<T: bind.Pack>(mut f: Forest, rows: Vec<T>) -> blood_core.Con
     f.stage(move raw)
 }
 
-fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
+priv fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
 
 pub fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
     let r = route(key)
@@ -180,7 +221,7 @@ priv fn Forest.patch_leaf(mut f: Forest, old: blood_core.ContentDigest, edits: [
 /// A leaf's sorted rows with one sorted run of changes applied: a change replaces the row with
 /// its key, a deletion drops it, and every untouched row keeps its place. Kept rows move into
 /// the result; only a change's own bytes are copied.
-fn merge_cells(move rows: Vec<Cell>, edits: [Change]) -> Vec<Cell> {
+priv fn merge_cells(move rows: Vec<Cell>, edits: [Change]) -> Vec<Cell> {
     let out = Vec.with_capacity<Cell>(rows.len() + edits.len)
     let j = 0u64
     for row in move rows {
@@ -246,7 +287,9 @@ pub fn Forest.patch(mut f: Forest, root: blood_core.ContentDigest, move edits: V
 
 /// [[Forest.patch]] with the cold-tree parallel threshold explicit, so a test
 /// can pin the serial and the parallel build of one batch to the same bytes.
-fn Forest.patch_with(mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>, par_min: u64) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+pub fn Forest.patch_with(
+    mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>, par_min: u64,
+) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
     if edits.len() == 0 { return root }
     sort_patch_edits(root, mut edits, par_min)?
     if edits.len() >= par_min {
@@ -414,82 +457,24 @@ pub fn Forest.diff(f: Forest, a: blood_core.ContentDigest, b: blood_core.Content
     out
 }
 
-fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
+pub fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
 
-fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
+pub fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
     if f.objects.contains(h) || f.ranges.contains(h) { return true }
     let .Some(g) = f.std_prefix else { return false }
     // A damaged slot counts as held: the read that follows fails closed
     // instead of a miss sending the caller to admit the page elsewhere.
-    match (try g.range(f.std_raw.view_of(), h)) {
+    match (try std_index_range(g, f.std_raw.view_of(), h)) {
         .Ok(hit) => hit is .Some(_)
         .Err(_) => true
     }
 }
 
-fn Forest.attach(mut f: Forest, move bytes: Vec<u8>, move index: Map<blood_core.ContentDigest, (u64, u64)>) {
+pub fn Forest.attach(
+    mut f: Forest, move bytes: Vec<u8>, move index: Map<blood_core.ContentDigest, (u64, u64)>,
+) {
     f.backing = move bytes
     f.ranges = move index
     f.route = PinRoute {}
     f.resident_gen += 1
-}
-
-priv fn dg_for_test(n: u64) -> blood_core.ContentDigest {
-    blood_core.ContentDigest { a: n, b: 0u64, c: 0u64, d: 0u64 }
-}
-
-priv fn lnk_for_test(slot: u64, n: u64) -> Link {
-    Link { slot, address: dg_for_test(n) }
-}
-
-test "pair_links and Forest.child_pairs match the dense table path across sparse, canonical, and non-canonical pages" {
-    let zero = blood_core.ContentDigest.zero()
-    let empty: Vec<Link> = []
-
-    // Empty and one-sided pages (including unsorted and out-of-range slots above 8 links).
-    assert pair_links(empty, empty) == pair_links_dense(empty, empty)
-    let big_one_side: Vec<Link> = [lnk_for_test(70u64, 1u64), lnk_for_test(2u64, 2u64), lnk_for_test(2u64, 3u64), lnk_for_test(0u64, 0u64), lnk_for_test(63u64, 4u64), lnk_for_test(15u64, 5u64), lnk_for_test(8u64, 6u64), lnk_for_test(9u64, 7u64), lnk_for_test(10u64, 8u64), lnk_for_test(11u64, 9u64)]
-    assert pair_links(big_one_side, empty) == pair_links_dense(big_one_side, empty)
-    assert pair_links(empty, big_one_side) == pair_links_dense(empty, big_one_side)
-
-    // Sparse path (<= 8): exact order is left's order, then right-only links in right's order.
-    let sp_l: Vec<Link> = [lnk_for_test(1u64, 10u64), lnk_for_test(5u64, 20u64)]
-    let sp_r: Vec<Link> = [lnk_for_test(1u64, 30u64), lnk_for_test(3u64, 40u64), lnk_for_test(5u64, 50u64), lnk_for_test(7u64, 60u64)]
-    assert pair_links(sp_l, sp_r) == [(dg_for_test(10u64), dg_for_test(30u64)), (dg_for_test(20u64), dg_for_test(50u64)), (zero, dg_for_test(40u64)), (zero, dg_for_test(60u64))]
-    assert pair_links(sp_l, sp_r) == pair_links_dense(sp_l, sp_r)
-
-    // Sparse boundary (4 + 4 = 8) with unsorted slots, duplicates (zero-first and non-zero-first), and slot >= 64.
-    let nc_l: Vec<Link> = [lnk_for_test(64u64, 1u64), lnk_for_test(3u64, 0u64), lnk_for_test(3u64, 2u64), lnk_for_test(1u64, 3u64)]
-    let nc_r: Vec<Link> = [lnk_for_test(3u64, 4u64), lnk_for_test(1u64, 5u64), lnk_for_test(1u64, 6u64), lnk_for_test(99u64, 7u64)]
-    assert pair_links(nc_l, nc_r) == pair_links_dense(nc_l, nc_r)
-
-    // Canonical path just past the sparse threshold (5 + 4 = 9), including slot 0, slot 63, and zero addresses.
-    let c_l: Vec<Link> = [lnk_for_test(0u64, 1u64), lnk_for_test(5u64, 0u64), lnk_for_test(10u64, 2u64), lnk_for_test(40u64, 3u64), lnk_for_test(63u64, 4u64)]
-    let c_r: Vec<Link> = [lnk_for_test(2u64, 5u64), lnk_for_test(5u64, 6u64), lnk_for_test(10u64, 0u64), lnk_for_test(63u64, 7u64)]
-    assert pair_links(c_l, c_r) == pair_links_dense(c_l, c_r)
-
-    // Full 64-slot canonical (right_only == 0) and disjoint 32/32 canonical.
-    let full_l: Vec<Link> = Vec.with_capacity(64u64)
-    let full_r: Vec<Link> = Vec.with_capacity(64u64)
-    let even: Vec<Link> = Vec.with_capacity(32u64)
-    let odd: Vec<Link> = Vec.with_capacity(32u64)
-    for s in 0u64..64u64 {
-        full_l.push(lnk_for_test(s, s + 100u64))
-        full_r.push(lnk_for_test(s, s + 200u64))
-        if s % 2u64 == 0u64 { even.push(lnk_for_test(s, s + 300u64)) } else { odd.push(lnk_for_test(s, s + 400u64)) }
-    }
-    assert pair_links(full_l, full_r) == pair_links_dense(full_l, full_r)
-    assert pair_links(even, odd) == pair_links_dense(even, odd)
-
-    // Non-canonical fallback above 8 links.
-    assert pair_links(big_one_side, nc_r) == pair_links_dense(big_one_side, nc_r)
-
-    // End-to-end Forest.child_pairs over staged directory pages.
-    let f = Forest.new()
-    let ha = f.stage(blood_core.packed(c_l))
-    let hb = f.stage(blood_core.packed(c_r))
-    let hs = f.stage(blood_core.packed(sp_l))
-    assert f.child_pairs(ha, hb)? == pair_links_dense(c_l, c_r)
-    assert f.child_pairs(hs, zero)? == [(dg_for_test(10u64), zero), (dg_for_test(20u64), zero)]
-    assert f.child_pairs(zero, hs)? == [(zero, dg_for_test(10u64)), (zero, dg_for_test(20u64))]
 }

@@ -94,11 +94,10 @@ Writes executable POSIX `/bin/sh` shims into `DIR` (default: `$BLOOD_SHIM_DIR`, 
   compare-and-rename across unprivileged Linux and macOS, i.e., no portable `renameatx_np` /
   `linkat(AT_EMPTY_PATH)`). A concurrent writer able to mutate `DIR` sees two separate residual
   intervals: for `rename` replacements, the target lookup precedes descriptor inspection (`fstat`),
-  reads (up to `16 KiB + 1` byte), `close`, and the separate staging `lstat` before `rename` (or a
-  target `lstat` plus staging `lstat` for `Publish.ReplaceRegular`), so swapping the target spans a
-  multi-syscall interval rather than a single syscall; for the staging entry, only the staging
-  `lstat` immediately precedes `link_os`/`rename_os`, leaving a residual gap between that `lstat`
-  and `link_os`/`rename_os`.
+  reads (up to `16 KiB + 1` byte), `close`, and the separate staging `lstat` before `rename`, so
+  swapping the target spans a multi-syscall interval rather than a single syscall; for the staging
+  entry, only the staging `lstat` immediately precedes `link_os`/`rename_os`, leaving a residual
+  gap between that `lstat` and `link_os`/`rename_os`.
 - Pass `--no-fallback` to disable automatic fallback to the upstream binary.
 
 ### `blood-tools unshim [tool...] [--all] [--dir DIR]`

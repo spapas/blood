@@ -75,11 +75,15 @@ priv fn rt_host_reach_only_boundary_label(label: str) -> bool {
 ///   only `priv` fields by move; `empty`/`from_bytes`/`from_vec` are no-ops, and live mappings
 ///   come solely from `SystemFs.mmap_shm_ro_fd`/`std.sys.mmap_shm_rw_fd`.
 /// - `std.sys.spawn_io`, `std.sys.spawn_stdin`, `std.sys.spawn_stdin_raw`,
-///   `std.sys.spawn_stdout_raw`, `std.sys.run_bytes`, `std.sys.run_raw_inherit`: declare
-///   `needs { std.sys.Process }` and check the sealed `Process.native_spawn_token()` via
-///   `std.sys.allows_native_spawn()` before any `provide`, syscall, or target branch, failing
-///   `IoKind.Denied` when the active `Process` layer is not `std.sys.SystemProcess`; `raw_program_label`
-///   in the three raw helpers is pure lossy UTF-8 decoding.
+///   `std.sys.spawn_stdout_raw`, `std.sys.run_bytes`, `std.sys.run_raw_inherit`,
+///   `std.sys.run_batch`, `std.sys.run_bytes_batch`, `std.sys.run_capture_batch`,
+///   `std.sys.run_argvs`: declare `needs { std.sys.Process }` and check the sealed
+///   `Process.native_spawn_token()` via `std.sys.allows_native_spawn()` (directly, or first in
+///   `batch_run` after pure `batch_progress` or `argv_command`) before any `provide`, syscall, or
+///   target branch, failing `IoKind.Denied` when the active `Process` layer is not
+///   `std.sys.SystemProcess`; `raw_program_label` in the three single-command raw helpers is pure
+///   lossy UTF-8 decoding, and `run_bytes_batch` calls `command_of_raw` and
+///   `prepare_raw_batch_for_windows` only after the check.
 /// - `std.sys.ReadPipeChild.read_some`, `std.sys.ReadPipeChild.read_within`,
 ///   `std.sys.ReadPipeChild.close`, `std.sys.ReadPipeChild.abort`: declare
 ///   `needs { std.sys.Process }` and operate only on an owned `linear` `ReadPipeChild` (`pub linear
@@ -127,6 +131,10 @@ priv fn rt_host_reach_only_boundary_label(label: str) -> bool {
 ///   the closed `std.MmapAdvice` enum (Linux/Darwin `MADV_*` values `0..=4`), is a no-op on empty/in-memory maps, Windows,
 ///   and WASM, and issues `madvise(2)` only on that read-only private mapping (never mutating the
 ///   file or discarding dirty private pages, since `PROT_READ` forbids writes).
+/// - `std.sys.Thread.join`: consumes a `linear` `std.sys.Thread<T>` (only `priv` fields),
+///   constructed solely by `std.sys.Thread.spawn` via the sealed `std.sys.Threads` service
+///   (`Cap.Scheduler`), and waits on, reaps, and frees only that thread's own OS handle and
+///   control block without requiring `needs { std.sys.Threads }`.
 /// - `std.mem.trim_heap`: returns only the program's own free heap pages to the OS (`bool` result,
 ///   no arguments; no-op under `std.perf.steps() != 0`).
 priv fn std_cap_host_reach_boundary(full: str) -> bool {
@@ -136,6 +144,8 @@ priv fn std_cap_host_reach_boundary(full: str) -> bool {
         | "std.SharedReadMap.close" | "std.SharedReadWriteMap.close"
         | "std.sys.spawn_io" | "std.sys.spawn_stdin" | "std.sys.spawn_stdin_raw"
         | "std.sys.spawn_stdout_raw" | "std.sys.run_bytes" | "std.sys.run_raw_inherit"
+        | "std.sys.run_batch" | "std.sys.run_bytes_batch"
+        | "std.sys.run_capture_batch" | "std.sys.run_argvs"
         | "std.sys.ReadPipeChild.read_some" | "std.sys.ReadPipeChild.read_within"
         | "std.sys.ReadPipeChild.close" | "std.sys.ReadPipeChild.abort"
         | "std.sys.PipeChild.write_all" | "std.sys.PipeChild.read_some"
@@ -154,6 +164,7 @@ priv fn std_cap_host_reach_boundary(full: str) -> bool {
         | "std.sys.Uring.submit_and_wait" | "std.sys.Uring.pop_cqe"
         | "std.sys.UringWake.open" | "std.sys.UringWake.signal"
         | "std.sys.UringWake.drain" | "std.sys.UringWake.close"
+        | "std.sys.Thread.join"
         | "std.ReadMap.close" | "std.ReadMap.advise" | "std.mem.trim_heap" => true
         _ => false
     }
@@ -179,15 +190,27 @@ priv fn body_target_os_mask<R: blood_core.Reads>(mut ctx: R, env: blood.Sigs) ->
     pinned_target_os_mask(mut ctx)?
 }
 
-priv fn pinned_target_os_mask<R: blood_core.Reads>(mut ctx: R) -> u8 fails { blood_core.ReadFault } {
-    let .Some(answer) = blood_core.Reads.observe(mut ctx, .Input(host_triple_key()))? else { return 255u8 }
+priv fn pinned_host_triple<R: blood_core.Reads>(mut ctx: R) -> Option<HostTriple> fails { blood_core.ReadFault } {
+    let .Some(answer) = blood_core.Reads.observe(mut ctx, .Input(host_triple_key()))? else { return .None }
     let .Ready(bytes) = answer else { fail blood_core.ReadFault.Inconsistent }
     let host = decode_answer<HostTriple>(bytes)?
     let .Some(expected) = HostTriple.from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
     if host != expected { fail blood_core.ReadFault.Inconsistent }
+    .Some(host)
+}
+
+priv fn pinned_target_ptr_width<R: blood_core.Reads>(mut ctx: R) -> Option<compiler.PtrWidth> fails { blood_core.ReadFault } {
+    match pinned_host_triple(mut ctx)? {
+        .Some(host) => .Some(host.ptr_width)
+        .None => .None
+    }
+}
+
+priv fn pinned_target_os_mask<R: blood_core.Reads>(mut ctx: R) -> u8 fails { blood_core.ReadFault } {
+    let .Some(host) = pinned_host_triple(mut ctx)? else { return 255 }
     let .Some(llvm) = compiler.target_from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
     let bit = blood.target_os_bit(compiler.target_profile(llvm).os_tag())
-    if bit != 0u8 { bit } else { 255u8 }
+    if bit != 0 { bit } else { 255 }
 }
 
 /// Whether `id` is a vouched `std` pure runtime or witness/sealed-handle-gated boundary whose
@@ -350,9 +373,9 @@ priv fn body_provide_dep_ffi_allowed<R: blood_core.Reads + FrontReads>(
     let entry_ok = if pc.is_test {
         own_sig.node is blood.SigNode.Test { .. }
     } else {
-        let blood.SigNode.Fn { params, export_name, .. } = own_sig.node else { return false }
+        if !blood.check.provide_fn_has_entry_shape(own_sig) { return false }
         let own = front_load_own(mut ctx, id)?
-        entry_wires_needs(own_name, own.visibility, .Some(rm.clone()), params.len(), export_name is .Some(_))
+        entry_allowed(own_name, own.visibility, .Some(rm.clone()))
     }
     if !entry_ok { return false }
     let .Some(lin) = qt_lineage(env.lineages[layer_row]) else { return false }

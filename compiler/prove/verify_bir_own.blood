@@ -31,7 +31,7 @@ pub fn own_rule_code(rule: OwnRule) -> u32 {
     blood.BIR_OWN_RULE_BASE + offset
 }
 
-/// Per-module cached leaf-split tables for borrow-bearing `Struct`/`Tuple` types
+/// Per-module cached leaf-split tables for borrow-bearing `Struct`/`Tuple` and slice types
 /// (populated lazily on first borrow-bearing aggregate function via `OwnMemo`).
 pub struct OwnLeafTypes {
     ready: bool = false
@@ -256,7 +256,7 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtFree | compiler.BirOp.RtFreeGuarded
         | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64 | compiler.BirOp.RtStateGet | compiler.BirOp.RtStateSet
         | compiler.BirOp.RtTrap | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicFence | compiler.BirOp.CellLoad
-        | compiler.BirOp.CellStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr | compiler.BirOp.LaneOp => ()
+        | compiler.BirOp.CellStore | .VolatileLoad | .VolatileStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr | compiler.BirOp.LaneOp => ()
         compiler.BirOp.StrConst => { op_tag = OwnOpTag.StrConst }
         compiler.BirOp.StrSlice => { op_tag = OwnOpTag.StrSlice }
     }
@@ -383,40 +383,182 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
 
 // --- Type classification tables (cached once per module in `OwnMemo`) ---
 
-priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
-    if t.to_u64() >= m.types.len() { return true }
-    match m.types[t.to_u64()] {
-        compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.RuntimeCell { elem, .. } => { out.push(elem); false }
-        compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => { if follow_ref { out.push(elem) }; false }
-        compiler.BirTypeNode.Tuple { items } => { for it in items { out.push(it) }; false }
-        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) { Option.Some { value: si } => { for fd in m.structs[si.to_u64()].fields { out.push(fd.ty) }; false }, Option.None => true }
-        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) { Option.Some { value: ei } => { for v in m.enums[ei.to_u64()].variants { for fd in v.fields { out.push(fd.ty) } }; false }, Option.None => true }
-        compiler.BirTypeNode.Closure | compiler.BirTypeNode.Fn => true
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd => false
+/// Which child edges a type-closure or child-enumeration pass follows.
+@derive(Copy)
+priv enum OwnTypeEdges { ByValue, FollowRef }
+
+/// Single classification of a BIR type node under [[OwnTypeEdges]]: drives child enumeration,
+/// inheritability, and callable/unresolved root detection from one exhaustive match.
+@derive(Copy)
+priv enum OwnTypeShape {
+    Leaf,
+    Opaque,
+    Single(u32),
+    Tuple(u64),
+    Struct(u64),
+    Enum(u64),
+}
+
+@inline
+priv fn OwnTypeShape.can_inherit(shape: OwnTypeShape) -> bool {
+    !(shape is .Leaf | .Opaque)
+}
+
+@inline
+priv fn own_type_shape(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, idx: u64) -> OwnTypeShape {
+    if idx >= m.types.len() { return .Opaque }
+    match m.types[idx] {
+        .Array { elem, .. } | .Buf(elem) | .RuntimeCell { elem, .. } => .Single(elem)
+        .Slice(elem) | .View(elem) | .Mut(elem) => if edges is .FollowRef { .Single(elem) } else { .Leaf }
+        .Tuple(_) => .Tuple(idx)
+        .Struct(def) => match compiler.memo_struct_row(memo, def) { .Some(si) => .Struct(si.to_u64()), .None => .Opaque }
+        .Enum(def) => match compiler.memo_enum_row(memo, def) { .Some(ei) => .Enum(ei.to_u64()), .None => .Opaque }
+        .Closure { .. } | .Fn { .. } => .Opaque
+        .Unit | .Bool | .Scalar(_) | .Str | .Simd { .. } => .Leaf
     }
+}
+
+priv fn own_type_push_shape(m: compiler.BirModule, shape: OwnTypeShape, mut out: Vec<u32>) {
+    match shape {
+        .Leaf | .Opaque => ()
+        .Single(elem) => out.push(elem)
+        .Tuple(idx) => if m.types[idx] is .Tuple(items) { for it in items { out.push(it) } }
+        .Struct(row) => for fd in m.structs[row].fields { out.push(fd.ty) }
+        .Enum(row) => for v in m.enums[row].variants { for fd in v.fields { out.push(fd.ty) } }
+    }
+}
+
+priv fn own_type_children(m: compiler.BirModule, memo: compiler.AbiMemo, t: u32, follow_ref: bool, mut out: Vec<u32>) -> bool {
+    let edges: OwnTypeEdges = if follow_ref { .FollowRef } else { .ByValue }
+    let shape = own_type_shape(m, memo, edges, t.to_u64())
+    own_type_push_shape(m, shape, mut out)
+    shape is .Opaque
 }
 
 priv fn own_borrow_root(t: compiler.BirTypeNode) -> bool {
     t is compiler.BirTypeNode.View || t is compiler.BirTypeNode.Mut || t is compiler.BirTypeNode.Slice || t is compiler.BirTypeNode.Closure
 }
 
-priv fn own_borrow_types_close(m: compiler.BirModule, memo: compiler.AbiMemo, mut tb: Vec<bool>, include_roots: bool) {
-    let nt = m.types.len(); let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if tb[i] { continue }
-            let hit = match m.types[i] {
-                .Array | .Buf | .RuntimeCell | .Tuple | .Struct | .Enum => {
-                    kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-                    for k in kids { if k.to_u64() < nt && tb[k.to_u64()] { break true } } else { false }
-                }
-                .Unit | .Bool | .Scalar | .Str | .Fn | .Simd => false
-                _ => include_roots
+priv struct OwnTypeRevCsr { priv off: Vec<u64>, priv rev: Vec<u32> }
+
+@inline
+priv fn own_type_has_fwd(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, kids: [u32], i: u64) -> bool {
+    let nt = m.types.len()
+    for c in kids {
+        let cu = c.to_u64()
+        if cu > i && cu < nt && own_type_shape(m, memo, edges, cu).can_inherit() { return true }
+    }
+    false
+}
+
+/// Builds a child-to-parent CSR over every inheritable type `i` with `is_open(i)`, restoring
+/// `off` in place after scattering so no cursor copy is allocated.
+priv fn own_type_build_rev_csr(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, mut kids: Vec<u32>, is_open: u64 -> bool) -> OwnTypeRevCsr {
+    let nt = m.types.len()
+    let off = Vec.filled(nt + 1, 0u64)
+    let child: Vec<u32> = []
+    let parent: Vec<u32> = []
+    for i in 0..nt {
+        if !is_open(i) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        if !shape.can_inherit() { continue }
+        let pi = i.to_u32()
+        kids.clear()
+        own_type_push_shape(m, shape, mut kids)
+        for c in kids {
+            let cu = c.to_u64()
+            if cu < nt && c != pi && own_type_shape(m, memo, edges, cu).can_inherit() {
+                off[cu] += 1
+                child.push(c)
+                parent.push(pi)
             }
-            if hit { tb[i] = true; ch = true }
         }
-        if !ch { break }
+    }
+    let total: u64 = 0
+    for i in 0..nt {
+        let deg = off[i]
+        off[i] = total
+        total += deg
+    }
+    off[nt] = total
+    let rev = Vec.filled(total, 0u32)
+    for ei in 0..child.len() {
+        let cu = child[ei].to_u64()
+        let pos = off[cu]
+        off[cu] = pos + 1
+        rev[pos] = parent[ei]
+    }
+    for back in 1..=nt {
+        off[nt + 1 - back] = off[nt - back]
+    }
+    off[0] = 0
+    OwnTypeRevCsr { off, rev }
+}
+
+/// Reads an owned bitwise copy of a `Copy` item, ending the generic `Vec<T>` index borrow.
+@inline
+priv fn own_type_copy<T: Copy>(x: T) -> T { x }
+
+/// Closes `vals` upward over `edges` up to saturation value `max_val` in `O(nt + V + k * E)` time
+/// (assuming `O(1)` nominal row lookup), where `V` counts scanned enum variants (including
+/// fieldless ones) and `k` is the maximum number of strictly ascending steps to `max_val` (`k = 1`
+/// for `bool`, `k = 2` for `0..=2` linear tags, so `O(nt + V + E)` at every caller). Finishes in
+/// the single forward pass without allocating a worklist or reverse graph whenever no open earlier
+/// entry referenced a higher-indexed inheritable child before a later entry rose.
+priv fn own_type_close<T: Copy + Storable + Ord>(m: compiler.BirModule, memo: compiler.AbiMemo, edges: OwnTypeEdges, max_val: T, mut vals: Vec<T>) {
+    let nt = m.types.len()
+    let kids: Vec<u32> = []
+    let work: Vec<u32> = []
+    let had_fwd = false
+    for i in 0..nt {
+        let cur = own_type_copy(vals[i])
+        if !(cur < max_val) { continue }
+        let shape = own_type_shape(m, memo, edges, i)
+        let top = cur
+        let child_fwd = false
+        match shape {
+            .Leaf | .Opaque => continue
+            .Single(c) => {
+                let cu = c.to_u64()
+                if cu < nt && top < vals[cu] { top = own_type_copy(vals[cu]) }
+                if top < max_val && !had_fwd && cu > i && cu < nt {
+                    child_fwd = own_type_shape(m, memo, edges, cu).can_inherit()
+                }
+            }
+            .Tuple(_) | .Struct(_) | .Enum(_) => {
+                kids.clear()
+                own_type_push_shape(m, shape, mut kids)
+                for c in kids {
+                    let cu = c.to_u64()
+                    if cu < nt && top < vals[cu] {
+                        top = own_type_copy(vals[cu])
+                        if !(top < max_val) { break }
+                    }
+                }
+                if top < max_val && !had_fwd {
+                    child_fwd = own_type_has_fwd(m, memo, edges, kids.view_of(), i)
+                }
+            }
+        }
+        if cur < top {
+            vals[i] = top
+            if had_fwd { work.push(i.to_u32()) }
+        }
+        if child_fwd { had_fwd = true }
+    }
+    if work.is_empty() { return }
+    let csr = own_type_build_rev_csr(m, memo, edges, mut kids) { i => vals[i] < max_val }
+    while work.try_pop() is .Some(cur) {
+        let cu = cur.to_u64()
+        let v = own_type_copy(vals[cu])
+        for ei in csr.off[cu]..csr.off[cu + 1] {
+            let p = csr.rev[ei]
+            let pu = p.to_u64()
+            if own_type_copy(vals[pu]) < v {
+                vals[pu] = v
+                work.push(p)
+            }
+        }
     }
 }
 
@@ -425,7 +567,7 @@ pub fn own_borrow_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bo
     let has_any = for i: u64 in 0..nt { if own_borrow_root(m.types[i]) { break true } } else { false }
     if !has_any { return [] }
     let tb = [own_borrow_root(m.types[i]) for i: u64 in 0..nt]
-    own_borrow_types_close(m, memo, mut tb, true)
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -471,7 +613,10 @@ pub fn own_borrow_types_extend(m: compiler.BirModule, memo: compiler.AbiMemo, ba
     if nt == 0 || roots.len() == 0 { return base.clone() }
     let tb = if base.len() == nt { base.clone() } else { Vec.filled(nt, false) }
     if !own_seed_rt_handles(m, memo, base, roots, mut tb) { return base.clone() }
-    own_borrow_types_close(m, memo, mut tb, true)
+    for i in 0..nt {
+        if !tb[i] && own_borrow_root(m.types[i]) { tb[i] = true }
+    }
+    own_type_close(m, memo, .ByValue, true, mut tb)
     tb
 }
 
@@ -484,7 +629,7 @@ pub fn own_rt_handle_types(m: compiler.BirModule, memo: compiler.AbiMemo, base: 
     if nt == 0 || roots.len() == 0 { return [] }
     let hh = Vec.filled(nt, false)
     if !own_seed_rt_handles(m, memo, base, roots, mut hh) { return [] }
-    own_borrow_types_close(m, memo, mut hh, false)
+    own_type_close(m, memo, .ByValue, true, mut hh)
     hh
 }
 
@@ -563,18 +708,7 @@ pub fn own_linear_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<u8
         if k != 0u8 { if !any { lin = Vec.filled(nt, 0u8); any = true }; lin[i] = k }
     }
     if !any { return [] }
-    let kids: Vec<u32> = []
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if lin[i] == 2u8 { continue }
-            kids.clear(); let _ = own_type_children(m, memo, i.to_u32(), false, mut kids)
-            let top = lin[i]
-            for c in kids { if c.to_u64() < nt && lin[c.to_u64()] > top { top = lin[c.to_u64()] } }
-            if top != lin[i] { lin[i] = top; ch = true }
-        }
-        if !ch { break }
-    }
+    own_type_close(m, memo, .ByValue, 2u8, mut lin)
     lin
 }
 
@@ -634,18 +768,13 @@ priv fn own_linear_shell(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin:
 }
 
 pub fn own_callable_carrier_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
-    let nt = m.types.len(); let k: Vec<u32> = []
-    let hold = [{ k.clear(); own_type_children(m, memo, i.to_u32(), true, mut k) } for i: u64 in 0..nt]
-    for _pass: u64 in 0..nt + 1 {
-        let ch = false
-        for i: u64 in 0..nt {
-            if !hold[i] {
-                k.clear(); let _ = own_type_children(m, memo, i.to_u32(), true, mut k)
-                if (for x in k { if x.to_u64() < nt && hold[x.to_u64()] { break true } } else { false }) { hold[i] = true; ch = true }
-            }
-        }
-        if !ch { break }
+    let nt = m.types.len()
+    let hold = Vec.filled(nt, false)
+    let any = false
+    for i in 0..nt {
+        if own_type_shape(m, memo, .FollowRef, i) is .Opaque { hold[i] = true; any = true }
     }
+    if any { own_type_close(m, memo, .FollowRef, true, mut hold) }
     hold
 }
 
@@ -922,8 +1051,9 @@ priv const OWN_LEAF_CAP: u64 = 64
 
 /// Flattens borrow-bearing non-union `Struct` and `Tuple` types into contiguous
 /// leaf ranges (bounded by `OWN_LEAF_CAP`) so `verify_bir_own_lenders` tracks
-/// loans and backward liveness per field instead of collapsing an entire struct
-/// or tuple slot/register. Types without borrows, unions, arrays, enums, cyclic
+/// loans and backward liveness per field. A slice of borrow-bearing elements has
+/// two leaves, for its backing storage and for the loans held by its elements.
+/// Types without borrows, unions, arrays, enums, cyclic
 /// or capped types remain a single leaf (`ty_split[t] == false`).
 priv struct OwnLeafLayout {
     has_split_ty: bool
@@ -947,6 +1077,12 @@ priv fn own_leaf_count(m: compiler.BirModule, memo: compiler.AbiMemo, tb: Vec<bo
     if state[tu] == 2u8 { return ty_count[tu] }
     if state[tu] == 1u8 { return 0u32 }
     if !own_ty_borrows(tb, t) { state[tu] = 2u8; ty_count[tu] = 1u32; return 1u32 }
+    if m.types[tu] is compiler.BirTypeNode.Slice { elem } {
+        if own_ty_borrows(tb, elem) {
+            state[tu] = 2; ty_count[tu] = 2; ty_split[tu] = true
+            return 2
+        }
+    }
     state[tu] = 1u8
     let fields: Vec<u32> = []
     let splittable = match m.types[tu] {
@@ -984,6 +1120,19 @@ priv fn own_ty_is_split(lay: OwnLeafLayout, lt: OwnLeafTypes, t: u32) -> bool {
     let tu = t.to_u64(); lay.has_split_ty && tu < lt.ty_split.len() && lt.ty_split[tu]
 }
 
+/// A slice or a chain of one-field wrappers around one used to be a single loan leaf.
+/// The additional header leaf must not enable a narrower filter on opaque call results.
+priv fn own_only_slice_split(lay: OwnLeafLayout, lt: OwnLeafTypes, ty: u32) -> bool {
+    let t = ty
+    while own_ty_is_split(lay, lt, t) {
+        let i = t.to_u64()
+        if lt.ty_flen[i] == 0 { return true }
+        if lt.ty_flen[i] != 1 { return false }
+        t = lt.field_ty[lt.ty_foff[i].to_u64()]
+    }
+    false
+}
+
 priv fn own_ty_field_sub(lt: OwnLeafTypes, t: u32, base_lo: u64, fi: u64) -> (u64, u64, u32) {
     let idx = lt.ty_foff[t.to_u64()].to_u64() + fi
     let fty = lt.field_ty[idx]
@@ -996,6 +1145,9 @@ priv fn own_push_leaf_tys(ty_split: Vec<bool>, ty_foff: Vec<u32>, ty_flen: Vec<u
     let tu = t.to_u64()
     if tu < ty_split.len() && ty_split[tu] {
         let fb = ty_foff[tu].to_u64(); let fl = ty_flen[tu].to_u64()
+        // A split slice has no fields. Keep its type on both leaves so opaque calls
+        // apply the same type-based loan filters as for the original whole slice.
+        if fl == 0 { out.push(t); out.push(t); return }
         for fi: u64 in 0..fl { own_push_leaf_tys(ty_split, ty_foff, ty_flen, field_ty, field_ty[fb + fi], mut out) }
     } else {
         out.push(t)
@@ -1063,12 +1215,12 @@ priv fn own_leaf_layout(m: compiler.BirModule, f: compiler.BirFunction, memo: co
         let maybe = false
         for s in f.slots {
             let tu = s.ty.to_u64()
-            if tu < nt && own_ty_borrows(tb, s.ty) && (m.types[tu] is compiler.BirTypeNode.Struct || m.types[tu] is compiler.BirTypeNode.Tuple) { maybe = true; break }
+            if tu < nt && own_ty_borrows(tb, s.ty) && (m.types[tu] is .Struct { .. } | .Tuple { .. } || (m.types[tu] is .Slice { elem } && own_ty_borrows(tb, elem))) { maybe = true; break }
         }
         if !maybe {
             for rt in f.reg_types {
                 let tu = rt.to_u64()
-                if tu < nt && own_ty_borrows(tb, rt) && (m.types[tu] is compiler.BirTypeNode.Struct || m.types[tu] is compiler.BirTypeNode.Tuple) { maybe = true; break }
+                if tu < nt && own_ty_borrows(tb, rt) && (m.types[tu] is .Struct { .. } | .Tuple { .. } || (m.types[tu] is .Slice { elem } && own_ty_borrows(tb, elem))) { maybe = true; break }
             }
         }
         if !maybe { return empty }
@@ -1250,7 +1402,8 @@ priv fn own_root_liveness(f: compiler.BirFunction, cfg: BirCfg, pl: OwnPlaces, s
 @inline priv fn own_exits_to_caller(term: compiler.BirTerminator) -> bool {
     term is compiler.BirTerminator.Return || term is compiler.BirTerminator.Interrupt
 }
-@inline priv fn own_mut_param_slot_borrows(f: compiler.BirFunction, bt: Vec<bool>, si: u64) -> bool {
+/// Whether slot `si` (requires `si < f.slots.len()`) is a `mut` parameter whose type can borrow.
+@inline pub fn own_mut_param_slot_borrows(f: compiler.BirFunction, bt: Vec<bool>, si: u64) -> bool {
     f.slots[si].kind is compiler.BirSlotKind.ParamInout && own_ty_borrows(bt, f.slots[si].ty)
 }
 /// The slot leaves the caller observes when `f` returns or interrupts: every `mut` parameter
@@ -1391,13 +1544,34 @@ priv fn own_reg_leaf_liveness(f: compiler.BirFunction, cfg: BirCfg, pl: OwnPlace
 
 // --- Interned `LoanArena` bitsets + sparse per-block entry sets ---
 
-/// One interned loan. `referent` marks a parameter's entry loan: it stands for whatever the
-/// parameter's views point at, which the caller owns, not for the parameter's own cells.
-/// `capture` marks a `MakeStackFn` `ByPlace` capture, which the BIR VM reads lazily at `CallFn`.
-/// `inout_ref` marks a parameter's own entry `referent` loan copied directly from `sloans[place]`
-/// for a `MakeStackFn` `ByPlace(place, Inout)` capture (stripped by `arena_as_call`, never set
-/// for `Read` captures, `Call` results, `ByValue` copies, or projected captures).
-priv struct LoanSpec { lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool, referent: bool = false, capture: bool = false, inout_ref: bool = false }
+/// Lifecycle role of a parameter's entry referent loan (caller-owned target, not the param cell).
+/// `InoutCapture` marks an `Entry` loan copied directly from `sloans[place]` for a `MakeStackFn`
+/// `ByPlace(place, Inout)` capture and is stripped back to `Forwarded` by `arena_as_call`.
+@derive(Copy, std.Eq)
+priv enum ReferentRole {
+    Entry,
+    Forwarded,
+    InoutCapture,
+}
+
+/// Closed 17-state classification of an interned `LoanSpec`:
+/// - `Referent` (3): parameter entry referent loan (`Entry`, `Forwarded`, `InoutCapture`).
+/// - `Capture` (4): `MakeStackFn` `ByPlace` capture (always stack-backed storage, read lazily).
+/// - `StackPlace` (2): `LendPlace` shared borrow of a frame slot's address.
+/// - `Place` (8): ordinary read, `Lend`, slice, or forwarded call-argument borrow.
+@derive(Copy, std.Eq)
+priv enum LoanKind {
+    Referent { role: ReferentRole },
+    Capture { exclusive: bool, forwarded: bool },
+    StackPlace { forwarded: bool },
+    Place { exclusive: bool, storage: bool, forwarded: bool },
+}
+
+/// One interned loan pairing a lender place with its closed `LoanKind`.
+priv struct LoanSpec {
+    priv lender: compiler.BirPlace,
+    priv kind: LoanKind,
+}
 priv struct LoanArena { specs: Vec<LoanSpec>, as_call: Vec<u32>, stack_mask: Vec<u64>, excl_mask: Vec<u64> }
 priv struct LoanTable { w0: buf<u64>, rows: Vec<Vec<u64>>, active: Vec<u32>, active_pos: buf<u32>, has_overflow: bool }
 
@@ -1575,33 +1749,81 @@ priv fn lt_copy_inout_cap_from(mut arena: LoanArena, mut dst_t: LoanTable, src_t
     }
 }
 
-priv fn arena_intern(mut a: LoanArena, lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool) -> u32 {
-    arena_intern_as(mut a, lender, stack, exclusive, call, storage, false, false, false)
+/// Whether `kind` borrows the frame slot's own stack address (`Capture` or `StackPlace`).
+@inline
+priv fn loan_kind_is_stack(kind: LoanKind) -> bool {
+    kind is .Capture { .. } | .StackPlace { .. }
 }
-priv fn arena_intern_as(mut a: LoanArena, lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool, referent: bool, capture: bool, inout_ref: bool) -> u32 {
-    for i: u64 in 0..a.specs.len() {
-        let s = a.specs[i]
-        if s.stack == stack && s.exclusive == exclusive && s.call == call && s.storage == storage && s.referent == referent && s.capture == capture && s.inout_ref == inout_ref && own_place_eq(s.lender, lender) { return i.to_u32() }
+
+/// Whether `kind` is an exclusive (`mut`) loan.
+@inline
+priv fn loan_kind_is_exclusive(kind: LoanKind) -> bool {
+    kind is .Capture { exclusive: true, .. } | .Place { exclusive: true, .. }
+}
+
+/// Whether `kind` was forwarded through a call or capture (including `InoutCapture`).
+@inline
+priv fn loan_kind_is_call(kind: LoanKind) -> bool {
+    kind is .Referent { role: .Forwarded | .InoutCapture }
+        | .Capture { forwarded: true, .. }
+        | .StackPlace { forwarded: true }
+        | .Place { forwarded: true, .. }
+}
+
+/// Whether `kind` borrows frame storage that cannot escape a returning function.
+@inline
+priv fn loan_kind_is_storage(kind: LoanKind) -> bool {
+    kind is .Capture { .. } | .StackPlace { .. } | .Place { storage: true, .. }
+}
+
+/// Transitions `kind` to its call-forwarded form (stripping `ReferentRole.InoutCapture`).
+@inline
+priv fn loan_kind_as_call(kind: LoanKind) -> LoanKind {
+    match kind {
+        .Referent { .. } => .Referent { role: .Forwarded }
+        .Capture { exclusive, .. } => .Capture { exclusive, forwarded: true }
+        .StackPlace { .. } => .StackPlace { forwarded: true }
+        .Place { exclusive, storage, .. } => .Place { exclusive, storage, forwarded: true }
     }
-    let id = a.specs.len(); let wi = id >> 6; let bit = 1u64 << (id & 63)
-    while a.stack_mask.len() <= wi { a.stack_mask.push(0u64); a.excl_mask.push(0u64) }
-    if stack { a.stack_mask[wi] = a.stack_mask[wi] | bit }
-    if exclusive { a.excl_mask[wi] = a.excl_mask[wi] | bit }
-    a.specs.push(LoanSpec { lender: lender.clone(), stack, exclusive, call, storage, referent, capture, inout_ref })
-    a.as_call.push(if call && !inout_ref { id.to_u32() } else { std.u32.MAX })
+}
+
+/// Interns `(lender, kind)` in `a`, updating `stack_mask`, `excl_mask`, and the `as_call` cache.
+priv fn arena_intern(mut a: LoanArena, lender: compiler.BirPlace, kind: LoanKind) -> u32 {
+    for i in 0..a.specs.len() {
+        let s = a.specs[i]
+        if s.kind == kind && own_place_eq(s.lender, lender) { return i.to_u32() }
+    }
+    let id = a.specs.len()
+    let wi = id >> 6
+    let bit = 1u64 << (id & 63)
+    while a.stack_mask.len() <= wi {
+        a.stack_mask.push(0)
+        a.excl_mask.push(0)
+    }
+    if loan_kind_is_stack(kind) { a.stack_mask[wi] = a.stack_mask[wi] | bit }
+    if loan_kind_is_exclusive(kind) { a.excl_mask[wi] = a.excl_mask[wi] | bit }
+    a.specs.push(LoanSpec { lender: lender.clone(), kind })
+    let cached = if loan_kind_as_call(kind) == kind { id.to_u32() } else { std.u32.MAX }
+    a.as_call.push(cached)
     id.to_u32()
 }
+
+/// Returns (and caches) the call-forwarded intern ID for `sid`.
 priv fn arena_as_call(mut a: LoanArena, sid: u32) -> u32 {
     let cur = a.as_call[sid.to_u64()]
     if cur != std.u32.MAX { return cur }
     let s = a.specs[sid.to_u64()]
-    let cid = arena_intern_as(mut a, s.lender.clone(), s.stack, s.exclusive, true, s.storage, s.referent, s.capture, false)
-    a.as_call[sid.to_u64()] = cid; cid
+    let cid = arena_intern(mut a, s.lender.clone(), loan_kind_as_call(s.kind))
+    a.as_call[sid.to_u64()] = cid
+    cid
 }
+
+/// Promotes a matching `Referent { role: .Entry }` loan on `place` to `InoutCapture`;
+/// every other loan delegates to `arena_as_call`.
 priv fn arena_as_inout_cap(mut a: LoanArena, sid: u32, place: compiler.BirPlace) -> u32 {
     let s = a.specs[sid.to_u64()]
-    if s.referent && !s.call && !s.stack && !s.exclusive && !s.storage && !s.capture && own_place_eq(s.lender, place) {
-        return arena_intern_as(mut a, s.lender.clone(), false, false, true, false, true, false, true)
+    if s.kind is .Referent { role: .Entry } && own_place_eq(s.lender, place) {
+        return arena_intern(mut a, s.lender.clone(), .Referent { role: .InoutCapture })
     }
     arena_as_call(mut a, sid)
 }
@@ -1739,7 +1961,7 @@ priv fn own_reg_carries(m: compiler.BirModule, f: compiler.BirFunction, own: com
     let ty = f.reg_types[i]
     let tu = ty.to_u64()
     (tracked.len() == 0 || (i < tracked.len() && !tracked[i])) && tu < m.types.len()
-        && !(m.types[tu] is compiler.BirTypeNode.Scalar || m.types[tu] is compiler.BirTypeNode.Unit || own_ty_value_nominal(vn, ty))
+        && !(compiler.reads_by_value_immediate(m, ty) ?? own_ty_value_nominal(vn, ty))
 }
 priv fn own_cap0_str_regs(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, own: compiler.FnOwnership) -> Vec<bool> {
     let nr = f.reg_types.len(); let cap0 = Vec.filled(nr, false); let any_c0 = false
@@ -1821,7 +2043,8 @@ priv fn own_lends_nothing(m: compiler.BirModule, f: compiler.BirFunction, cap0_r
         _ => false
     }
 }
-priv fn own_param_lends(f: compiler.BirFunction, tb: Vec<bool>, si: u64) -> bool {
+/// Whether slot `si` (requires `si < f.slots.len()`) is a parameter carrying an entry self-loan.
+pub fn own_param_lends(f: compiler.BirFunction, tb: Vec<bool>, si: u64) -> bool {
     let k = f.slots[si].kind
     k is compiler.BirSlotKind.ParamBorrow || ((k is compiler.BirSlotKind.ParamValue || k is compiler.BirSlotKind.ParamSink || k is compiler.BirSlotKind.ParamInout) && own_ty_borrows(tb, f.slots[si].ty))
 }
@@ -1998,12 +2221,20 @@ priv fn own_call_copy_reg(mut arena: LoanArena, mut rloans: LoanTable, lay: OwnL
         for s: u64 in slo..shi { lt_copy_call_leaf(mut arena, mut rloans, dlf.to_u32(), s.to_u32()) }
     }
 }
-priv fn own_call_input_loans(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, cap0: Vec<bool>, has_handle: Vec<bool>, typed: bool, lay: OwnLeafLayout, lt: OwnLeafTypes, mut arena: LoanArena, mut rloans: LoanTable, sloans: LoanTable, dst: u32, regs: Vec<u32>, args: Vec<compiler.BirCallArg>) {
+@derive(Copy)
+priv enum OwnSliceLoans { Broad, SeparateBacking }
+
+priv fn own_call_input_loans(
+    m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, memo: compiler.AbiMemo,
+    mut cl: OwnCanLendMemo, cap0: Vec<bool>, has_handle: Vec<bool>, typed: bool, lay: OwnLeafLayout,
+    lt: OwnLeafTypes, mut arena: LoanArena, mut rloans: LoanTable, sloans: LoanTable, dst: u32,
+    regs: Vec<u32>, args: Vec<compiler.BirCallArg>, hidden: Vec<bool> = [], slice_loans: OwnSliceLoans = .Broad,
+) {
     let du = dst.to_u64()
     let rt = if du < f.reg_types.len() { f.reg_types[du] } else { m.types.len().to_u32() }
     let (dlo, dhi) = own_reg_range(lay, dst)
     let dst_bor = du < own.regs.len() && own.regs[du].borrowed
-    let filter = typed && (dhi - dlo > 1u64) && !dst_bor
+    let filter = typed && (dhi - dlo > 1) && !dst_bor && !own_only_slice_split(lay, lt, rt)
     let has_self = false
     for r in regs { if r == dst { has_self = true; break } }
     if !has_self {
@@ -2021,8 +2252,18 @@ priv fn own_call_input_loans(m: compiler.BirModule, f: compiler.BirFunction, own
                 for dlf: u64 in dlo..dhi {
                     let lt_ty = if filter { own_reg_leaf_ty(lay, f, dst, dlf) } else { rt }
                     let direct = !typed || sr >= f.slots.len() || own_arg_can_lend_memo(m, memo, mut cl, pty, lt_ty, false)
-                    if direct && (!typed || sr >= cap0.len() || !cap0[sr]) {
-                        let sid = arena_intern(mut arena, place, false, convention is compiler.ParamConvention.Inout, true, false)
+                    // A typed call may lend the argument's storage to the slice backing
+                    // without being able to lend it to any handle stored in an element.
+                    let header_only = slice_loans is .SeparateBacking && own_copy_source_precise(hidden, sr) && typed && dlf == dlo + 1 && dhi - dlo == 2
+                        && own_ty_is_split(lay, lt, rt) && rt.to_u64() < m.types.len() && m.types[rt.to_u64()] is compiler.BirTypeNode.Slice { elem }
+                        && !own_ty_borrows(has_handle, rt) && !own_ty_borrows(has_handle, elem) && !own_arg_can_lend_memo(m, memo, mut cl, pty, elem, false)
+                    if direct && !header_only && (!typed || sr >= cap0.len() || !cap0[sr]) {
+                        let kind: LoanKind = .Place {
+                            exclusive: convention is .Inout,
+                            storage: false,
+                            forwarded: true,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         lt_set(mut rloans, dlf.to_u32(), sid)
                     }
                     if sloans.active.len() > 0 && (direct || own_ty_borrows(has_handle, lt_ty) || sr >= f.slots.len() || own_arg_can_lend_memo(m, memo, mut cl, pty, lt_ty, true)) {
@@ -2051,7 +2292,7 @@ priv fn own_call_input_loans(m: compiler.BirModule, f: compiler.BirFunction, own
     }
 }
 priv struct OwnInoutTarget { root: u32, lo: u64, hi: u64, keep_plain: bool }
-priv struct OwnInoutSnap { lf: u32, ty: u32, w0: u64, ov: Vec<u64> }
+priv struct OwnInoutSnap { priv lf: u32, priv ty: u32, priv w0: u64, priv ov: Vec<u64>, priv slice_header: bool }
 
 priv fn own_is_plain_slice(m: compiler.BirModule, tb: Vec<bool>, ty: u32) -> bool {
     let tu = ty.to_u64()
@@ -2124,15 +2365,22 @@ priv fn own_push_inout_target(m: compiler.BirModule, memo: compiler.AbiMemo, f: 
 }
 priv fn own_push_inout_snap(f: compiler.BirFunction, lay: OwnLeafLayout, lt: OwnLeafTypes, sloans: LoanTable, place: compiler.BirPlace, mut out: Vec<OwnInoutSnap>) {
     if sloans.active.len() == 0 || place.root.to_u64() >= f.slots.len() { return () }
-    let (slo, shi, _, _) = own_place_leaves_ty(lay, lt, f, place)
+    let (slo, shi, exact, pty) = own_place_leaves_ty(lay, lt, f, place)
     for slf: u64 in slo..shi {
         let slfu = slf.to_u32()
         if !lt_has(sloans, slfu) { continue }
+        let slice_header = exact && slf == slo && shi - slo == 2
+            && own_ty_is_split(lay, lt, pty) && lt.ty_flen[pty.to_u64()] == 0
         let seen = false
-        for i: u64 in 0..out.len() { if out[i].lf == slfu { seen = true; break } }
+        for i: u64 in 0..out.len() {
+            if out[i].lf == slfu {
+                if !slice_header { out[i].slice_header = false }
+                seen = true; break
+            }
+        }
         if seen { continue }
         let ov: Vec<u64> = if sloans.has_overflow && sloans.rows[slf].len() > 0 { sloans.rows[slf].clone() } else { [] }
-        out.push(OwnInoutSnap { lf: slfu, ty: own_slot_leaf_ty(lay, f, place.root, slf), w0: sloans.w0.get(slf), ov })
+        out.push(OwnInoutSnap { lf: slfu, ty: own_slot_leaf_ty(lay, f, place.root, slf), w0: sloans.w0.get(slf), ov, slice_header })
     }
 }
 priv fn own_root_word_matches(arena: LoanArena, target: u64, wi: u64, raw: u64) -> bool {
@@ -2140,7 +2388,11 @@ priv fn own_root_word_matches(arena: LoanArena, target: u64, wi: u64, raw: u64) 
     while mask != 0 {
         let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
         let idx = wi * 64 + tz
-        if arena.specs[idx].referent == arena.specs[target].referent && own_place_eq(arena.specs[idx].lender, arena.specs[target].lender) { return true }
+        let same_ref = (arena.specs[idx].kind is .Referent { .. })
+            == (arena.specs[target].kind is .Referent { .. })
+        if same_ref && own_place_eq(arena.specs[idx].lender, arena.specs[target].lender) {
+            return true
+        }
     }
     false
 }
@@ -2168,8 +2420,14 @@ priv fn own_inout_skip_spec(m: compiler.BirModule, f: compiler.BirFunction, memo
     let sp = arena.specs[sid.to_u64()]
     // Skip only whole-slot self-loans; projected sibling loans (e.g. `h.b` passed into
     // `callee(mut h.a, r)`) must remain tracked so dropping/mutating `h.b` triggers `LenderKilled`.
-    if sp.lender.root == droot && sp.lender.projections.len() == 0 && !sp.referent { return true }
-    typed && sp.capture && sp.lender.root.to_u64() < f.slots.len() && !own_ty_borrows(has_handle, dty) && !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false)
+    if sp.lender.root == droot && sp.lender.projections.len() == 0
+        && !(sp.kind is .Referent { .. })
+    {
+        return true
+    }
+    typed && sp.kind is .Capture { .. } && sp.lender.root.to_u64() < f.slots.len()
+        && !own_ty_borrows(has_handle, dty)
+        && !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false)
 }
 priv fn lt_copy_inout_word(m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, has_handle: Vec<bool>, typed: bool, only_root: bool, root_loans: LoanTable, mut arena: LoanArena, mut sloans: LoanTable, dlf: u32, droot: u32, dty: u32, wi: u64, bits: u64) {
     let mask = bits
@@ -2188,6 +2446,11 @@ priv fn own_inout_copy_reg(m: compiler.BirModule, f: compiler.BirFunction, memo:
         let slfu = slf.to_u32()
         if !lt_has(rloans, slfu) { continue }
         let rty = own_reg_leaf_ty(lay, f, r, slf)
+        // The header points only into the element cells. Their contents can still lend
+        // through references, but those loans are in the separate element leaf.
+        if typed && slf == slo && shi - slo == 2 && own_reg_ty_at(f, r) == rty
+            && rty.to_u64() < m.types.len() && m.types[rty.to_u64()] is compiler.BirTypeNode.Slice { elem }
+            && !own_ty_borrows(has_handle, dty) && !own_arg_can_lend_memo(m, memo, mut cl, elem, dty, false) { continue }
         let only_root = typed && !keep_plain && own_is_plain_slice(m, tb, rty)
         if only_root && !has_root { continue }
         if typed && rty != dty && !own_ty_borrows(has_handle, dty) && !own_arg_can_lend_memo(m, memo, mut cl, rty, dty, true) { continue }
@@ -2260,6 +2523,8 @@ priv fn own_call_inout_loans(m: compiler.BirModule, f: compiler.BirFunction, mem
             for si: u64 in 0..snaps.len() {
                 let sn = snaps[si]
                 if sn.lf == dlfu { continue }
+                if typed && sn.slice_header && sn.ty.to_u64() < m.types.len() && m.types[sn.ty.to_u64()] is compiler.BirTypeNode.Slice { elem }
+                    && !own_ty_borrows(has_handle, dty) && !own_arg_can_lend_memo(m, memo, mut cl, elem, dty, false) { continue }
                 let same_root = sn.lf.to_u64() >= rlo && sn.lf.to_u64() < rhi
                 let only_root = typed && !same_root && !keep_plain && own_is_plain_slice(m, tb, sn.ty)
                 if only_root && !has_root { continue }
@@ -2285,10 +2550,15 @@ priv fn own_check_kill_word(m: compiler.BirModule, f: compiler.BirFunction, aren
     while mask != 0 {
         let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
         let sp = arena.specs[wi * 64 + tz]
-        let self_cap = own_runs_own_capture(m, f, u, h, is_slot)
-            && ((sp.stack && sp.exclusive) || (sp.inout_ref && own_place_eq(sp.lender, u.place)))
-        if !(is_slot && sp.lender.root == h && sp.lender.projections.len() == 0) && !(sp.referent && plain)
-            && own_use_kills(m, f, u, sp.lender, sp.capture) && !self_cap { return true }
+        let self_cap_kind = sp.kind is .Capture { exclusive: true, .. }
+            || (sp.kind is .Referent { role: .InoutCapture } && own_place_eq(sp.lender, u.place))
+        let self_cap = own_runs_own_capture(m, f, u, h, is_slot) && self_cap_kind
+        let is_self_slot = is_slot && sp.lender.root == h && sp.lender.projections.len() == 0
+        if !is_self_slot && !(sp.kind is .Referent { .. } && plain)
+            && own_use_kills(m, f, u, sp.lender, sp.kind is .Capture { .. }) && !self_cap
+        {
+            return true
+        }
     }
     false
 }
@@ -2328,13 +2598,308 @@ priv fn own_lt_set_and_copy_place(m: compiler.BirModule, f: compiler.BirFunction
     }
 }
 
+@derive(Copy)
+priv enum OwnCopyAccess { Read, Write }
+
+/// Whether a call can store a loan through a handle inside `ty`, beyond the slot whose
+/// loans the verifier updates. A read-only slice grants no write through its backing.
+priv fn own_bulk_copy_indirect_type(
+    m: compiler.BirModule, memo: compiler.AbiMemo, bt: Vec<bool>, ty: u32, access: OwnCopyAccess,
+) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    if own_is_plain_prim(m.types[ty.to_u64()]) { return false }
+    let seen = Vec.filled(m.types.len(), false)
+    let work: Vec<u32> = [ty]
+    while work.len() > 0 {
+        let t = work.pop() ?? break
+        let ti = t.to_u64()
+        if ti >= m.types.len() { return true }
+        if seen[ti] { continue }
+        seen[ti] = true
+        match m.types[ti] {
+            compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.RuntimeCell { elem, .. } => {
+                if own_ty_borrows(bt, elem) { return true }
+                work.push(elem)
+            }
+            compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem } => {
+                if access is .Write && own_ty_borrows(bt, elem) { return true }
+                work.push(elem)
+            }
+            compiler.BirTypeNode.Struct { def } => {
+                let row = compiler.memo_struct_row(memo, def) ?? return true
+                if m.structs[row.to_u64()].interior_mut && own_ty_borrows(bt, t) { return true }
+                for field in m.structs[row.to_u64()].fields { work.push(field.ty) }
+            }
+            _ => if own_type_children(m, memo, t, false, mut work) { return true }
+        }
+    }
+    false
+}
+
+/// Flow-insensitive alias classes for storage which can hold loans. A plain `[u8]`
+/// value cannot name a cell containing a handle; a `[[u8]]` can. Owning a buffer of
+/// handles is distinct from being able to store a reference to such cells in it.
+/// An inline aggregate of simple handles can name its own cells when passed by
+/// address (`value`), but moving or copying its bytes transfers neither kind of alias.
+@derive(Copy)
+priv struct OwnCopyType { priv value: bool, priv reference: bool, priv owner: bool }
+
+priv fn own_copy_types(m: compiler.BirModule, memo: compiler.AbiMemo, bt: Vec<bool>) -> Vec<OwnCopyType> {
+    let nt = m.types.len()
+    let value = Vec.filled(nt, false)
+    let reference = Vec.filled(nt, false)
+    let owner = Vec.filled(nt, false)
+    let kids: Vec<u32> = []
+    for i in 0..nt {
+        let shape = own_type_shape(m, memo, .FollowRef, i)
+        match shape {
+            .Leaf => ()
+            .Opaque => {
+                value[i] = true
+                reference[i] = true
+                owner[i] = !(m.types[i] is .Fn { .. } | .Closure { .. })
+            }
+            _ => {
+                kids.clear()
+                own_type_push_shape(m, shape, mut kids)
+                for child in kids {
+                    if child.to_u64() >= nt {
+                        value[i] = true
+                        reference[i] = true
+                        owner[i] = !(m.types[i] is .Slice { .. } | .View { .. } | .Mut { .. })
+                        break
+                    }
+                    if own_ty_borrows(bt, child) { value[i] = true }
+                }
+            }
+        }
+    }
+    // Value follows references as well as aggregates. Once it is closed, the other
+    // two flags have only by-value dependencies: references do not inherit ownership.
+    own_type_close(m, memo, .FollowRef, true, mut value)
+    for i in 0..nt {
+        if !value[i] { continue }
+        match m.types[i] {
+            .Slice { .. } | .View { .. } | .Mut { .. } | .RuntimeCell { .. } => reference[i] = true
+            .Buf { .. } => owner[i] = true
+            .Enum { .. } => if own_cell_enum(m, memo, i) { owner[i] = true }
+            _ => ()
+        }
+    }
+    own_type_close(m, memo, .ByValue, true, mut reference)
+    own_type_close(m, memo, .ByValue, true, mut owner)
+    [OwnCopyType { value: value[i], reference: reference[i], owner: owner[i] } for i in 0..nt]
+}
+
+priv fn own_copy_type(types: Vec<OwnCopyType>, ty: u32) -> OwnCopyType {
+    if ty.to_u64() < types.len() { types[ty.to_u64()] } else { OwnCopyType { value: true, reference: true, owner: true } }
+}
+
+priv fn own_copy_root(mut parent: Vec<u64>, node: u64) -> u64 {
+    let i = node
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+priv fn own_copy_join(mut parent: Vec<u64>, a: u64, b: u64) {
+    if a >= parent.len() || b >= parent.len() { return }
+    let x = own_copy_root(mut parent, a)
+    let y = own_copy_root(mut parent, b)
+    if x != y { parent[y] = x }
+}
+
+priv fn own_copy_arg_node(f: compiler.BirFunction, arg: compiler.BirCallArg) -> u64 {
+    match arg {
+        compiler.BirCallArg.ByPlace { place } => place.root.to_u64()
+        compiler.BirCallArg.ByValue { reg } => f.slots.len() + reg.to_u64()
+    }
+}
+
+priv fn own_copy_arg_writes(arg: compiler.BirCallArg) -> bool {
+    match arg {
+        compiler.BirCallArg.ByPlace { convention } | compiler.BirCallArg.ByValue { convention } => !(convention is compiler.ParamConvention.Read)
+    }
+}
+
+/// A typed call can return or store borrowed cell addresses, or transfer owners from
+/// writable/moved inputs. A read-only input cannot give its backing allocation to an
+/// owning `buf<[u8]>`: only the `[u8]` elements can be retained in that buffer.
+priv fn own_copy_call_edges(
+    m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, bt: Vec<bool>,
+    types: Vec<OwnCopyType>, dst: u32, args: Vec<compiler.BirCallArg>, mut parent: Vec<u64>,
+) {
+    let targets: Vec<(u64, OwnCopyType)> = []
+    let result = own_copy_type(types, own_reg_ty_at(f, dst))
+    if result.value { targets.push((f.slots.len() + dst.to_u64(), result)) }
+    for arg in args {
+        let ty = vb_arg_ty_opt(f, arg) ?? std.u32.MAX
+        let kind = own_copy_type(types, ty)
+        if (kind.reference || kind.owner) && (own_copy_arg_writes(arg) || own_bulk_copy_indirect_type(m, memo, bt, ty, .Read)) {
+            targets.push((own_copy_arg_node(f, arg), kind))
+        }
+    }
+    for (target, kind) in targets {
+        for arg in args {
+            let ty = vb_arg_ty_opt(f, arg) ?? std.u32.MAX
+            let input = own_copy_type(types, ty)
+            let address = arg is .ByPlace { .. } && own_ty_borrows(bt, ty)
+            if kind.reference && (input.value || address)
+                || (input.reference || input.owner) && (own_copy_arg_writes(arg) || own_bulk_copy_indirect_type(m, memo, bt, ty, .Read)) {
+                own_copy_join(mut parent, target, own_copy_arg_node(f, arg))
+            }
+        }
+    }
+}
+
+/// Mark only sources connected to an indirect write. All entry slots may alias;
+/// local allocations remain separate until a value or address can connect them.
+/// Indirect/foreign calls and raw address provenance retain the conservative fallback.
+priv fn own_copy_hidden_slots(
+    m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, bt: Vec<bool>, pl: OwnPlaces,
+) -> Vec<bool> {
+    let ns = f.slots.len()
+    let hidden: Vec<u64> = []
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op
+            if op is .CellLoad { dst, .. } {
+                // A raw loaded handle can point into a copied buffer even when its
+                // referent is scalar. Only a genuinely scalar load has no such alias.
+                let ty = own_reg_ty_at(f, dst).to_u64()
+                if ty >= m.types.len() || !(m.types[ty] is .Unit | .Bool | .Scalar { .. } | .Simd { .. }) {
+                    return Vec.filled(ns, true)
+                }
+            } else if vb_op_field_alias_hazard(op) || op is .CallFn { .. } | .CCall { .. } | .MakeStackFn { .. } {
+                // Even a raw scalar store can overwrite loan-bearing storage. Opaque
+                // calls (including RuntimeArg markers) and stack captures also fail closed.
+                return Vec.filled(ns, true)
+            }
+            if op is .RtBindBorrow { dst, .. } {
+                // Binding a view of plain data preserves the source's tracked loans
+                // and adds the named owner; it does not produce a raw handle-cell alias.
+                let ty = own_reg_ty_at(f, dst).to_u64()
+                let plain = ty < m.types.len() && match m.types[ty] {
+                    .View { elem } | .Slice { elem } => elem.to_u64() < m.types.len() && own_is_plain_prim(m.types[elem.to_u64()])
+                    _ => false
+                }
+                if !plain { return Vec.filled(ns, true) }
+            }
+            if op is .Cast { src_ty, dst_ty, .. }
+                && (src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len()
+                    || !(m.types[src_ty.to_u64()] is .Scalar { .. }) || !(m.types[dst_ty.to_u64()] is .Scalar { .. })) {
+                return Vec.filled(ns, true)
+            }
+            if op is compiler.BirOp.Call { args } {
+                for arg in args {
+                    let ty = vb_arg_ty_opt(f, arg) ?? return Vec.filled(ns, true)
+                    if own_bulk_copy_indirect_type(m, memo, bt, ty, if own_copy_arg_writes(arg) { .Write } else { .Read }) {
+                        hidden.push(own_copy_arg_node(f, arg))
+                    }
+                }
+            } else if !(op is .StorePlace { .. } | .SwapPlaces { .. } | .BufSet { .. }
+                | .BufPush { .. } | .BufPushWithinCap { .. } | .BufCopyBytes { .. }) { continue }
+            let k = pl.k0[bi] + ii
+            for pi in pl.at[k]..pl.at[k + 1] {
+                let u = pl.uses[pi]
+                // Capture-derived uses can include an unrelated sibling of the actual
+                // argument. A call that can really run a capture carries a callable in
+                // an argument (classified above), and MakeStackFn forces opaque handling.
+                if u.run || u.kind is OwnPlaceKind.Read || u.place.root.to_u64() >= ns { continue }
+                if own_ty_borrows(bt, compiler.place_ty(f, u.place)) && own_past_frame(m, f, u.place) {
+                    hidden.push(u.place.root.to_u64())
+                }
+            }
+        }
+    }
+    if hidden.len() == 0 { return [] }
+    let types = own_copy_types(m, memo, bt)
+    let parent = [i for i: u64 in 0..ns + f.reg_types.len()]
+    let entry = parent.len()
+    for s in 0..ns {
+        if f.slots[s].kind is compiler.BirSlotKind.Local | compiler.BirSlotKind.Temp { continue }
+        if entry == parent.len() { entry = s } else { own_copy_join(mut parent, entry, s) }
+    }
+    let ids = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op
+            if op is compiler.BirOp.Call { dst, args } {
+                own_copy_call_edges(m, f, memo, bt, types, dst, args, mut parent)
+                continue
+            }
+            if op is compiler.BirOp.BufCopyBytes { place } && place.root.to_u64() < ns {
+                let ty = compiler.place_ty(f, place).to_u64()
+                if ty < m.types.len() && m.types[ty] is compiler.BirTypeNode.Buf { elem }
+                    // Concrete bulk copies cannot transfer owners. Inline aggregates
+                    // of plain handles copy their cells, never the cells' addresses.
+                    && !own_copy_type(types, elem).reference { continue }
+            }
+            let stored: Option<u32> = match op {
+                compiler.BirOp.BufSet { elem } | compiler.BirOp.BufPush { elem }
+                | compiler.BirOp.BufPushWithinCap { elem } | compiler.BirOp.BufFilled { elem } => .Some(elem)
+                compiler.BirOp.StorePlace { place, src } if place.projections.len() != 0 => .Some(src)
+                _ => .None
+            }
+            if stored is .Some(reg) {
+                let kind = own_copy_type(types, own_reg_ty_at(f, reg))
+                if !kind.reference && !kind.owner { continue }
+            }
+            ids.defs.clear(); ids.reads.clear(); ids.slots.clear(); ids.writes.clear()
+            compiler.BirIds.push_locals(op, mut ids)
+            let first = parent.len()
+            for s in ids.slots {
+                let node = s.to_u64()
+                if first == parent.len() { first = node } else { own_copy_join(mut parent, first, node) }
+            }
+            for r in ids.defs {
+                if !own_copy_type(types, own_reg_ty_at(f, r)).value { continue }
+                let node = ns + r.to_u64()
+                if first == parent.len() { first = node } else { own_copy_join(mut parent, first, node) }
+            }
+            for r in ids.reads {
+                if !own_copy_type(types, own_reg_ty_at(f, r)).value { continue }
+                let node = ns + r.to_u64()
+                if first == parent.len() { first = node } else { own_copy_join(mut parent, first, node) }
+            }
+        }
+    }
+    let dirty = Vec.filled(parent.len(), false)
+    for node in hidden {
+        if node >= parent.len() { return Vec.filled(ns, true) }
+        dirty[own_copy_root(mut parent, node)] = true
+    }
+    let out = Vec.filled(ns, false)
+    for s in 0..ns { out[s] = dirty[own_copy_root(mut parent, s)] }
+    out
+}
+
+/// The same BIR operand analysis used by the verifier, for the pre-slot-plan S2 pass.
+pub fn own_copy_hidden_sources(
+    m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, bt: Vec<bool>,
+) -> Vec<bool> {
+    own_copy_hidden_slots(m, f, memo, bt, own_places(f, VbCapMap { all: [], has_mut: false, regs: [], slots: [] }))
+}
+
+@inline
+pub fn own_copy_source_precise(hidden: Vec<bool>, slot: u64) -> bool {
+    hidden.len() == 0 || (slot < hidden.len() && !hidden[slot])
+}
+
 priv fn own_check_return_word(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, arena: LoanArena, mut om: OwnMemo, bi: u32, ni: u32, wi: u64, raw: u64) fails { OwnInvalid } {
     let mask = raw
     while mask != 0 {
         let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
         let sp = arena.specs[wi * 64 + tz]
-        if !(sp.call && own_owned_param_lender(f, sp.lender))
-            && ((sp.storage && own_frame_lender(m, f, own, sp.lender)) || own_lender_freed_at_return(m, f, own, mut om, sp.lender)) {
+        // A moved buffer can carry views into caller storage. Its entry loan follows those
+        // views; a slice of the buffer itself carries a separate loan on the frame's storage.
+        if sp.kind is .Referent { .. } { continue }
+        if !(loan_kind_is_call(sp.kind) && own_owned_param_lender(f, sp.lender))
+            && ((loan_kind_is_storage(sp.kind) && own_frame_lender(m, f, own, sp.lender))
+                || own_lender_freed_at_return(m, f, own, mut om, sp.lender))
+        {
             fail own_fail(f, bi, ni, OwnRule.BorrowedReturn)
         }
     }
@@ -2375,6 +2940,15 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
     let bt = if rt_roots.len() == 0 { tb } else { own_borrow_types_extend(m, om.abi, tb, rt_roots) }
     let has_handle: Vec<bool> = if rt_roots.len() == 0 { [] } else { own_rt_handle_types(m, om.abi, tb, rt_roots) }
     let lay = own_leaf_layout(m, f, om.abi, tb, mut om.leaf_types)
+    let precise_copy = lay.any_r_split && f.blocks.any({ b => b.insts.any({ i => match i.op {
+        compiler.BirOp.BufSlice { dst } | compiler.BirOp.Call { dst } => {
+            let ty = own_reg_ty_at(f, dst)
+            own_ty_is_split(lay, om.leaf_types, ty) && ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Slice { .. }
+        }
+        _ => false
+    } }) })
+    let hidden = if precise_copy { own_copy_hidden_slots(m, f, om.abi, bt, pl) } else { [] }
     let (slot_live_in, slot_words, sdie_vals, sdie_start, sdie_end) = own_slot_liveness(f, cfg, pl, slot_flags, lay, om.leaf_types, bt)
     let (root_live_in, root_words) = if lay.any_s_split { own_root_liveness(f, cfg, pl, slot_flags) } else { (Vec.new<u64>(), 0u64) }
     let (rlive_in, rwords, rdie_vals, rdie_start, rdie_end) = if lay.any_r_split {
@@ -2399,7 +2973,9 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
         reached[0] = true; dirty[0] = true
         for si: u64 in 0..ns {
             if own_param_lends(f, tb, si) {
-                let sid = arena_intern_as(mut arena, own_slot_place(si.to_u32()), false, false, false, false, true, false, false)
+                let sid = arena_intern(
+                    mut arena, own_slot_place(si.to_u32()), .Referent { role: .Entry },
+                )
                 let (slo, shi) = own_slot_range(lay, si.to_u32())
                 let wi = (sid.to_u64() >> 6).to_u32(); let bit = 1u64 << (sid.to_u64() & 63)
                 for lf: u64 in slo..shi {
@@ -2459,8 +3035,14 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                                 // stored in the cell carry over.
                                 let (dlo, dhi) = own_reg_range(lay, dst)
                                 if !own_view_cell(m, f, at) {
-                                    let sid = arena_intern(mut arena, at, false, false, false, false)
-                                    for dlf: u64 in dlo..dhi { lt_set(mut rloans, dlf.to_u32(), sid) }
+                                    let kind: LoanKind = .Place {
+                                        exclusive: false, storage: false, forwarded: false,
+                                    }
+                                    let sid = arena_intern(mut arena, at, kind)
+                                    let ty = own_reg_ty_at(f, dst)
+                                    let lend_hi = if precise_copy && own_copy_source_precise(hidden, at.root.to_u64()) && dhi - dlo == 2 && ty.to_u64() < m.types.len()
+                                        && m.types[ty.to_u64()] is .Slice { .. } { dlo + 1 } else { dhi }
+                                    for dlf: u64 in dlo..lend_hi { lt_set(mut rloans, dlf.to_u32(), sid) }
                                 }
                                 if sloans.active.len() > 0 {
                                     let (slo, shi, exact, pty) = own_place_leaves_ty(lay, om.leaf_types, f, at)
@@ -2473,12 +3055,17 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                         match access {
                             compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => {
                                 own_slot_bound(f, bi, ii, at.root, ns)?
-                                let sid = arena_intern(mut arena, at, false, !(kind is compiler.BirLoanKind.View), false, false)
+                                let lkind: LoanKind = .Place {
+                                    exclusive: !(kind is .View),
+                                    storage: false,
+                                    forwarded: false,
+                                }
+                                let sid = arena_intern(mut arena, at, lkind)
                                 own_mark(mut marks, loan, sid)
                                 // Overwriting or dropping `at.root` while the loan lives only repoints a view
                                 // (`own_repoints_view`) and clears its `sloans`, so the marker carries the
                                 // lenders that cell holds. A parameter's entry loan on `at.root` itself is one
-                                // of them: only a plain write (`sp.referent && plain`) leaves its referent be.
+                                // of them: only a plain write on `.Referent` leaves its referent.
                                 if sloans.active.len() > 0 {
                                     let (slo, shi, _, _) = own_place_leaves_ty(lay, om.leaf_types, f, at)
                                     for ru: u64 in slo..shi {
@@ -2497,22 +3084,46 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                 match inst_cur.op {
                     compiler.BirOp.BufSlice { dst, place, writable, .. } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, writable, false, own_view_storage(m, f, own, place))
-                        own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
+                        let kind: LoanKind = .Place {
+                            exclusive: writable,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
+                        let (dlo, dhi) = own_reg_range(lay, dst)
+                        let ty = own_reg_ty_at(f, dst)
+                        if precise_copy && own_copy_source_precise(hidden, place.root.to_u64()) && dhi - dlo == 2
+                            && own_ty_is_split(lay, om.leaf_types, ty) && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Slice { .. } {
+                            lt_set(mut rloans, dlo.to_u32(), sid)
+                            let (slo, shi, _, _) = own_place_leaves_ty(lay, om.leaf_types, f, place)
+                            own_lt_copy_range(m, mut rloans, sloans, dlo + 1, dhi, std.u32.MAX, slo, shi, std.u32.MAX, false)
+                        } else {
+                            own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
+                        }
                     }
                     compiler.BirOp.RtSliceFromParts { dst, place, .. } | compiler.BirOp.RtBindBorrow { dst, place, .. } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, false, false, own_view_storage(m, f, own, place))
+                        let kind: LoanKind = .Place {
+                            exclusive: false,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.LendPlace { dst, place } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, true, false, false, true)
+                        let sid = arena_intern(mut arena, place, .StackPlace { forwarded: false })
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.BufStrView { dst, place, .. } if own_borrowing_reg(f, own, tb, dst) => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, false, false, own_view_storage(m, f, own, place))
+                        let kind: LoanKind = .Place {
+                            exclusive: false,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.StorePlace { place, src }
@@ -2529,13 +3140,16 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                         own_lt_copy_range(m, mut sloans, rloans, dlo, dhi, std.u32.MAX, slo, shi, std.u32.MAX, false)
                         own_root_sync(lay, mut root_loans, sloans, place.root, dlo, dhi)
                     }
-                    // `BufCopyBytes` takes a borrowed slice/str and copies elements bitwise without retaining the
-                    // source pointer, so propagate `src`'s loans only when the destination buffer can hold borrows.
+                    // Only the copied elements escape. An unsplit source conservatively holds
+                    // both backing and element loans in its single leaf.
                     compiler.BirOp.BufCopyBytes { place, src: Option.Some { value: src }, .. }
                         if rloans.active.len() > 0 && src.to_u64() < nr && place.root.to_u64() < ns && own_ty_borrows(bt, compiler.place_ty(f, place)) => {
                         let (dlo, dhi, _, _) = own_place_leaves_ty(lay, om.leaf_types, f, place)
                         let (slo, shi) = own_reg_range(lay, src)
-                        own_lt_copy_range(m, mut sloans, rloans, dlo, dhi, std.u32.MAX, slo, shi, std.u32.MAX, false)
+                        let ty = own_reg_ty_at(f, src)
+                        let elements = if shi - slo == 2 && own_ty_is_split(lay, om.leaf_types, ty)
+                            && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Slice { .. } { slo + 1 } else { slo }
+                        own_lt_copy_range(m, mut sloans, rloans, dlo, dhi, std.u32.MAX, elements, shi, std.u32.MAX, false)
                         own_root_sync(lay, mut root_loans, sloans, place.root, dlo, dhi)
                     }
                     compiler.BirOp.BufGet { dst, source: compiler.BirBufRead.Place { place }, .. } | compiler.BirOp.BufPop { dst, place, .. }
@@ -2592,7 +3206,10 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                                 own_slot_bound(f, bi, ii, place.root, ns)?
                                 let is_inout = convention is compiler.ParamConvention.Inout
                                 if !(convention is compiler.ParamConvention.Move) {
-                                    let sid = arena_intern_as(mut arena, place, true, is_inout, false, true, false, true, false)
+                                    let kind: LoanKind = .Capture {
+                                        exclusive: is_inout, forwarded: false,
+                                    }
+                                    let sid = arena_intern(mut arena, place, kind)
                                     for dlf: u64 in dlo..dhi { lt_set(mut rloans, dlf.to_u32(), sid) }
                                 }
                                 if sloans.active.len() > 0 {
@@ -2625,7 +3242,7 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                     }
                     compiler.BirOp.Call { dst, args, .. } => {
                         own_call_inout_loans(m, f, om.abi, mut om.can_lend, bt, has_handle, true, lay, om.leaf_types, pl, k, mut arena, rloans, mut sloans, mut root_loans, [], args)
-                        if dst.to_u64() < nr && own_ty_borrows(bt, f.reg_types[dst.to_u64()]) { own_call_input_loans(m, f, own, om.abi, mut om.can_lend, cap0, has_handle, true, lay, om.leaf_types, mut arena, mut rloans, sloans, dst, [], args) }
+                        if dst.to_u64() < nr && own_ty_borrows(bt, f.reg_types[dst.to_u64()]) { own_call_input_loans(m, f, own, om.abi, mut om.can_lend, cap0, has_handle, true, lay, om.leaf_types, mut arena, mut rloans, sloans, dst, [], args, hidden, if precise_copy { .SeparateBacking } else { .Broad }) }
                     }
                     compiler.BirOp.CCall { dst, args, .. } => {
                         own_call_inout_loans(m, f, om.abi, mut om.can_lend, bt, has_handle, false, lay, om.leaf_types, pl, k, mut arena, rloans, mut sloans, mut root_loans, [], args)
@@ -5387,7 +6004,7 @@ priv fn own_cd_has_edge(cfg: BirCfg, from: u64, to: u64) -> bool {
 
 /// Exhaustive barrier check for `c_box_put` handshake windows (no wildcard on `BirOp`).
 /// Allows plain pure ops and whole-slot/non-deref `StorePlace` (such as storing `prev` into
-/// `prev_l`), while rejecting calls, cell/atomic/runtime memory ops, fences, parks, host I/O,
+/// `prev_l`), while rejecting calls, cell/volatile/atomic/runtime memory ops, fences, parks, host I/O,
 /// mutable-deref `StorePlace`, mutating buffer/string/place ops, `LaneOp`, and `Crypto*`.
 priv fn own_cd_is_barrier(op: compiler.BirOp) -> bool {
     match op {
@@ -5402,6 +6019,7 @@ priv fn own_cd_is_barrier(op: compiler.BirOp) -> bool {
         compiler.BirOp.Call | compiler.BirOp.CallFn | compiler.BirOp.CCall
         | compiler.BirOp.MakeFn | compiler.BirOp.MakeStackFn
         | compiler.BirOp.CellLoad | compiler.BirOp.CellStore
+        | .VolatileLoad | .VolatileStore
         | compiler.BirOp.AtomicLoad | compiler.BirOp.AtomicStore
         | compiler.BirOp.AtomicRmw | compiler.BirOp.AtomicCmpXchg
         | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr
@@ -8364,6 +8982,7 @@ priv fn own_cd_fn_task_inner_ok(m: compiler.BirModule, abi: compiler.AbiMemo, g:
                 | compiler.BirOp.RtAtomicStoreU64 { base, off, val } | compiler.BirOp.RtAtomicAddI64 { base, off, delta: val, .. } => {
                     if tw_r.contains(base) || tw_r.contains(off) || tw_r.contains(val) { return false }
                 }
+                .VolatileStore { addr, val, .. } => if tw_r.contains(addr) || tw_r.contains(val) { return false }
                 compiler.BirOp.RtMemcpy { dst, doff, src, soff, len } | compiler.BirOp.RtMemmove { dst, doff, src, soff, len } => {
                     if tw_r.contains(dst) || tw_r.contains(doff) || tw_r.contains(src) || tw_r.contains(soff) || tw_r.contains(len) { return false }
                 }
@@ -9834,7 +10453,8 @@ fn own_transfers_cell(op: compiler.BirOp, reg: u32) -> bool {
         | compiler.BirOp.AtomicCmpXchg | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr | compiler.BirOp.CellLoad | compiler.BirOp.Park
         | compiler.BirOp.SwapPlaces | compiler.BirOp.LendPlace | compiler.BirOp.BufIntoStr | compiler.BirOp.VolatileZero | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtBindBorrow
         | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.TypeSize
-        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith => false
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith
+        | .VolatileLoad | .VolatileStore => false
     }
 }
 

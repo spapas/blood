@@ -1,12 +1,9 @@
 /// Async-batched OTLP/HTTP exporter queue, span tracker, worker, and `std.Log` layer.
 namespace log.otlp;
 
-priv const MAX_ACTIVE_SPANS: u64 = 1024u64
 priv const RETRY_BASE_MS: u64 = 50u64
 priv const DEFAULT_HTTP_TIMEOUT_MS: u64 = 5_000u64
 priv const RETRY_ENTROPY: u64 = 0x9e37_79b9_7f4a_7c15u64
-priv const U63_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
-priv const HASHED_ID_BIT: u64 = 0x8000_0000_0000_0000u64
 priv const BACKOFF_SLICE_NS: u64 = 50_000_000u64
 priv const MAX_BACKOFF_NS: u64 = 30_000_000_000u64
 priv const PARTIAL_SUCCESS_READ_MAX: u64 = 65_536u64
@@ -131,155 +128,57 @@ priv fn effective_batch_size(queue: Queue, config: Config) -> u64 {
     if raw > queue.cap { queue.cap } else { raw }
 }
 
-@derive(Copy)
-priv struct SpanMeta { priv ctx: std.log.SpanContext, priv parent_id: Option<std.log.SpanId>, priv start_ns: u64 }
-
-priv struct ActiveSpan {
-    priv owner_id: u64, priv ctx: std.log.SpanContext, priv parent_id: Option<std.log.SpanId>,
-    priv start_wall_ns: i64, priv start_ns: u64, priv level: std.log.Level,
-    priv target: str, priv name: str, priv fields: Vec<log.OwnedField>, priv downstream: bool, priv shadow: bool,
+priv fn tracker_close(move state: std.sync.Mutex<log.internal.SpanTracker>) {
+    let _ = std.sync.Mutex.into_inner<log.internal.SpanTracker>(move state)
 }
 
-priv struct TrackerState { priv spans: Vec<ActiveSpan> }
-
-@derive(Copy)
-priv enum TrackerPreflight { Full, Shadow(Option<std.log.SpanContext>), Ready(Option<std.log.SpanContext>) }
-
-priv fn span_meta_unpack(move open: std.log.SpanOpen) -> SpanMeta { let (ctx, parent_id, start_ns) = std.log.SpanOpen.into_parts(move open); SpanMeta { ctx, parent_id, start_ns } }
-priv fn span_meta_unpack_opt(move inner: Option<std.log.SpanOpen>) -> Option<SpanMeta> { match move inner { .Some(open) => Option.Some(span_meta_unpack(move open)), .None => Option.None } }
-priv fn span_meta_pack(meta: SpanMeta) -> std.log.SpanOpen { std.log.SpanOpen.new(meta.ctx, meta.parent_id, meta.start_ns) }
-priv fn tracker_close(move state: std.sync.Mutex<TrackerState>) { let _ = std.sync.Mutex.into_inner<TrackerState>(move state) }
-@overflow(wrap)
-priv fn mix63(x: u64) -> u64 {
-    let v: u64 = x & U63_MASK
-    v = ((v ^ (v >> 31u64)) * 0xbf58_476d_1ce4_e5b9u64) & U63_MASK
-    v = ((v ^ (v >> 27u64)) * 0x94d0_49bb_1331_11ebu64) & U63_MASK
-    (v ^ (v >> 31u64)) & U63_MASK
-}
-
-@overflow(wrap)
-priv fn mix63_seeded(raw: u64, proc_seed: u64) -> u64 {
-    mix63((raw + proc_seed) & U63_MASK) | HASHED_ID_BIT
-}
-
-@overflow(wrap)
-priv fn process_id_seed(wall_ns: u64, mono_ns: u64) -> u64 {
-    let entropy: u64 = std.rand.splitmix_mix(wall_ns ^ std.rand.splitmix_mix(mono_ns + std.rand.SPLITMIX_GAMMA))
-    std.sync.latch_process_seed(entropy)
-}
-
-priv fn next_id_u63() -> u64 {
-    loop {
-        let v: u64 = std.sync.next_unique_id() & U63_MASK
-        if v != 0u64 { return v }
-    }
-}
-priv fn valid_parent(parent: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> { match parent { .Some(p) => if p.is_valid() { Option.Some(p) } else { Option.None }, .None => Option.None } }
-
-/// Active-span owner key: the per-job id (process-unique across concurrent, helped, and
-/// inline-forked jobs), falling back to `std.perf.thread_id()` only on a legacy 256-byte TLS host
-/// (`std.tasks.job_id() == 0`).
-@inline
-priv fn span_owner_id() -> u64 {
-    let id: u64 = std.tasks.job_id()
-    if id != 0u64 { id } else { std.perf.thread_id() }
-}
-
-/// Innermost active span opened by the running job. A forked job never inherits its caller's span,
-/// even when helped during `join` or run inline on the caller's OS thread.
-priv fn tracker_current(st: TrackerState) -> Option<std.log.SpanContext> {
-    let n: u64 = st.spans.len(); if n == 0u64 { return Option.None }
-    let me: u64 = span_owner_id()
-    for k in 0u64..n { let i: u64 = n - 1u64 - k; if st.spans[i].owner_id == me { return Option.Some(st.spans[i].ctx) } }
-    Option.None
-}
-
-priv fn tracker_preflight(state: std.sync.Mutex<TrackerState>, enabled: bool, parent: Option<std.log.SpanContext>) -> TrackerPreflight {
-    std.sync.Mutex.with<TrackerState, TrackerPreflight>(state, |mut st: TrackerState| -> TrackerPreflight {
-        if st.spans.len() >= MAX_ACTIVE_SPANS { return TrackerPreflight.Full }
-        let eff: Option<std.log.SpanContext> = match parent { .Some(p) => if p.is_valid() { Option.Some(p) } else { Option.None }, .None => tracker_current(st) }
-        if enabled { TrackerPreflight.Ready(eff) } else { TrackerPreflight.Shadow(eff) }
+priv fn tracker_preflight(state: std.sync.Mutex<log.internal.SpanTracker>, enabled: bool, parent: Option<std.log.SpanContext>) -> log.internal.BeginPreflight {
+    std.sync.Mutex.with<log.internal.SpanTracker, log.internal.BeginPreflight>(state, |mut st: log.internal.SpanTracker| -> log.internal.BeginPreflight {
+        log.internal.span_tracker_preflight(st, enabled, parent)
     })
 }
 
-priv fn mint_meta(parent: Option<std.log.SpanContext>, start_ns: u64, wall_ns: i64) -> SpanMeta {
-    let p_opt: Option<std.log.SpanContext> = valid_parent(parent)
-    let avoid_parent_span: u64 = match p_opt { .Some(p) => p.span_id.as_u64(), .None => 0u64 }
-    let seed: u64 = process_id_seed(if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() }, start_ns)
-    let sid_u64: u64 = loop {
-        let candidate: u64 = mix63_seeded(next_id_u63(), seed)
-        if candidate != 0u64 && candidate != avoid_parent_span { break candidate }
-    }
-    let sid: std.log.SpanId = std.log.SpanId.from_u64(sid_u64)
-    match p_opt {
-        .Some(p) => SpanMeta { ctx: std.log.SpanContext { trace_id: p.trace_id, span_id: sid, flags: p.flags }, parent_id: Option.Some(p.span_id), start_ns },
-        .None => {
-            let t_raw: u64 = next_id_u63()
-            SpanMeta {
-                ctx: std.log.SpanContext { trace_id: std.log.TraceId.from_u64s(std.rand.splitmix_mix(seed ^ t_raw), mix63_seeded(t_raw, seed)), span_id: sid, flags: 1u8 },
-                parent_id: Option.None,
-                start_ns,
-            }
-        },
-    }
-}
-
-priv fn resolve_meta(eff_parent: Option<std.log.SpanContext>, inner: Option<SpanMeta>, now_ns: u64, wall_ns: i64) -> (SpanMeta, bool) {
-    let parent: Option<std.log.SpanContext> = valid_parent(eff_parent)
-    match inner {
-        .None => (mint_meta(parent, now_ns, wall_ns), false),
-        .Some(o) => {
-            let pid: Option<std.log.SpanId> = match o.parent_id {
-                .Some(e) => if e.is_valid() { Option.Some(e) } else { Option.None },
-                .None => match parent { .Some(p) => if p.trace_id == o.ctx.trace_id { Option.Some(p.span_id) } else { Option.None }, .None => Option.None },
-            }
-            (SpanMeta { ctx: o.ctx, parent_id: pid, start_ns: o.start_ns }, true)
-        },
-    }
-}
-
-priv fn tracker_begin(state: std.sync.Mutex<TrackerState>, now_ns: u64, wall_ns: i64, level: std.log.Level, target: str, eff_parent: Option<std.log.SpanContext>, inner: Option<SpanMeta>, name: str, fields: [std.log.Field]) -> Option<SpanMeta> {
-    std.sync.Mutex.with<TrackerState, Option<SpanMeta>>(state, |mut st: TrackerState| -> Option<SpanMeta> {
-        let (meta, ds_opened) = resolve_meta(eff_parent, inner, now_ns, wall_ns)
-        if st.spans.len() >= MAX_ACTIVE_SPANS { return if ds_opened { Option.Some(meta) } else { Option.None } }
-        let shift: u64 = if now_ns >= meta.start_ns { now_ns - meta.start_ns } else { 0u64 }
+priv fn tracker_begin(state: std.sync.Mutex<log.internal.SpanTracker>, now_ns: u64, wall_ns: i64, level: std.log.Level, target: str, eff_parent: Option<std.log.SpanContext>, inner: Option<log.internal.SpanMeta>, name: str, fields: [std.log.Field]) -> Option<log.internal.SpanMeta> {
+    std.sync.Mutex.with<log.internal.SpanTracker, Option<log.internal.SpanMeta>>(state, |mut st: log.internal.SpanTracker| -> Option<log.internal.SpanMeta> {
+        let ids = if inner is .None {
+            log.internal.id_gen_seeded(if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() }, now_ns)
+        } else {
+            log.internal.id_gen_monotonic()
+        }
+        let (meta, ds_opened) = log.internal.resolve_span_meta(ids, eff_parent, inner, now_ns)
+        if log.internal.span_tracker_is_full(st) { return if ds_opened { Option.Some(meta) } else { Option.None } }
+        let shift: u64 = std.u64.saturating_sub(now_ns, meta.start_ns)
         let shift_i64: i64 = if shift > 9_223_372_036_854_775_807u64 { 9_223_372_036_854_775_807i64 } else { shift.to_i64() }
         let aligned_wall: i64 = std.i64.saturating_sub(wall_ns, shift_i64)
-        st.spans.push(ActiveSpan { owner_id: span_owner_id(), ctx: meta.ctx, parent_id: meta.parent_id, start_wall_ns: aligned_wall, start_ns: meta.start_ns, level, target: target.clone(), name: name.clone(), fields: log.own_fields(fields), downstream: ds_opened, shadow: false })
+        let _entered: bool = log.internal.span_tracker_begin_emitted(mut st, meta, level, target, name, ds_opened, aligned_wall, log.own_fields(fields))
         Option.Some(meta)
     })
 }
 
-priv fn tracker_enter_shadow(state: std.sync.Mutex<TrackerState>, meta: SpanMeta, level: std.log.Level) {
-    std.sync.Mutex.with<TrackerState, ()>(state, |mut st: TrackerState| -> () {
-        if st.spans.len() >= MAX_ACTIVE_SPANS { return }
-        st.spans.push(ActiveSpan { owner_id: span_owner_id(), ctx: meta.ctx, parent_id: meta.parent_id, start_wall_ns: 0i64, start_ns: meta.start_ns, level, target: "", name: "", fields: Vec.new<log.OwnedField>(), downstream: true, shadow: true })
+priv fn tracker_enter_shadow(state: std.sync.Mutex<log.internal.SpanTracker>, meta: log.internal.SpanMeta, level: std.log.Level) {
+    std.sync.Mutex.with<log.internal.SpanTracker, ()>(state, |mut st: log.internal.SpanTracker| -> () {
+        log.internal.span_tracker_enter_shadow(mut st, meta, level)
     })
 }
 
-priv fn tracker_leave(state: std.sync.Mutex<TrackerState>, ctx: std.log.SpanContext) -> (Option<ActiveSpan>, bool) {
-    std.sync.Mutex.with<TrackerState, (Option<ActiveSpan>, bool)>(state, |mut st: TrackerState| -> (Option<ActiveSpan>, bool) {
-        let n: u64 = st.spans.len()
-        for k in 0u64..n {
-            let i: u64 = n - 1u64 - k
-            if st.spans[i].ctx.trace_id == ctx.trace_id && st.spans[i].ctx.span_id == ctx.span_id {
-                let removed: Option<ActiveSpan> = st.spans.try_remove(i)
-                match move removed {
-                    .Some(act) => { let downstream: bool = act.downstream; return (if act.shadow { Option.None } else { Option.Some(move act) }, downstream) },
-                    .None => return (Option.None, true),
-                }
-            }
-        }
-        (Option.None, true)
+priv fn tracker_leave(state: std.sync.Mutex<log.internal.SpanTracker>, ctx: std.log.SpanContext) -> (Option<log.internal.ActiveSpan>, bool) {
+    std.sync.Mutex.with<log.internal.SpanTracker, (Option<log.internal.ActiveSpan>, bool)>(state, |mut st: log.internal.SpanTracker| -> (Option<log.internal.ActiveSpan>, bool) {
+        log.internal.span_tracker_leave_emitted(mut st, ctx)
     })
 }
 
-priv fn enqueue_span(queue: Queue, move act: ActiveSpan, status: std.log.SpanStatus, end_fields: [std.log.Field], now_ns: u64) {
-    let ActiveSpan { owner_id: _, ctx, parent_id, start_wall_ns, start_ns, level, target, name, fields: begin_fields, downstream: _, shadow: _ } = move act
-    let duration_ns: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+priv fn enqueue_span(queue: Queue, move act: log.internal.ActiveSpan, status: std.log.SpanStatus, end_fields: [std.log.Field], now_ns: u64) {
+    let ctx = act.ctx
+    let parent_id = act.parent_id
+    let start_wall_ns = act.start_wall_ns
+    let start_ns = act.start_ns
+    let level = act.level
+    let target = move act.target
+    let name = move act.name
+    let merged: Vec<log.OwnedField> = move act.fields
+    let duration_ns: u64 = std.u64.saturating_sub(now_ns, start_ns)
     let end_wall: u64 = if start_wall_ns >= 0i64 { std.u64.saturating_add(start_wall_ns.to_u64(), duration_ns) } else { duration_ns }
     let max_i64: u64 = 9_223_372_036_854_775_807u64; let clamped: u64 = if end_wall > max_i64 { max_i64 } else { end_wall }
-    let merged: Vec<log.OwnedField> = move begin_fields
     for i in 0u64..end_fields.len() { merged.push(log.OwnedField.from_field(end_fields[i])) }
     queue_push(queue, Item.Span(log.OwnedRecord { kind: .SpanEnd, level, target: move target, ts_ns: clamped.to_i64(), ctx: Option.Some(ctx), parent_id, msg: move name, fields: move merged, duration_ns, status }))
 }
@@ -293,31 +192,38 @@ priv fn enqueue_span(queue: Queue, move act: ActiveSpan, status: std.log.SpanSta
 /// `Exporter` in a nested inner `provide { Exporter(q, .Info) } { ... }` (or call
 /// `with_worker(...)` inside the outer `provide`'s body).
 pub layer Exporter(queue: Queue, min_level: std.log.Level): std.Log needs { std.Log, std.sys.Clock } {
-    let state: std.sync.Mutex<TrackerState> = std.sync.Mutex.new<TrackerState>(TrackerState { spans: Vec.new<ActiveSpan>() })
+    let state: std.sync.Mutex<log.internal.SpanTracker> = std.sync.Mutex.new<log.internal.SpanTracker>(log.internal.span_tracker_new())
     defer tracker_close(move state)
-    fn enabled(level: std.log.Level, target: str) -> bool { log.level_at_least(level, min_level) || std.Log.enabled(level, target) }
+    @inline
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        log.level_at_least(level, min_level) || std.Log.enabled(level, target)
+    }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let eff_ctx: Option<std.log.SpanContext> = match valid_parent(ctx) { .Some(c) => Option.Some(c), .None => std.sync.Mutex.with<TrackerState, Option<std.log.SpanContext>>(state, |mut st: TrackerState| -> Option<std.log.SpanContext> { tracker_current(st) }) }
+        let eff_ctx = if ctx is .Some {
+            ctx
+        } else {
+            std.sync.Mutex.with(state, { mut st => log.internal.span_tracker_current(st) })
+        }
         if log.level_at_least(level, min_level) { queue_push(queue, Item.Log(log.OwnedRecord { kind: .Event, level, target: target.clone(), ts_ns: std.sys.Clock.wall().ns, ctx: eff_ctx, parent_id: Option.None, msg: msg.clone(), fields: log.own_fields(fields), duration_ns: 0u64, status: .Unset })) }
         std.Log.emit(level, target, eff_ctx, msg, fields)
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         match tracker_preflight(state, log.level_at_least(level, min_level), parent) {
-            .Full => std.Log.begin_span(level, target, valid_parent(parent), name, fields),
-            .Shadow(eff_parent) => match span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields)) {
-                .Some(meta) => { tracker_enter_shadow(state, meta, level); Option.Some(span_meta_pack(meta)) }, .None => Option.None,
+            .Full => std.Log.begin_span(level, target, parent, name, fields),
+            .Shadow(eff_parent) => match log.internal.span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields)) {
+                .Some(meta) => { tracker_enter_shadow(state, meta, level); Option.Some(log.internal.span_meta_pack(meta)) }, .None => Option.None,
             },
             .Ready(eff_parent) => {
-                let inner: Option<SpanMeta> = span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields))
-                match tracker_begin(state, std.sys.Clock.now(), std.sys.Clock.wall().ns, level, target, eff_parent, inner, name, fields) { .Some(meta) => Option.Some(span_meta_pack(meta)), .None => Option.None }
+                let inner: Option<log.internal.SpanMeta> = log.internal.span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields))
+                log.internal.span_meta_pack_opt(tracker_begin(state, std.sys.Clock.now(), std.sys.Clock.wall().ns, level, target, eff_parent, inner, name, fields))
             },
         }
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let meta: SpanMeta = span_meta_unpack(move open); let now_ns: u64 = std.sys.Clock.now()
+        let meta: log.internal.SpanMeta = log.internal.span_meta_unpack(move open); let now_ns: u64 = std.sys.Clock.now()
         let (act_opt, forward) = tracker_leave(state, meta.ctx)
         match move act_opt { .Some(act) => enqueue_span(queue, move act, status, fields, now_ns), .None => () }
-        if forward { std.Log.end_span(span_meta_pack(meta), status, fields) }
+        if forward { std.Log.end_span(log.internal.span_meta_pack(meta), status, fields) }
     }
 }
 
@@ -364,6 +270,7 @@ priv fn classify_client_error(err: http.ClientError) -> (bool, str) {
             http.RequestError.InvalidUrl { .. } => (false, "invalid OTLP endpoint"),
             http.RequestError.InvalidHeader { .. } => (false, "invalid OTLP header"),
             http.RequestError.Insecure => (false, "insecure OTLP endpoint"),
+            .PrivateAddress => (false, "OTLP private address refused"),
             http.RequestError.Downgrade { .. } => (false, "insecure OTLP endpoint"),
             http.RequestError.BadRedirect { .. } => (false, "OTLP redirect refused"),
             http.RequestError.TooManyRedirects { .. } => (false, "OTLP redirect refused"),

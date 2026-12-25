@@ -54,6 +54,7 @@ $HostTarget = if ($HostIsArm64) { "aarch64-pc-windows-msvc" } else { "x86_64-pc-
 if ([string]::IsNullOrWhiteSpace($Target)) {
     $Target = $HostTarget
 }
+$Target = $Target.ToLowerInvariant()
 switch ($Target) {
     "x86_64-pc-windows-msvc" {
         $TargetLibArch = "x64"
@@ -230,7 +231,7 @@ function Assert-TrapResult {
     if (-not ($Res.StderrText.Contains("bounds_check") -or $Res.StderrText.Contains("blood trap"))) {
         throw "$Label expected Blood trap message on stderr, got: $($Res.StderrText)"
     }
-    $btFrames = [regex]::Matches($Res.StderrText, "(?m)^\s+#\d+\s+0x[0-9a-fA-F]+")
+    $btFrames = [regex]::Matches($Res.StderrText, '(?m)^[ \t]+#\d+[ \t]+(?:0x[0-9a-fA-F]+|\S(?:.*\S)?(?: \+ |\+)0x[0-9a-fA-F]+ \(0x[0-9a-fA-F]+\))\r?$')
     if (-not $Res.StderrText.Contains("backtrace:") -or $btFrames.Count -lt 1) {
         throw "$Label expected RtlCaptureStackBackTrace frames on stderr, got: $($Res.StderrText)"
     }
@@ -307,9 +308,8 @@ if ($HasBloodExe) {
         if ($LASTEXITCODE -ne 0) { throw "blood check exe failed" }
         & $BloodExe lint src/
         if ($LASTEXITCODE -ne 0) { throw "blood lint exe failed" }
-        $exeBuildArgs = @("build", "win_m1_exe.main", "-o", $exePath)
-        if ($Target -ne $HostTarget) { $exeBuildArgs += @("--target", $Target) }
-        & $BloodExe @exeBuildArgs
+        # Always name the target: the x64 blood.exe builds for x64 on an ARM64 machine too.
+        & $BloodExe build win_m1_exe.main -o $exePath --target $Target
         if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_exe failed" }
     } finally { Pop-Location }
 
@@ -322,9 +322,7 @@ if ($HasBloodExe) {
         if ($LASTEXITCODE -ne 0) { throw "blood check dll failed" }
         & $BloodExe lint src/
         if ($LASTEXITCODE -ne 0) { throw "blood lint dll failed" }
-        $dllBuildArgs = @("build", "win_m1_dll", "--cdylib", "--emit-header", $hdrPath, "-o", $dllPath)
-        if ($Target -ne $HostTarget) { $dllBuildArgs += @("--target", $Target) }
-        & $BloodExe @dllBuildArgs
+        & $BloodExe build win_m1_dll --cdylib --emit-header $hdrPath -o $dllPath --target $Target
         if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_dll failed" }
     } finally { Pop-Location }
 } else {
@@ -387,7 +385,7 @@ $scrubEnv["BLOOD_RT_NOCACHE"] = "1"
 Invoke-StressPass -Label "exe.scrub_nocache" -FilePath $exePath -Env $scrubEnv -PassMarker "WIN_M1_EXE_ALL_PASS" -Iters $StressIters -ForbidCr
 
 Write-Host "==> [EXE 4/4] Trap subprocess (--trigger-trap -> exit 101, SEH backtrace, < ${TrapMaxMs} ms, no WerFault)"
-$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap")
+$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap") -Env @{ BLOOD_BACKTRACE = "1" }
 Assert-TrapResult -Label "exe.trap_no_werfault" -Res $trapRes -MaxMs $TrapMaxMs
 }
 

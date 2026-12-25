@@ -90,10 +90,6 @@ priv shareable extern service UnixSys {
     fn connect_unix(fd: i32, addr: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "connect";
     fn socketpair_unix(domain: i32, kind: i32, protocol: i32, mut fds: UnixFdPair) -> i32 fails { std.os.Errno } = "socketpair";
     fn fchmodat_unix(dirfd: i32, name: str, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
-    @target(os: "linux")
-    fn renameat2_unix(nr: i64, ...olddirfd: i64, oldpath: str, newdirfd: i64, newpath: str, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
-    @target(os: "macos")
-    fn renameatx_unix(from_dirfd: i32, from: str, to_dirfd: i32, to: str, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
     @target(os: "macos")
@@ -200,56 +196,12 @@ priv fn unix_fchmodat_raw(dirfd: i32, name: str, mode: u32, flags: i32) needs { 
     }
 }
 
-priv fn unix_linux_renameat2_nr() -> i64 fails { std.os.Errno } {
-    match std.rt.host_cpu_word() {
-        2u64 => 276i64,
-        1u64 => 316i64,
-        _ => match std.os.host_arch_raw() {
-            .Some(std.os.CpuArch.Aarch64) => {
-                std.rt.set_host_cpu_word(2u64)
-                276i64
-            },
-            .Some(std.os.CpuArch.X86_64) => {
-                std.rt.set_host_cpu_word(1u64)
-                316i64
-            },
-            .None => fail std.os.Errno { code: std.os.ENOSYS },
-        },
-    }
-}
-
 /// Atomically publishes `from` under `from_dirfd` to `to` under `to_dirfd` without replacing an
 /// existing entry or following a trailing symlink (`syscall(SYS_renameat2, ..., RENAME_NOREPLACE)`
 /// on Linux to stay within the `GLIBC_2.27` floor and musl; `renameatx_np(..., RENAME_EXCL)` on
 /// macOS), retrying `EINTR`. Fails `EEXIST` if any entry already stands at `to`.
 priv fn unix_publish_noreplace(from_dirfd: i32, from: str, to_dirfd: i32, to: str) needs { std.os.Libc } fails { std.os.Errno } {
-    if std.os.target() is .Linux {
-        let nr: i64 = unix_linux_renameat2_nr()?
-        let fdfd: i64 = from_dirfd.to_i64()
-        let tdfd: i64 = to_dirfd.to_i64()
-        let flags: i64 = std.os.RENAME_NOREPLACE.to_i64()
-        loop {
-            let got: std.os.Attempt<()> = try {
-                let _ = provide { UnixSys } { UnixSys.renameat2_unix(nr, fdfd, from, tdfd, to, flags)? }
-                .Done(())
-            } catch {
-                std.os.Errno { code } => std.os.interrupted(code),
-            }
-            if std.os.settle(got)? is .Some(_) { break }
-        }
-    } else if std.os.target() is .MacOs {
-        loop {
-            let got: std.os.Attempt<()> = try {
-                let _ = provide { UnixSys } { UnixSys.renameatx_unix(from_dirfd, from, to_dirfd, to, std.os.RENAME_EXCL)? }
-                .Done(())
-            } catch {
-                std.os.Errno { code } => std.os.interrupted(code),
-            }
-            if std.os.settle(got)? is .Some(_) { break }
-        }
-    } else {
-        fail std.os.Errno { code: std.os.ENOSYS }
-    }
+    unix_rename_at_flags(from_dirfd, from, to_dirfd, to, std.os.RENAME_NOREPLACE, std.os.RENAME_EXCL)?
 }
 
 /// Directory open mode that pins a directory without requiring read permission (`O_PATH` on Linux,
@@ -485,23 +437,23 @@ priv fn unix_listen_raw(raw: i32, backlog: i32) needs { std.os.Libc } fails { st
     }
 }
 
-/// `connect(2)` on a Unix-domain socket, retrying `EINTR`; `EISCONN` means an interrupted
-/// attempt already connected the socket.
-priv fn unix_connect_raw(fd: std.os.Fd, addr: UnixAddress, len: u32) needs { std.os.Libc } fails { std.os.Errno } {
+/// One `connect(2)` on a Unix-domain socket; `EISCONN` means an interrupted attempt already
+/// connected the socket.
+priv fn unix_connect_once(raw: i32, addr: UnixAddress, len: u32) fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
-    let raw: i32 = fd.borrow().raw_fd()
+    try { let _ = provide { UnixSys } { UnixSys.connect_unix(raw, addr, len)? } } catch {
+        std.os.Errno { code } => if code != std.os.EISCONN { fail std.os.Errno { code } },
+    }
+}
+
+/// [[unix_connect_once]], retrying `EINTR`.
+priv fn unix_connect_raw(raw: i32, addr: UnixAddress, len: u32) fails { std.os.Errno } {
     loop {
-        let got: std.os.Attempt<()> = try {
-            let _ = provide { UnixSys } { UnixSys.connect_unix(raw, addr, len)? }
-            .Done(())
-        } catch {
-            std.os.Errno { code } => if code == std.os.EISCONN {
-                .Done(())
-            } else {
-                std.os.interrupted(code)
-            },
+        match (try unix_connect_once(raw, addr, len)) {
+            .Ok(_) => break,
+            .Err(e) if e.code == std.os.EINTR => (),
+            .Err(e) => fail e,
         }
-        if std.os.settle(got)? is .Some(_) { break }
     }
 }
 
@@ -605,17 +557,32 @@ pub fn std.os.unix_listen_with_mode(path: str, backlog: i32, mode: u32) -> std.o
     fd
 }
 
-priv fn unix_connect_with(path: str, nonblocking: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+/// How long a dial waits for room in the listener's backlog: until there is some, not at all, or at
+/// most `ns` (`0`: until there is some).
+@derive(Copy)
+priv enum UnixDial { Blocking, NonBlocking, Within(u64) }
+
+priv fn unix_connect_with(path: str, dial: UnixDial) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     unix_path_ok(path)?
     let addr: UnixAddress = unix_address_of(path)
     let addr_len: u32 = unix_addr_len(path.len)
     let fd: std.os.Fd = unix_socket()?
+    let raw: i32 = fd.borrow().raw_fd()
     let setup_err: Option<i32> = try {
-        if nonblocking {
-            std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+        match dial {
+            .Blocking => unix_connect_raw(raw, addr, addr_len)?,
+            .NonBlocking => {
+                std.os.fcntl_nonblocking(raw, true)?
+                unix_connect_raw(raw, addr, addr_len)?
+            },
+            // No `poll` tells when a full backlog has room, so the kernel waits and a send timeout ends it.
+            .Within(ns) => {
+                if ns != 0 { net_linux_set_send_timeout(raw, ns)? }
+                unix_connect_once(raw, addr, addr_len)?
+                if ns != 0 { net_linux_set_send_timeout(raw, 0)? }
+            },
         }
-        unix_connect_raw(fd, addr, addr_len)?
         .None
     } catch {
         std.os.Errno { code } => .Some(code),
@@ -632,7 +599,14 @@ priv fn unix_connect_with(path: str, nonblocking: bool) -> std.os.Fd needs { std
 /// a missing or stale endpoint, and `ENOSYS` on Windows/Wasm. The returned linear `Fd` is
 /// non-inheritable; the descriptor closes on failure.
 pub fn std.os.unix_connect(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    unix_connect_with(path, false)?
+    unix_connect_with(path, .Blocking)?
+}
+
+/// [[std.os.unix_connect]] that fails `EAGAIN` once it has waited `ns` (`0`: without a limit) for room in
+/// the listener's backlog, or `EINTR` when a signal came first. Linux only: elsewhere a full backlog refuses the dial
+/// at once.
+priv fn std.unix_connect_within(path: str, ns: u64) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    unix_connect_with(path, .Within(ns))?
 }
 
 /// Non-blocking variant of [[std.os.unix_connect]]: sets `O_NONBLOCK` before calling `connect(2)`
@@ -640,7 +614,7 @@ pub fn std.os.unix_connect(path: str) -> std.os.Fd needs { std.os.Libc } fails {
 /// blocking, and closes the socket on any failure. To clear a stale socket file, try this first and
 /// unlink the file only on `ECONNREFUSED`: `EAGAIN` and `EINPROGRESS` come from a live listener.
 pub fn std.os.unix_connect_nonblocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    unix_connect_with(path, true)?
+    unix_connect_with(path, .NonBlocking)?
 }
 
 priv fn unix_pair_with(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
@@ -706,16 +680,7 @@ pub fn std.os.unix_pair_nonblocking() -> (std.os.Fd, std.os.Fd) needs { std.os.L
 /// on Windows/Wasm.
 pub fn std.os.unix_accept(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
-    let fd: std.os.Fd = accept_posix_fd(listener.borrow().raw_fd(), 128, false)?
-    if std.os.target() is .MacOs {
-        errdefer std.os.close_quiet(move fd)
-        // Darwin inherits SO_NOSIGPIPE from unix_listen. Setting it again after the
-        // peer closes fails with EINVAL even when there are still bytes to read.
-        if std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? == 0 {
-            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
-        }
-    }
-    fd
+    std.os.accept(listener)?
 }
 
 /// The peer's PID, effective uid and gid on connected Unix-domain socket `fd`: an exact 12-byte

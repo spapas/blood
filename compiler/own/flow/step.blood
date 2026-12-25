@@ -140,14 +140,15 @@ priv fn flow_use(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, loans: LoanTab
     if cur.discover && u.op == id {
         if loans.use_loan[ui] is Option.Some(loan) {
             let base = flow_holder_base(d, path)
-            let parents = if path_is_scope_frame(d, path) || flow_is_frame_handle(d, path) { flow_frame_alias_parents(g, d, loans, cur.origins, path) } else { flow_inherited_words(d, cur.origins, base) }
+            let is_frame = path_is_scope_frame(d, path) || flow_is_frame_handle(d, path)
+            let parents = if is_frame { flow_frame_alias_parents(g, d, loans, cur.origins, path) } else { flow_inherited_words(d, cur.origins, base) }
             let place = g.place_view(u.place)
             let storage = d.type_own[blood.Ordinal.index(place.ty)]
             if !storage.holds_ref && place.root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) < g.header.param_count.to_u64() && g.local_of(local).binder == blood.Binder.Move {
                 let root_own = d.type_own[blood.Ordinal.index(g.local_of(local).ty)]
                 if !root_own.holds_ref { for parent in mut parents { parent = 0 } }
             }
-            flow_push_parent_edge(mut cur, loan, parents)
+            flow_push_parent_edge(mut cur, loans, loan, parents, if is_frame { .Direct } else { .Storage })
         }
     }
     if m.rpo.use_consumer[ui] == id && m.releases[ui] == blood.Release.Take { flow_take(g, d, m, loans, mut cur, site, id) }
@@ -271,49 +272,76 @@ priv fn flow_call_errors(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id:
 priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) {
     // A plain-bits result holds no borrow, whatever the callee's generic `T` result may hold
     // (`apply<u64>(x, |n| n + 1)` returned as is), as binding it to a local already says.
-    let rown = d.type_own[blood.Ordinal.index(g.temp_ty(dst))]
+    let dst_ty = g.temp_ty(dst)
+    let rown = d.type_own[blood.Ordinal.index(dst_ty)]
     let result = if own_is_bits(rown) && !rown.holds_ref { Option<OwnPathId>.None } else { flow_root(d, blood.cfg.Root.Temp { temp: dst }) }
     let si = oracle_sig_idx(oracle, blood.Ordinal.index(id))
     if si != std.u32.MAX {
         let sig = oracle.summaries[si.to_u64()]
         let oi = blood.Ordinal.index(id)
         if sig.result_origins.len() > 0 && result is Option.Some(root) {
-            let plain = flow_holds_none_held(rown)
-            for ri in 0..sig.result_origins[0].len() {
+            let plain = flow_ty_holds_none_held(d, loans, dst_ty, rown)
+            let direct: Option<(OwnPathId, u64, u64)> = .None
+            if g.op_view(id) is .Call { callee: .Slot { .. }, .. }
+                && g.type_node(g.temp_ty(dst)) is .Some(.Slice { .. }) && flow_slice_elem_can_hold(d, g, g.temp_ty(dst))
+                && sg_direct_slice(sig) is .Some((p, ri, sri)) && p.input.to_u64() < args.len()
+                && flow_arg_path(g, d, args[p.input.to_u64()]) is .Some(base)
+                && flow_extend(d, base, p.steps) is .Some(path)
+                && path_handle(d, root) == HandleKind.Slice
+                && loans.op_loans[oi].any({ lid => loans.metas[blood.Ordinal.index(lid)].kind == sig.result_origins[0][ri].kind
+                    && is_seeded_result_loan(loans, id, blood.Ordinal.index(lid), path, flow_is_slot_source(loans, oi, 0, ri, sri)) }) {
+                direct = .Some((path, ri, sri))
+            }
+            if direct is .Some((path, ri, sri)) {
+                // The callee returns a slice of these exact cells. Its elements are the
+                // same existing handles, including writable ones, rather than reborrows
+                // through the source. The ordinary root loan still protects the backing.
                 let row = sig.result_origins[0][ri]
-                let into = flow_extend_catch(d, root, row.out_steps, 0)
-                let exact_row = flow_slot_row_is_exact(loans, oi, ri) && flow_extend(d, root, row.out_steps) is Option.Some
-                for sri in 0..row.sources.len() {
-                    let source = row.sources[sri]
-                    if plain && source is blood.OriginSource.Held { continue }
-                    let want_slot = flow_is_slot_source(loans, oi, 0u32, ri, sri)
-                    let bits = flow_sigma(g, d, mode, oracle, loans, mut cur, id, args, source, want_slot)
-                    if rown.is_borrowed_fd { flow_peel_borrowed_fd(g, d, mode, loans, mut cur, mut bits) }
-                    // A formal whose argument lends its own slot, as the root source (`id_vv(v)`): the
-                    // result's root reference is that slot's address or a view reached through it,
-                    // and holds the slot loan (`bits`). Only an uncollapsed concrete body summary (no
-                    // non-callback `from` ceiling, no `MAX_VIEW_PATHS`/`MAX_TYPE_DEPTH`/recursive cut,
-                    // and `out_steps` itself a `view`/`mut` in the callee's return type) guarantees
-                    // that any `[Deref, ..]` storing `x` has its own `ResultOrigin` row, so `bits`
-                    // stays on `slot` alone there and `peel_vv(id_vv(v))` hands back `v`'s referent,
-                    // not its cell. Collapsed, ceiled, bodiless, or cut summaries cover the whole
-                    // return subtree with `out_steps`, so `bits` must spread across `into`'s subtree too.
-                    // Either way, a root source proves no positional identity (`pick(x) -> view (view P)
-                    // from { x }` returning `x.p`), so every slot behind `Deref` takes all `arg` holds.
-                    let slot_arg = flow_slot_root_arg(g, d, loans, id, args, source)
-                    let into_slot = d.path_view_slot[blood.Ordinal.index(into)]
-                    let inner = flow_child(d, into, blood.PathStep.Deref)
-                    if slot_arg is Option.Some(arg) && into_slot is Option.Some(slot) && inner is Option.Some(deref) {
-                        if exact_row {
-                            flow_slot_add(mut cur.origins, slot, bits)
+                let want_slot = flow_is_slot_source(loans, oi, 0, ri, sri)
+                let bits = flow_sigma(g, d, mode, oracle, loans, mut cur, id, args, row.sources[sri], want_slot)
+                for li in own_bits(bits, loans.metas.len()) {
+                    if loans.metas[li].kind != row.kind || !is_seeded_result_loan(loans, id, li, path, want_slot) { own_clear(mut bits, 0, li) }
+                }
+                flow_path_add(d, mut cur.origins, root, bits)
+                flow_lend_held(g, d, loans, mut cur.origins, path, root, false)
+            } else {
+                for ri in 0..sig.result_origins[0].len() {
+                    let row = sig.result_origins[0][ri]
+                    let into = flow_extend_catch(d, root, row.out_steps, 0)
+                    let exact_row = flow_slot_row_is_exact(loans, oi, ri) && flow_extend(d, root, row.out_steps) is .Some(_)
+                    let row_plain = plain || flow_slice_elem_row_plain(d, g, g.temp_ty(dst), row.out_steps)
+                    for sri in 0..row.sources.len() {
+                        let source = row.sources[sri]
+                        if row_plain && flow_plain_drops_source(source) { continue }
+                        let want_slot = flow_is_slot_source(loans, oi, 0, ri, sri)
+                        let bits = flow_sigma(g, d, mode, oracle, loans, mut cur, id, args, source, want_slot)
+                        if rown.is_borrowed_fd { flow_peel_borrowed_fd(g, d, mode, loans, mut cur, mut bits) }
+                        // A formal whose argument lends its own slot, as the root source (`id_vv(v)`): the
+                        // result's root reference is that slot's address or a view reached through it,
+                        // and holds the slot loan (`bits`). Only an uncollapsed concrete body summary (no
+                        // non-callback `from` ceiling, no `MAX_VIEW_PATHS`/`MAX_TYPE_DEPTH`/recursive cut,
+                        // and `out_steps` itself a `view`/`mut` in the callee's return type) guarantees
+                        // that any `[Deref, ..]` storing `x` has its own `ResultOrigin` row, so `bits`
+                        // stays on `slot` alone there and `peel_vv(id_vv(v))` hands back `v`'s referent,
+                        // not its cell. Collapsed, ceiled, bodiless, or cut summaries cover the whole
+                        // return subtree with `out_steps`, so `bits` must spread across `into`'s subtree too.
+                        // Either way, a root source proves no positional identity (`pick(x) -> view (view P)
+                        // from { x }` returning `x.p`), so every slot behind `Deref` takes all `arg` holds.
+                        let slot_arg = flow_slot_root_arg(g, d, loans, id, args, source)
+                        let into_slot = d.path_view_slot[blood.Ordinal.index(into)]
+                        let inner = flow_child(d, into, blood.PathStep.Deref)
+                        if slot_arg is .Some(arg) && into_slot is .Some(slot) && inner is .Some(deref) {
+                            if exact_row {
+                                flow_slot_add(mut cur.origins, slot, bits)
+                            } else {
+                                flow_path_add_tree(d, mut cur.origins, into, bits)
+                            }
+                            let held = flow_read_words(d, cur.origins, flow_read_path(d, arg))
+                            live_or(mut held, 0, flow_inherited_words(d, cur.origins, arg), 0, held.len())
+                            flow_path_add_tree(d, mut cur.origins, deref, held)
                         } else {
                             flow_path_add_tree(d, mut cur.origins, into, bits)
                         }
-                        let held = flow_read_words(d, cur.origins, flow_read_path(d, arg))
-                        live_or(mut held, 0, flow_inherited_words(d, cur.origins, arg), 0, held.len())
-                        flow_path_add_tree(d, mut cur.origins, deref, held)
-                    } else {
-                        flow_path_add_tree(d, mut cur.origins, into, bits)
                     }
                 }
             }
@@ -324,12 +352,16 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
         // the callee's numbering, so each error takes them all.
         let errors = flow_call_errors(g, d, mode, id)
         for eroot in errors {
+            // Error rows (result_origins[1..]) share flow_slice_elem_row_plain; fails is nominal.
+            let eroot_ty = flow_root_ty(g, d.tree.paths[blood.Ordinal.index(eroot)].root)
             for e in 1..sig.result_origins.len() {
                 for ri in 0..sig.result_origins[e].len() {
                     let row = sig.result_origins[e][ri]
                     let into = flow_extend(d, eroot, row.out_steps) ?? eroot
+                    let row_plain = eroot_ty is .Some(ty) && flow_slice_elem_row_plain(d, g, ty, row.out_steps)
                     for sri in 0..row.sources.len() {
                         let source = row.sources[sri]
+                        if row_plain && flow_plain_drops_source(source) { continue }
                         let want_slot = flow_is_slot_source(loans, oi, e.to_u32(), ri, sri)
                         let bits = flow_sigma(g, d, mode, oracle, loans, mut cur, id, args, source, want_slot)
                         flow_path_add_tree(d, mut cur.origins, into, bits)
@@ -367,7 +399,9 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
         // exit summary describes simultaneous incoming-value transfers: neither an exact transfer
         // (`b.v = a.v; a.v = src`), a second source on the same row, nor a truncated row may read
         // back a sibling's newly deposited loans in canonical order.
-        let stage_escapes = sig.escapes.len() > 1 || (sig.escapes.len() == 1 && sig.escapes[0].sources.len() > 1) || (oi < loans.esc_trunc_rows.len() && loans.esc_trunc_rows[oi].len() > 0)
+        let escape_ctx = FlowEscapeCtx { g, d, oracle, loans, args, id }
+        let direct_move = flow_whole_move(escape_ctx, cur, sig)
+        let stage_escapes = direct_move is .Some(_) || sig.escapes.len() > 1 || (sig.escapes.len() == 1 && sig.escapes[0].sources.len() > 1) || (oi < loans.esc_trunc_rows.len() && loans.esc_trunc_rows[oi].len() > 0)
         let staged: Vec<PendingStore> = []
         for ri in 0..sig.escapes.len() {
             let row = sig.escapes[ri]
@@ -377,24 +411,28 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
             // no borrow, and a value that holds no reference keeps none of a callable's captures,
             // as `flow_callback_captures` reads it (`m.with_value_mut(i, |mut e| { if flag { .. } })`
             // over a `Map<K, FormEntry>`).
-            let own = d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[row.into_param.to_u64()]))]
+            let into_ty = sg_arg_ty(g, args[row.into_param.to_u64()])
+            let own = d.type_own[blood.Ordinal.index(into_ty)]
             if own_is_bits(own) && !own.holds_ref && !own.has_param { continue }
-            let refless = !own.holds_ref && !own.has_param
-            let plain = flow_holds_none_held(own)
+            let refless = !flow_ty_may_borrow(d, loans, into_ty)
+            let plain = refless && !flow_elem_own_holds_concrete(own)
+            let row_plain = plain || flow_slice_elem_row_plain(d, g, into_ty, row.into_steps)
             if flow_arg_path(g, d, args[row.into_param.to_u64()]) is Option.Some(base) {
                 if flow_extend(d, base, row.into_steps) is Option.Some(into_raw) {
                     let into_trunc = oi < loans.esc_trunc_rows.len() && loans.esc_trunc_rows[oi].contains(ri.to_u32())
                     let into = if into_trunc { d.tree.paths[blood.Ordinal.index(into_raw)].up ?? into_raw } else { into_raw }
-                    let scoped = row.sources.any(|s| s is blood.OriginSource.ScopedService)
                     for sri in 0..row.sources.len() {
                         let source = row.sources[sri]
                         if refless && flow_callable_source(g, args, source) { continue }
                         // A reference-free concrete container (`Map<str, u64>`, `Map<u64, BoxVal>`)
                         // cannot retain a self-referential borrow from a generic same-parameter escape
                         // row (e.g. `Map.for_each_mut<K, V>` passing `m.keys[i]` and `mut m.values[i]`).
-                        if plain && (source is blood.OriginSource.Held || (source.input() is Option.Some(src_i) && src_i == row.into_param)) { continue }
+                        if (row_plain && flow_plain_drops_source(source))
+                            || (plain && (source.input() is .Some(src_i) && src_i == row.into_param)) { continue }
                         let want_slot = flow_is_slot_source(loans, oi, std.u32.MAX, ri, sri)
-                        let bits = flow_escape_source(FlowEscapeCtx { g, d, oracle, loans, args, id }, cur, source, row.kind, scoped, want_slot)
+                        let transfer: blood.EscapeTransfer = if direct_move is .Some((index, _, _)) && index == ri { .MoveWhole }
+                            else if row.transfer is .CopyHeld { .CopyHeld } else { .Borrow }
+                        let bits = flow_escape_source(escape_ctx, mut cur, source, row.kind, want_slot, transfer)
                         if stage_escapes {
                             let plan = flow_plan_store_backing(g, d, loans, mut cur, into, bits, into_trunc, flow_call_store_kind(g, oi))
                             if plan.bits.len() > 0 { staged.push(move plan) }
@@ -405,6 +443,9 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                 }
             }
         }
+        // Child loans of a proven whole move travel to their corresponding positions. Read
+        // them before any staged deposits; the root's own loans still cover the whole value.
+        if direct_move is .Some((_, source, into)) { flow_copy_paths(g, d, loans, mut cur.origins, source, into, false) }
         for plan in staged { flow_commit_store_backing(d, loans, mut cur.origins, plan) }
     }
 }
@@ -418,13 +459,33 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
 priv fn flow_holds_none_held(own: TypeOwn) -> bool {
     !own.holds_ref && !own.has_param && !own.is_scope_frame && !own.is_task
 }
+
+/// Like `flow_holds_none_held`, also discharging `has_param` types proved borrow-free by body-own
+/// `std.Storable` evidence (`flow_ty_may_borrow`), while failing closed on concrete handles
+/// (`flow_elem_own_holds_concrete`), refused, or out-of-range types.
+@inline
+priv fn flow_ty_holds_none_held(
+    d: BodyDomains,
+    loans: LoanTable,
+    ty: blood.TyId,
+    own: TypeOwn,
+) -> bool {
+    !flow_elem_own_holds_concrete(own) && !flow_ty_may_borrow(d, loans, ty)
+}
+
+/// Whether `eo` can hold a borrow or handle through a concrete (non-`has_param`) field or
+/// refused kind. Shared by `flow_elem_ty_can_hold`, `flow_ty_holds_none_held`, `flow_call`, and
+/// `sg_buf_copy_holds`.
+priv fn flow_elem_own_holds_concrete(eo: TypeOwn) -> bool {
+    eo.holds_ref || eo.is_scope_frame || eo.is_task || eo.has_closure || eo.is_borrowed_fd || eo.kind_refused is .Some
+}
 /// Whether a slice element type `elem` can hold a reference, open generic, `ScopeFrame`, task,
 /// closure, borrowed fd, or refused kind. Fails closed (`true`) when `elem` is out of range.
 priv fn flow_elem_ty_can_hold(d: BodyDomains, elem: blood.TyId) -> bool {
     let ei = blood.Ordinal.index(elem)
     if ei >= d.type_own.len() { return true }
     let eo = d.type_own[ei]
-    !flow_holds_none_held(eo) || eo.has_closure || eo.is_borrowed_fd || eo.kind_refused is Option.Some
+    eo.has_param || flow_elem_own_holds_concrete(eo)
 }
 /// Whether `ty` is a slice whose element type can hold a handle, failing closed (`true`) if `ty`
 /// is out of range or not a `TyNode.Slice`.
@@ -434,6 +495,12 @@ priv fn flow_slice_elem_can_hold(d: BodyDomains, g: blood.cfg.Cfg, ty: blood.TyI
         return flow_elem_ty_can_hold(d, elem)
     }
     true
+}
+/// Whether a result or escape row steps into a slice element that holds no handle, so a
+/// `Held` or `CopiedReadOnly` source on that row carries nothing into the target. Fails closed
+/// (`false`) unless the first step is `Element` and the slice element cannot hold a handle.
+priv fn flow_slice_elem_row_plain(d: BodyDomains, g: blood.cfg.Cfg, ty: blood.TyId, steps: Vec<blood.PathStep>) -> bool {
+    steps.len() > 0 && steps[0] is .Element && !flow_slice_elem_can_hold(d, g, ty)
 }
 /// Whether slice path `path`'s element type can hold a handle, failing closed (`true`) if `path`
 /// is out of range, not a `HandleKind.Slice`, or lacks a recorded slice element type.
@@ -467,7 +534,14 @@ priv fn flow_callable_source(g: blood.cfg.Cfg, args: Vec<blood.cfg.Arg>, source:
     let ti = blood.Ordinal.index(sg_arg_ty(g, args[input.to_u64()]))
     ti < g.types.nodes.len() && (g.types.nodes[ti] is blood.TyNode.Closure | blood.TyNode.Fn)
 }
-priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>) {
+/// Whether `BufCopyBytes` can hold borrowed elements: the oracle's cached intrinsic summary is
+/// the single source of truth; a missing oracle entry fails closed to `sg_buf_copy_holds`.
+priv fn flow_buf_copy_holds(g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>) -> bool {
+    if args.len() != 5 { return false }
+    let si = oracle_sig_idx(oracle, blood.Ordinal.index(id))
+    if si != std.u32.MAX { oracle.summaries[si.to_u64()].escapes.len() > 0 } else { sg_buf_copy_holds(g, .None, d, args) }
+}
+priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>) {
     if args.len() == 0 { return }
     let base = flow_arg_path(g, d, args[0]) ?? return
     if row is blood.intrinsics.IntrinsicId.BufPush || row is blood.intrinsics.IntrinsicId.BufPushWithinCap || row is blood.intrinsics.IntrinsicId.BufSet {
@@ -478,6 +552,12 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut c
                     flow_store_paths(g, d, loans, mut cur, source, into)
                 }
             }
+        }
+    } else if row is .BufCopyBytes && flow_buf_copy_holds(g, d, oracle, id, args) {
+        if flow_arg_path(g, d, args[2]) is .Some(source)
+            && flow_child(d, source, blood.PathStep.Element) is .Some(elements)
+            && flow_child(d, base, blood.PathStep.Element) is .Some(into) {
+            flow_store_paths(g, d, loans, mut cur, flow_read_path(d, elements), into)
         }
     } else if row is blood.intrinsics.IntrinsicId.AtomicIntoInner {
         let arg_own = d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[0]))]
@@ -518,10 +598,10 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut c
             }
             if cur.discover {
                 if whole_lid is Option.Some(wl) {
-                    flow_push_parent_edge(mut cur, wl, inherited.clone())
+                    flow_push_parent_edge(mut cur, loans, wl, inherited, .Direct)
                     let whole_bits = flow_single(wl, w)
-                    if left_lid is Option.Some(ll) { flow_push_parent_edge(mut cur, ll, whole_bits.clone()) }
-                    if right_lid is Option.Some(rl) { flow_push_parent_edge(mut cur, rl, whole_bits) }
+                    if left_lid is .Some(ll) { flow_push_parent_edge(mut cur, loans, ll, whole_bits, .Direct) }
+                    if right_lid is .Some(rl) { flow_push_parent_edge(mut cur, loans, rl, whole_bits, .Direct) }
                 }
             }
             let bounds = Vec.filled(w, 0u64)
@@ -597,7 +677,7 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut c
             for lid in loans.op_loans[blood.Ordinal.index(id)] {
                 let li = blood.Ordinal.index(lid)
                 if loans.metas[li].site == id && loans.metas[li].role == LoanRole.Result && loans.metas[li].lender_len > 0 {
-                    if cur.discover { flow_push_parent_edge(mut cur, blood.Ordinal.of(li), inherited) }
+                    if cur.discover { flow_push_parent_edge(mut cur, loans, blood.Ordinal.of(li), inherited, .Storage) }
                     own_set(mut bits, 0, li)
                 }
             }
@@ -789,8 +869,91 @@ priv struct FlowStepCtx {
     priv loans: view LoanTable
 }
 
-/// Pre-touch `Op.Read` origin propagation: copy source paths, strip non-move entry storage loans (except spliced inline captures)
-/// on non-lent non-reference takes, attach the use loan for retained reads, and copy taint.
+/// Which root `Storage` entry loans a non-lent `Release.Take` may strip from its destination
+/// temporary's root slot, computed once per read so the bit scan stays pure metadata checks.
+@derive(Copy, Eq)
+priv enum TakeStrip {
+    /// Borrow-free value (concrete ref-free or `std.Storable`-bounded): drop any non-move root
+    /// `Storage` entry loan except spliced inline captures.
+    AllNonMove
+    /// Open value moved whole from uncut, non-reference `mut` parameter `input`: drop only that
+    /// parameter's own `Mut` root `Storage` entry loan, keeping all `view`, callable-capture,
+    /// `Held`, and foreign-parameter loans. `flow_seed_entry_loans` only mints a separate
+    /// lenderless `Held` entry loan for projected `mut` slots (`has_steps`), so incoming borrows
+    /// of a bare unbounded `mut T` (such as `std.BinaryHeap.replace_slot`) are not yet separated
+    /// from its root `Storage` loan and remain a separate gap.
+    OwnMutRoot { input: u32 }
+    /// Open, cut, or refused value not moved whole from an uncut `mut` parameter: keep every loan.
+    KeepAll
+}
+
+/// Computes the `TakeStrip` policy for a non-lent `Release.Take` of `place` (at `path`) into a
+/// temporary of type `made_ty`, failing closed to `KeepAll` on out-of-range or refused types.
+priv fn flow_take_strip(
+    ctx: FlowStepCtx,
+    place: blood.cfg.PlaceId,
+    path: OwnPathId,
+    made_ty: blood.TyId,
+) -> TakeStrip {
+    let pi = blood.Ordinal.index(place)
+    if pi >= ctx.g.places.rows.len() { return .KeepAll }
+    let p = ctx.g.places.rows[pi]
+    if !flow_ty_may_borrow(ctx.d, ctx.loans, p.ty)
+        && !flow_ty_may_borrow(ctx.d, ctx.loans, made_ty) {
+        return .AllNonMove
+    }
+    if p.steps.len() != 0 { return .KeepAll }
+    let .Local { local } = p.root else { return .KeepAll }
+    let iu = blood.Ordinal.index(local)
+    if iu < ctx.loans.spliced_captures.to_u64() { return .KeepAll }
+    if iu >= ctx.g.header.param_count.to_u64() || iu >= ctx.g.locals.rows.len() {
+        return .KeepAll
+    }
+    let param = ctx.g.locals.rows[iu]
+    if param.binder != .Mut { return .KeepAll }
+    let pti = blood.Ordinal.index(param.ty)
+    let sti = blood.Ordinal.index(p.ty)
+    let mti = blood.Ordinal.index(made_ty)
+    let n_own = ctx.d.type_own.len()
+    if pti >= n_own || sti >= n_own || mti >= n_own { return .KeepAll }
+    let pown = ctx.d.type_own[pti]
+    let sown = ctx.d.type_own[sti]
+    let mown = ctx.d.type_own[mti]
+    if pown.holds_ref || pown.kind_refused is .Some { return .KeepAll }
+    if sown.holds_ref || sown.kind_refused is .Some { return .KeepAll }
+    if mown.holds_ref || mown.kind_refused is .Some { return .KeepAll }
+    let input = iu.to_u32()
+    if own_param_path_held(ctx.d, input, []) { return .KeepAll }
+    if flow_entry_opaque_path(ctx.d, path) || ctx.d.unslotted_cut_roots.contains(path) {
+        return .KeepAll
+    }
+    .OwnMutRoot { input }
+}
+
+/// Whether root entry loan `li` is stripped under a per-read `TakeStrip` policy.
+@inline
+priv fn flow_take_strips_entry_loan(ctx: FlowStepCtx, strip: TakeStrip, li: u64) -> bool {
+    let meta = ctx.loans.metas[li]
+    if !(meta.starts is .BlockEntry) || !(meta.role is .Entry) {
+        return false
+    }
+    let .External { origin: .Storage { input, steps } } = meta.source else { return false }
+    if steps.len() != 0 { return false }
+    match strip {
+        .KeepAll => false
+        .OwnMutRoot { input: own_in } => input == own_in && meta.kind == .Mut
+        .AllNonMove => {
+            if input < ctx.loans.spliced_captures { return false }
+            let iu = input.to_u64()
+            iu < ctx.g.header.param_count.to_u64() && iu < ctx.g.locals.rows.len()
+                && ctx.g.locals.rows[iu].binder != .Move
+        }
+    }
+}
+
+/// Pre-touch `Op.Read` origin propagation: copy source paths, strip eligible non-move entry
+/// storage loans (`flow_take_strip`) on non-lent non-reference takes while keeping foreign and
+/// `view` entry loans on open types, attach the use loan for retained reads, and copy taint.
 priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blood.cfg.TempId, site: blood.cfg.UseId) {
     let ui = blood.Ordinal.index(site)
     let u = ctx.g.uses.rows[ui]
@@ -800,37 +963,38 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
     flow_copy_paths(ctx.g, ctx.d, ctx.loans, mut cur.origins, path, into, true)
     let dti = blood.Ordinal.index(dst)
     let rel = ctx.m.releases[ui]
-    if rel == blood.Release.Take && ctx.m.temp_mode[dti] != ValMode.Lent && !ctx.d.type_own[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(s_place)].ty)].holds_ref {
+    let made_ty = ctx.g.temps.rows[dti]
+    let made = ctx.d.type_own[blood.Ordinal.index(made_ty)]
+    if rel == blood.Release.Take && ctx.m.temp_mode[dti] != ValMode.Lent
+        && !own_place_holds_ref(ctx.g, ctx.d, s_place, true)
+        && !made.holds_ref && made.kind_refused is .None {
         if ctx.d.path_view_slot[blood.Ordinal.index(into)] is Option.Some(slot) {
             let off = cur.origins.slot_off[blood.Ordinal.index(slot)]
             if off != std.u32.MAX {
-                let ws = cur.origins.word_stride.to_u64()
-                let base = off.to_u64()
-                let n = ctx.loans.metas.len()
-                for wi in 0..ws {
-                    let word = cur.origins.words[base + wi]
-                    let rem = word
-                    while rem != 0 {
-                        let b = rem.trailing_zeros()
-                        let li = (wi << 6) + b
-                        if li >= n { break }
-                        if ctx.loans.metas[li].starts is blood.cfg.Point.BlockEntry {
-                            if ctx.loans.metas[li].source is LoanSource.External { origin: blood.OriginSource.Storage { input, steps } } {
-                                if steps.len() == 0 && input >= ctx.loans.spliced_captures && ctx.g.locals.rows[input.to_u64()].binder != blood.Binder.Move {
-                                    word = word & ~(1u64 << b)
-                                }
+                let strip = flow_take_strip(ctx, s_place, path, made_ty)
+                if !(strip is .KeepAll) {
+                    let ws = cur.origins.word_stride.to_u64()
+                    let base = off.to_u64()
+                    let n = ctx.loans.metas.len()
+                    for wi in 0..ws {
+                        let word = cur.origins.words[base + wi]
+                        let rem = word
+                        while rem != 0 {
+                            let b = rem.trailing_zeros()
+                            let li = (wi << 6) + b
+                            if li >= n { break }
+                            if flow_take_strips_entry_loan(ctx, strip, li) {
+                                word = word & ~(1u64 << b)
                             }
+                            rem = rem & (rem - 1)
                         }
-                        rem = rem & (rem - 1)
+                        cur.origins.words[base + wi] = word
                     }
-                    cur.origins.words[base + wi] = word
                 }
             }
         }
     }
     let copies = u.how == blood.cfg.Use.Copy
-    let made_ty = ctx.g.temps.rows[dti]
-    let made = ctx.d.type_own[blood.Ordinal.index(made_ty)]
     let closure_own = flow_read_closure_own(ctx.d, made_ty, made)
     // A `mut` read is a reborrow the value holds, even a slice's bits (`mut_slice_args`).
     if !copies && rel == blood.Release.Read && (!(own_kind_bits(made) || own_closure_lent(made)) || u.how == blood.cfg.Use.Mut || closure_own) {
@@ -855,25 +1019,11 @@ priv fn flow_step_discover_result_loans(ctx: FlowStepCtx, mut cur: StateCursor, 
         let loan = ctx.loans.metas[li]
         if loan.site != id || loan.role != LoanRole.Result || loan.lender_len == 0 || loan.starts is blood.cfg.Point.BlockEntry { continue }
         let path = ctx.loans.lender_pool[loan.lender_off.to_u64()]
-        let parents = if path_is_scope_frame(ctx.d, path) { flow_frame_alias_parents(ctx.g, ctx.d, ctx.loans, cur.origins, path) }
+        let is_frame = path_is_scope_frame(ctx.d, path)
+        let parents = if is_frame { flow_frame_alias_parents(ctx.g, ctx.d, ctx.loans, cur.origins, path) }
             else if flow_slot_address(ctx.g, ctx.loans, li) { flow_inherited_ancestors(ctx.d, cur.origins, path) }
             else { flow_inherited_words(ctx.d, cur.origins, path) }
-        if loan.source is LoanSource.MoveParamStorage {
-            let n = ctx.loans.metas.len()
-            for wi in 0..parents.len() {
-                let word = parents[wi]
-                let rem = word
-                while rem != 0 {
-                    let b = rem.trailing_zeros()
-                    let pi = (wi << 6) + b
-                    if pi >= n { break }
-                    if ctx.loans.metas[pi].starts is blood.cfg.Point.BlockEntry { word = word & ~(1u64 << b) }
-                    rem = rem & (rem - 1)
-                }
-                parents[wi] = word
-            }
-        }
-        flow_push_parent_edge(mut cur, blood.Ordinal.of(li), parents)
+        flow_push_parent_edge(mut cur, ctx.loans, blood.Ordinal.of(li), parents, if is_frame { .Direct } else { .Storage })
     }
 }
 
@@ -958,7 +1108,7 @@ priv fn flow_step_frame_aliases(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64)
                 let lender = ctx.loans.lender_pool[meta.lender_off.to_u64()]
                 let base = flow_holder_base(ctx.d, lender)
                 if base != lender || ctx.d.tree.paths[blood.Ordinal.index(lender)].root is blood.cfg.Root.Temp {
-                    flow_push_parent_edge(mut cur, lid, flow_frame_alias_parents(ctx.g, ctx.d, ctx.loans, cur.origins, lender))
+                    flow_push_parent_edge(mut cur, ctx.loans, lid, flow_frame_alias_parents(ctx.g, ctx.d, ctx.loans, cur.origins, lender), .Direct)
                 }
             }
         }
@@ -978,7 +1128,7 @@ priv fn flow_step_op_loans(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, id: 
             let mint_def = match meta.source {
                 LoanSource.Arena | LoanSource.ScopedCell => true
                 LoanSource.External { origin: blood.OriginSource.ScopedService { .. } } => true
-                LoanSource.Static => meta.lender_len == 0
+                LoanSource.Static => meta.lender_len == 0 && !(meta.role is LoanRole.Copy)
                 _ => false
             }
             if mint_def {
@@ -1030,7 +1180,7 @@ priv fn flow_step(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, oracle: Calle
             if !(row is blood.intrinsics.IntrinsicId.SliceSplitAtMut) {
                 flow_call(g, d, m, loans, oracle, mut cur, id, dst, args)
             }
-            flow_intrinsic(g, d, loans, mut cur, id, dst, row, args)
+            flow_intrinsic(g, d, loans, oracle, mut cur, id, dst, row, args)
         }
         _ => ()
     }

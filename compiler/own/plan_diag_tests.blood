@@ -157,6 +157,38 @@ test "own diagnostics retain argument positions and translate causal op to expre
     assert ext_worker.args[0] is blood.DiagArg.Word { text } && text == "unshared_extern"
     assert ext_worker.args[1] is blood.DiagArg.Num { n } && n == ext_orig.a
     assert ext_worker.args[2] is blood.DiagArg.Num { n } && n == ext_orig.b
+    let u64_tree = blood.TyTree {
+        types: blood.Types { nodes: [.Int { signed: false, bits: 64 }] },
+        root: blood.Ordinal.of(0),
+    }
+    let moved_worker = render_diag(g, CheckDiag {
+        code: .WorkerViolation, site: .Whole,
+        why: .Worker {
+            violation: .CaptureNotPortable,
+            capture: .Some(WorkerCapture { pres_local: 2, mode: .Move, ty: u64_tree.clone() }),
+        },
+    })
+    assert moved_worker.args.len() == 4
+    assert moved_worker.args[0] is .Word(text) && text == "capture_not_portable"
+    assert moved_worker.args[1] is .Num(n) && n == 2
+    assert moved_worker.args[2] is .Ty
+    assert moved_worker.args[3] is .Conv(b) && b is .Move
+    let lin_worker = render_diag(g, CheckDiag {
+        code: .WorkerViolation, site: .Whole,
+        why: .Worker {
+            violation: .LinearCapture,
+            capture: .Some(WorkerCapture { pres_local: 1, mode: .View, ty: u64_tree }),
+        },
+    })
+    assert lin_worker.args.len() == 4
+    assert lin_worker.args[0] is .Word(text) && text == "linear_capture"
+    assert lin_worker.args[1] is .Num(n) && n == 1
+    assert lin_worker.args[3] is .Conv(b) && b is .View
+    let bare_worker = render_diag(g, CheckDiag {
+        code: .WorkerViolation, site: .Whole,
+        why: .Worker { violation: .CaptureNotPortable },
+    })
+    assert bare_worker.args.len() == 1
 }
 
 test "own diagnostics preserve empty evidence and parameter tags" {
@@ -352,6 +384,53 @@ priv fn pd_reject(g: blood.cfg.Cfg, env: blood.Sigs, callees: Vec<Option<blood.F
         blood.Rejected { diags } => diags[0].clone()
         blood.Unsupported { feature, site, rule } => fail blood.Unsupported { feature, site, rule }
     }
+}
+
+test "generic borrow hints explain std.Storable for owned state and copied locals" {
+    let src = """
+        ${STRICT_STD}${P0_STD}namespace p
+        struct State<S> { total: u64, own: S }
+        struct Input { given: u64 }
+        fn step<S>(mut s: State<S>, i: Input, f: fn(mut State<S>, Input) -> ()) { f(mut s, i) }
+        fn add(mut s: State<str>, i: Input) { s.total += i.given }
+        fn bad() {
+            let s = State<str> { total: 0, own: "" }
+            for n in 0u64..3 {
+                let i = Input { given: n }
+                step(mut s, i, add)
+            }
+        }
+        """
+    let names = blood.drive_core.slot_names_of(Option<blood.Presentation>.None)
+    let state = compile_probe_closed(src, ".bad")?
+    assert state.verdict == "live_view"
+    let live = pd_reject(state.cfg, state.env, state.callees)?
+    assert blood.diag.diag_hint(live, names).contains("T: std.Storable")
+    assert compile_probe_closed(src.replace("step<S>", "step<S: std.Storable>"), ".bad")?.verdict == "accepted"
+
+    let copy_src = """
+        ${STRICT_STD}${P0_STD}namespace p
+        fn both<A: std.Copy, B: std.Copy>(a: A, b: B, f: (mut A, mut B) -> ()) -> (A, B) {
+            let x = a.clone()
+            let y = b.clone()
+            f(mut x, mut y)
+            (x, y)
+        }
+        """
+    let both = compile_probe_closed(copy_src, ".both")?
+    assert both.verdict == "cannot_mutate_immutable_borrow"
+    let copied = pd_reject(both.cfg, both.env, both.callees)?
+    let pres = blood.Presentation { name: "p.both", docs: "", locals: [], slots: [], type_params: ["A", "B"] }
+    let hint = blood.diag.diag_hint(copied, blood.drive_core.slot_names_of(.Some(pres)))
+    assert hint.contains("std.Storable") && hint.contains("`A`")
+    assert compile_probe_closed(copy_src.replace("std.Copy", "std.Copy + std.Storable"), ".both")?.verdict == "accepted"
+
+    // The same generic call can keep a real borrow when the state has a view field.
+    let with_view = src.replace("own: S", "own: S, tag: view str").replace("own: \"\"", "own: \"\", tag: init")
+    let direct = compile_probe_closed(with_view.replace("fn bad()", "fn bad(init: str)"), ".bad")?
+    assert direct.verdict == "live_view"
+    let borrowed = pd_reject(direct.cfg, direct.env, direct.callees)?
+    assert !blood.diag.diag_hint(borrowed, names).contains("std.Storable")
 }
 
 test "own_point_site and mode_*_site fall back to nearest enclosing span instead of Site.Whole" {
@@ -575,7 +654,7 @@ pub fn check_body_full(move g: blood.cfg.Cfg, env: blood.Sigs, callees: Vec<Opti
     let live = solve_live(g, domains, mode, flow, oracle)
     let checked = check_body_rules(g, env, domains, mode, flow, live, oracle)?
     let crossing = crossing_judge(g, env, domains, oracle)?
-    let diags = own_judged_diags(g, checked.diags, crossing.diags)
+    let diags = own_judged_diags(g, env, domains, checked.diags, crossing.diags)
     if diags.len() > 0 { fail blood.Rejected { diags } }
     let sig = summarize_body(g, env, domains, mode, flow, oracle, crossing.slot_bounds)?
     if own_hold_declared(g, env, domains, mut sig)? is Option.Some(param) { fail blood.Rejected { diags: [own_declared_breach(g, param)] } }
@@ -675,6 +754,7 @@ test "own ownership gaps always carry a non-zero PartialGap rule and local when 
         (blood.PartialGap.ElementMoved, 4u32),
         (blood.PartialGap.NestedPrefix, 5u32),
         (blood.PartialGap.ReplaceState, 6u32),
+        (blood.PartialGap.CopyOutlived, 7u32),
     ]
     let locals: Vec<u32> = [0u32, 7u32]
     for (r, code) in cases {
@@ -789,6 +869,305 @@ test "P0-3: linear_not_consumed blames the early-exit `?` line and attaches bind
     assert d.site is blood.Site.Expr { id } && !(op0_span is Option.Some(value) && id == value)
     assert pd_has_tag(d.args, "bind_expr")
     assert d.args[0] is blood.DiagArg.Num { n } && n == 1u64
+}
+
+/// Read the `Word` value following `tag` in `args`, if present.
+priv fn overwrite_tag_word(args: Vec<blood.DiagArg>, tag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if i + 1 < args.len() && args[i] is .Word { text } && text == tag {
+            if args[i + 1] is .Word { text: value } { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Compile `.bad`, assert `linear_not_consumed`, and return all emitted ownership diagnostics.
+priv fn overwrite_reject_all(
+    tag: str,
+    src: str,
+) -> Vec<blood.Diag> needs { std.test.Asserts } fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+} {
+    let p = compile_probe_closed(src, ".bad")?
+    assert "$tag:${p.verdict}" == "$tag:linear_not_consumed"
+    try {
+        let _ = check_body_full(p.cfg, p.env, p.callees, .None)?
+        fail mode_bad(.Whole)
+    } catch {
+        blood.Rejected { diags } => diags
+        blood.Unsupported { feature, site, rule } => fail blood.Unsupported { feature, site, rule }
+    }
+}
+
+/// Compile `.bad`, assert `linear_not_consumed`, and return its first diagnostic.
+priv fn overwrite_reject(
+    tag: str,
+    src: str,
+) -> blood.Diag needs { std.test.Asserts } fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+} {
+    overwrite_reject_all(tag, src)?[0].clone()
+}
+
+/// Assert `d` marks an unnamed in-place sub-place overwrite with no leaked field path.
+priv fn assert_in_place_part(d: blood.Diag) needs { std.test.Asserts } {
+    assert pd_tag_num(d.args, "overwrite") == .Some(1)
+    assert pd_tag_num(d.args, "overwrite_part") == .Some(1)
+    assert pd_tag_num(d.args, "overwrite_in_place") == .Some(1)
+    assert !pd_has_tag(d.args, "overwrite_partial")
+    assert overwrite_tag_word(d.args, "overwritten_field") is .None
+}
+
+test "own linear overwrite records target, mode, and skips loop lets (#1184)" {
+    let hdr = """
+namespace std
+trait Discard {}
+namespace p
+linear struct Token { id: u64 }
+struct Pair { a: Token, b: Token }
+struct Outer { inner: Pair }
+linear struct LinPair { a: Token, b: Token }
+struct Holder<T> { a: T }
+fn open(id: u64) -> Token { Token { id } }
+fn consume(move t: Token) -> u64 { let Token { id } = move t; id }
+fn apply(f: u64 -> u64) -> u64 { f(1) }
+"""
+
+    // Mut param field overwrite: p.a -> direct move is valid.
+    let f_src = "${hdr}fn bad(mut p: Pair, move spare: Token) { p.a = move spare }\n"
+    let d_field = overwrite_reject("field", f_src)?
+    assert d_field.code is .LinearNotConsumed
+    assert d_field.args[0] is .Num { n } && n == 0
+    assert pd_tag_num(d_field.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_field.args, "overwritten_field") ?? "") == "a"
+    assert !pd_has_tag(d_field.args, "overwrite_in_place")
+    assert !pd_has_tag(d_field.args, "overwrite_partial")
+    assert !pd_has_tag(d_field.args, "overwrite_part")
+    assert !pd_has_tag(d_field.args, "bind_expr")
+
+    // Nested struct field overwrite preserves the full dotted path.
+    let n_src = "${hdr}fn bad(mut o: Outer, move spare: Token) { o.inner.a = move spare }\n"
+    let d_nest = overwrite_reject("nest", n_src)?
+    assert pd_tag_num(d_nest.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_nest.args, "overwritten_field") ?? "") == "inner.a"
+    assert !pd_has_tag(d_nest.args, "overwrite_in_place")
+
+    // Tuple positional overwrite spells the position.
+    let t_src = "${hdr}fn bad(mut p: (Token, u64), move spare: Token) { p.0 = move spare }\n"
+    let d_tup = overwrite_reject("tup", t_src)?
+    assert pd_tag_num(d_tup.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_tup.args, "overwritten_field") ?? "") == "0"
+    assert !pd_has_tag(d_tup.args, "overwrite_in_place")
+
+    // Field of an intact linear struct cannot be moved out directly: marks overwrite_in_place.
+    let l_src = "${hdr}fn bad(mut p: LinPair, move spare: Token) { p.a = move spare }\n"
+    let d_lin = overwrite_reject("lin", l_src)?
+    assert pd_tag_num(d_lin.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_lin.args, "overwritten_field") ?? "") == "a"
+    assert pd_tag_num(d_lin.args, "overwrite_in_place") == .Some(1)
+
+    // Generic ?std.Discard field resolves its written name and stays direct-moveable.
+    let g_src = "${hdr}fn bad<T: ?std.Discard>(mut h: Holder<T>, move s: T) { h.a = move s }\n"
+    let d_gen = overwrite_reject("gen", g_src)?
+    assert pd_tag_num(d_gen.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_gen.args, "overwritten_field") ?? "") == "a"
+    assert !pd_has_tag(d_gen.args, "overwrite_in_place")
+
+    // Generic ?std.Discard slice slot (no Storable) marks in-place and qualifies the hint.
+    let gs_src = "${hdr}fn bad<T: ?std.Discard>(mut s: [T], move x: T) { s[0] = move x }\n"
+    let d_gs = overwrite_reject("gs", gs_src)?
+    assert_in_place_part(d_gs)
+    let gs_pres = blood.Presentation { name: "p.bad", docs: "", locals: ["s", "x"], slots: [] }
+    let gs_hint = blood.diag.diag_hint(d_gs, blood.drive_core.slot_names_of(.Some(gs_pres)))
+    assert gs_hint.contains("std.mem.replace")
+    assert gs_hint.contains("std.Storable")
+    assert !gs_hint.contains("let old = move")
+
+    // Local struct field overwrite names the field and omits bind_expr.
+    let loc_body = """
+fn bad(move spare: Token) -> u64 {
+    let p = Pair { a: open(1), b: open(2) }
+    p.a = move spare
+    let Pair { a, b } = move p
+    consume(move a) + consume(move b)
+}
+"""
+    let d_loc = overwrite_reject("loc", "${hdr}${loc_body}")?
+    assert d_loc.args[0] is .Num { n } && n == 1
+    assert pd_tag_num(d_loc.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_loc.args, "overwritten_field") ?? "") == "a"
+    assert !pd_has_tag(d_loc.args, "bind_expr")
+    assert !pd_has_tag(d_loc.args, "overwrite_in_place")
+
+    // Indexed array, slice field, and Vec<Pair> field mark part + in_place (no `items` leak).
+    let a_src = "${hdr}fn bad(mut a: [Token; 2], move spare: Token) { a[0] = move spare }\n"
+    assert_in_place_part(overwrite_reject("arr", a_src)?)
+    let sf_src = "${hdr}fn bad(mut ps: [Pair], move spare: Token) { ps[0].a = move spare }\n"
+    assert_in_place_part(overwrite_reject("sf", sf_src)?)
+    let vf_src = "${hdr}fn bad(mut v: std.Vec<Pair>, move s: Token) { v[0].a = move s }\n"
+    assert_in_place_part(overwrite_reject("vf", vf_src)?)
+
+    // Whole mut-param overwrite marks overwrite without overwrite_part or bogus bind_expr.
+    let w_src = "${hdr}fn bad(mut t: Token, move spare: Token) { t = move spare }\n"
+    let d_whole = overwrite_reject("whole", w_src)?
+    assert pd_tag_num(d_whole.args, "overwrite") == .Some(1)
+    assert !pd_has_tag(d_whole.args, "overwrite_part")
+    assert !pd_has_tag(d_whole.args, "overwrite_in_place")
+    assert !pd_has_tag(d_whole.args, "overwrite_partial")
+    assert !pd_has_tag(d_whole.args, "bind_expr")
+    assert overwrite_tag_word(d_whole.args, "overwritten_field") is .None
+
+    // Partially moved aggregate marks overwrite_partial instead of suggesting `move p`.
+    let pm_body = """
+fn bad(mut p: Pair, move rep: Pair) -> u64 {
+    let a = move p.a
+    p = move rep
+    consume(move a)
+}
+"""
+    let d_pm = overwrite_reject("pm", "${hdr}${pm_body}")?
+    assert pd_tag_num(d_pm.args, "overwrite") == .Some(1)
+    assert pd_tag_num(d_pm.args, "overwrite_partial") == .Some(1)
+    assert !pd_has_tag(d_pm.args, "overwrite_in_place")
+    assert !pd_has_tag(d_pm.args, "overwrite_part")
+    assert overwrite_tag_word(d_pm.args, "overwritten_field") is .None
+    let pm_pres = blood.Presentation { name: "p.bad", docs: "", locals: ["p", "rep"], slots: [] }
+    let pm_hint = blood.diag.diag_hint(d_pm, blood.drive_core.slot_names_of(.Some(pm_pres)))
+    assert pm_hint.contains("remaining live")
+    assert !pm_hint.contains("let old = move p")
+
+    // Sibling field overwrite while `p.a` is moved still treats full `p.b` as direct-moveable.
+    let sib_body = """
+fn bad(mut p: Pair, move s1: Token, move s2: Token) -> u64 {
+    let a = move p.a
+    p.b = move s1
+    p.a = move s2
+    consume(move a)
+}
+"""
+    let d_sib = overwrite_reject("sib", "${hdr}${sib_body}")?
+    assert (overwrite_tag_word(d_sib.args, "overwritten_field") ?? "") == "b"
+    assert !pd_has_tag(d_sib.args, "overwrite_partial")
+
+    // Nested partially moved aggregate field marks overwrite_partial with the dotted path.
+    let np_body = """
+fn bad(mut o: Outer, move rep: Pair) -> u64 {
+    let a = move o.inner.a
+    o.inner = move rep
+    consume(move a)
+}
+"""
+    let d_np = overwrite_reject("np", "${hdr}${np_body}")?
+    assert pd_tag_num(d_np.args, "overwrite_partial") == .Some(1)
+    assert (overwrite_tag_word(d_np.args, "overwritten_field") ?? "") == "inner"
+
+    // Conditionally moved whole param also marks overwrite_partial (`!check_full`).
+    let cm_body = """
+fn bad(c: bool, mut t: Token, move s: Token) {
+    if c { let _ = consume(move t) }
+    t = move s
+}
+"""
+    let d_cm = overwrite_reject("cm", "${hdr}${cm_body}")?
+    assert pd_tag_num(d_cm.args, "overwrite") == .Some(1)
+    assert pd_tag_num(d_cm.args, "overwrite_partial") == .Some(1)
+
+    // Closure-captured overwrite unmaps local back to the enclosing parameter.
+    let cl_src =
+        "${hdr}fn bad(_x: u64, mut p: Pair) -> u64 { apply({ _n => p.a = open(2); 0 }) }\n"
+    let d_cl = overwrite_reject("cl", cl_src)?
+    assert d_cl.code is .LinearNotConsumed
+    assert d_cl.args[0] is .Num { n } && n == 1
+    assert pd_tag_num(d_cl.args, "overwrite") == .Some(1)
+    assert (overwrite_tag_word(d_cl.args, "overwritten_field") ?? "") == "a"
+    assert !pd_has_tag(d_cl.args, "overwrite_in_place")
+
+    // `for p in mut ps` field overwrite lowers through indexing: marks part + in_place, no field.
+    let for_body = """
+fn bad(mut ps: [Pair], move spare: Token) {
+    for p in mut ps { p.a = move spare; return }
+    let _ = consume(move spare)
+}
+"""
+    assert_in_place_part(overwrite_reject("for", "${hdr}${for_body}")?)
+
+    // Loop-local `let` leaks (including `continue`) and `loop` recurrences never report overwrite.
+    let while_body = """
+fn bad(k: u64) {
+    let i: u64 = 0
+    while i < k {
+        let f = open(i)
+        i = i + 1
+    }
+}
+"""
+    for d in overwrite_reject_all("while_let", "${hdr}${while_body}")? {
+        assert !pd_has_tag(d.args, "overwrite")
+    }
+    let for_let_body = """
+fn bad(n: u64, skip: bool) {
+    for i in 0..n {
+        let f = open(i)
+        if skip { continue }
+        let _ = consume(move f)
+    }
+}
+"""
+    for d in overwrite_reject_all("for_let", "${hdr}${for_let_body}")? {
+        assert !pd_has_tag(d.args, "overwrite")
+    }
+    let recur_body = """
+fn bad(done: bool) {
+    loop (t = open(0)) {
+        if done { let _ = consume(move t); break }
+        continue(open(1))
+    }
+}
+"""
+    for d in overwrite_reject_all("recur", "${hdr}${recur_body}")? {
+        assert !pd_has_tag(d.args, "overwrite")
+    }
+
+    // Positive control: scope-exit leak omits overwrite tags.
+    let d_leak = overwrite_reject("leak", "${hdr}fn bad(move t: Token) { () }\n")?
+    assert d_leak.code is .LinearNotConsumed
+    assert !pd_has_tag(d_leak.args, "overwrite")
+
+    // Boundary checks on check_field_path: empty/OOB, cyclic `up`, and skipped steps return None.
+    let g_empty = blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
+    assert check_field_path(g_empty, pd_sigs(), blood.Ordinal.of(0)) is .None
+    let g_cyc = pd_graph(1, false)
+    let r_root: blood.cfg.Root = .Local { local: blood.Ordinal.of(0) }
+    let t_u64: blood.TyId = blood.Ordinal.of(g_cyc.types.nodes.len())
+    g_cyc.types.nodes.push(.Int { signed: false, bits: 64 })
+    let t_tup: blood.TyId = blood.Ordinal.of(g_cyc.types.nodes.len())
+    g_cyc.types.nodes.push(.Tuple { items: [t_u64] })
+    let p0_id: blood.cfg.PlaceId = blood.Ordinal.of(g_cyc.places.rows.len())
+    let p1_id: blood.cfg.PlaceId = blood.Ordinal.of(g_cyc.places.rows.len() + 1)
+    let f0: blood.cfg.Step = .Field { index: 0 }
+    g_cyc.places.append(blood.cfg.Place {
+        root: r_root, steps: [f0], ty: t_u64, path: blood.Ordinal.of(0), up: .Some(p1_id),
+    })
+    g_cyc.places.append(blood.cfg.Place {
+        root: r_root, steps: [f0], ty: t_tup, path: blood.Ordinal.of(0), up: .Some(p0_id),
+    })
+    assert check_field_path(g_cyc, pd_sigs(), p0_id) is .None
+    assert check_field_path(g_cyc, pd_sigs(), blood.Ordinal.of(99)) is .None
+    let g_skip = pd_graph(1, false)
+    let ts_u64: blood.TyId = blood.Ordinal.of(g_skip.types.nodes.len())
+    g_skip.types.nodes.push(.Int { signed: false, bits: 64 })
+    let ts_tup: blood.TyId = blood.Ordinal.of(g_skip.types.nodes.len())
+    g_skip.types.nodes.push(.Tuple { items: [ts_u64] })
+    let pr: blood.cfg.PlaceId = blood.Ordinal.of(g_skip.places.rows.len())
+    g_skip.places.append(blood.cfg.Place {
+        root: r_root, steps: [], ty: ts_tup, path: blood.Ordinal.of(0), up: .None,
+    })
+    let ps: blood.cfg.PlaceId = blood.Ordinal.of(g_skip.places.rows.len())
+    g_skip.places.append(blood.cfg.Place {
+        root: r_root, steps: [f0, f0], ty: ts_u64, path: blood.Ordinal.of(0), up: .Some(pr),
+    })
+    assert check_field_path(g_skip, pd_sigs(), pr) is .None
+    assert check_field_path(g_skip, pd_sigs(), ps) is .None
 }
 
 test "own a .clone() of a type parameter with no std.Clone bound asks for the bound" {
@@ -967,4 +1346,103 @@ test "plan_loan_ends closes an unended loan before Term.Interrupt" {
     let ends = plan_loan_ends(g, starts, [])
     assert ends.len() == 1
     assert ends[0] is blood.cfg.Point.BeforeTerm { block } && block == blood.Ordinal.of(1)
+}
+
+test "own live_view tags slice holders by element retainability and skips non-slices (#5402)" {
+    let hdr = """
+namespace std
+trait Copy {}
+trait Clone {}
+trait Discard {}
+fn std.buf.slice<T: ?Discard>(b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice")
+fn std.buf_push<T: ?Discard>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+namespace p
+struct Box { items: buf<str> }
+struct Holder { xs: [str] }
+linear struct Tok { n: u64 }
+fn get_names(c: Box) -> [str] from { c } { std.buf.slice<str>(c.items, 0, 1) }
+fn keep_mut(mut s: [u64]) -> [u64] from { s } { s }
+fn use_slice<T: ?Discard>(s: [T]) -> u64 { 0 }
+fn use_view_slice(s: view [str]) -> u64 { 0 }
+fn use_str(s: view str) -> u64 { 0 }
+"""
+    let sl = "std.buf.slice"
+    let bp = "std.buf_push"
+    let ps = "$bp<str>(mut c.items, \"x\")"
+    let pt = "$bp<Tok>(mut b, Tok { n: 1 })"
+    let hd = "fn bad(mut c: Box)"
+    let us = "use_slice"
+    let cases: Vec<(str, str, Option<u64>)> = [
+        ("call", "$hd -> u64 { let s = get_names(c).clone(); $ps; $us(s) }", .Some(1)),
+        ("buf_slice", "$hd -> u64 { let s = $sl<str>(c.items, 0, 1).clone(); $ps; $us<str>(s) }",
+            .Some(1)),
+        ("for_slice", "$hd { for n in get_names(c).clone() { let _ = n; $ps } }", .Some(1)),
+        ("for_sub", "$hd { for n in $sl<str>(c.items, 0, 1)[0..1] { let _ = n; $ps } }", .Some(1)),
+        ("for_sub_lin",
+            "fn bad(mut b: buf<Tok>) { for n in $sl<Tok>(b, 0, 1)[0..1] { let _ = n.n; $pt } }",
+            .Some(2)),
+        ("arr_sub", "fn bad(mut a: [u64; 3]) -> u64 { let s = a[0..2]; a[0] = 9; $us(s) }",
+            .Some(1)),
+        ("mut_slice", "fn bad(mut a: [u64]) -> u64 { let s = keep_mut(mut a); a[0] = 9; $us(s) }",
+            .Some(1)),
+        ("view_slice", "$hd -> u64 { let s: view [str] = get_names(c); $ps; use_view_slice(s) }",
+            .Some(1)),
+        ("holder", "$hd -> u64 { let h = Holder { xs: get_names(c) }; $ps; $us<str>(h.xs) }",
+            .None),
+        ("str", "fn bad(mut s: str) -> str { let k = s; s = \"y\"; k.clone() }", .None),
+        ("view_str", "fn bad(mut s: str) -> u64 { let k: view str = s; s = \"y\"; use_str(k) }",
+            .None),
+        ("str_sub", "fn bad(mut s: str) -> u64 { let k = s[0..2]; s = \"y\"; use_str(k) }", .None),
+    ]
+    let buf_cases: Vec<(str, str, str, Option<u64>)> = [
+        ("gen_clone", "<T: std.Clone>", "T", .Some(1)),
+        ("gen_copy", "<T: std.Copy>", "T", .Some(1)),
+        ("nested_slice", "", "[u64]", .Some(2)),
+        ("view_str_slice", "", "view str", .Some(2)),
+        ("linear", "", "Tok", .Some(2)),
+        ("gen_open", "<T>", "T", .Some(2)),
+    ]
+    for (tag, gp, t, want) in buf_cases {
+        let body = "let s = $sl<$t>(b, 0, 1); $bp<$t>(mut b, move x); $us<$t>(s)"
+        cases.push((tag.clone(), "fn bad$gp(mut b: buf<$t>, move x: $t) -> u64 { $body }", want))
+    }
+    for (tag, body, want) in cases {
+        let p = compile_probe_closed("${hdr}${body}\n", ".bad")?
+        assert "$tag:${p.verdict}" == "$tag:live_view"
+        let d = pd_reject(p.cfg, p.env, p.callees)?
+        assert d.code is .LiveView
+        let got = match pd_tag_num(d.args, "slice_view") { .Some(n) => "$n", .None => "none" }
+        let exp = match want { .Some(n) => "$n", .None => "none" }
+        assert "$tag:$got" == "$tag:$exp"
+        if tag == "buf_slice" { assert pd_has_tag(d.args, "view") }
+    }
+
+    // Synthetic rows: 0, 1 = named str; 2 = synthetic str; 3 = named [str].
+    // Checks synthetic-local gating and `live_view_clause` precedence (named lender beats view).
+    let g_syn = pd_graph(2, false)
+    let t_str: blood.TyId = blood.Ordinal.of(1)
+    let t_slice: blood.TyId = blood.Ordinal.of(g_syn.types.nodes.len())
+    g_syn.types.nodes.push(.Slice { elem: t_str })
+    g_syn.locals.append(blood.cfg.CfgLocal { ty: t_str, binder: .View })
+    g_syn.locals.append(blood.cfg.CfgLocal { ty: t_slice, binder: .View, pres_local: .Some(2) })
+    let syn_dom = build_body_domains_from(g_syn, pd_sigs(), [], [])?
+    let syn_rows: Vec<(Option<u32>, Option<u32>, Option<u32>, Option<u64>)> = [
+        (.Some(2), .None, .Some(3), .None),       // synthetic local omits tag
+        (.Some(3), .Some(0), .None, .Some(1)),    // rebound slice local
+        (.Some(0), .Some(3), .None, .None),       // rebound non-slice local
+        (.Some(0), .Some(1), .Some(3), .None),    // named lender picks non-slice local
+        (.Some(3), .Some(0), .Some(1), .Some(1)), // named lender picks slice local
+        (.Some(0), .Some(2), .Some(3), .Some(1)), // synthetic lender falls through to view_holder
+    ]
+    let syn_diags: Vec<CheckDiag> = [
+        CheckDiag {
+            code: .LiveView,
+            site: .Whole,
+            why: .Loan { local: r.0, lender: r.1, view_holder: r.2, borrow_op: .None },
+        } for r in syn_rows
+    ]
+    let syn_out = own_judged_diags(g_syn, pd_sigs(), syn_dom, syn_diags, [])
+    for i in 0..syn_rows.len() {
+        assert pd_tag_num(syn_out[i].args, "slice_view") == syn_rows[i].3
+    }
 }

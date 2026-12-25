@@ -49,6 +49,13 @@ priv fn sv3_sourcemap(cand: Candidate, text_key: blood.Hash) -> SourceMap fails 
     blood.codec.unpack_bytes(raw.view_of())?
 }
 
+@overflow(wrap)
+priv fn fb_line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(text.len() / 32 + 2)
+    fb_line_starts_into(text, mut out)
+    out
+}
+
 /// Everything a stage hands the store, as bytes: moves, the index diff, records, checkout files,
 /// faults (with spans), projections, the commit rule and the index size.
 priv fn sv3_stage_bytes(c: Candidate) -> Vec<u8> {
@@ -648,19 +655,68 @@ test "stage_v3: a written private derive uses ITEM_IMPL_TAG and keeps distinct l
 
 // ------------------------------------------------------------ CheckoutIndex
 
+@derive(Copy, Eq)
+priv enum CheckoutOpenTag { Ready, ParseFaults, Fallback }
+
+@derive(Copy, Eq)
+priv enum CheckoutFinishTag { Ready, Faults, NeedsEnrich, Fallback }
+
 priv struct CheckoutRun {
     opened: bool
     included: bool
     admitted_ok: bool
+    priv open_tag: CheckoutOpenTag = .Fallback
+    priv open_faults: Vec<u8> = []
     admitted_bytes: Vec<u8> = []
     has_pending: bool = false
     entry_count: u64 = 0
+    priv finish_tag: CheckoutFinishTag = .Fallback
     bytes: Option<Vec<u8>> = .None
+    priv finish_payload: Vec<u8> = []
+}
+
+priv fn checkout_pack_faults(faults: [LocatedFault]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(faults.len(), mut out.items)
+    for f in faults {
+        bind.Pack.pack(f.path, mut out.items)
+        bind.Pack.pack(f.span.lo.to_u64(), mut out.items)
+        bind.Pack.pack(f.span.hi.to_u64(), mut out.items)
+        bind.Pack.pack(f.whole_file, mut out.items)
+        bind.Pack.pack(f.diags, mut out.items)
+    }
+    out
+}
+
+priv fn checkout_pack_reject(faults: [LocatedFault], edited: [CheckoutEditedFn]) -> Vec<u8> {
+    let out = checkout_pack_faults(faults)
+    bind.Pack.pack(edited.len(), mut out.items)
+    for e in edited {
+        bind.Pack.pack(e.lineage, mut out.items)
+        out.push(if e.role is .Test { 1u8 } else { 0u8 })
+        bind.Pack.pack(e.ns, mut out.items)
+        bind.Pack.pack(e.label, mut out.items)
+        bind.Pack.pack(e.lexical, mut out.items)
+    }
+    out
+}
+
+priv fn checkout_record_finish(
+    move outcome: CheckoutFinishOutcome,
+) -> (CheckoutFinishTag, Option<Vec<u8>>, Vec<u8>) {
+    match move outcome {
+        .Ready(cand) => (.Ready, .Some(sv3_stage_bytes(cand)), [])
+        .Faults { faults, edited } => (.Faults, .None, checkout_pack_reject(faults, edited))
+        .NeedsEnrich { batch, edited } => {
+            (.NeedsEnrich, .None, checkout_pack_reject((move batch).finish(), edited))
+        }
+        .Fallback => (.Fallback, .None, [])
+    }
 }
 
 priv fn checkout_pack_admitted(born: Map<Lineage, BindKey>) -> Vec<u8> {
     let lins = born.keys()
-    lins.sort_unstable_by(cmp_lineage)
+    lins.sort_unstable()
     let out: Vec<u8> = []
     bind.Pack.pack(lins.len(), mut out.items)
     for lin in lins {
@@ -694,8 +750,13 @@ priv fn checkout_entries_of(units: Vec<SourceUnit>, pkgs: Vec<blood.PkgMeta>) ->
 }
 
 priv fn checkout_run_streaming(entries: Vec<CheckoutEntry>, delta: IngestDelta, added: Set<str>, rule: CommitRule) -> CheckoutRun {
-    let .Some(bind) = checkout_bind(delta, entries.len()) else {
-        return CheckoutRun { opened: false, included: false, admitted_ok: false }
+    let bind = match checkout_bind(delta, entries.len()) {
+        .Ready(b) => b
+        .ParseFaults(fs) => return CheckoutRun {
+            opened: false, included: false, admitted_ok: false,
+            open_tag: .ParseFaults, open_faults: checkout_pack_faults(fs),
+        }
+        .Fallback => return CheckoutRun { opened: false, included: false, admitted_ok: false }
     }
     for e in entries {
         if !bind.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only) {
@@ -705,45 +766,59 @@ priv fn checkout_run_streaming(entries: Vec<CheckoutEntry>, delta: IngestDelta, 
     let (admitted_ok, admitted_bytes) = if added.len() != 0 {
         match bind.admit_added(added) {
             .Some(born) => (true, checkout_pack_admitted(born))
-            .None => return CheckoutRun { opened: true, included: true, admitted_ok: false }
+            .None => return CheckoutRun {
+                opened: true, included: true, admitted_ok: false, open_tag: .Ready,
+            }
         }
     } else { (true, Vec.new<u8>()) }
     let has_pending = bind.has_pending()
-    let entry_count = checkout_bind_entry_count(bind)
-    let bytes: Option<Vec<u8>> = match (move bind).finish(rule) {
-        .Some(cand) => .Some(sv3_stage_bytes(cand))
-        .None => .None
+    let entry_count = bind.names.entries.len()
+    let (finish_tag, bytes, finish_payload) = checkout_record_finish((move bind).finish(rule))
+    CheckoutRun {
+        opened: true, included: true, admitted_ok, open_tag: .Ready,
+        admitted_bytes, has_pending, entry_count, finish_tag, bytes, finish_payload,
     }
-    CheckoutRun { opened: true, included: true, admitted_ok, admitted_bytes, has_pending, entry_count, bytes }
 }
 
 priv fn checkout_run_frozen(index: FrozenCheckoutIndex, delta: IngestDelta, added: Set<str>, rule: CommitRule) -> CheckoutRun {
-    let .Some(bind) = checkout_bind_indexed(delta, index) else {
-        return CheckoutRun { opened: false, included: false, admitted_ok: false }
+    let bind = match checkout_bind_indexed(delta, index) {
+        .Ready(b) => b
+        .ParseFaults(fs) => return CheckoutRun {
+            opened: false, included: false, admitted_ok: false,
+            open_tag: .ParseFaults, open_faults: checkout_pack_faults(fs),
+        }
+        .Fallback => return CheckoutRun { opened: false, included: false, admitted_ok: false }
     }
     let (admitted_ok, admitted_bytes) = if added.len() != 0 {
         match checkout_bind_admit_added_indexed(mut bind, added, index) {
             .Some(born) => (true, checkout_pack_admitted(born))
-            .None => return CheckoutRun { opened: true, included: true, admitted_ok: false }
+            .None => return CheckoutRun {
+                opened: true, included: true, admitted_ok: false, open_tag: .Ready,
+            }
         }
     } else { (true, Vec.new<u8>()) }
     let has_pending = bind.has_pending()
-    let entry_count = checkout_bind_entry_count(bind)
-    let bytes: Option<Vec<u8>> = match checkout_bind_finish_frozen(move bind, index, rule) {
-        .Some(cand) => .Some(sv3_stage_bytes(cand))
-        .None => .None
+    let entry_count = bind.names.entries.len()
+    let (finish_tag, bytes, finish_payload) =
+        checkout_record_finish(checkout_bind_finish_frozen(move bind, index, rule))
+    CheckoutRun {
+        opened: true, included: true, admitted_ok, open_tag: .Ready,
+        admitted_bytes, has_pending, entry_count, finish_tag, bytes, finish_payload,
     }
-    CheckoutRun { opened: true, included: true, admitted_ok, admitted_bytes, has_pending, entry_count, bytes }
 }
 
 priv fn assert_runs_equal(a: CheckoutRun, b: CheckoutRun) {
+    assert a.open_tag == b.open_tag
+    assert a.open_faults == b.open_faults
     assert (a.opened && a.included) == (b.opened && b.included)
     if !(a.opened && a.included) { return }
     assert a.admitted_ok == b.admitted_ok
     if !a.admitted_ok { return }
     assert a.admitted_bytes == b.admitted_bytes
     assert a.has_pending == b.has_pending
+    assert a.finish_tag == b.finish_tag
     assert a.bytes == b.bytes
+    assert a.finish_payload == b.finish_payload
 }
 
 priv fn assert_checkout_parity(entries: Vec<CheckoutEntry>, delta: IngestDelta, added: Set<str>, rule: CommitRule) -> CheckoutRun fails { blood.drive_core.Corrupt } {
@@ -778,7 +853,7 @@ test "checkout_index: validity, lookups, duplicate rejection, and frozen bytes m
     let .Some(empty_ix) = checkout_index_build([]) else { assert false; return }
     let empty_frozen = checkout_index_freeze(empty_ix)
     assert frozen_checkout_index_len(empty_frozen) == 0 && frozen_checkout_index_valid(empty_frozen)
-    assert !frozen_checkout_index_valid(empty_frozen_index_raw())
+    assert !frozen_checkout_index_valid(frozen_checkout_index_empty())
 
     // Non-zero count with empty lookup slabs fails validation.
     let bad_count_bytes = Vec.filled<u8>(15u64, 0u8)
@@ -935,6 +1010,7 @@ test "checkout_index: differential parity on admit_added, pending, removed decl,
     let pend_delta = sv3_upsert_delta([sv3_unit("src/base.blood", "namespace ca;\npriv fn seed() -> u64 { 3 }\npub fn keep() -> u64 { seed() }\npub fn extra() -> u64 { 1 }\n")])
     let r_pend = assert_checkout_parity(entries.clone(), pend_delta, no_add.clone(), .WhenClean)?
     assert r_pend.has_pending
+    assert r_pend.finish_tag == .Fallback
     assert r_pend.bytes is .None
 
     // Removed decl in edited file.
@@ -1028,15 +1104,15 @@ test "checkout_index: ambiguous duplicates, trust realms, testing alias, mode gu
     let .Some(big_ix) = checkout_index_build(big.clone()) else { assert false; return }
     let big_frozen = checkout_index_freeze(big_ix)
     let one_delta = sv3_upsert_delta(one_units)
-    let .Some(ib) = checkout_bind_indexed(one_delta.clone(), big_frozen) else { assert false; return }
-    assert checkout_bind_entry_count(ib) == 1
+    let .Ready(ib) = checkout_bind_indexed(one_delta.clone(), big_frozen) else { assert false; return }
+    assert ib.names.entries.len() == 1
     assert !ib.include(make_pub_entry(999, "src/x.blood", "bulk", "nope", 0).key, "bulk.nope", "src/x.blood", zero_lineage())
     assert ib.admit_added(no_add.clone()) is .None
-    assert (move ib).finish(.WhenClean) is .None
+    assert (move ib).finish(.WhenClean) is .Fallback
 
-    let .Some(sb) = checkout_bind(one_delta, big.len()) else { assert false; return }
+    let .Ready(sb) = checkout_bind(one_delta, big.len()) else { assert false; return }
     assert checkout_bind_admit_added_indexed(mut sb, no_add.clone(), big_frozen) is .None
-    assert checkout_bind_finish_frozen(move sb, big_frozen, .WhenClean) is .None
+    assert checkout_bind_finish_frozen(move sb, big_frozen, .WhenClean) is .Fallback
 
     let plus_delta = sv3_upsert_delta([
         sv3_unit("src/one.blood", "namespace bulk;\npriv fn lp() -> u64 { 2 }\npub fn pa() -> u64 { lp() + f_0_0() }\npub fn pb() -> u64 { pa() + f_49_4() }\n")
@@ -1064,13 +1140,13 @@ test "checkout_index: admit_added_indexed rejects lineage colliding with untouch
     let added = Set.new<str>()
     let _ = added.insert("src/new.blood")
 
-    let .Some(fb) = checkout_bind_indexed(delta, frozen) else { assert false; return }
+    let .Ready(fb) = checkout_bind_indexed(delta, frozen) else { assert false; return }
     assert checkout_bind_admit_added_indexed(mut fb, added, frozen) is .None
 
     // Control: without the colliding lineage, the same added file is admitted.
     let .Some(clean_ix) = checkout_index_build([make_pub_entry(0, "src/untouched.blood", "col", "renamed_from", 0)]) else { assert false; return }
     let clean_frozen = checkout_index_freeze(clean_ix)
-    let .Some(cb) = checkout_bind_indexed(delta, clean_frozen) else { assert false; return }
+    let .Ready(cb) = checkout_bind_indexed(delta, clean_frozen) else { assert false; return }
     assert checkout_bind_admit_added_indexed(mut cb, added, clean_frozen) is .Some
 }
 
@@ -1678,10 +1754,11 @@ test "stage_v3: checkout_bind streaming and indexed keep file_only private compa
     let u_sub = sv3_unit("app/src/sub.blood", "namespace a.sub;\npub fn sub_ok() -> u64 { 0u64 }\n")
     let entries = checkout_entries_of([u_a.clone(), u_sib.clone(), u_ok, u_sub], pkgs)?
 
-    // Warm edit calling Foo.secret() from sibling `namespace a.Foo` must fall back to full stage (None).
+    // Warm edit calling Foo.secret() from sibling `namespace a.Foo` fast-rejects via NeedsEnrich.
     let sib_edit = sv3_unit("app/src/sib.blood", "namespace a.Foo;\npub fn probe() -> u64 { secret() }\n")
     let bad_run = assert_checkout_parity(entries, IngestDelta { ops: [.Upsert { unit: sib_edit.clone() }], pkgs: pkgs.clone() }, no_add, .WhenClean)?
     assert bad_run.opened && bad_run.included && bad_run.bytes is .None
+    assert bad_run.finish_tag == .NeedsEnrich
 
     // Warm edit calling a plain sibling `priv fn helper()` or explicitly namespaced `priv fn a.sub.free_helper()` still binds on both paths.
     let ok_edit = sv3_unit("app/src/ok.blood", "namespace a;\npub fn ok() -> u64 { helper() }\n")
@@ -1704,7 +1781,7 @@ test "stage_v3: checkout_bind streaming and indexed keep file_only private compa
     assert dup_run.opened && dup_run.included && !dup_run.admitted_ok
 
     // Unscoped `CheckoutBind.include` fails closed when an unedited private sits in a non-root edited namespace.
-    let .Some(unscoped) = checkout_bind(IngestDelta { ops: [.Upsert { unit: sib_edit.clone() }], pkgs: pkgs.clone() }, entries.len()) else { assert false; return }
+    let .Ready(unscoped) = checkout_bind(IngestDelta { ops: [.Upsert { unit: sib_edit.clone() }], pkgs: pkgs.clone() }, entries.len()) else { assert false; return }
     let rejected = false
     for e in entries {
         if !unscoped.include(e.key, e.stored, e.path, e.lineage) { rejected = true; break }
@@ -1717,7 +1794,7 @@ test "stage_v3: checkout_bind streaming and indexed keep file_only private compa
     ix_priv_add_pkg_vis(mut ov_ix, app.id, "app/src/a.blood", "a.Foo", "secret", ov_lin, trust, true)
     let ns_set: Set<str> = Set.new()
     let _ = ns_set.insert("a.Foo")
-    let empty_f = empty_frozen_index_raw()
+    let empty_f = frozen_checkout_index_empty()
     assert lookup_priv_over(ov_ix, empty_f, ns_set, "app/src/sib.blood", app.id, "a.Foo", "secret", trust, false) is .Missing
     assert lookup_priv_over(ov_ix, empty_f, ns_set, "app/src/a.blood", app.id, "a.Foo", "secret", trust, false) == .Hit { lineage: ov_lin }
     assert lookup_priv_over(ov_ix, empty_f, ns_set, "app/src/sib.blood", app.id, "a.Foo", "secret", trust, true) == .Hit { lineage: ov_lin }
@@ -2176,7 +2253,7 @@ test "stage_v3: ~priv hijack via root-namespace test is rejected on cold, increm
     assert inc.index.by_file.get_view("src/victim.blood") is Option.Some(vf) && vf.contains(v_key)
 
     // 3. Checkout fast path and plain-item gate reject `~priv:` test names.
-    assert checkout_bind(IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: evil.clone() }] }, 1) is .None
+    assert checkout_bind(IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: evil.clone() }] }, 1) is .Fallback
     let evil_surf = blood.parse(evil.text)?
     assert !checkout_plain_item(evil_surf.items[0])
     let ok_surf = blood.parse("test \"ok\" { () }\n")?
@@ -2187,6 +2264,10 @@ test "stage_v3: ~priv hijack via root-namespace test is rejected on cold, increm
     assert !checkout_plain_item(bad_attr_test.items[0])
     let bad_attr_fn = blood.parse("@skip(\"x\") fn f() { () }\n")?
     assert !checkout_plain_item(bad_attr_fn.items[0])
+    let dotted_test = blood.parse("test \"E.Foo\" { () }\n")?
+    assert !checkout_plain_item(dotted_test.items[0])
+    let dotted_prop = blood.parse("prop \"E.Foo\" (x: u8) { let _ = x }\n")?
+    assert !checkout_plain_item(dotted_prop.items[0])
 
     // 4. claim_declaration rejects mismatched private owner paths and malformed `~priv:` keys.
     let claims = Declarations {}
@@ -2322,7 +2403,7 @@ test "checkout_admit_added: directly rejects spoofed ~priv: key and admits clean
     assert checkout_plain_item(ok_surf.items[0])
     let added = Set.new<str>()
     let _ = added.insert(ok_unit.path.clone())
-    let empty_ix = empty_frozen_index_raw()
+    let empty_ix = frozen_checkout_index_empty()
 
     // Spoofed M1DeclRow passes M1 and checkout_plain_item, so it directly exercises checkout_admit_added's guard.
     let spoof = vis_private_key("src/victim.blood", "app.secret")

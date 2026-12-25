@@ -9,6 +9,7 @@ priv fn check_ty_wf_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.Slot
 
 pub fn check_ty_wf(env: Env, mut s: State, n: blood.TyNode, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     if n is blood.TyNode.Named { slot, args } && args.len() != 0 {
+        for a in args { sig_ty_forbid_closure_at(env.sigs, s.b.g.types, a, at)? }
         check_ty_wf_sig(env, mut s, nominal_sig_view(env, slot, at)?, slot, args, at)?
     }
 }
@@ -22,18 +23,14 @@ pub fn sig_has_bounds(sig: blood.Sig) -> bool {
 /// declaration names itself or one direct interface slot (sig_wf_arity). The actual
 /// check walks declaration roots only, so an inferred default never becomes a bound.
 pub fn header_local_bounds(sig: blood.Sig) -> bool {
-    if sig.node is .Impl { return true }
-    let is_data = blood.sig_is_data(sig.node)
-    for g in sig.generics {
-        if g.default is .Some && (g.bounds.len() != 0 || (!is_data && !g.linear)) { return true }
+    if sig.node is .Impl || sig_has_bounds(sig) { return true }
+    if !blood.sig_is_data(sig.node) {
+        for g in sig.generics {
+            if g.default is .Some && !g.linear { return true }
+        }
     }
     for n in sig.types.nodes {
         if n is .Named { slot, args } && args.len() != 0 && slot.slots.len() > 1 { return true }
-    }
-    if !sig_has_bounds(sig) { return false }
-    for g in sig.generics { for b in g.bounds { if b.args.len() != 0 { return true } } }
-    for n in sig.types.nodes {
-        if n is .Named { slot, args } && args.len() != 0 && slot.slots.len() == 0 { return true }
     }
     false
 }
@@ -58,11 +55,25 @@ pub fn sig_has_field_defaults(sig: blood.Sig) -> bool {
     false
 }
 
-pub fn check_header_only_bounds(move d: blood.Def, move sigs: blood.Sigs, own: blood.Sig, subject: blood.Hash) fails { blood.Rejected, blood.Unsupported } {
+/// Check bounds on a header-only item without reading row package metadata on the passing path.
+/// Returns the rejected diagnostics alongside `sigs` when rejected so the caller can attach
+/// package-ownership metadata only on failure.
+pub fn check_header_only_bounds(
+    move d: blood.Def,
+    move sigs: blood.Sigs,
+    own: blood.Sig,
+    subject: blood.Hash,
+) -> Option<(Vec<blood.Diag>, blood.Sigs)> fails { blood.Unsupported } {
     let subject_kind = subject_kind_of(d.kind)
     let env = Env { d, sigs, own: own.clone(), subject: .Some(subject), subject_kind }
     let s = state_for(env)
-    check_header_bounds(env, mut s)?
+    try {
+        check_header_bounds(env, mut s)?
+        .None
+    } catch {
+        blood.Rejected { diags } => .Some((move diags, move env.sigs))
+        _ => ?
+    }
 }
 
 /// Headers require declared bounds. Leave body evidence to Access, which can infer them.
@@ -78,7 +89,7 @@ priv fn check_evidence_crossing(env: Env, s: State, from: u64) fails { blood.Rej
         let q = match kind {
             .Portable => blood.own.CrossingQ.Portable
             .Shareable => blood.own.CrossingQ.Shareable
-            .Both | .ServiceShareable | .CallbackShareable => fail missing(at, blood.Construct.Malformed)
+            .Both | .ServiceShareable | .ServiceStateless | .CallbackShareable | .CallbackDetached => fail missing(at, .Malformed)
         }
         checks.push((i, args[0], q))
     }
@@ -90,17 +101,41 @@ priv fn check_evidence_crossing(env: Env, s: State, from: u64) fails { blood.Rej
     for (ei, ty, q) in checks {
         bounds.clear()
         if !blood.own.collect_crossing(ctx, mut memo, ty, q, 0, mut bounds)? {
-            if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(s.b.g.types, slot, ty, at) }
+            if s.b.g.evidence[ei] is .Impl { slot, .. } {
+                fail trait_miss(env, s.b.g.types, slot, ty, at)
+            }
             fail missing(at, blood.Construct.Malformed)
         }
         for b in bounds {
             if (b.kind.needs_portable() && !call_param_marker(env, b.slot, .Portable, at)?) ||
                 (b.kind.needs_shareable() && !call_param_marker(env, b.slot, .Shareable, at)?) {
-                if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(s.b.g.types, slot, ty, at) }
+                if s.b.g.evidence[ei] is .Impl { slot, .. } {
+                    fail trait_miss(env, s.b.g.types, slot, ty, at)
+                }
                 fail missing(at, blood.Construct.Malformed)
             }
         }
     }
+}
+
+/// Whether `ty` can satisfy the structural crossing marker `q` (`Portable` or `Shareable`) in
+/// `env`, without emitting diagnostics or mutating state. In function/test/impl bodies, `Check`
+/// defers generic-parameter crossing bounds to `Access` (`evidence_depth_tr`), so leftover `bounds`
+/// are enforced only on data declarations.
+pub fn check_type_crossing(env: Env, types: blood.Types, ty: blood.TyId, q: blood.own.CrossingQ, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let subject = env.subject ?? env.own.hash
+    let ctx = header_crossing_ctx(env, types, subject)?
+    let memo = blood.own.type_memo_new()
+    let bounds: Vec<blood.SlotBound> = []
+    if !blood.own.collect_crossing(ctx, mut memo, ty, q, 0, mut bounds)? { return false }
+    if !blood.sig_is_data(env.own.node) { return true }
+    for b in bounds {
+        if (b.kind.needs_portable() && !call_param_marker(env, b.slot, .Portable, at)?) ||
+            (b.kind.needs_shareable() && !call_param_marker(env, b.slot, .Shareable, at)?) {
+            return false
+        }
+    }
+    true
 }
 
 /// An empty path means self inside a signature, but the crossing walk starts
@@ -152,9 +187,9 @@ priv fn check_header_bound_sig(env: Env, mut s: State, sig: blood.Sig, slot: blo
     // bound; explicit bounds (e.g. `Shared<T: Discard>`) run through `bound_evidence` above.
     if !blood.sig_is_data(sig.node) {
         let cut = ty_cut(s)
+        defer { ty_cut_back(mut s, cut) }
         let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
         call_linear_args(env, mut s, sig.generics, actual, at)?
-        ty_cut_back(mut s, cut)
     }
 }
 
@@ -163,6 +198,9 @@ priv fn check_header_bound_sig(env: Env, mut s: State, sig: blood.Sig, slot: blo
 pub fn check_header_bounds(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
     let from = s.b.g.evidence.len()
     let at = blood.Site.Whole
+    for g in env.own.generics {
+        for b in g.bounds { check_bound_is_trait(env, b.target, .Decl(.Header))? }
+    }
     for id in sig_wf_names(env.own.types, sig_wf_roots(env.d, env.sigs, env.own.node, env.own.generics, [], []))? {
         if env.own.types.nodes[blood.Ordinal.index(id)] is blood.TyNode.Named { slot, args } {
             if args.len() == 0 { continue }
@@ -198,6 +236,18 @@ priv fn check_header_generic_defaults(env: Env, mut s: State, at: blood.Site) fa
     }
 }
 
+/// Reject a generic bound whose settled contract is not a trait. Runs in `Check` rather than
+/// `Contract` because contract signing replaces unsettled recursive peers with `SigNode.Test`
+/// (`sig_identity_row`), which would deadlock mutually recursive traits, oscillate on odd cycles
+/// of non-trait bounds, and hide real `test` declarations.
+priv fn check_bound_is_trait(env: Env, target: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if target.forwarded || target.slots.len() > 1 { fail missing(at, .Malformed) }
+    let sig = nominal_sig_view(env, target, at)?
+    if sig.node is .Trait { return }
+    let name = if target.slots.len() == 0 { "" } else { sn_row_name(env.sigs, row_of(env, target, at)?) }
+    fail not_a_trait_node(sig.node, name, "a type bound", at, .Settled)?
+}
+
 /// Strict: the arguments a header hands a trait (`impl Tr<A> for S`, a bound `U: Tr<A>`)
 /// instantiate `Tr` as a written `F<A>` instantiates `F`, so only its `<linear T>` takes a
 /// linear `A`. `sig_wf_roots` lists these arguments for the names inside them, never against
@@ -206,7 +256,7 @@ priv fn header_trait_args(env: Env, mut s: State, target: blood.SlotPath, args: 
     if args.len() == 0 { return }
     let sig = nominal_sig_view(env, target, at)?
     let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
     let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
     call_linear_args(env, mut s, sig.generics, actual, at)?
-    ty_cut_back(mut s, cut)
 }

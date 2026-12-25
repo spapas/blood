@@ -20,9 +20,11 @@ priv fn prof_k2_emit_bucket(decls: [V2Decl], bucket: [u64], mut seen: Set<blood_
 }
 
 /// Resolves every `--prove` target in order in a single indexed pass over `decls`: exact file
-/// (`lint_k2_file`), directory prefix (`lint_in_dir`), package name (`qv2_target_package`), then
-/// exact definition name (`pub` preferred over `priv`). Deduplicates across targets and returns
-/// `Err(raw)` on the first target matching zero definitions.
+/// (`lint_k2_file`), directory prefix (`lint_in_dir`), verbatim package name (`qv2_target_package`),
+/// verbatim definition name (`pub` preferred over `priv`), normalized package name
+/// (`qv2_target_package_norm`, failing closed when the package has zero declarations), then
+/// normalized definition name. Deduplicates across targets and returns `Err(raw)` on the first
+/// target matching zero definitions.
 priv fn prof_k2_prove_targets(
     root: str,
     observed: Map<str, blood_core.ContentDigest>,
@@ -105,7 +107,29 @@ priv fn prof_k2_prove_targets(
                 .None => 0u64
             }
         }
-        if hits == 0u64 { return Result<Vec<blood_core.DefName>, str>.Err(raw.clone()) }
+        if hits == 0 && !raw.contains(":") && !raw.contains("/") && !raw.contains("\\") {
+            if qv2_target_package_norm(program, raw) is .Some(pkg_name) {
+                let pkg_hits = match pkg_idx.lookup(pkg_name) {
+                    .Some(bi) => prof_k2_emit_bucket(decls, pkg_buckets[bi].view_of(), mut seen, mut out)
+                    .None => 0
+                }
+                if pkg_hits == 0 { return .Err(raw.clone()) }
+                continue
+            }
+        }
+        if hits == 0 {
+            let lookup = normalize_raw_ident_path(raw)
+            if lookup != raw {
+                hits = match pub_idx.lookup(lookup) {
+                    .Some(bi) => prof_k2_emit_bucket(decls, pub_buckets[bi].view_of(), mut seen, mut out)
+                    .None => match priv_idx.lookup(lookup) {
+                        .Some(bi) => prof_k2_emit_bucket(decls, priv_buckets[bi].view_of(), mut seen, mut out)
+                        .None => 0
+                    }
+                }
+            }
+        }
+        if hits == 0 { return .Err(raw.clone()) }
     }
     Result<Vec<blood_core.DefName>, str>.Ok(out)
 }
@@ -165,6 +189,29 @@ priv fn prof_k2_collect_prove_labels(
     }
 }
 
+/// Decodes the unit body belonging to `target` from `units`, returning `.Ok(.None)` only when no
+/// unit matches `target`. Malformed or mismatched BIR frames return an exit-2 host fault instead of
+/// folding into `cold`.
+priv fn prof_k2_decode_own_body(
+    units: Vec<blood.query.FinalUnit>,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    target: blood_core.DefName,
+    label: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Option<compiler.BirFunction>, blood.diag.Rendered> {
+    for cu in units {
+        let .Some(un) = unit_names.get_view(cu.id) else { continue }
+        if un != target { continue }
+        return try {
+            .Ok(.Some(blood.link.decode_unit_body(cu.unit)?))
+        } catch {
+            std.Malformed { at } => .Err(qv2_b2b_host_fault("corrupt unit body for `$label` at byte $at of ${cu.unit.unit.body.len()}", fmt))
+            blood.Unsupported => .Err(qv2_b2b_host_fault("invalid unit body frame for `$label`", fmt))
+        }
+    }
+    .Ok(.None)
+}
+
 priv fn prof_k2_prove_verdict(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -188,7 +235,7 @@ priv fn prof_k2_pkg_meta(params: Map<blood_core.InputKey, Vec<u8>>, pkg: str) ->
 priv fn prof_k2_access_open(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<bool> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let prod = blood.query.member_product(id, blood_core.Phase.Access)
     let .Some(raw) = cs.output(prod, blood_core.Facet.CheckedUnit)? else { return .None }
-    let unit = blood_core.unpacked<blood.query.AccessUnit>(raw) ?? fail blood.query.QueryFault.Invalid
+    let unit = blood.query.decode_answer<blood.query.AccessUnit>(raw) ?? fail .Invalid
     let open = match unit {
         blood.query.AccessUnit.Value(_) => false
         blood.query.AccessUnit.Solved(member) => match member.kind {
@@ -356,22 +403,32 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if open is .Some(false) { fns.push(move c.name) } else { skipped_fns += 1u64 }
         }
     }
-    // Roots are selected by dotted name; a same-named definition of another package that rides
-    // along is not part of this request and is filtered out via `fn_set` below.
+    // Keep the exact resolved package, namespace, and label for every root. A same-named
+    // definition in another package is not part of this request.
     let fn_set = Set.new<blood_core.DefName>()
-    let seen_roots = Set.new<str>()
-    let root_names: Vec<str> = []
-    for n in fns {
+    for n in fns.view_of() {
         let _ = fn_set.insert(n.clone())
-        let full = blood.declared_join(n.ns, n.label)
-        if seen_roots.insert(full.clone()) { root_names.push(full) }
     }
     let proved = 0u64; let checked = 0u64
     let loop_proved = 0u64; let loop_checked = 0u64
     let defs: Vec<ProveDef> = []
     let sym_labels = Map.new<str, (str, str)>()
     if fn_set.len() != 0u64 {
-        let selected = match qv2_b2b_roots(mut disk, root, mut owner, mut request, Qv2Roots.Named(root_names), decls.view_of(), "", fmt, takes_tests) {
+        request.parameters.insert(
+            blood.query.close_root_mode_key(),
+            blood_core.packed<blood.query.LinkRootMode>(.FunctionCone),
+        )
+        let selected = match qv2_b2b_roots(
+            mut disk,
+            root,
+            mut owner,
+            mut request,
+            Qv2Roots.Defs(fns),
+            decls.view_of(),
+            "",
+            fmt,
+            takes_tests,
+        ) {
             .Ok(value) => value
             .Err(error) => return error
         }
@@ -408,18 +465,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
             }
-            let own: Option<compiler.BirFunction> = for cu in prog.units {
-                let .Some(un) = unit_names.lookup(cu.id) else { continue }
-                if un != dn { continue }
-                let bf: Option<compiler.BirFunction> = try {
-                    Option<compiler.BirFunction>.Some(blood.link.decode_unit_body(cu.unit)?)
-                } catch {
-                    blood.Unsupported { .. } => Option<compiler.BirFunction>.None
-                    std.Malformed { .. } => Option<compiler.BirFunction>.None
-                }
-                break bf
-            } else { Option<compiler.BirFunction>.None }
-            let .Some(f) = own else { cold += 1u64; continue }
+            let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
+                .Ok(body) => body
+                .Err(rendered) => return rendered
+            }
+            let .Some(f) = own else {
+                cold += 1
+                continue
+            }
             let file = prof_k2_site_path(sites, dn)
             let ctx = sites.context(dn)
             let sites_out: Vec<ProveSite> = []

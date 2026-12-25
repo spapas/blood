@@ -6,7 +6,7 @@ priv const TRIG_DIRECT_CELL_LIMIT: u64 = 65_536
 /// A suspended trigger command owns detached rows (INSERT) or detached
 /// primary keys (UPDATE, DELETE), or whole OLD images for a view. Child
 /// edits can spill but must release that suffix before this command advances.
-priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64 }
+priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64, priv sql: SqlState }
 priv enum TriggerStepFlow { Complete, Submit(EventFrame, Option<ConflictPolicy>), Raise(RaiseAction) }
 
 @inline
@@ -137,7 +137,7 @@ priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, even
     let headroom = MAX_RETAINED - stack_bytes
     if trigger_spool_cap_upper(step.width, 0) > headroom { return .None }
     let t = cat.schema.tables[ti.raw]
-    if t.generated_order.len() != 0 { return .None }
+    if t.generated_order.len() != 0 || table_has_expr_default(t, cat.tables[ti.raw]) { return .None }
     let .Some(target) = (try table_object(cat, ti)).ok() else { return .None }
     if trigger_target_has_trigger(cat, target) { return .None }
     let q = step.arena
@@ -389,13 +389,23 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     }
     let retained = spool_retained(rows)
     charge(mut budget.bytes, retained)?
-    TriggerCursor { rows, floor, retained }
+    TriggerCursor { rows, floor, retained, sql: live_sql(p) }
 }
 
-priv fn trigger_insert(t: Table, now_ns: i64, step: TriggerStep, bytes: [u8], target: ObjectRef,
+priv fn table_has_expr_default(t: Table, rules: Rules) -> bool {
+    if rules.defaults.len() != 0 { return true }
+    for c in t.cols {
+        if dflt_short_unsupported(c.dflt) { return true }
+    }
+    false
+}
+
+priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState, step: TriggerStep, bytes: [u8], target: ObjectRef,
                   caller: ObjectRef) -> EventFrame fails { Error } {
-    let row = WriteRow { id: 0, vals: trigger_table_defaults(t, now_ns)? }
+    let row = WriteRow { id: 0, vals: trigger_table_defaults(t, state_now_ns(sql))? }
     let automatic = !t.without_rowid
+    let has_expr_defaults = dest is .Table(ti) && table_has_expr_default(t, cat.tables[ti.raw])
+    let omitted: Vec<bool> = if has_expr_defaults { Vec.filled(t.cols.len(), true) } else { [] }
     let vals: Vec<OwnedVal> = Vec.with_capacity(step.width)
     decode_owned(bytes, step.width + 1, mut vals)?
     if vals.len() != step.width { fail Error.Corrupt }
@@ -403,12 +413,25 @@ priv fn trigger_insert(t: Table, now_ns: i64, step: TriggerStep, bytes: [u8], ta
     let data = 0u64
     for field in step.targets {
         let .Some(value) = (try vals.pop()).ok() else { fail Error.Corrupt }
-        if field is .Rowid {
-            if value is .Null { continue }
-            automatic = false
+        match field {
+            .Column(col) => if has_expr_defaults { omitted[col.raw] = false }
+            .Rowid => {
+                if value is .Null { continue }
+                automatic = false
+            }
         }
         let aff = if step.target is .Some(.View | .Virtual) { Affinity.None } else { assignment_affinity(t, field) }
         mu_assign(mut row, field, move value, aff, t.rowid_alias, true, mut data)?
+    }
+    if dest is .Table(ti) && has_expr_defaults {
+        let rules = cat.tables[ti.raw]
+        let dtmp = std.bytes.Bytes.new()
+        for i in 0..t.cols.len() {
+            if t.rowid_alias == .Some(i.to_u32()) || !omitted[i] { continue }
+            if dflt_short_unsupported(t.cols[i].dflt) {
+                row.vals[i] = eval_col_default(t, rules, [], i, sql, mut dtmp, mut data)?
+            }
+        }
     }
     if automatic {
         row.id = -1
@@ -416,7 +439,7 @@ priv fn trigger_insert(t: Table, now_ns: i64, step: TriggerStep, bytes: [u8], ta
     }
     if t.generated_order.len() != 0 {
         let gtmp = std.bytes.Bytes.new()
-        compute_generated_row(t, mut row, mut gtmp, SqlState {})?
+        compute_generated_row(t, mut row, mut gtmp, sql)?
     }
     if step.target is .Some(.View) { record_budget(row.vals.view_of(), 0, [])? }
     let event = row_event(target, .Insert(move row), [], .Some(caller))
@@ -433,7 +456,7 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: Trigg
     if step.verb == .Insert {
         let row_buf = std.bytes.Bytes.new()
         while spool_take(mut p.work, mut cursor.rows, mut row_buf, MAX_BUFFERED_RECORD)? {
-            return .Some(trigger_insert(t, p.sql.now_ns, step, row_buf.view_of(), target, caller)?)
+            return .Some(trigger_insert(cat, dest, t, live_sql(p), step, row_buf.view_of(), target, caller)?)
         }
         return .None
     }
@@ -447,12 +470,20 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: Trigg
             let id = if key is .Rowid(n) { n } else { 0i64 }
             let defaults = trigger_table_defaults(t, p.sql.now_ns)?
             mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
-        } else if dest is .Virtual(_) { virtual_image(e.row.view_of())? }
+        } else if dest is .Virtual(vid) {
+            let img = virtual_image(e.row.view_of())?
+            if step.verb == .Delete { img } else {
+                let .Some(full) = virtual_load_row(mut p, cat, vid, img.id, mut e.decode)? else { continue }
+                full
+            }
+        }
         else { view_image(t, e.row.view_of())? }
         let change: RowChange = if step.verb == .Delete { .Delete(move old) } else {
             let q = step.arena.clone()
             specialize_write(mut q, t, values)?
-            let next = assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            // Virtual-table UPDATE reads the command-start last_insert_rowid() on every row.
+            let (rowid_mode, sql) = if dest is .Virtual { (RowidMode.StrictInt, cursor.sql) } else { (RowidMode.Table, live_sql(p)) }
+            let next = assign_terms(t, q, step.targets.view_of(), old, true, rowid_mode, mut e.result, sql)?
             if dest is .View { record_budget(next.vals.view_of(), 0, [])? }
             .Update(move old, move next)
         }

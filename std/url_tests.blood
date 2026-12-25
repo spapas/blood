@@ -413,8 +413,7 @@ priv fn url_zero_alloc_check(mut out: str) -> bool {
         false
     } catch { std.Malformed { at } => at == 0u64 }
 
-    // Non-empty percent decode/encode paths allocate a staging buffer in std.enc;
-    // empty inputs and byte-0 malformed escapes remain zero-alloc.
+    // Empty inputs and byte-0 malformed escapes stay zero-alloc without reserving capacity.
     std.text.clear(mut out)
     let empty_dec: bool = try {
         std.url.decode_component("", mut out)?
@@ -513,7 +512,7 @@ test "url fast-path boundaries preserve exact error offsets, cursors, and buffer
     let u_colon: std.url.Url = std.url.parse("http://example.com:")?
     assert u_colon.host == "example.com" && u_colon.port == .None && u_colon.path == "/"
 
-    // Encode stack/heap slack boundaries (21/22 all-escaped and >256) + decode 64/65 boundary.
+    // Encode 21/22 all-escaped and >256-byte inputs plus decode 64/65 stack-vs-heap boundary.
     let s21: str = "%%%%%%%%%%%%%%%%%%%%%"
     let e21: str = ""
     std.url.encode_component(mut e21, s21)
@@ -554,12 +553,12 @@ test "url fast-path boundaries preserve exact error offsets, cursors, and buffer
 
     // next_param advances `at` to `len + 1` on trailing field / EOF, matching `next_field`.
     let at_empty: u64 = 0u64
-    let _ = try { let _ = std.url.next_param("", mut at_empty)?; false } catch { NotFound {} => true, std.Malformed { .. } => false }
+    assert (try { let _ = std.url.next_param("", mut at_empty)?; false } catch { NotFound => true, std.Malformed => false })
     assert at_empty == 1u64
     let at_trail: u64 = 0u64
     let p_a: std.url.Param = std.url.next_param("a=1&", mut at_trail)?
     assert p_a.key == "a" && p_a.value == "1" && at_trail == 4u64
-    let _ = try { let _ = std.url.next_param("a=1&", mut at_trail)?; false } catch { NotFound {} => true, std.Malformed { .. } => false }
+    assert (try { let _ = std.url.next_param("a=1&", mut at_trail)?; false } catch { NotFound => true, std.Malformed => false })
     assert at_trail == 5u64
 
     // query_param still validates skipped values containing `%` and matches empty keys.
@@ -568,6 +567,96 @@ test "url fast-path boundaries preserve exact error offsets, cursors, and buffer
     assert skip_bad
     let skip_ok: str = std.url.query_param("a=1+2&b=café&c=ok", "c")?
     assert skip_ok == "ok"
+}
+
+test "next_param traps utf8_boundary on mid-codepoint cursors and keeps valid boundaries" {
+    let pad14 = std.text.repeat("a", 14)
+    let pad29 = std.text.repeat("a", 29)
+    let pad40 = std.text.repeat("a", 40)
+    let mid = [
+        ("é=x", 1u64),
+        ("é%41=x", 1),
+        ("é", 1),
+        ("é=%ZZ", 1),
+        ("k=é", 3),
+        ("a=1&é=2", 5),
+        ("€=1", 1),
+        ("€=1", 2),
+        ("😀=1", 1),
+        ("😀=1", 2),
+        ("😀=1", 3),
+        ("é&$pad14", 1),
+        ("é&$pad29", 1),
+        ("é&$pad40", 1),
+        ("é$pad40", 1),
+    ]
+    provide { std.test.TrapChild } {
+        for (query, start) in mid {
+            std.test.expect_trap_kind(.Utf8Boundary, { =>
+                let at = start
+                let _ = try {
+                    let _ = std.url.next_param(query, mut at)?
+                    false
+                } catch {
+                    NotFound => false,
+                    std.Malformed => false,
+                }
+            })
+        }
+        let sl = std.text.repeat("é", 2)
+        std.test.expect_trap_kind(.Utf8Boundary, { =>
+            let _: view str = sl[1..]
+        })
+    }
+
+    let at0 = 0
+    let p0 = std.url.next_param("é=x", mut at0)?
+    assert p0.key == "é"
+    assert p0.value == "x"
+    assert at0 == 5
+
+    let at2 = 2
+    let p2 = std.url.next_param("é=x", mut at2)?
+    assert p2.key == ""
+    assert p2.value == "x"
+    assert at2 == 5
+
+    for (start, want_at) in [(4u64, 5u64), (5, 5), (std.u64.MAX, std.u64.MAX)] {
+        let at = start
+        let nf = try {
+            let _ = std.url.next_param("é=x", mut at)?
+            false
+        } catch {
+            NotFound => true,
+            std.Malformed => false,
+        }
+        assert nf
+        assert at == want_at
+    }
+
+    let at_skip = 0
+    let p_skip = std.url.next_param("&&é=x", mut at_skip)?
+    assert p_skip.key == "é"
+    assert p_skip.value == "x"
+    assert at_skip == 7
+
+    let at_later = 4
+    let p_later = std.url.next_param("a=1&é=2", mut at_later)?
+    assert p_later.key == "é"
+    assert p_later.value == "2"
+    assert at_later == 9
+
+    if std.perf.steps() == 0 {
+        let query = "a=1&$pad40"
+        let before = std.perf.heap_allocs()
+        let at_sso = 0
+        let p_sso = std.url.next_param(query, mut at_sso)?
+        let after = std.perf.heap_allocs()
+        assert after == before
+        assert p_sso.key == "a"
+        assert p_sso.value == "1"
+        assert at_sso == 4
+    }
 }
 
 priv fn form_decode_comp(s: view str, mut out: str) {
@@ -1593,7 +1682,7 @@ test "ToPart covers scalars, Url, custom impls, and chunk boundaries" {
     bv.lit("")
     assert bv.finish()? == "/s?q=hello+world"
 
-    // Exercise 21-byte stack-window chunking across exact boundaries plus a >23-byte clean prefix.
+    // Exercise Builder escaped lengths across SSO, 32-byte SIMD, and >23-byte clean-prefix edges.
     let lens: [u64; 9] = [6u64, 7u64, 8u64, 14u64, 15u64, 21u64, 22u64, 64u64, 100u64]
     for li in 0u64..lens.len() {
         let raw: str = ""
@@ -1910,8 +1999,8 @@ priv fn url_builder_sso_zero_alloc_check() -> bool {
 @budget(max_heap_allocs: 1)
 priv fn url_builder_single_buf_escaped_check() -> bool {
     try {
-        // static_bytes = 28 > 23, holes = 4 -> cap = 92 (fits 28 + 60 = 88 across multi-chunk
-        // 21-byte encoding with zero temporary heap allocation).
+        // static_bytes = 28 > 23, holes = 4 -> cap = 92 (fits 28 + 60 = 88 encoded directly
+        // into the backing buffer with zero temporary heap allocation).
         let b = std.url.begin(4u64, 28u64)
         b.lit("https://api.example.com/s?q=")
         b.val("a!b!c!d!e!f!g!h!i!j!k!l!m!n!o!")
@@ -2028,7 +2117,7 @@ test "url sizing helpers and encoder/query thresholds match exact non-overflowin
     assert url_test_wrap_query_len(std.u64.MAX - 1u64, 0u64, 0u64, 0u64, 0u64) == std.u64.MAX
     assert url_test_wrap_query_len(5u64, 1u64, 2u64, 2u64, std.u64.MAX - 11u64) == std.u64.MAX
 
-    // Exercise exact 256/257 threshold in encode_component and 23/24 SSO-to-heap boundary in push_with_query.
+    // Exercise 256/257-byte encode_component and 23/24 SSO-to-heap boundary in push_with_query.
     let s256: str = ""
     for _ in 0..256 { s256.push("!") }
     let e256: str = ""
@@ -2308,7 +2397,7 @@ test "url fast paths preserve case, scheme, IPv6, UTF-8 decode, form encode, que
         assert got_at == 9u64 + pad
         assert std.url.parse(raw)?.username() == "u%40$p"
     }
-    // 4-escape consecutive ASCII batch and 3/4-byte percent-encoded UTF-8 + malformed rejections.
+    // Consecutive ASCII escapes and 3/4-byte percent-encoded UTF-8 plus malformed rejections.
     let dec_a: str = ""
     std.url.decode_segment("%20%21%22%23%24%25%26%27%28%29%2A%2B%2C%2D%2E%2F", mut dec_a)?
     assert dec_a == " !\"#$%&'()*+,-./"
@@ -2321,7 +2410,7 @@ test "url fast paths preserve case, scheme, IPv6, UTF-8 decode, form encode, que
         let failed: bool = try { std.url.decode_segment(bad_u[i], mut ok)?; false } catch { std.Malformed { .. } => true }
         assert failed && ok == "keep"
     }
-    // Form SIMD space-only encoding > 32 bytes and exact-slack tail at 1..70 bytes.
+    // Form SIMD space-only encoding across the 32-byte boundary and scalar tails.
     for pad: u64 in 1..68u64 {
         let src: str = std.text.repeat("a ", pad)
         let enc: str = ""
@@ -3076,7 +3165,7 @@ test "url.parse fast userinfo, bracketed hosts, ftp/data schemes, and error prec
     }
 }
 
-test "url.resolve stack spill, codec 32..64 SIMD, query boundaries, and idna/punycode fast paths" {
+test "url.resolve stack spill, codec 32..64 stack, query boundaries, and idna/punycode fast paths" {
     let deep: std.text.Builder = std.text.Builder.new()
     for _ in 0u64..40u64 { deep.push_str("/s") }
     for _ in 0u64..15u64 { deep.push_str("/..") }
@@ -3313,8 +3402,8 @@ test "std.url wave-2 SIMD boundaries, resolve dot-pop, and exact-slack encoder" 
     assert std.url.resolve("https://a.co/b/c/d", "././.././x/../y/z")?.path == "/b/y/z"
     assert std.url.resolve("foo:/a", "/.//b")?.path == "//b"
 
-    // Exact-capacity Builder tests with first == 0 entering url_encode_bulk's 32B SIMD loop
-    // and hitting `dlen - w < run + 4` (prefix length at == 24).
+    // Exact-capacity Builder tests with first == 0 entering the 32-byte SIMD encode loop
+    // and falling back to the exact-capacity scalar tail (prefix length at == 24).
     let s30: str = std.text.repeat("k", 30u64)
     let s31: str = std.text.repeat("k", 31u64)
     let bang32: str = std.text.repeat("!", 32u64)
@@ -3859,4 +3948,452 @@ test "std.url @interpolator propagates Malformed through try and coalesces with 
     let bad_port: u64 = 70000u64
     assert (std.url"http://example.com:$bad_port/" ?? fallback) == fallback
     assert (std.url"https://example.com/ok" ?? fallback) == "https://example.com/ok"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_with_query_percent_no_alloc(mut out: str, base: str, key: str, value: str) {
+    std.url.push_with_query(mut out, base, key, value, .Percent)
+}
+
+test "push_query and push_with_query support QueryEncoding.Percent and match encode_component" {
+    let enc = std.url.QueryEncoding.Percent
+    let copied = enc
+    assert copied == .Percent
+    assert copied != .Form
+    assert std.text.show(enc) == "QueryEncoding.Percent"
+    assert std.text.show(std.url.QueryEncoding.Form) == "QueryEncoding.Form"
+    let seen = std.Set.new<std.url.QueryEncoding>()
+    let _ = seen.insert(.Form)
+    let _ = seen.insert(.Percent)
+    assert seen.len() == 2
+
+    let q_def = ""
+    std.url.push_query(mut q_def, "a b*", "c+d~!'()")
+    let q_form = ""
+    std.url.push_query(mut q_form, "a b*", "c+d~!'()", .Form)
+    assert q_def == q_form
+    let want_form = ""
+    std.url.encode_form(mut want_form, "a b*")
+    want_form.push("=")
+    std.url.encode_form(mut want_form, "c+d~!'()")
+    assert q_form == want_form
+
+    let q_pct = ""
+    std.url.push_query(mut q_pct, "a b*", "c+d~!'()", .Percent)
+    assert q_pct != q_form
+    assert q_pct == "a%20b%2A=c%2Bd~%21%27%28%29"
+
+    let mail = ""
+    std.url.push_with_query(mut mail, "mailto:a@example.com", "subject", "hi there", .Percent)
+    assert mail == "mailto:a@example.com?subject=hi%20there"
+
+    let cases = [
+        ("", "a", "1 2", "?a=1%202"),
+        ("/s", "q", "a b", "/s?q=a%20b"),
+        ("/items?", "a", "1", "/items?a=1"),
+        ("/items?x=1&#top", "a", "b c", "/items?x=1&a=b%20c#top"),
+        ("/items#sec?notq", "a", "b*c", "/items?a=b%2Ac#sec?notq"),
+        (
+            "/items?sort=asc#list",
+            "tag",
+            "c/d & e=1",
+            "/items?sort=asc&tag=c%2Fd%20%26%20e%3D1#list",
+        ),
+        ("/abcdefghijklmno", "k", "v ", "/abcdefghijklmno?k=v%20"),
+        ("/abcdefghijklmnop", "k", "v ", "/abcdefghijklmnop?k=v%20"),
+        ("/u", "k", "café", "/u?k=caf%C3%A9"),
+    ]
+    for (base_url, k, v, want) in cases {
+        let got = ""
+        std.url.push_with_query(mut got, base_url, k, v, .Percent)
+        assert got == want
+    }
+
+    let long_vals = [
+        "0123456789abcdef 0123456789abcdef*ghij~",
+        "                                        ",
+        "a b*c!d'e(f)g~h-i.j_k/l?m=n&o+p#q:r;s@t,u$$v%w",
+    ]
+    for v in long_vals {
+        let got = ""
+        std.url.push_with_query(mut got, "/search?p=1#frag", "k *", v, .Percent)
+        let want = "/search?p=1&"
+        std.url.encode_component(mut want, "k *")
+        want.push("=")
+        std.url.encode_component(mut want, v)
+        want.push("#frag")
+        assert got == want
+    }
+
+    let spare = ""
+    spare.reserve(128)
+    push_with_query_percent_no_alloc(mut spare, "/items/catalog?p=2#top", "q", "hello world*")
+    assert spare == "/items/catalog?p=2&q=hello%20world%2A#top"
+}
+
+priv fn assert_decode_error_at(input: str, want_at: u64) fails { std.Malformed } {
+    let comp = "pre:"
+    let comp_at: Option<u64> = try {
+        std.url.decode_component(input, mut comp)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+    assert comp_at == .Some(want_at)
+    assert comp == "pre:"
+    std.url.decode_component("%41+B", mut comp)?
+    assert comp == "pre:A B"
+
+    let seg = "pre:"
+    let seg_at: Option<u64> = try {
+        std.url.decode_segment(input, mut seg)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+    assert seg_at == .Some(want_at)
+    assert seg == "pre:"
+    std.url.decode_segment("%41+B", mut seg)?
+    assert seg == "pre:A+B"
+}
+
+test "strict percent decode reports exact error offsets and preserves prefix across SIMD window" {
+    let cases = [
+        ("%C3é", 3u64),
+        ("%C3+", 3),
+        ("%C3%", 3),
+        ("%C3%ZZ", 3),
+        ("%E2%82", 0),
+        ("%ED%A0%80", 3),
+        ("%F4%90%80%80", 3),
+        ("%E0%80%AF", 3),
+        ("%F0%80%80%AF", 3),
+        ("%80", 0),
+        ("%C0%AF", 0),
+        ("%F5", 0),
+        ("%", 0),
+        ("%G1", 0),
+        ("é%C3é", 5),
+    ]
+    let p10 = std.text.repeat("z", 10)
+    let p37 = std.text.repeat("z", 37)
+    let p67 = std.text.repeat("z", 67)
+    let prefixes = ["", "%20$p10", "%20$p37", "%20$p67"]
+    let tail50 = std.text.repeat("z", 50)
+    for (bad, rel_at) in cases {
+        for prefix in prefixes {
+            assert_decode_error_at("$prefix$bad", prefix.len() + rel_at)?
+        }
+        let mid_rel = if bad == "%E2%82" { 6 } else { rel_at }
+        assert_decode_error_at("$bad$tail50", mid_rel)?
+        assert_decode_error_at("%20$p10$bad$tail50", 13 + mid_rel)?
+    }
+}
+
+priv fn query_param_error_at(query: str, key: str) -> Option<u64> {
+    try {
+        let _ = std.url.query_param(query, key)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+        std.NotFound => .None,
+    }
+}
+
+test "query_param validates skipped values on cached-mask and long paths with exact offsets" {
+    let pad_tail = "&pad=0123456789012345"
+    assert query_param_error_at("a=%C3é&target=ok", "target") == .Some(3)
+    assert query_param_error_at("a=%C3é&target=ok$pad_tail", "target") == .Some(3)
+    assert query_param_error_at("a=%C3%ZZ&target=ok$pad_tail", "target") == .Some(3)
+    assert query_param_error_at("a=%E2%82&target=ok$pad_tail", "target") == .Some(0)
+    assert std.url.query_param("a=caf%C3%A9+é&target=ok$pad_tail", "target")? == "ok"
+    assert std.url.query_param("target=ok&bad=%C3é&worse=%ZZ", "target")? == "ok"
+
+    let pad70 = std.text.repeat("x", 70)
+    assert query_param_error_at("a=${pad70}%C3é&target=ok", "target") == .Some(73)
+    assert query_param_error_at("a=${pad70}%C3%ZZ&target=ok", "target") == .Some(73)
+    assert query_param_error_at("a=${pad70}%E2%82&target=ok", "target") == .Some(70)
+    assert std.url.query_param("a=${pad70}caf%C3%A9+é&target=ok", "target")? == "ok"
+    assert std.url.query_param("target=ok&bad=${pad70}%C3é", "target")? == "ok"
+}
+
+test "strict percent decode handles literal UTF-8 scalars straddling SIMD block stops" {
+    let scalars = ["é", "€", "😀"]
+    let offsets = [29u64, 30, 31, 32, 33, 61, 62, 63, 64, 65]
+    for pad_len in [8u64, 40] {
+        let tail = std.text.repeat("b", pad_len)
+        for scalar in scalars {
+            for pos in offsets {
+                let stop = if pos < 40 { 32 } else { 64 }
+                let pad = std.text.repeat("a", pos - 3)
+                let head = "%20$pad$scalar"
+                let want_head = " $pad$scalar"
+
+                let in_ascii = "${head}%41$tail"
+                assert in_ascii.len() >= 40
+                if pad_len == 40 || pos >= 61 {
+                    assert in_ascii.len() > 64
+                } else {
+                    assert in_ascii.len() <= 64
+                }
+                if pad_len == 8 {
+                    assert in_ascii.len() - stop < 40
+                }
+                let got_c = ""
+                std.url.decode_component(in_ascii, mut got_c)?
+                assert got_c == "${want_head}A$tail"
+                let got_s = ""
+                std.url.decode_segment(in_ascii, mut got_s)?
+                assert got_s == "${want_head}A$tail"
+
+                let in_utf8 = "${head}%C3%A9$tail"
+                if pad_len == 8 {
+                    assert in_utf8.len() - stop < 40
+                }
+                let got_u = ""
+                std.url.decode_segment(in_utf8, mut got_u)?
+                assert got_u == "${want_head}é$tail"
+
+                let in_bad = "${head}%C3é$tail"
+                if pad_len == 8 {
+                    assert in_bad.len() - stop < 40
+                }
+                let want_at = pos + scalar.len() + 3
+                assert_decode_error_at(in_bad, want_at)?
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 1)
+priv fn builder_single_alloc_matches(cap: u64, lit: str, val: str, want: str) -> bool {
+    try {
+        let b = std.url.begin(0, cap)
+        b.lit(lit)
+        b.val(val)
+        b.finish()? == want
+    } catch {
+        std.Malformed => false,
+    }
+}
+
+test "Builder encodes into exact capacity with 0 to 4 bytes of slack in one allocation" {
+    let a12 = std.text.repeat("a", 12)
+    let b25 = std.text.repeat("b", 25)
+    let a29 = std.text.repeat("a", 29)
+    let a30 = std.text.repeat("a", 30)
+    let a31 = std.text.repeat("a", 31)
+    let bang31 = std.text.repeat("!", 31)
+    let bang32 = std.text.repeat("!", 32)
+    let values = [
+        "!$a31",
+        "${a12}!$b25",
+        "!${a29}!b",
+        "!${a30}!",
+        " ${a29}!b",
+        " ${a30}!",
+        "a!b c*d~e/f?g=h&i+j#k:l;m@n,o%p!",
+        bang32,
+        "${bang31}abbbbb",
+        "${bang31}abbbbbb",
+    ]
+    let path_lit = "https://example.com/p/z/"
+    let query_lit = "https://example.com/q?x="
+    for val in values {
+        let enc_p = ref_url_encode_bytes(val, false)?
+        let want_p = "$path_lit$enc_p"
+        let enc_q = ref_url_encode_bytes(val, true)?
+        let want_q = "$query_lit$enc_q"
+        for slack in 0..5 {
+            assert builder_single_alloc_matches(want_p.len() + slack, path_lit, val, want_p)
+            assert builder_single_alloc_matches(want_q.len() + slack, query_lit, val, want_q)
+        }
+    }
+    let spill_val = std.text.repeat("!", 10)
+    let spill_enc = ref_url_encode_bytes(spill_val, false)?
+    assert builder_single_alloc_matches(5, "/p/z/", spill_val, "/p/z/$spill_enc")
+    assert builder_single_alloc_matches(5, "/s?q=", spill_val, "/s?q=$spill_enc")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_component_no_alloc(mut out: str, input: str) {
+    std.text.clear(mut out)
+    std.url.encode_component(mut out, input)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_form_no_alloc(mut out: str, input: str) {
+    std.text.clear(mut out)
+    std.url.encode_form(mut out, input)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_component_no_alloc(mut out: str, input: str) fails { std.Malformed } {
+    std.text.clear(mut out)
+    std.url.decode_component(input, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_segment_no_alloc(mut out: str, input: str) fails { std.Malformed } {
+    std.text.clear(mut out)
+    std.url.decode_segment(input, mut out)?
+}
+
+test "percent encode and decode reuse pre-reserved str capacity with zero allocations" {
+    if std.perf.steps() != 0 { return }
+    let short_inputs = [
+        "!!!!aaaaaaaaaaaa",
+        std.text.repeat("!", 16),
+        std.text.repeat("!", 21),
+        std.text.repeat("!", 22),
+        std.text.repeat("!", 23),
+        std.text.repeat("!", 24),
+        std.text.repeat("!", 31),
+        "!!!!!!!!!!!!aaaaaaaaaa",
+        "!!!!!!!!!!!!aaaaaaaaaaa",
+    ]
+    for input in short_inputs {
+        let want = ref_url_encode_bytes(input, false)?
+        let out = std.text.with_capacity(want.len())
+        encode_component_no_alloc(mut out, input)
+        assert out == want
+        encode_form_no_alloc(mut out, input)
+        assert out == want
+    }
+
+    let clean32 = std.text.repeat("a", 32)
+    let out_c32 = std.text.with_capacity(32)
+    encode_component_no_alloc(mut out_c32, clean32)
+    assert out_c32 == clean32
+
+    let esc32 = "a!b c*d~e/f?g=h&i+j#k:l;m@n,o%p!"
+    let long63 = std.text.repeat("a! ", 21)
+    let long65 = "${long63}xy"
+    let long140 = std.text.repeat("hello world!~*", 10)
+    for input in [esc32, long65, long140] {
+        let want_c = ref_url_encode_bytes(input, false)?
+        let out_c = std.text.with_capacity(want_c.len() + 36)
+        encode_component_no_alloc(mut out_c, input)
+        assert out_c == want_c
+
+        let want_f = ref_url_encode_bytes(input, true)?
+        let out_f = std.text.with_capacity(want_f.len() + 36)
+        encode_form_no_alloc(mut out_f, input)
+        assert out_f == want_f
+    }
+
+    let a21 = std.text.repeat("a", 21)
+    let a22 = std.text.repeat("a", 22)
+    let a23 = std.text.repeat("a", 23)
+    let a45 = std.text.repeat("a", 45)
+    let a46 = std.text.repeat("a", 46)
+    let a60 = std.text.repeat("a", 60)
+    let a61 = std.text.repeat("a", 61)
+    let short_dec = [
+        ("%41$a22", "A$a22"),
+        ("%41$a23", "A$a23"),
+        ("%41${a21}é", "A${a21}é"),
+        ("%41$a45", "A$a45"),
+        ("%41$a46", "A$a46"),
+        ("%41$a60", "A$a60"),
+        ("%41$a61", "A$a61"),
+    ]
+    for (input, want) in short_dec {
+        let out = std.text.with_capacity(want.len())
+        decode_segment_no_alloc(mut out, input)?
+        assert out == want
+        decode_component_no_alloc(mut out, input)?
+        assert out == want
+    }
+
+    let a62 = std.text.repeat("a", 62)
+    let a196 = std.text.repeat("a", 196)
+    for (input, want) in [("%41$a62", "A$a62"), ("%41$a196", "A$a196")] {
+        let out = std.text.with_capacity(input.len())
+        decode_segment_no_alloc(mut out, input)?
+        assert out == want
+        decode_component_no_alloc(mut out, input)?
+        assert out == want
+    }
+
+    let lead29 = std.text.repeat("a", 29)
+    for bit in 28..32 {
+        let mid = std.text.repeat("a", bit)
+        for tail_len in [12u64, 40, 52, 64] {
+            let tail = std.text.repeat("b", tail_len)
+            let input = "%20$lead29${mid}%21$tail"
+            let want = " $lead29${mid}!$tail"
+            let out = std.text.with_capacity(input.len())
+            decode_segment_no_alloc(mut out, input)?
+            assert out == want
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_bad_component_no_alloc(input: str, mut out: str) -> Option<u64> {
+    try {
+        std.url.decode_component(input, mut out)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_bad_segment_no_alloc(input: str, mut out: str) -> Option<u64> {
+    try {
+        std.url.decode_segment(input, mut out)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+}
+
+test "immediate malformed long decode allocates nothing and query writers cross SSO boundary" {
+    let pad70 = std.text.repeat("a", 70)
+    let bad_heads = [
+        ("%ZZ", 0u64),
+        ("%FF", 0),
+        ("%80", 0),
+        ("%C0", 0),
+        ("%F5", 0),
+        ("%C3é", 3),
+        ("%C3%ZZ", 3),
+    ]
+    for (head, want_at) in bad_heads {
+        let input = "$head$pad70"
+        let comp = "pre:"
+        assert decode_bad_component_no_alloc(input, mut comp) == .Some(want_at)
+        assert comp == "pre:"
+        let seg = "pre:"
+        assert decode_bad_segment_no_alloc(input, mut seg) == .Some(want_at)
+        assert seg == "pre:"
+    }
+
+    for total in 22..25 {
+        let f_pad = std.text.repeat("a", total - 7)
+        let f_got = ""
+        std.url.push_query(mut f_got, "k ", "v!$f_pad", .Form)
+        assert f_got.len() == total
+        assert f_got == "k+=v%21$f_pad"
+
+        let p_pad = std.text.repeat("a", total - 9)
+        let p_got = ""
+        std.url.push_query(mut p_got, "k ", "v*$p_pad", .Percent)
+        assert p_got.len() == total
+        assert p_got == "k%20=v%2A$p_pad"
+
+        let wf_pad = std.text.repeat("a", total - 15)
+        let wf_got = ""
+        std.url.push_with_query(mut wf_got, "/s#frag", "k ", "v!$wf_pad", .Form)
+        assert wf_got.len() == total
+        assert wf_got == "/s?k+=v%21${wf_pad}#frag"
+
+        let wp_pad = std.text.repeat("a", total - 17)
+        let wp_got = ""
+        std.url.push_with_query(mut wp_got, "/s#frag", "k ", "v*$wp_pad", .Percent)
+        assert wp_got.len() == total
+        assert wp_got == "/s?k%20=v%2A${wp_pad}#frag"
+    }
 }

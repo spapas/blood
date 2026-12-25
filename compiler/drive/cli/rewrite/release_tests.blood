@@ -1,0 +1,503 @@
+/// Tests for `blood rewrite --to VERSION [--from VERSION]`, bundled `to-*.blood` discovery,
+/// SemVer sorting, sequential rule composition, bridge stopping, manifest pin updates, and
+/// retired-external symbol overlays.
+namespace blood.drive
+
+priv fn run_to(
+    mut disk: blood.drive_core.Disk,
+    ws: str,
+    mig_dir: str,
+    to: str,
+    from: Option<str> = .None,
+    apply: Apply = .DryRun,
+    fmt: blood.diag.RenderFormat = .Compact,
+    current_version: str = "0.0.30",
+    in_dirs: Vec<str> = [],
+    dirty: DirtyPolicy = .AllowDirty,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, fmt, RewriteOptions {
+        target: .To { version: to.clone(), from: from.clone() },
+        apply,
+        dirty,
+        in_dirs: in_dirs.clone(),
+        root_override: .Some(ws.clone()),
+        migrations_dir_override: .Some(mig_dir.clone()),
+        current_version: current_version.clone(),
+    })
+}
+
+test "rewrite --to CLI parses valid forms and rejects invalid versions and combinations" {
+    let help = verb_help("rewrite")
+    assert help.contains("--to VERSION") && help.contains("--from VERSION") && help.contains("bridge")
+
+    let p1 = parse_rewrite_args(["rewrite", "--to", "0.0.24"])
+    assert p1 is .Ok(CliInvocation { cmd: .Rewrite { target: .To { version: v1, from: .None }, .. }, .. }) && v1 == "0.0.24"
+    let p2 = parse_rewrite_args(["rewrite", "--to=0.0.24", "--from", "0.0.23-rc.1", "--apply"])
+    assert p2 is .Ok(CliInvocation { cmd: .Rewrite { target: .To { version: v2, from: .Some(f2) }, apply: .Commit, .. }, .. })
+        && v2 == "0.0.24" && f2 == "0.0.23-rc.1"
+    let p3 = parse_rewrite_args(["rewrite", "rules.blood", "--from", "0.0.23"])
+    assert p3 is .Ok(CliInvocation { cmd: .Rewrite { target: .File { path: fp, from: .Some(f3) }, .. }, .. })
+        && fp == "rules.blood" && f3 == "0.0.23"
+
+    let bad_ops: Vec<Vec<str>> = [
+        ["rewrite", "--to", ""],
+        ["rewrite", "--to", "v0.0.24"],
+        ["rewrite", "--to", "0.0.24-rc.1"],
+        ["rewrite", "--to", "0.0.24+build"],
+        ["rewrite", "--to", "g($$x)"],
+        ["rewrite", "--to", "99999999999999999999999999999.0.0"],
+        ["rewrite", "--to", "0.0.24", "--from", "v0.0.23"],
+        ["rewrite", "--to", "0.0.24", "--from", "0.0.23+meta"],
+        ["rewrite", "--to", "0.0.24", "--pass", "namespace-semicolon"],
+        ["rewrite", "--pass", "namespace-semicolon", "--from", "0.0.23"],
+        ["rewrite", "--from", "0.0.23"],
+        ["rewrite", "--list", "--to", "0.0.24"],
+        ["rewrite", "--list", "--from", "0.0.23"],
+    ]
+    for argv in bad_ops {
+        assert parse_rewrite_args(argv) is .Err(.BadOperand)
+    }
+    assert parse_rewrite_args(["rewrite", "--to", "0.0.24", "rules.blood"]) is .Err(.ExtraOperand)
+    assert parse_rewrite_args(["rewrite", "--to", "0.0.24", "--to", "0.0.25"]) is .Err
+    assert parse_rewrite_args(["rewrite", "--to", "0.0.24", "--from", "0.0.22", "--from", "0.0.23"]) is .Err
+}
+
+test "rewrite bundled migrations probe layouts, sort SemVer, and fail closed on symlinks or bad names" {
+    let posix = bundled_migrations_candidates("/opt/blood/toolchains/v0.0.24/blood")
+    assert posix.len() == 2
+    assert posix[0].display == "/opt/blood/toolchains/v0.0.24/share/migrations"
+    assert posix[0].base == "/opt/blood/toolchains/v0.0.24" && posix[0].steps == ["share", "migrations"]
+    assert posix[1].display == "/opt/blood/toolchains/v0.0.24/../share/blood/migrations"
+    assert posix[1].base == "/opt/blood/toolchains" && posix[1].steps == ["share", "blood", "migrations"]
+
+    let win = bundled_migrations_candidates("C:\\Programs\\Blood\\bin\\blood.exe")
+    assert win[0].display == "C:\\Programs\\Blood\\bin\\share\\migrations"
+    assert win[1].display == "C:\\Programs\\Blood\\bin\\..\\share\\blood\\migrations"
+    assert win[1].base == "C:\\Programs\\Blood" && win[1].steps == ["share", "blood", "migrations"]
+
+    let win_root = bundled_migrations_candidates("C:\\blood.exe")
+    assert win_root[1].base == "C:\\" && win_root[1].display == "C:\\share\\blood\\migrations"
+
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-probe")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path.clone()
+
+        // FHS / Windows-style fallback when `<dir>/share` is absent.
+        let fhs = "$base/fhs"
+        std.sys.Fs.make_dir_all("$fhs/bin")?
+        std.sys.Fs.make_dir_all("$fhs/share/blood/migrations")?
+        b2b_put("$fhs/share/blood/migrations", "UPGRADE.md", "# notes\n")
+        b2b_put("$fhs/share/blood/migrations", "api-diff.txt", "# diff\n")
+        b2b_put("$fhs/share/blood/migrations", "to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [] }\n")
+        b2b_put("$fhs/share/blood/migrations", "to-0.0.24-rc.10.blood", "Migration { to: \"0.0.24-rc.10\", rules: [] }\n")
+        b2b_put("$fhs/share/blood/migrations", "to-0.0.24-rc.2.blood", "Migration { to: \"0.0.24-rc.2\", rules: [] }\n")
+        b2b_put("$fhs/share/blood/migrations", "to-0.0.100.blood", "Migration { to: \"0.0.100\", rules: [] }\n")
+        match move open_bundled_migrations_dir(.None, .Some("$fhs/bin/blood")) {
+            .Err(_) => { assert false; return }
+            .Ok((dir, label)) => {
+                defer blood.host.StageDir.close(move dir)
+                let .Ok(rows) = list_bundled_migrations(dir, label) else { assert false; return }
+                let ordered: Vec<str> = [r.version_text.clone() for r in rows]
+                assert ordered == ["0.0.24-rc.2", "0.0.24-rc.10", "0.0.24", "0.0.100"]
+
+                // Malformed `to-*.blood` fails closed.
+                b2b_put("$fhs/share/blood/migrations", "to-v0.0.25.blood", "Migration { rules: [] }\n")
+                assert list_bundled_migrations(dir, label) is .Err((kind, _)) && kind == "invalid_migration"
+            }
+        }
+
+        // Symlinked `share` in candidate 1 fails closed instead of falling through to candidate 2.
+        std.os.symlink("$fhs/share/blood", "$fhs/bin/share")?
+        match move open_bundled_migrations_dir(.None, .Some("$fhs/bin/blood")) {
+            .Ok((d, _)) => { blood.host.StageDir.close(move d); assert false }
+            .Err((k, msg)) => assert k == "read_failed" && msg.contains("symbolic links")
+        }
+
+        // Missing in both candidates fails closed.
+        std.sys.Fs.make_dir_all("$base/empty/bin")?
+        match move open_bundled_migrations_dir(.None, .Some("$base/empty/bin/blood")) {
+            .Ok((d, _)) => { blood.host.StageDir.close(move d); assert false }
+            .Err((k, msg)) => assert k == "read_failed" && msg.contains("no bundled migrations directory")
+        }
+
+        // Every tracked `releases/migrations/to-*.blood` parses and declares a matching `to`.
+        let rdisk = blood.drive_core.system_disk()
+        let repo_migs = "${sd_repo_root(mut rdisk)}releases/migrations"
+        match move open_bundled_migrations_dir(.Some(repo_migs), .None) {
+            .Err(_) => { assert false; return }
+            .Ok((dir, label)) => {
+                defer blood.host.StageDir.close(move dir)
+                let .Ok(rows) = list_bundled_migrations(dir, label) else { assert false; return }
+                assert rows.len() >= 1
+                let steps: Vec<blood.rewrite.Migration> = Vec.with_capacity(rows.len())
+                for row in rows {
+                    let bytes = dir.read_bounded(row.leaf, REWRITE_MAX_FILE_BYTES)?
+                    let .Ok(mig) = parse_migration_bytes(row.leaf, bytes.view_of()) else { assert false; return }
+                    assert mig.to is .Some(tv) && tv == row.version_text
+                    steps.push(move mig)
+                }
+                let zero = blood.drive_core.lock_semver("0.0.0")?
+                assert compose_release_migrations(steps.view_of(), zero, rows[rows.len() - 1].version_text) is .Ok
+            }
+        }
+    }
+}
+
+test "rewrite compose_release_migrations folds chains, cancels swaps, pulls back notes, and gates passes" {
+    let m1 = blood.rewrite.Migration.parse("""
+        Migration {
+            to: "0.0.24"
+            rules: [
+                .Rename { from: "a.X", to: "a.Y" }
+                .Rename { from: "s.P", to: "s.Q", origin: .Std }
+                .Rename { from: "s.Q", to: "s.P", origin: .Std }
+                .Rename { from: "std.test.Old", to: "std.testing.Mid", origin: .Std }
+                .Pass { name: "namespace-semicolon", from_before: "0.0.24" }
+                .Pass { name: "attribute-syntax", from_before: "0.0.23" }
+            ]
+        }
+    """)?
+    let m2 = blood.rewrite.Migration.parse("""
+        Migration {
+            to: "0.0.25"
+            rules: [
+                .Rename { from: "a.Y", to: "a.Z" }
+                .Rename { from: "s.P", to: "s.Q", origin: .Std }
+                .Rename { from: "s.Q", to: "s.P", origin: .Std }
+                .Rename { from: "std.test.Mid", to: "std.testing.New", origin: .Std }
+                .Note { symbol: "s.Q", message: "note on post-m1 Q", origin: .Std }
+                .Note { symbol: "a.Y", message: "changed in 0.0.25" }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }
+    """)?
+    let from23 = blood.drive_core.lock_semver("0.0.23")?
+    let .Ok((comp, passes)) = compose_release_migrations([m1, m2], from23, "0.0.25") else { assert false; return }
+    assert comp.to == .Some("0.0.25")
+    assert passes == [.NamespaceSemicolon]
+    // `a.X -> a.Z` and `a.Y -> a.Z` collapse to `origin: .None`; `s.P`/`s.Q` swap-back cancels;
+    // `std.test.Old` chains through `std.testing.Mid` -> `std.testing.New`.
+    assert comp.rules.contains(.Rename { from: "a.X", to: "a.Z", origin: .None })
+    assert comp.rules.contains(.Rename { from: "a.Y", to: "a.Z", origin: .None })
+    assert comp.rules.contains(.Rename { from: "std.test.Old", to: "std.testing.New", origin: .Some(.Std) })
+    assert !comp.rules.any { r => r is .Rename { from, .. } && (from == "s.P" || from == "s.Q") }
+    // `s.P` became `s.Q` in `m1`, so the note on `s.Q` pulls back to `s.P` and NOT `s.Q`.
+    assert comp.rules.contains(.Note { symbol: "s.P", message: "note on post-m1 Q", origin: .Some(.Std) })
+    assert !comp.rules.any { r => r is .Note { symbol, .. } && symbol == "s.Q" }
+    // `a.Y` was not renamed by `m1`, so both `a.X` and `a.Y` carry the note (collapsed to `.None`).
+    assert comp.rules.contains(.Note { symbol: "a.X", message: "changed in 0.0.25", origin: .None })
+    assert comp.rules.contains(.Note { symbol: "a.Y", message: "changed in 0.0.25", origin: .None })
+
+    // Conflicting `std.test` / `std.testing` alias rules in one step fail closed.
+    let bad = blood.rewrite.Migration.parse("""
+        Migration {
+            to: "0.0.24"
+            rules: [
+                .Rename { from: "std.test.A", to: "std.test.B", origin: .Std }
+                .Rename { from: "std.testing.A", to: "std.testing.C", origin: .Std }
+            ]
+        }
+    """)?
+    assert compose_release_migrations([bad], from23, "0.0.24") is .Err(msg) && msg.contains("conflicting")
+}
+
+test "rewrite --to previews, stops at bridge, bumps pin, enforces guards, and gates from_before" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-to")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let migs = "${tmp.path}/migs"
+        b2b_put(ws, "workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"app\"]\n}\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "app/main.blood", "namespace app;\npub fn v1() -> u64 { 1 }\npub fn use_it() -> u64 { v1() }\n")
+        b2b_put(migs, "to-0.0.23.blood", "Migration { to: \"0.0.23\", rules: [.Rename { from: \"app.v1\", to: \"app.wrong\" }] }\n")
+        b2b_put(migs, "to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Rename { from: \"app.v1\", to: \"app.v2\" }, .Pass { name: \"namespace-semicolon\", from_before: \"0.0.24\" }] }\n")
+        b2b_put(migs, "to-0.0.25.blood", "Migration { to: \"0.0.25\", bridge: true, rules: [.Rename { from: \"app.v2\", to: \"app.v3\" }] }\n")
+        b2b_put(migs, "to-0.0.26.blood", "Migration { to: \"0.0.26\", rules: [.Rename { from: \"app.v3\", to: \"app.v4\" }] }\n")
+        init_git_repo(ws)?
+        let disk = blood.drive_core.system_disk()
+
+        // Version-bound checks.
+        let newer = run_to(mut disk, ws, migs, "0.0.26", .None, .DryRun, .Compact, "0.0.25")
+        assert newer.code == 2 && newer.text.contains("newer than this compiler")
+        let back = run_to(mut disk, ws, migs, "0.0.22")
+        assert back.code == 2 && back.text.contains("backwards")
+        let noop = run_to(mut disk, ws, "${tmp.path}/missing-migs", "0.0.23")
+        assert noop.code == 0 && noop.text.contains("0 files would change.")
+
+        // Preview `0.0.23 -> 0.0.26` stops at bridge `0.0.25` and includes `workspace.blood` diff.
+        let prev = run_to(mut disk, ws, migs, "0.0.26")
+        assert prev.code == 0 && prev.text.contains("+namespace app") && prev.text.contains("v3()")
+        assert !prev.text.contains("v4") && prev.text.contains("+    toolchain: \"0.0.25\"")
+        assert prev.text.contains("Stopped at bridge release 0.0.25 (requested 0.0.26)")
+        assert b2b_read(ws, "workspace.blood").contains("\"0.0.23\"")
+
+        // `--in` skips bumping the toolchain pin; bad `--in` still fails closed on empty range.
+        let scoped = run_to(mut disk, ws, migs, "0.0.24", .None, .DryRun, .Compact, "0.0.30", ["app"])
+        assert scoped.code == 0 && scoped.text.contains("Toolchain pin left at 0.0.23")
+        assert !scoped.text.contains("toolchain: \"0.0.24\"")
+        let bad_in = run_to(mut disk, ws, migs, "0.0.23", .None, .DryRun, .Compact, "0.0.30", ["nope"])
+        assert bad_in.code == 2
+
+        // `--apply` enforces clean git tree, then applies through bridge `0.0.25` with JSON metadata.
+        b2b_put(ws, "dirty.txt", "x\n")
+        let dirty = run_to(mut disk, ws, migs, "0.0.26", .None, .Commit, .Json, "0.0.30", [], .RequireClean)
+        assert dirty.code == 2 && dirty.text.contains("\"dirty_worktree\"")
+        std.sys.Fs.remove("$ws/dirty.txt")?
+
+        let step1 = run_to(mut disk, ws, migs, "0.0.26", .None, .Commit, .Json, "0.0.30", [], .RequireClean)
+        assert step1.code == 0 && step1.text.contains("\"from\":\"0.0.23\"")
+        assert step1.text.contains("\"to\":\"0.0.25\"") && step1.text.contains("\"requested_to\":\"0.0.26\"")
+        assert step1.text.contains("\"migrations\":[\"to-0.0.24.blood\",\"to-0.0.25.blood\"]")
+        assert !step1.text.contains("\"migration\":")
+        assert b2b_read(ws, "app/main.blood") == "namespace app\npub fn v3() -> u64 { 1 }\npub fn use_it() -> u64 { v3() }\n"
+        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"0.0.25\"")
+
+        // Resume `0.0.25 -> 0.0.26` finishes cleanly with no `requested_to`.
+        let step2 = run_to(mut disk, ws, migs, "0.0.26", .None, .Commit, .Json)
+        assert step2.code == 0 && step2.text.contains("\"from\":\"0.0.25\"") && step2.text.contains("\"to\":\"0.0.26\"")
+        assert !step2.text.contains("\"requested_to\":")
+        assert b2b_read(ws, "app/main.blood").contains("v4()")
+        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"0.0.26\"")
+
+        // Unpinned repo requires `--from` and stays unpinned on `--apply`; `workspace.blood/` dir is skipped.
+        let solo = "${tmp.path}/solo"
+        std.sys.Fs.make_dir_all("$solo/workspace.blood")?
+        b2b_put(solo, "package.blood", "Package { name: \"solo\" }\n")
+        b2b_put(solo, "lib.blood", "namespace solo;\npub fn ok() -> u64 { 1 }\n")
+        let no_from = run_to(mut disk, solo, migs, "0.0.24")
+        assert no_from.code == 2 && no_from.text.contains("pass `--from VERSION`")
+        let ok_solo = run_to(mut disk, solo, migs, "0.0.24", .Some("0.0.23"), .Commit)
+        assert ok_solo.code == 0 && b2b_read(solo, "lib.blood").starts_with("namespace solo\n")
+        assert !b2b_read(solo, "package.blood").contains("toolchain")
+
+        // Pass-only `--to` commits as one batch: a syntax error in `b.blood` leaves `a.blood` and pin untouched.
+        let atom = "${tmp.path}/atom"
+        let pmigs = "${tmp.path}/pmigs"
+        b2b_put(atom, "package.blood", "Package { name: \"atom\", toolchain: \"0.0.23\" }\n")
+        b2b_put(atom, "a.blood", "namespace atom;\npub fn a() -> u64 { 1 }\n")
+        b2b_put(atom, "b.blood", "namespace atom;\npub fn b( {\n")
+        b2b_put(pmigs, "to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Pass { name: \"namespace-semicolon\" }] }\n")
+        let atom_res = run_to(mut disk, atom, pmigs, "0.0.24", .None, .Commit)
+        assert atom_res.code == 1
+        assert b2b_read(atom, "a.blood").starts_with("namespace atom;\n")
+        assert b2b_read(atom, "package.blood").contains("\"0.0.23\"")
+
+        // Missing/mismatched `to`, invalid `from_before`, and symlinked migration file fail closed.
+        let bm = "${tmp.path}/bad-migs"
+        b2b_put(bm, "to-0.0.24.blood", "Migration { rules: [] }\n")
+        assert run_to(mut disk, solo, bm, "0.0.24", .Some("0.0.23")).text.contains("missing required field `to`")
+        b2b_put(bm, "to-0.0.24.blood", "Migration { to: \"0.0.25\", rules: [] }\n")
+        assert run_to(mut disk, solo, bm, "0.0.24", .Some("0.0.23")).text.contains("does not match filename")
+        b2b_put(bm, "to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Pass { name: \"namespace-semicolon\", from_before: \"v0.0.24\" }] }\n")
+        assert run_to(mut disk, solo, bm, "0.0.24", .Some("0.0.23")).text.contains("not a valid SemVer")
+        std.sys.Fs.remove("$bm/to-0.0.24.blood")?
+        std.os.symlink("$pmigs/to-0.0.24.blood", "$bm/to-0.0.24.blood")?
+        assert run_to(mut disk, solo, bm, "0.0.24", .Some("0.0.23")).text.contains("symbolic links")
+
+        // Enclosing workspace owning a nested pinned package refuses to climb outside `root`.
+        let outer = "${tmp.path}/outer"
+        b2b_put(outer, "workspace.blood", "Workspace { toolchain: \"0.0.23\", members: [\"sub\"] }\n")
+        b2b_put(outer, "sub/package.blood", "Package { name: \"sub\", toolchain: \"0.0.23\" }\n")
+        let nested = run_to(mut disk, "$outer/sub", pmigs, "0.0.24")
+        assert nested.code == 2 && nested.text.contains("enclosing workspace")
+
+        // Symlinked root manifest fails closed through the shared drive_core manifest reader.
+        let sym_ws = "${tmp.path}/sym-ws"
+        std.sys.Fs.make_dir_all(sym_ws)?
+        std.os.symlink("$solo/package.blood", "$sym_ws/package.blood")?
+        let sym_res = run_to(mut disk, sym_ws, pmigs, "0.0.24", .Some("0.0.23"), .DryRun, .Json)
+        assert sym_res.code == 2 && sym_res.text.contains("\"manifest_failed\"")
+
+        // `RULES.blood` with `from_before` requires `--from` and gates strictly on `from < from_before`.
+        let rf = "${tmp.path}/gated.blood"
+        b2b_put(tmp.path, "gated.blood", "Migration { rules: [.Pass { name: \"namespace-semicolon\", from_before: \"0.0.24\" }] }\n")
+        b2b_put(solo, "lib.blood", "namespace solo;\npub fn ok() -> u64 { 1 }\n")
+        let r_need = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: rf.clone() }, apply: .DryRun, dirty: .AllowDirty,
+            in_dirs: [], root_override: .Some(solo.clone()),
+        })
+        assert r_need.code == 2 && r_need.text.contains("pass `--from VERSION`")
+        let r_skip = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: rf.clone(), from: .Some("0.0.24") }, apply: .DryRun, dirty: .AllowDirty,
+            in_dirs: [], root_override: .Some(solo.clone()),
+        })
+        assert r_skip.code == 0 && r_skip.text.contains("0 files would change.")
+        let r_run = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: rf, from: .Some("0.0.23") }, apply: .DryRun, dirty: .AllowDirty,
+            in_dirs: [], root_override: .Some(solo),
+        })
+        assert r_run.code == 0 && r_run.text.contains("+namespace solo")
+    }
+}
+
+test "rewrite --to overlays retired external std symbols against a mounted newer std-store" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let std_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false,
+            root: "std", entry: "", name: "std",
+        }
+        let std_delta = blood.ingest.IngestDelta {
+            pkgs: [std_pkg.clone()],
+            ops: [.Upsert { unit: blood.ingest.SourceUnit {
+                path: "std/core.blood", batch: "std",
+                text: "namespace std\npub fn new_api() -> u64 { 1 }\npub fn get() -> u64 { 2 }\npub fn require() -> u64 { 3 }\npub struct Foo { pub v: u64 }\npub struct Foo.Options {}\npub fn Foo.from_x(v: u64) -> Foo { Foo { v } }\n",
+            } }],
+        }
+        let std_cand = blood.ingest.stage_projected(std_delta, .WhenClean, 1)?
+        assert std_cand.faults.len() == 0
+        let shipped: Set<str> = Set.new()
+        let _ = shipped.insert("std/core.blood")
+        let .Some(std_files) = k2_std_files(mut std_cand, shipped) else { assert false; return }
+        let lib = QueryStd {
+            packages: [std_pkg], paths: ["std/core.blood"], files: .Some(std_files), k2: true,
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-retired")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path.clone()
+        b2b_put(ws, "package.blood", "Package { name: \"app\" }\n")
+        let src = "namespace app\npub fn f() -> u64 { std.old_api() + std.gone() + std.old_gone() }\n"
+        b2b_put(ws, "src/a.blood", src)
+        b2b_put(ws, "other/b.blood", "namespace app\npub fn g() -> u64 { std.old_api() }\n")
+        let disk = blood.drive_core.system_disk()
+
+        let mig = blood.rewrite.Migration.parse("""
+            Migration {
+                to: "0.0.25"
+                rules: [
+                    .Rename { from: "std.old_api", to: "std.new_api", origin: .Std }
+                    .Rename { from: "std.old_gone", to: "std.mid_gone", origin: .Std }
+                    .Note { symbol: "std.gone", message: "removed", origin: .Std }
+                    .Note { symbol: "std.old_gone", message: "removed in 0.0.25", origin: .Std }
+                ]
+            }
+        """)?
+
+        // `RetiredPolicy.Ignore` (ad-hoc `RULES.blood`) keeps failing closed on absent `std.old_api`.
+        let .Ok(d0) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        assert build_rewrite_plan_with_std(mut disk, ws, move d0, lib, "m", mig, .None, [], .Compact, .Ignore) is .Err
+
+        // `OverlayExternal` rewrites `std.old_api -> std.new_api`, skips dead `std.old_gone -> std.mid_gone`,
+        // emits both notes, and does not block when `other/b.blood` is outside `--in src`.
+        let .Ok(d1) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(filters) = normalize_in_dirs(ws, ["src"]) else { assert false; return }
+        let .Ok(rp) = build_rewrite_plan_with_std(
+            mut disk, ws, move d1, lib, "0.0.23 -> 0.0.25", mig, .None, filters.view_of(), .Compact,
+            .OverlayExternal { allow_absent_std_dest: false },
+        ) else { assert false; return }
+        assert rp.blocked.len() == 0 && !rp.files.contains("other/b.blood")
+        let .Some(pf) = rp.files.get_cloned("src/a.blood") else { assert false; return }
+        let edited = blood.rewrite.apply_span_edits(src, pf.edits)?
+        assert edited == "namespace app\npub fn f() -> u64 { std.new_api() + std.gone() + std.old_gone() }\n"
+        assert pf.notes.len() == 2
+
+        // Bridge stop on a newer compiler (`allow_absent_std_dest: true`) permits an absent intermediate `std` target.
+        let .Ok(d2) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rp2) = build_rewrite_plan_with_std(
+            mut disk, ws, move d2, lib, "0.0.23 -> 0.0.24", mig, .None, [], .Compact,
+            .OverlayExternal { allow_absent_std_dest: true },
+        ) else { assert false; return }
+        assert rp2.blocked.len() == 0
+        let .Some(pf2) = rp2.files.get_cloned("src/a.blood") else { assert false; return }
+        let edited2 = blood.rewrite.apply_span_edits(src, pf2.edits)?
+        assert edited2.contains("std.new_api()") && edited2.contains("std.mid_gone()")
+
+        // Unrelated `UnboundName` still fails closed.
+        b2b_put(ws, "src/c.blood", "namespace app\npub fn h() -> u64 { std.totally_missing() }\n")
+        let .Ok(d3) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let bad = build_rewrite_plan_with_std(
+            mut disk, ws, move d3, lib, "0.0.23 -> 0.0.25", mig, .None, [], .Compact,
+            .OverlayExternal { allow_absent_std_dest: false },
+        )
+        assert bad is .Err(r) && r.text.contains("totally_missing")
+
+        // Retired companions and receiver dot-calls on a surviving owner stage with zero faults,
+        // and external shift-rename chains (`get_view -> get`, `get -> require`) do not block.
+        let comp_tmp = std.r#test.TempDir.with_prefix("blood-rewrite-comp")?
+        defer { let _ = try comp_tmp.close() }
+        let cws = comp_tmp.path.clone()
+        b2b_put(cws, "package.blood", "Package { name: \"comp\" }\n")
+        let csrc = "namespace comp\npub fn run(x: std.Foo) -> u64 {\n    let _a = std.Foo.of_x(1)\n    let _b = std.Foo.OldOpts {}\n    x.old_method()\n}\n"
+        b2b_put(cws, "src/m.blood", csrc)
+        let comp_mig = blood.rewrite.Migration.parse("""
+            Migration {
+                to: "0.0.25"
+                rules: [
+                    .Rename { from: "std.Foo.of_x", to: "std.Foo.from_x", origin: .Std }
+                    .Rename { from: "std.Foo.OldOpts", to: "std.Foo.Options", origin: .Std }
+                    .Note { symbol: "std.Foo.old_method", message: "use new_method", origin: .Std }
+                    .Rename { from: "std.get_view", to: "std.get", origin: .Std }
+                    .Rename { from: "std.get", to: "std.require", origin: .Std }
+                ]
+            }
+        """)?
+        let .Ok(dc0) = discover_rewrite_program(mut disk, cws) else { assert false; return }
+        let .Ok(crp0) = build_rewrite_plan_with_std(mut disk, cws, move dc0, lib, "m", comp_mig, .None, [], .Compact, .Ignore) else { assert false; return }
+        assert crp0.blocked.len() == 0 && crp0.files.len() == 0
+        let .Ok(dc1) = discover_rewrite_program(mut disk, cws) else { assert false; return }
+        let .Ok(crp1) = build_rewrite_plan_with_std(
+            mut disk, cws, move dc1, lib, "0.0.23 -> 0.0.25", comp_mig, .None, [], .Compact,
+            .OverlayExternal { allow_absent_std_dest: false },
+        ) else { assert false; return }
+        assert crp1.blocked.len() == 0
+        let .Some(cpf) = crp1.files.get_cloned("src/m.blood") else { assert false; return }
+        let cedit = blood.rewrite.apply_span_edits(csrc, cpf.edits)?
+        assert cedit.contains("std.Foo.from_x(1)") && cedit.contains("std.Foo.Options {}")
+        assert cpf.notes.len() == 1 && cpf.notes[0].symbol == "std.Foo.old_method" && cpf.notes[0].message.contains("use new_method")
+
+        let ssrc = "namespace comp\npub fn shift() -> u64 { std.get_view() + std.get() }\n"
+        b2b_put(cws, "src/s.blood", ssrc)
+        let .Ok(dc2) = discover_rewrite_program(mut disk, cws) else { assert false; return }
+        let .Ok(crp2) = build_rewrite_plan_with_std(
+            mut disk, cws, move dc2, lib, "0.0.23 -> 0.0.25", comp_mig, .None, [], .Compact,
+            .OverlayExternal { allow_absent_std_dest: false },
+        ) else { assert false; return }
+        assert crp2.blocked.len() == 0
+        let .Some(spf) = crp2.files.get_cloned("src/s.blood") else { assert false; return }
+        assert blood.rewrite.apply_span_edits(ssrc, spf.edits)? == "namespace comp\npub fn shift() -> u64 { std.get() + std.require() }\n"
+
+        // Cross-origin `.Blood -> .Std`, dotted `.Blood` package names, and non-`std.` `.Std` namespaces.
+        let probe_cand = lib.stage(blood.ingest.IngestDelta { pkgs: [], ops: [] }, .WhenClean, 1, .Projection {})?
+        let otel_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("otel"), trust: .User, allow_ffi: false,
+            root: ".blood/pkg/otel", entry: "", name: "otel", is_external: true,
+        }
+        let tok_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("ui.tokens"), trust: .User, allow_ffi: false,
+            root: ".blood/pkg/ui.tokens", entry: "", name: "ui.tokens", is_external: true,
+        }
+        let git_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("third"), trust: .User, allow_ffi: false,
+            root: ".blood/pkg/third", entry: "", name: "third", is_external: true,
+        }
+        let p_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin> = Map.new()
+        p_origins.insert(otel_pkg.id, .Blood)
+        p_origins.insert(tok_pkg.id, .Blood)
+        p_origins.insert(git_pkg.id, .Git)
+        let cross_mig = blood.rewrite.Migration.parse("""
+            Migration {
+                to: "0.0.24"
+                rules: [
+                    .Rename { from: "otel.old_id", to: "std.new_api", origin: .Blood }
+                    .Rename { from: "third.old_id", to: "std.new_api", origin: .Blood }
+                    .Note { symbol: "ui.tokens.Old", message: "moved", origin: .Blood }
+                    .Note { symbol: "cli.hide", message: "use Subcommand.hidden", origin: .Std }
+                    .Note { symbol: "cli.untagged", message: "no origin" }
+                ]
+            }
+        """)?
+        let ret = collect_retired_externals(
+            cross_mig, probe_cand, std.BTreeMap.new(), [otel_pkg, tok_pkg, git_pkg], Map.new(), p_origins, .Std, false,
+        )
+        assert ret.origins.get_cloned("otel.old_id") == .Some(.Blood)
+        assert ret.origins.get_cloned("third.old_id") is .None && ret.skip_rename_idx.contains(1)
+        assert ret.origins.get_cloned("ui.tokens.Old") == .Some(.Blood)
+        assert ret.origins.get_cloned("cli.hide") == .Some(.Std)
+        assert ret.origins.get_cloned("cli.untagged") is .None
+    }
+}

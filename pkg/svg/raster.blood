@@ -20,6 +20,8 @@ priv const MAX_FILL_CURVE_STEPS: u64 = 4_194_304
 pub enum Error {
     CanvasTooLarge { width: u64, height: u64 },
     InvalidDimension,
+    /// Document exceeds the per-document XML limit (2,097,152 events or 4,194,304 attributes).
+    LimitExceeded,
 }
 
 pub fn error_message(e: Error) -> str {
@@ -32,6 +34,7 @@ pub fn error_message(e: Error) -> str {
             }
         }
         .InvalidDimension => "invalid or non-finite canvas dimension"
+        .LimitExceeded => "XML document exceeds event or attribute limit (${MAX_SVG_XML_EVENTS} max events, ${MAX_SVG_XML_ATTRS} max attributes)"
     }
 }
 
@@ -53,6 +56,15 @@ pub fn validate_canvas_size(width: u64, height: u64) -> u64 fails { Error } {
 pub enum FillRule {
     NonZero,
     EvenOdd,
+}
+
+/// Inclusive-exclusive device-pixel clip rectangle (`[x0, x1) x [y0, y1)`).
+@derive(Copy, Eq)
+priv struct ClipRect {
+    priv x0: u64,
+    priv y0: u64,
+    priv x1: u64,
+    priv y1: u64,
 }
 
 /// Premultiplied RGBA8 framebuffer stored as tightly packed little-endian `0xAABBGGRR` bytes.
@@ -952,12 +964,12 @@ priv fn scan_zero_delta(delta: [i32], start: u64, limit: u64) -> u64 {
 @overflow(wrap)
 priv fn raster_fill_solid_rows(
     mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
-    min_y: u64, max_y: u64, w: u64, even_odd: bool, color: u32,
+    min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool, color: u32,
 ) {
     let wf = w.to_i32().to_f32()
-    let opaque = (color >> 24u32) == 255u32
-    let row_stride = w << 2u32
-    let row_off = min_y * row_stride
+    let opaque = (color >> 24) == 255
+    let row_stride = dst_stride
+    let row_off = base_off + min_y * row_stride
     for y in min_y..max_y {
         let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
         let rmin = if left_wind != 0 { 0u64 } else { raw_min }
@@ -986,6 +998,79 @@ priv fn raster_fill_solid_rows(
     }
 }
 
+@derive(Copy)
+priv struct ClippedTarget {
+    priv width: u64,
+    priv height: u64,
+    priv dst_stride: u64,
+    priv base_off: u64,
+}
+
+/// Intersects `clip` with `canvas`, shifts `tf` into clip-local coordinates, and builds edges.
+/// Resets `sc.min_y`/`sc.max_y` to an empty span and returns `.None` when nothing can be painted.
+priv fn prepare_clipped_edges(
+    canvas: Canvas, path: PathBuf, tf: Transform, clip: ClipRect, mut sc: RasterScratch,
+) -> Option<ClippedTarget> {
+    let w = canvas.width
+    let h = canvas.height
+    if path.cmds.len() == 0 || w == 0 || h == 0 {
+        sc.min_y = h
+        sc.max_y = 0
+        return .None
+    }
+    let x1 = if clip.x1 < w { clip.x1 } else { w }
+    let y1 = if clip.y1 < h { clip.y1 } else { h }
+    if clip.x0 >= x1 || clip.y0 >= y1 || w > (canvas.pixels.len() >> 2) / h {
+        sc.min_y = h
+        sc.max_y = 0
+        return .None
+    }
+    let cw = x1 - clip.x0
+    let ch = y1 - clip.y0
+    let ctf = if clip.x0 == 0 && clip.y0 == 0 {
+        tf
+    } else {
+        Transform { e: tf.e - clip.x0.to_f64(), f: tf.f - clip.y0.to_f64(), ..tf }
+    }
+    build_edges(path, ctf, cw, ch, mut sc)
+    if sc.min_y >= sc.max_y {
+        sc.min_y = h
+        sc.max_y = 0
+        return .None
+    }
+    .Some(ClippedTarget {
+        width: cw,
+        height: ch,
+        dst_stride: w << 2,
+        base_off: (clip.y0 * w + clip.x0) << 2,
+    })
+}
+
+/// Fills `path` transformed by `tf` with `color`, clipped to device-pixel rectangle `clip`.
+priv fn raster_fill_solid_clipped(
+    mut canvas: Canvas,
+    path: PathBuf,
+    tf: Transform,
+    rule: FillRule,
+    color: u32,
+    clip: ClipRect,
+    mut sc: RasterScratch,
+) {
+    if (color >> 24) == 0 { return }
+    let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+    let heads = sc.heads.slice_mut(0, target.height)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, target.width + 1)
+    raster_fill_solid_rows(
+        mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+        sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+        rule is .EvenOdd, color,
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
 /// Fills `path` transformed by `tf` with packed premultiplied solid color `color`.
 pub fn raster_fill_solid(
     mut canvas: Canvas,
@@ -995,15 +1080,8 @@ pub fn raster_fill_solid(
     color: u32,
     mut sc: RasterScratch,
 ) {
-    if (color >> 24) == 0 || path.cmds.len() == 0 || canvas.width == 0 || canvas.height == 0 { return }
-    let w = canvas.width; let h = canvas.height
-    build_edges(path, tf, w, h, mut sc)
-    if sc.min_y >= sc.max_y { return }
-    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
-    let heads = sc.heads.slice_mut(0, h)
-    let edges = sc.edges.slice_mut(0, sc.edges.len())
-    let delta = sc.delta.slice_mut(0, w + 1)
-    raster_fill_solid_rows(mut pixels, mut heads, mut edges, mut sc.active, mut delta, sc.min_y, sc.max_y, w, rule is .EvenOdd, color)
+    let clip = ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height }
+    raster_fill_solid_clipped(mut canvas, path, tf, rule, color, clip, mut sc)
 }
 
 @inline(always)
@@ -1087,13 +1165,13 @@ priv fn composite_grad_span(
 @overflow(wrap)
 priv fn raster_fill_gradient_rows(
     mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
-    lut: [u32], min_y: u64, max_y: u64, w: u64, even_odd: bool,
+    lut: [u32], min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool,
     gx: f64, gy: f64, g0: f64, spread: SpreadMethod, all_opaque: bool,
 ) {
-    if lut.len < 256 { return }
+    if lut.len() < 256 { return }
     let wf = w.to_i32().to_f32()
-    let row_stride = w << 2u32
-    let row_off = min_y * row_stride
+    let row_stride = dst_stride
+    let row_off = base_off + min_y * row_stride
     for y in min_y..max_y {
         let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
         let rmin = if left_wind != 0 { 0u64 } else { raw_min }
@@ -1135,20 +1213,51 @@ priv fn raster_fill_gradient_rows(
     }
 }
 
+/// Fills `path` with a gradient LUT shader, clipped to device-pixel rectangle `clip`.
+priv fn raster_fill_gradient_lut_clipped(
+    mut canvas: Canvas, path: PathBuf, tf: Transform, rule: FillRule,
+    shader: GradShader, lut: [u32], all_opaque: bool, all_zero: bool,
+    clip: ClipRect, mut sc: RasterScratch,
+) {
+    if !shader.valid {
+        raster_fill_solid_clipped(
+            mut canvas, path, tf, rule, shader.degenerate_color, clip, mut sc,
+        )
+        return
+    }
+    if all_zero || lut.len() < 256 { return }
+    let g0 = if clip.x0 == 0 && clip.y0 == 0 {
+        shader.g0
+    } else {
+        shader.g0 + shader.gx * clip.x0.to_f64() + shader.gy * clip.y0.to_f64()
+    }
+    if !g0.is_finite() {
+        sc.min_y = canvas.height
+        sc.max_y = 0
+        return
+    }
+    let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+    let heads = sc.heads.slice_mut(0, target.height)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, target.width + 1)
+    raster_fill_gradient_rows(
+        mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+        lut[0..256], sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+        rule is .EvenOdd, shader.gx, shader.gy, g0, shader.spread, all_opaque,
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
 priv fn raster_fill_gradient_lut(
     mut canvas: Canvas, path: PathBuf, tf: Transform, rule: FillRule,
     shader: GradShader, lut: [u32], all_opaque: bool, all_zero: bool, mut sc: RasterScratch,
 ) {
-    if !shader.valid { raster_fill_solid(mut canvas, path, tf, rule, shader.degenerate_color, mut sc); return }
-    if all_zero || lut.len < 256 || path.cmds.len() == 0 || canvas.width == 0 || canvas.height == 0 { return }
-    let w = canvas.width; let h = canvas.height
-    build_edges(path, tf, w, h, mut sc)
-    if sc.min_y >= sc.max_y { return }
-    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
-    let heads = sc.heads.slice_mut(0, h)
-    let edges = sc.edges.slice_mut(0, sc.edges.len())
-    let delta = sc.delta.slice_mut(0, w + 1)
-    raster_fill_gradient_rows(mut pixels, mut heads, mut edges, mut sc.active, mut delta, lut[0..256], sc.min_y, sc.max_y, w, rule is .EvenOdd, shader.gx, shader.gy, shader.g0, shader.spread, all_opaque)
+    let clip = ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height }
+    raster_fill_gradient_lut_clipped(
+        mut canvas, path, tf, rule, shader, lut, all_opaque, all_zero, clip, mut sc,
+    )
 }
 
 /// Fills `path` transformed by `tf` with a prepared linear gradient shader.

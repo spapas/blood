@@ -60,7 +60,7 @@ pub fn is_ci_env() -> bool needs { std.sys.Env } {
 }
 
 /// Whether `args` explicitly specified `--format` or `--json` (stopping at `--` and skipping
-/// value-taking flags with the same scanner helpers used by `scan_json_flag`).
+/// value-taking flags with the same scanner helpers used by `scan_format_choice`).
 pub fn scan_explicit_format(args: Vec<str>) -> bool {
     let verb_idx: Option<u64> = Option<u64>.None
     let i: u64 = 0u64
@@ -133,6 +133,18 @@ pub fn detect_terminal_width(fd: i32) -> u64 needs { std.sys.Env, std.os.Libc } 
     blood.diag.SCALPEL_DEFAULT_WIDTH
 }
 
+/// Whether the environment requests plain (non-framed) output via non-empty `NO_COLOR`,
+/// `TERM=dumb`, or a CI runner variable.
+priv fn env_wants_plain() -> bool needs { std.sys.Env } {
+    env_is_non_empty("NO_COLOR") || (std.sys.Env.var("TERM") ?? "") == "dumb" || is_ci_env()
+}
+
+/// Default format for a bare invocation: `Compact` whenever stdout is not a TTY or the
+/// environment signals an agent harness, CI runner, non-empty `NO_COLOR`, or `TERM=dumb`.
+priv fn cli_default_format_in_env() -> blood.diag.RenderFormat needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) || is_agent_env() || env_wants_plain() { .Compact } else { .Tty }
+}
+
 /// Resolve the `OutputMode` for a single descriptor `fd` (`1` stdout, `2` stderr).
 /// - `Json` always yields `OutputMode.Json`.
 /// - `Agent` always yields `OutputMode.Agent` (plain, no color, no frames).
@@ -148,16 +160,14 @@ pub fn resolve_output_mode(choice: std.sys.ColorMode, fmt: blood.diag.RenderForm
     if is_agent_env() {
         return OutputMode.Agent
     }
-    let no_color = env_is_non_empty("NO_COLOR")
     let forced = env_is_force_color()
-    let term_dumb = (std.sys.Env.var("TERM") ?? "") == "dumb"
     let ci = is_ci_env()
     let clicolor_zero = (std.sys.Env.var("CLICOLOR") ?? "") == "0"
     let tty = std.sys.Stdio.is_tty(fd)
     let want_color = choice.is_enabled(fd)
     let detected = detect_color_depth()
 
-    if no_color || term_dumb || ci || fmt is blood.diag.RenderFormat.Compact {
+    if env_wants_plain() || fmt is .Compact {
         let explicit_or_forced = forced || choice is std.sys.ColorMode.Always
         let ci_blocks = ci && !explicit_or_forced
         let plain_color = want_color && !ci_blocks
@@ -377,6 +387,7 @@ pub fn k2_parse_assert_detail(detail: str) -> (str, Option<blood.diag.CompareBlo
 priv fn k2_verdict_obs_label(verdict: K2ChoiceVerdict, stop: blood.runner.TestStop) -> str {
     match verdict {
         K2ChoiceVerdict.Passed => "pass"
+        .Skipped => "skip"
         K2ChoiceVerdict.Failed => match stop {
             blood.runner.TestStop.Timeout => "timeout"
             blood.runner.TestStop.Crash => "crash"
@@ -430,6 +441,10 @@ priv fn k2_append_obs_notes(mut notes: Vec<str>, o: blood.runner.TestObservation
     }
 }
 
+priv fn observation_has_extra_meta(observation: blood.runner.TestObservation) -> bool {
+    observation.ran != 1 || observation.seed is .Some || observation.budget_reached || observation.edges != 0 || observation.corpus != 0
+}
+
 priv fn k2_refusal_key(name: str, why: str) -> str { "$name\x00$why" }
 
 /// Build a `HumanDoc.TestReceipt` from a typed `K2Receipt` for interactive TTY output, sharing
@@ -448,7 +463,9 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
     let group_index = Map.new<str, u64>()
     let groups: Vec<blood.diag.TestGroupRow> = []
     let failures: Vec<blood.diag.DiagFrame> = []
+    let skip_notes: Vec<str> = []
     let emitted_refusals = Set.new<str>()
+    let frame_by_why = Map.new<str, u64>()
 
     for c in r.choices {
         if wide && c.observation is Option.None { continue }
@@ -470,14 +487,44 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
             K2ChoiceVerdict.BlockedUnprepared => {
                 groups[g_idx].marks.push(blood.diag.TestMark.Skip)
             }
+            .Skipped => {
+                groups[g_idx].marks.push(.Skip)
+                if c.observation is .Some(o) {
+                    let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
+                    let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
+                    if detail.len() > 0 {
+                        skip_notes.push("skipped ${c.name}: ${detail}")
+                    } else {
+                        skip_notes.push("skipped ${c.name}")
+                    }
+                    let obs_notes: Vec<str> = []
+                    k2_append_obs_notes(mut obs_notes, o, verdict, [], stderr, observation_has_extra_meta(o))
+                    if obs_notes.len() > 0 {
+                        failures.push(blood.diag.DiagFrame {
+                            severity: .Advice,
+                            code: k2_engine_name(o.engine),
+                            head: c.name.clone(),
+                            notes: obs_notes,
+                        })
+                    }
+                }
+            }
             K2ChoiceVerdict.Refused { why } | K2ChoiceVerdict.Gap { why } => {
                 let _ = emitted_refusals.insert(k2_refusal_key(c.name, why))
                 groups[g_idx].marks.push(blood.diag.TestMark.Refused)
                 groups[g_idx].refused += 1u64
+                if c.observation is Option.None {
+                    // Nothing but the reason to show: the tests refused for it share a frame.
+                    if frame_by_why.get_cloned_str(why) is Option.Some(at) {
+                        failures[at].notes.push(k2_refused_again(c.name, why))
+                        continue
+                    }
+                    frame_by_why.insert(why.clone(), failures.len())
+                }
                 let notes: Vec<str> = []
                 let code = if c.observation is Option.Some(o) {
-                    let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
-                    let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                    let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
+                    let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
                     let dn: Vec<str> = if detail.len() > 0u64 && detail != why { [detail] } else { [] }
                     notes.push(why.clone())
                     let label = k2_verdict_obs_label(verdict, o.stop)
@@ -500,15 +547,15 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                 if c.observation is Option.Some(o) {
                     let replay_nd = k2_replay_passed(r, c, o)
                     if replay_nd || !k2_choice_is_plain_pass(c) {
-                        let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
-                        let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                        let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
+                        let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
                         let dn: Vec<str> = if detail.len() > 0u64 { [detail] } else { [] }
                         let notes: Vec<str> = []
                         if replay_nd {
                             let tier = match c.tier { Option.Some(t) => k2_tier_name(t), Option.None => "unknown" }
                             notes.push("NON-DETERMINISTIC (if code is unchanged): replay witness passed instead of failing (scheduler or leaked host effect; engine=${k2_engine_name(o.engine)} tier=$tier process=${c.process} tape=${c.tape} fibers=${c.fibers})")
                         }
-                        let show_meta = replay_nd || o.ran != 1u64 || o.seed is Option.Some || o.budget_reached || o.edges != 0u64 || o.corpus != 0u64
+                        let show_meta = replay_nd || observation_has_extra_meta(o)
                         k2_append_obs_notes(mut notes, o, verdict, dn, stderr, show_meta)
                         if notes.len() > 0u64 {
                             failures.push(blood.diag.DiagFrame {
@@ -525,8 +572,8 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                 groups[g_idx].marks.push(blood.diag.TestMark.Fail)
                 groups[g_idx].failed += 1u64
                 if c.observation is Option.Some(o) {
-                    let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
-                    let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                    let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
+                    let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
                     let (loc, cmp, extra_dn) = k2_parse_assert_detail(detail)
                     let notes: Vec<str> = []
                     k2_append_obs_notes(mut notes, o, verdict, extra_dn, stderr, true)
@@ -564,6 +611,7 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
     if r.sanitizer.is_enabled() { mode_parts.push("sanitizer=${r.sanitizer.tag()}") }
     if r.stopped { mode_parts.push("stopped after failure") }
     if mode_parts.len() > 0u64 { notes.push(std.text.join(mode_parts, "  ")) }
+    notes.append_move(move skip_notes)
     for ex in r.exclusions { notes.push("skipped ${ex.name}: ${ex.why}") }
     for rf in r.refusals {
         if !emitted_refusals.contains(k2_refusal_key(rf.name, rf.why)) {

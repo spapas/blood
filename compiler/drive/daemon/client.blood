@@ -1,7 +1,7 @@
 /// Stampede-safe, single-deadline client helpers for connecting to, spawning, querying, and
-/// stopping `blood daemon` (`b51` PR-2a).
+/// stopping `blood daemon`.
 ///
-/// Lock order matches `b51` §5 and `compiler/comptime/worker.blood`: `.spawn.lock` -> `.alive`
+/// Lock order matches `compiler/comptime/worker.blood`: `.spawn.lock` -> `.alive`
 /// (and `.alive` is never unlinked). All connect attempts use `unix_connect_nonblocking` plus
 /// client-side `same_uid_peer`, and contention on `.alive` or `.spawn.lock` drops locks before
 /// sleeping so a retiring daemon can always acquire `.spawn.lock`.
@@ -53,16 +53,31 @@ priv fn daemon_try_connect(endpoint: str) -> Option<i32> needs { std.os.Libc } {
     }
 }
 
-priv fn daemon_dup_above(fd: i32, min_fd: i32) -> Result<(i32, bool), str> needs { std.os.Libc } {
-    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
-    if fd >= min_fd { return .Ok((fd, false)) }
+/// Duplicate `fd` to the lowest descriptor `>= min_fd` with `FD_CLOEXEC` when `fd < min_fd`,
+/// returning `(result_fd, duplicated)` and retrying across `EINTR`.
+priv fn daemon_dup_above_errno(
+    fd: i32,
+    min_fd: i32,
+) -> (i32, bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() > 1 { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd >= min_fd { return (fd, false) }
     loop {
         match (try std.os.Libc.fcntl(fd, DAEMON_F_DUPFD_CLOEXEC, min_fd)) {
-            .Ok(dup) => return .Ok((dup, true))
+            .Ok(dup) => return (dup, true)
             .Err(std.os.Errno { code }) => {
-                if code != std.os.EINTR { return .Err("fcntl(F_DUPFD_CLOEXEC) failed: errno $code") }
+                if code != std.os.EINTR { fail std.os.Errno { code } }
             }
         }
+    }
+}
+
+priv fn daemon_dup_above(
+    fd: i32,
+    min_fd: i32,
+) -> Result<(i32, bool), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1 { return .Err("blood daemon requires Linux or macOS") }
+    try { .Ok(daemon_dup_above_errno(fd, min_fd)?) } catch {
+        std.os.Errno { code } => .Err("fcntl(F_DUPFD_CLOEXEC) failed: errno $code")
     }
 }
 
@@ -180,6 +195,8 @@ priv fn daemon_roundtrip_raw(fd: i32, req: DaemonRequest, timeout_ms: i32) -> Re
     }
 }
 
+priv const DAEMON_NOT_RUNNING_MSG: str = "daemon is not running"
+
 priv fn daemon_roundtrip_endpoint(endpoint: str, req: DaemonRequest, timeout_ms: i32) -> Result<DaemonReply, str> needs { std.os.Libc, std.sys.Fs } {
     if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
     let total_deadline: Option<u64> = if timeout_ms >= 0i32 {
@@ -196,11 +213,11 @@ priv fn daemon_roundtrip_endpoint(endpoint: str, req: DaemonRequest, timeout_ms:
             .Connected { fd } => break fd
             .Retryable => {
                 if std.rt.monotonic_ns() >= conn_deadline || !daemon_is_alive(endpoint) {
-                    return .Err("daemon is not running")
+                    return .Err(DAEMON_NOT_RUNNING_MSG)
                 }
                 daemon_sleep_brief(conn_deadline)
             }
-            .Unavailable => return .Err("daemon is not running")
+            .Unavailable => return .Err(DAEMON_NOT_RUNNING_MSG)
         }
     }
     defer std.sys.close_raw(fd)
@@ -535,35 +552,34 @@ priv fn daemon_try_route_cli(
     let env_digest = daemon_eligible(inv, env_entries.view_of()) ?? return .None
     let cwd = blood.drive_core.call_cwd() ?? return .None
     if !cwd.starts_with("/") { return .None }
-    if cli_no_project_refusal(mut disk, inv.db, inv.argv, inv.format, false) is .Some(_) {
-        return .None
-    }
-    if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(_) {
-        return .None
+    let resolved_db = match cli_resolve_invocation_db(mut disk, inv, .ReadWrite, .Require, .Suppress) {
+        .Ok(r) => r.db
+        .Err => return .None
     }
     let exe = blood.drive_core.self_image_path() ?? return .None
     let idle_ms = daemon_parse_idle_ms(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_IDLE_MS") ?? "")
     let max_rss_bytes = daemon_parse_max_rss_bytes(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_MAX_MB") ?? "")
-    let root = daemon_resolve_route_root(mut disk, inv) ?? return .None
+    let route_inv = CliInvocation { db: resolved_db.clone(), ..inv.clone() }
+    let root = daemon_resolve_route_root(mut disk, route_inv) ?? return .None
     let req = DaemonRequest {
         kind: .Run {
             cwd,
             root,
-            default_db: default_db.clone(),
+            default_db: if inv.db_explicit { default_db.clone() } else { "" },
             db_explicit: inv.db_explicit,
             format: daemon_format_to_u8(default_format),
             args: args.clone(),
         },
     }
     provide { std.sys.SystemFs, std.sys.ProcSys } {
-        let endpoint = match daemon_endpoint_resolve(inv.db, inv.branch, exe, env_digest) {
+        let endpoint = match daemon_endpoint_resolve(resolved_db, inv.branch, exe, env_digest) {
             .Ok(ep) => ep
             .Err(_) => return .None
         }
         match daemon_run_via_client(endpoint, exe, idle_ms, max_rss_bytes, req, DAEMON_REPLY_TIMEOUT_MS) {
-            .Ok(.Ran { code, text, to_stdout, warnings }) => {
+            .Ok(.Ran { code, text, to_stdout, warnings, doc, compact_text }) => {
                 build_product_replay_warnings(warnings.view_of())
-                .Some((blood.diag.Rendered { text, code }, to_stdout))
+                .Some((blood.diag.Rendered { text, code, doc, compact_text }, to_stdout))
             }
             _ => .None
         }
@@ -607,7 +623,31 @@ priv fn daemon_render_msg(status: str, endpoint: str, fmt: blood.diag.RenderForm
     if fmt is blood.diag.RenderFormat.Json {
         blood.diag.Rendered.json(DaemonMsgJson { ok: true, status: status.clone(), endpoint: endpoint.clone() }, 0u8)
     } else {
-        blood.diag.Rendered { text: "daemon $status\n", code: 0u8 }
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(.Clean { verb: "daemon", subject: status.clone() }) } else { .None }
+        blood.diag.Rendered { text: "daemon $status\n", code: 0, doc }
+    }
+}
+
+priv fn daemon_render_status(status: DaemonStatus, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json {
+        blood.diag.Rendered.json(DaemonStatusJson {
+            pid: status.pid,
+            uptime_ms: status.uptime_ms,
+            requests: status.requests,
+            slot_count: status.slot_count,
+            rss_bytes: status.rss_bytes,
+            session_hits: status.session_hits,
+            session_misses: status.session_misses,
+            cache_hits: status.cache_hits,
+            cache_misses: status.cache_misses,
+            cache_retained: status.cache_retained,
+            cache_discarded: status.cache_discarded,
+            cache_evicted: status.cache_evicted,
+        }, 0)
+    } else {
+        let text = "pid=${status.pid} uptime_ms=${status.uptime_ms} requests=${status.requests} slots=${status.slot_count} rss_bytes=${status.rss_bytes} sessions=${status.session_hits}/${status.session_misses} caches=${status.cache_hits}/${status.cache_misses} retained=${status.cache_retained} discarded=${status.cache_discarded} evicted=${status.cache_evicted}\n"
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_daemon_status_doc(status)) } else { .None }
+        blood.diag.Rendered { text, code: 0, doc }
     }
 }
 
@@ -625,7 +665,7 @@ priv fn exec_daemon(
     let max_rss_bytes = daemon_parse_max_rss_bytes(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_MAX_MB") ?? "")
     if req is .Serve { stdio: true } {
         if daemon_strip_process_control_env(env_entries.view_of()) is .Err(msg) {
-            return daemon_render_err(msg, inv.format, 1u8)
+            return daemon_render_err(msg, inv.format, 1)
         }
         let id = match (try blood.emit.resolve_image_identity_cached()) {
             .Ok(v) => v
@@ -638,13 +678,24 @@ priv fn exec_daemon(
         .Ok(d) => d
         .Err(why) => return cli_usage_refusal("blood daemon is disabled for this environment (${daemon_env_reject_reason(why)})", inv.format)
     }
+    let (access, missing): (blood.host.CacheAccess, CliStoreMissing) = match req {
+        .Status | .Stop => (.ReadOnly, .AbsentEmpty)
+        .Start | .Serve => (.ReadWrite, .Require)
+    }
+    let resolved_db = match cli_resolve_invocation_db(mut disk, inv, access, missing, .EmitStderr) {
+        .Ok(r) => r.db
+        .Err(refusal) => return refusal
+    }
+    if resolved_db == "" {
+        return daemon_render_err(DAEMON_NOT_RUNNING_MSG, inv.format, 1)
+    }
     let .Some(exe) = blood.drive_core.self_image_path() else {
-        return daemon_render_err("cannot locate running blood executable", inv.format, 1u8)
+        return daemon_render_err("cannot locate running blood executable", inv.format, 1)
     }
     provide { std.sys.SystemFs, std.sys.ProcSys } {
-        let endpoint = match daemon_endpoint_resolve(inv.db, inv.branch, exe, env_digest) {
+        let endpoint = match daemon_endpoint_resolve(resolved_db, inv.branch, exe, env_digest) {
             .Ok(ep) => ep
-            .Err(msg) => return daemon_render_err(msg, inv.format, 1u8)
+            .Err(msg) => return daemon_render_err(msg, inv.format, 1)
         }
         match req {
             .Start => match daemon_ensure_and_connect(endpoint, exe, idle_ms, max_rss_bytes, DAEMON_READY_TIMEOUT_MS) {
@@ -652,37 +703,19 @@ priv fn exec_daemon(
                     std.sys.close_raw(fd)
                     daemon_render_msg("started", endpoint, inv.format)
                 }
-                .Err(msg) => daemon_render_err(msg, inv.format, 1u8)
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
             }
             .Stop => match daemon_request_stop(endpoint) {
                 .Ok(_) => daemon_render_msg("stopped", endpoint, inv.format)
-                .Err(msg) => daemon_render_err(msg, inv.format, 1u8)
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
             }
             .Status => match daemon_request_status(endpoint) {
-                .Ok(st) => if inv.format is blood.diag.RenderFormat.Json {
-                    blood.diag.Rendered.json(DaemonStatusJson {
-                        pid: st.pid,
-                        uptime_ms: st.uptime_ms,
-                        requests: st.requests,
-                        slot_count: st.slot_count,
-                        rss_bytes: st.rss_bytes,
-                        session_hits: st.session_hits,
-                        session_misses: st.session_misses,
-                        cache_hits: st.cache_hits,
-                        cache_misses: st.cache_misses,
-                        cache_retained: st.cache_retained,
-                        cache_discarded: st.cache_discarded,
-                        cache_evicted: st.cache_evicted,
-                    }, 0u8)
-                } else {
-                    let text = "pid=${st.pid} uptime_ms=${st.uptime_ms} requests=${st.requests} slots=${st.slot_count} rss_bytes=${st.rss_bytes} sessions=${st.session_hits}/${st.session_misses} caches=${st.cache_hits}/${st.cache_misses} retained=${st.cache_retained} discarded=${st.cache_discarded} evicted=${st.cache_evicted}\n"
-                    blood.diag.Rendered { text, code: 0u8 }
-                }
-                .Err(msg) => daemon_render_err(msg, inv.format, 1u8)
+                .Ok(st) => daemon_render_status(st, inv.format)
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
             }
             .Serve { .. } => {
                 if daemon_strip_process_control_env(env_entries.view_of()) is .Err(msg) {
-                    return daemon_render_err(msg, inv.format, 1u8)
+                    return daemon_render_err(msg, inv.format, 1)
                 }
                 let id = match (try blood.emit.resolve_image_identity_cached()) {
                     .Ok(v) => v
@@ -690,7 +723,7 @@ priv fn exec_daemon(
                 }
                 match daemon_serve_foreground(endpoint, id, idle_ms, max_rss_bytes) {
                     .Ok(code) => blood.diag.Rendered { text: "", code }
-                    .Err(msg) => daemon_render_err(msg, inv.format, 1u8)
+                    .Err(msg) => daemon_render_err(msg, inv.format, 1)
                 }
             }
         }

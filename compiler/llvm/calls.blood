@@ -5,19 +5,33 @@ pub fn push_direct_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
 }
 
 /// Direct call that returns its result straight to the caller for a fallible tail-forwarding
-/// block (b1176): forwards `%__sret` and returns the `Coerced`/`Scalar` call result without
+/// block: forwards `%__sret` and returns the `Coerced`/`Scalar` call result without
 /// storing it into `%areg_<dst>`.
 pub fn push_direct_call_tail_ret(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>) -> (str, str) fails { BodyGap } {
     push_direct_call_inner(mut e, mut fe, c, m, dst, key, args, true)?
 }
 
 priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>, direct_ret: bool) -> (str, str) fails { BodyGap } {
+    if c.frame_addr_def is .Some(fd)
+        && key == fd
+        && args.len() == 0
+        && fe.cont_call is .None
+        && m.types[body_reg_ty(c, dst).to_u64()] is .Scalar { scalar: .U64 } {
+        let d = if direct_ret { ir_id("%fa_r_", fresh_tmp(mut fe)) } else { reg_ssa(fe, dst) }
+        emit_frame_address(mut e, mut fe, c.target, d)
+        return if direct_ret { ("i64", d) } else { ("", "") }
+    }
     let ti = fn_row_or_gap(e.memo.abi.functions, key)?
     let abi = callee_abi(m, mut e.memo.abi, key, m.functions[ti].function)
     let np = m.functions[ti].function.params.len()
     let param_tys: Vec<u32> = Vec.with_capacity(np)
     for pi in 0..np { param_tys.push(m.functions[ti].function.params[pi].ty) }
-    let sym: str = memo_fn_symbol(m, e.memo, key)?
+    let raw_sym = memo_fn_symbol(m, e.memo, key)?
+    let sym = if fe.clmul_override is .Auto {
+        raw_sym
+    } else {
+        clmul_redirect_sym(raw_sym, fe.clmul_override, fe.clmul_twin_callees, key)
+    }
     invalidate_union_caps_args(mut e.out, fe, args)
     let zero_after: Vec<u32> = Vec.new()
     let staged = stage_call_args_ref(mut e, mut fe, c, m, dst, abi, param_tys, args, Option<ClosureArg>.None, mut zero_after)?
@@ -362,10 +376,10 @@ priv fn push_place_slice_arg_str(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
     }
 }
 
-/// Maps `fe.at` to the `(block, inst)` slot in `c.ownership.blocks`. `InstPosition.block` is a
-/// block id, not a dense index, so translate through `fe.cycles.ids` when available and otherwise
-/// scan `c.f.blocks` when the id is not at its own index.
-priv fn inst_ownership_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
+/// Maps `fe.at` to `(dense_block_index, inst_index)` without checking instruction bounds.
+/// `InstPosition.block` is a block id, not a dense index, so translate through `fe.cycles.ids`
+/// when available and otherwise scan `c.f.blocks` when the id is not at its own index.
+priv fn inst_block_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
     let .Some(pos) = fe.at else { return .None }
     let idx: Option<u64> = if fe.cycles.ids is BlockIdMap.Identity { len: 0 } {
         let dense = pos.block.to_u64()
@@ -382,11 +396,17 @@ priv fn inst_ownership_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
             _ => .None
         }
     }
-    let .Some(idx) = idx else { return .None }
-    if idx >= c.ownership.blocks.len() || pos.index >= c.ownership.blocks[idx].insts.len() {
+    let .Some(bi) = idx else { return .None }
+    .Some((bi, pos.index))
+}
+
+/// Maps `fe.at` to the `(block, inst)` slot in `c.ownership.blocks`.
+priv fn inst_ownership_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
+    let .Some((idx, ii)) = inst_block_pos(c, fe) else { return .None }
+    if idx >= c.ownership.blocks.len() || ii >= c.ownership.blocks[idx].insts.len() {
         return .None
     }
-    .Some((idx, pos.index))
+    .Some((idx, ii))
 }
 
 priv fn owned_arg_movable(c: FnCtx, fe: FnEmitter, reg: u32, convention: ParamConvention) -> bool {
@@ -423,13 +443,16 @@ priv fn reg_home_shares_slot(fe: FnEmitter, reg: u32, slot_id: u32, target: str)
     true
 }
 
-/// Whether `args[idx]` (`CallStage.OwnedValue`) may pass `%areg_<reg>` directly instead of copying
-/// into a duplicate `%call_arg_` alloca. Only a movable `ParamConvention.Move` aggregate crossing
-/// via `ParamAbi.AggregateByMovePtr` qualifies, with matching parameter type/layout, unique register
-/// identity across the call's operands/result/env, and either its own `ScratchAlloca` cell or an
-/// unguarded, non-borrowed, non-`needs_zero`, interior-mut-free `BorrowedPtr` slot disjoint from
-/// the rest of the call (matching `home_function`'s `move_ok` rule). Callers zero `%areg_<reg>`
-/// after the call when `c.ownership.regs[reg].needs_zero` is set.
+/// Whether `args[idx]` (`CallStage.OwnedValue`) may use `%areg_<reg>` directly instead of copying
+/// into a duplicate `%call_arg_` alloca. A movable `ParamConvention.Move` aggregate crossing via
+/// `ParamAbi.AggregateByMovePtr` passes its pointer directly, and a movable `str`/`buf` handle
+/// crossing via `ParamAbi.Scalar` (`AbiValue.Handle` / `AbiValue.Str32`, checked against
+/// [[compiler.direct_value]]) loads directly from `%areg_<reg>` in `render_by_value_arg`. Both
+/// require matching parameter type/layout, unique register identity across the call's
+/// operands/result/env, and either its own `ScratchAlloca` cell or an unguarded, non-borrowed,
+/// non-`needs_zero`, interior-mut-free `BorrowedPtr` slot disjoint from the rest of the call
+/// (matching `home_function`'s `move_ok` rule). Callers zero `%areg_<reg>` after the call when
+/// `c.ownership.regs[reg].needs_zero` is set.
 priv fn can_move_owned_arg_direct(
     m: BirModule,
     mut memo: AbiMemo,
@@ -447,13 +470,18 @@ priv fn can_move_owned_arg_direct(
     let BirCallArg.ByValue { reg, convention } = args[idx] else { return false }
     if !(convention is ParamConvention.Move) { return false }
     if idx >= abi.params.len() { return false }
-    let ParamAbi.AggregateByMovePtr { size, align, .. } = abi.params[idx] else { return false }
     let ty = body_reg_ty(c, reg)
-    if !(want is Option.Some(wt) && wt == ty) { return false }
+    if !(want is Option.Some(wt) && wt == ty) || ty.to_u64() >= m.types.len() { return false }
     if !uses_reg_cell(m, mut memo, ty) || is_thin_view(m, ty) || !(word_pair(m, mut memo, ty) is Option.None) { return false }
     if interior_mut(m, mut memo, ty) { return false }
     let sa = type_size_align(m, mut memo, ty)
-    if sa.size != size || sa.align < align { return false }
+    let layout_ok = match abi.params[idx] {
+        .AggregateByMovePtr { size, align, .. } => sa.size == size && sa.align >= align
+        .Scalar { value } if value is .Handle | .Str32 =>
+            direct_value(m, memo.ptr, ty) is .Some(dv) && dv == value
+        _ => false
+    }
+    if !layout_ok { return false }
     if reg == dst { return false }
     if env is Option.Some(ev) && ev.reg == reg { return false }
     let ru = reg.to_u64()
@@ -608,20 +636,20 @@ priv enum CallSiteKind { Direct, Indirect }
 
 /// Pointer operand prefix for a call site. Direct calls emit bare `ptr` because the callee's
 /// matching `declare`/`define` (`render_abi_params`) already states `noalias`, `nonnull`,
-/// `readonly`, `align`, and `dereferenceable`; indirect calls keep `render_call_param`.
-priv fn call_ptr_param_attr(kind: CallSiteKind, pa: ParamAbi, alias: PtrAlias) -> str {
+/// `readonly`, `align`, and `dereferenceable`; indirect calls keep `render_call_param` with
+/// `PtrAlias.Shared` (every `CallFn` passes an opaque closure environment).
+priv fn call_ptr_param_attr(kind: CallSiteKind, pa: ParamAbi) -> str {
     match kind {
         CallSiteKind.Direct => "ptr"
-        CallSiteKind.Indirect => render_call_param(pa, alias)
+        CallSiteKind.Indirect => render_call_param(pa, PtrAlias.Shared)
     }
 }
 
-/// Per-argument ABI/aliasing/staging context passed to the call-argument render helpers.
+/// Per-argument ABI/staging context passed to the call-argument render helpers.
 @derive(Copy)
 priv struct CallArgSlot {
     priv idx: u64
     priv kind: CallSiteKind
-    priv alias: PtrAlias
     priv want: Option<u32>
     priv stg: view str
 }
@@ -735,10 +763,10 @@ priv fn render_by_value_arg(
             push_arg_sep(mut list); list.push("{ i64, i64 } %cargw_"); list.push_u64(n)
         }
         ParamAbi.AggregateByMovePtr { .. } | ParamAbi.RefPtr { .. } => {
-            push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa, slot.alias)); list.push(" "); list.push(p)
+            push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa)); list.push(" "); list.push(p)
         }
         ParamAbi.UnpackedSlice { .. } => {
-            let attr = call_ptr_param_attr(slot.kind, pa, slot.alias)
+            let attr = call_ptr_param_attr(slot.kind, pa)
             if m.types[arg_ty.to_u64()] is BirTypeNode.Str {
                 let s = str_ptr_len_at(mut e.out, mut fe, p)
                 push_arg_sep(mut list); list.push(attr); list.push(" "); list.push(s.ptr)
@@ -840,11 +868,11 @@ priv fn render_by_place_ref_arg(
         let depth = thin_depth(m, root_ty)
         match fe.frame.slots[place.root.to_u64()] {
             SlotStorage.SsaView { ptr, .. } => if depth == goal + 1 {
-                push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa, slot.alias)); list.push(" "); list.push(ptr)
+                push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa)); list.push(" "); list.push(ptr)
                 return
             }
             SlotStorage.Ptr { name } => if depth == goal && (mutable || c.staged.len() == 0) {
-                push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa, slot.alias)); list.push(" "); list.push(name)
+                push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa)); list.push(" "); list.push(name)
                 return
             }
             _ => ()
@@ -855,7 +883,7 @@ priv fn render_by_place_ref_arg(
     } else { walk_place(mut e.out, mut fe, c, m, mut e.memo, place, mutable)? }
     let (peeled, held): (str, u32) = peel_thin_view_ptr(mut e.out, mut fe, m, move raw_ptr, pty, goal)
     let ptr = freeze_place_ref_union_ptr(mut e, mut fe, m, abi, place, convention, access, slot.idx, held, move peeled, mut post_freezes)
-    push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa, slot.alias)); list.push(" "); list.push(ptr)
+    push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa)); list.push(" "); list.push(ptr)
 }
 
 priv fn render_by_place_arg(
@@ -877,7 +905,7 @@ priv fn render_by_place_arg(
             }
         }
         queue_place_union_caps(mut e, mut fe, c, m, place, PlaceCapEnv.Opaque, queued_slice, mut post_freezes)?
-        push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa, slot.alias)); list.push(" "); list.push(slot.stg)
+        push_arg_sep(mut list); list.push(call_ptr_param_attr(slot.kind, pa)); list.push(" "); list.push(slot.stg)
         return
     }
     let want_view = want_is_view(m, slot.want)
@@ -915,7 +943,7 @@ priv fn render_by_place_arg(
             push_arg_sep(mut list); list.push(llvm_ty); list.push(" "); list.push(arg_val)
         }
         ParamAbi.UnpackedSlice { .. } => {
-            let attr = call_ptr_param_attr(slot.kind, pa, slot.alias)
+            let attr = call_ptr_param_attr(slot.kind, pa)
             let (sp, sl): (str, str) = push_place_slice_arg_str(mut e.out, mut fe, c, m, mut e.memo, place, attr, mut list)?
             let is_u_slice = place_is_union_slice(fe, place)
             let targets_u_slice = place_targets_union_slice(fe, place)
@@ -953,12 +981,6 @@ priv fn render_call_args_ref(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirMod
     if args.len() > abi.params.len() {
         fail BodyGap { reason: "call argument count exceeds callee ABI parameter count" }
     }
-    // Direct calls inherit every pointer attribute from the callee's matching `declare`/`define`
-    // (`render_abi_params`), so per-call alias analysis only runs on indirect calls.
-    let aliases: Vec<PtrAlias> = match kind {
-        CallSiteKind.Direct => Vec.new<PtrAlias>()
-        CallSiteKind.Indirect => call_arg_aliases_at(c, fe, m, mut e.memo.abi, abi, param_tys, args, env)
-    }
     let list: str = ""
     if abi.ret is RetAbi.Sret { ty, size, align } {
         let sty = llvm_ty(m, mut e.memo, ty)
@@ -977,12 +999,9 @@ priv fn render_call_args_ref(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirMod
         let pa = abi.params[i]
         let want: Option<u32> = if i < param_tys.len() { .Some(param_tys[i]) } else { .None }
         let stg: view str = if i < staged.len() { staged[i] } else { "" }
-        // A staged argument is a scratch cell this function just filled, but `noalias` on the
-        // parameter covers every byte the callee reaches through the pointer it holds, not just the
-        // cell: a moved owner or a stored handle can name memory another argument writes.
-        // `call_arg_aliases_at` alone decides on indirect calls, for staged and unstaged args alike.
-        let alias: PtrAlias = if i < aliases.len() { aliases[i] } else { PtrAlias.Shared }
-        let slot = CallArgSlot { idx: i, kind, alias, want, stg }
+        // Direct calls rely on the callee's `declare`/`define` attributes; indirect calls emit
+        // `PtrAlias.Shared` for staged and unstaged arguments alike (`call_ptr_param_attr`).
+        let slot = CallArgSlot { idx: i, kind, want, stg }
         match args[i] {
             BirCallArg.ByValue { reg, convention } => {
                 render_by_value_arg(mut e, mut fe, c, m, pa, reg, convention, slot, mut list, mut post_freezes)?

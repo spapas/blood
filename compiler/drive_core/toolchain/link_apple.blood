@@ -82,13 +82,24 @@ priv fn apple_xcrun_sdk_path(sdk: Option<str>) -> Option<str> needs { std.os.Lib
     }
 }
 
-/// Inputs shared by host SDK discovery and the Darwin linker probe.
-priv struct MacOsSdkEnv {
-    sdkroot: str
-    dev_dir: str
-    select_link: str
-    default_roots: Vec<str>
-    xcrun_mode: XcrunProbe
+/// Inputs shared by host SDK discovery, the Darwin linker probe, and provider cache pinning.
+pub struct MacOsSdkEnv {
+    pub sdkroot: str
+    pub dev_dir: str
+    pub select_link: str
+    pub default_roots: Vec<str>
+    pub xcrun_mode: XcrunProbe
+}
+
+/// Host SDK lookup inputs using the standard `xcode-select` link and default developer roots.
+pub fn MacOsSdkEnv.host(sdkroot: str, dev_dir: str, xcrun_mode: XcrunProbe) -> MacOsSdkEnv {
+    MacOsSdkEnv {
+        sdkroot: sdkroot.clone(),
+        dev_dir: dev_dir.clone(),
+        select_link: XCODE_SELECT_LINK.clone(),
+        default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
+        xcrun_mode: xcrun_mode.clone(),
+    }
 }
 
 priv fn macos_sdk_is_dir(path: str) -> bool needs { std.os.Libc } {
@@ -165,7 +176,9 @@ priv fn macos_probe_xcrun_sdk(sdk: Option<str>, mode: XcrunProbe) -> Option<str>
     if macos_sdk_is_dir(p) { .Some(p) } else { .None }
 }
 
-priv fn macos_host_sdk_path_with(env: MacOsSdkEnv) -> Option<str> needs { std.os.Libc } {
+/// Resolve the macOS SDK directory for `env` (`SDKROOT`, then `xcrun`, then developer roots);
+/// returns `None` for `SDKROOT=/`, invalid bare names, or when no SDK directory exists.
+pub fn macos_host_sdk_path_with(env: MacOsSdkEnv) -> Option<str> needs { std.os.Libc } {
     let ov = env.sdkroot.trim()
     if ov != "" {
         if ov == "/" { return .None }
@@ -180,13 +193,8 @@ priv fn macos_host_sdk_path_with(env: MacOsSdkEnv) -> Option<str> needs { std.os
 /// The macOS host SDK selected by SDKROOT, xcrun or the installed developer tools.
 priv fn macos_host_sdk_path() -> Option<str> needs { std.os.Libc } {
     if !(std.os.target() is .MacOs) { return .None }
-    macos_host_sdk_path_with(MacOsSdkEnv {
-        sdkroot: env_text("SDKROOT"),
-        dev_dir: env_text("DEVELOPER_DIR"),
-        select_link: XCODE_SELECT_LINK.clone(),
-        default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
-        xcrun_mode: XcrunProbe.Live,
-    })
+    let env = MacOsSdkEnv.host(env_text("SDKROOT"), env_text("DEVELOPER_DIR"), .Live)
+    macos_host_sdk_path_with(env)
 }
 
 /// Apple's shim supplies its own SDK. Other Clang drivers need a command-line sysroot
@@ -194,7 +202,7 @@ priv fn macos_host_sdk_path() -> Option<str> needs { std.os.Libc } {
 pub fn macos_link_sdk_for(cc_prog: str) -> Option<str> needs { std.os.Libc } {
     if !(std.os.target() is .MacOs) || !link_cc_is_clang(cc_prog) { return .None }
     let .Some(resolved) = link_resolve_cc_path_in(cc_prog, env_text("PATH"), [], PathStyle.Posix) else { return .None }
-    let shim_fid = darwin_file_id_follow(DARWIN_CLANG_SHIM)
+    let shim_fid = host_path_file_id_follow(DARWIN_CLANG_SHIM)
     if darwin_is_shim_path(resolved, DARWIN_CLANG_SHIM, DARWIN_CC_SHIM, shim_fid) { return .None }
     macos_host_sdk_path()
 }
@@ -224,36 +232,85 @@ pub fn apple_sdk_flag(target: Target) -> Option<str> needs { std.os.Libc } {
 /// Whether an unrecognized raw target spelling has Apple vendor (`<arch>-apple-...`) or an Apple
 /// OS short-name prefix (`ios-...`, `watchos-...`, ...), without matching lookalikes such as
 /// `pineapple-unknown-linux-gnu`.
-priv fn raw_is_apple_shape(t: str) -> bool {
-    let parts = t.split("-")
+priv fn raw_is_apple_shape(parts: Vec<str>) -> bool {
     if parts.len() < 2 { return false }
     if parts[1] == "apple" { return true }
     let p0 = parts[0]
-    p0 == "macos" || p0 == "ios" || p0 == "maccatalyst" || p0 == "tvos" || p0 == "visionos" || p0 == "watchos"
+    p0 == "macos" || p0 == "ios" || p0 == "maccatalyst"
+        || p0 == "tvos" || p0 == "visionos" || p0 == "watchos"
+}
+
+/// Format a macOS below-floor refusal once from `target`'s profile metadata.
+priv fn macos_floor_refusal(raw: str, target: compiler.LlvmTarget, requirement: str) -> str {
+    let short = compiler.target_profile(target).spelling()
+    let msg = "macOS targets $requirement; '$raw' is below the floor and is refused, not raised "
+    msg.push("(set MACOSX_DEPLOYMENT_TARGET with '--target $short' ")
+    msg.push("to override the macOS deployment version, 14.4 or newer)")
+    msg
 }
 
 /// Why an Apple-shaped `target` is not one Blood builds, before any object is emitted. `None`
 /// for every supported target and every non-Apple spelling, which their own paths refuse.
 pub fn apple_target_refusal(target: str) -> Option<str> {
     let t = target.trim()
-    if t == "" || (try Target.parse(t)).ok() is Option.Some { return Option<str>.None }
-    if !raw_is_apple_shape(t) { return Option<str>.None }
+    if t == "" || (try Target.parse(t)).ok() is .Some(_) { return .None }
+    match compiler.apple_triple_rejection(t) {
+        .BelowFloor { target: lt, floor } => {
+            let os = compiler.target_profile(lt).os
+            // watchOS device slices keep the message below, which also states the simulator floor.
+            if !(os is .WatchOs) {
+                let link = compiler.apple_link_triple(lt)
+                if os is .MacOs {
+                    let req = "use the ${floor.major}.${floor.minor} floor ('$link')"
+                    return .Some(macos_floor_refusal(t, lt, req))
+                }
+                let msg = "Apple target '$t' is below the ${floor.major}.${floor.minor} floor "
+                msg.push("(use '$link' or omit the version)")
+                return .Some(msg)
+            }
+        }
+        .BelowDarwinFloor { target: lt, min_major } => {
+            let link = compiler.apple_link_triple(lt)
+            let req = "require Darwin $min_major+ ('$link')"
+            return .Some(macos_floor_refusal(t, lt, req))
+        }
+        .OutOfRangeVersion { target: lt } => {
+            let link = compiler.apple_link_triple(lt)
+            let label = if compiler.target_profile(lt).os is .MacOs { "macOS" } else { "Apple" }
+            let msg = "$label target '$t' has an out-of-range OS version "
+            msg.push("(use '$link' or omit the version)")
+            return .Some(msg)
+        }
+        .Unrecognized => ()
+    }
     let parts = t.split("-")
+    if !raw_is_apple_shape(parts) { return .None }
     let arch = parts[0]
     let last = parts[parts.len() - 1]
     if arch == "arm64_32" || last == "arm64_32" {
-        return Option<str>.Some("arm64_32 (ILP32 watchOS) is not supported: Apple app slices are arm64 LP64 only")
+        return .Some(
+            "arm64_32 (ILP32 watchOS) is not supported: Apple app slices are arm64 LP64 only"
+        )
     }
     if arch == "arm64e" || last == "arm64e" {
-        return Option<str>.Some("arm64e is not a supported Apple ABI: Apple app slices are arm64 only")
+        return .Some("arm64e is not a supported Apple ABI: Apple app slices are arm64 only")
     }
-    if arch == "i386" || arch.starts_with("armv7") || last == "i386" || last.starts_with("armv7") {
-        return Option<str>.Some("'$t' is a 32-bit Apple architecture; Blood builds arm64 Apple slices only")
+    if arch == "i386" || arch.starts_with("armv7")
+        || last == "i386" || last.starts_with("armv7")
+    {
+        return .Some("'$t' is a 32-bit Apple architecture; Blood builds arm64 Apple slices only")
     }
-    if (t.starts_with("arm64-apple-watchos") || t.starts_with("aarch64-apple-watchos")) && !t.contains("simulator") && !t.contains("macabi") {
-        return Option<str>.Some("watchOS arm64 device slices use the 26.0 floor ('arm64-apple-watchos26.0'); '$t' names an unsupported version and is refused, not raised; the simulator keeps 'arm64-apple-watchos10.0-simulator'")
+    if (t.starts_with("arm64-apple-watchos") || t.starts_with("aarch64-apple-watchos"))
+        && !t.contains("simulator") && !t.contains("macabi")
+    {
+        let msg = "watchOS arm64 device slices use the 26.0 floor ('arm64-apple-watchos26.0'); "
+        msg.push("'$t' names an unsupported version and is refused, not raised; ")
+        msg.push("the simulator keeps 'arm64-apple-watchos10.4-simulator'")
+        return .Some(msg)
     }
-    Option<str>.Some("unsupported Apple target '$t': Blood builds arm64 macOS, iOS, Mac Catalyst, tvOS, visionOS and watchOS destinations only")
+    let msg = "unsupported Apple target '$t': Blood builds macOS (arm64, x86_64) "
+    msg.push("and arm64 iOS, Mac Catalyst, tvOS, visionOS and watchOS destinations only")
+    .Some(msg)
 }
 
 /// Pinned macOS framework search dirs: signed SDK frameworks first, then machine-wide
@@ -539,11 +596,12 @@ pub fn link_stage_dsym_apple(link_out: str) -> (Option<str>, Option<str>) needs 
     (Option<str>.Some(dsym_tmp), Option<str>.None)
 }
 
-/// `codesign`'s arguments for an ad-hoc signature over `path` under `ident`: every other field
-/// is fixed, so the signature's only input is the binary itself. `--` ends flag parsing so a
-/// staging path that starts with `-` (a relative `-o -foo`) is read as the file it is.
+/// `codesign`'s arguments for a linker-signed ad-hoc signature over `path` under `ident`:
+/// `-o linker-signed` matches the in-process signer and `ld64` so Apple `strip` re-signs the
+/// image, and every other field is fixed so the signature's only input is the binary itself.
+/// `--` ends flag parsing so a staging path starting with `-` is read as the file it is.
 pub fn link_codesign_argv(ident: str, path: str) -> Vec<str> {
-    let out: Vec<str> = ["-s", "-", "-f", "-i"]
+    let out: Vec<str> = ["-s", "-", "-f", "-o", "linker-signed", "-i"]
     out.push(ident.clone())
     out.push("--")
     out.push(path.clone())
@@ -694,8 +752,9 @@ priv fn link_sign_apple_inproc(plan: LinkPlan, path: str) -> InprocSign needs { 
     provide { std.sys.SystemFs } { link_sign_apple_inproc_fs(plan, path) }
 }
 
-/// The system `codesign` fallback: `-s -` (ad-hoc), `-f` (replace ld64's staging signature), and
-/// `-i <final basename>` so a source's two builds share one identifier.
+/// The system `codesign` fallback: `-s -` (ad-hoc), `-f` (replace ld64's staging signature),
+/// `-o linker-signed` (so Apple `strip` re-signs it), and `-i <final basename>` so a source's
+/// two builds share one identifier.
 priv fn link_sign_apple_system(plan: LinkPlan, path: str) needs { std.sys.Process } fails { LinkFault } {
     let cmd = std.sys.command("/usr/bin/codesign")
     for a in link_codesign_argv(link_codesign_ident(plan.out_path), path) { std.sys.arg(mut cmd, a) }

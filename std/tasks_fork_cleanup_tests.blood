@@ -1,4 +1,4 @@
-/// Behavioral fork-cleanup contract tests for `b389` (Option C PR 1).
+/// Behavioral fork-cleanup contract tests.
 ///
 /// Covers plain, owned, linear (`Zst`/`Small`/`Wide`/`Owned`, `Option`, `Result`), generic
 /// (`?Discard`, exercising the `BoxDrop.DropAt` path), and failing outcomes across join, cancel
@@ -13,8 +13,8 @@
 /// `(native)` tests cover native TLS, `PoolTasks`/`OffPoolTasks`, `TrapChild` + `scope_unwind`,
 /// and raw `TASK_BOX_INTERRUPTED` boxes.
 ///
-/// End-to-end `fork` worker interrupt execution is gated on the pending interrupt-raise intrinsic
-/// (#11138); until it lands, the interrupt tests below exercise `TASK_BOX_INTERRUPTED` boxes
+/// End-to-end `fork` worker interrupt execution is gated on the pending interrupt-raise intrinsic;
+/// until it lands, the interrupt tests below exercise `TASK_BOX_INTERRUPTED` boxes
 /// directly with poisoned payloads via `Task.cancel`, `Task.join`, and `task_free_interrupted_box`.
 namespace std.tasks;
 
@@ -199,38 +199,69 @@ priv fn fc_fork_fail_cb<T: ?Discard + std.Portable>(
     }
 }
 
-/// Native gated generic `?Discard` forks (exercising `BoxDrop.DropAt`): force `cancel-first`
-/// (worker drops payload) when dispatched off-thread, fail loudly if either handshake wait times
-/// out, and skip the barrier only on inline scheduler fallback (`task_tid() == parent_tid`).
+/// Handshake barrier for `cancel-first` fork tests: holds an off-thread worker until the parent
+/// cancels its task, records a release-wait timeout, and skips waiting only on inline scheduler
+/// fallback (`task_tid() == parent_tid`).
+priv struct CancelGate {
+    priv parent_tid: u64,
+    priv started: std.sync.WaitFlag,
+    priv release: std.sync.WaitFlag,
+    priv ran_inline: std.sync.Atomic<u64>,
+    priv release_ok: std.sync.Atomic<u64>,
+}
+
+priv fn CancelGate.new() -> CancelGate {
+    CancelGate {
+        parent_tid: task_tid(),
+        started: std.sync.WaitFlag.new(),
+        release: std.sync.WaitFlag.new(),
+        ran_inline: std.sync.Atomic.new(0),
+        release_ok: std.sync.Atomic.new(1),
+    }
+}
+
+priv fn CancelGate.arrive(gate: CancelGate) {
+    if task_tid() == gate.parent_tid {
+        gate.ran_inline.store(1, .Release)
+        gate.started.notify_all()
+    } else {
+        gate.started.notify_all()
+        if !gate.release.wait_timeout(FC_WAIT_NS) {
+            gate.release_ok.store(0, .Release)
+        }
+    }
+}
+
+priv fn CancelGate.wait_started(gate: CancelGate) -> bool {
+    gate.ran_inline.load(.Acquire) != 0 || gate.started.wait_timeout(FC_WAIT_NS)
+}
+
+priv fn CancelGate.release_worker(gate: CancelGate) {
+    gate.release.notify_all()
+}
+
+priv fn CancelGate.assert_released(gate: CancelGate) {
+    assert gate.release_ok.load(.Acquire) == 1
+}
+
+/// Native gated generic `?Discard` forks exercising `BoxDrop.DropAt` under `cancel-first` (worker
+/// drops the payload when dispatched off-thread).
 priv fn fc_cancel_first_nodiscard<T: ?Discard + std.Portable>(
     make: fn() -> T,
     cancel: |move Task<T, NoError>| -> (),
 ) needs { Tasks } {
-    let parent_tid = task_tid()
-    let started = std.sync.WaitFlag.new()
-    let release = std.sync.WaitFlag.new()
-    let ran_inline = std.sync.Atomic.new<u64>(0u64)
-    let release_ok = std.sync.Atomic.new<u64>(1u64)
+    let gate = CancelGate.new()
     scope {
         let t = fork {
-            if task_tid() == parent_tid {
-                ran_inline.store(1u64, std.sync.Ordering.Release)
-                started.notify_all()
-            } else {
-                started.notify_all()
-                if !release.wait_timeout(FC_WAIT_NS) {
-                    release_ok.store(0u64, std.sync.Ordering.Release)
-                }
-            }
+            gate.arrive()
             make()
         }
-        let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
-        let started_ok = if was_inline { true } else { started.wait_timeout(FC_WAIT_NS) }
+        let started_ok = gate.wait_started()
         cancel(move t)
-        release.notify_all()
+        gate.release_worker()
         assert started_ok
     }
-    assert release_ok.load(std.sync.Ordering.Acquire) == 1u64
+    gate.assert_released()
 }
 
 priv fn fc_cancel_first_fail_nodiscard<T: ?Discard + std.Portable>(
@@ -238,89 +269,50 @@ priv fn fc_cancel_first_fail_nodiscard<T: ?Discard + std.Portable>(
     make: fn(bool) -> std.Result<T, FcHeapErr>,
     cancel: |move Task<T, FcHeapErr>| -> (),
 ) needs { Tasks } {
-    let parent_tid = task_tid()
-    let started = std.sync.WaitFlag.new()
-    let release = std.sync.WaitFlag.new()
-    let ran_inline = std.sync.Atomic.new<u64>(0u64)
-    let release_ok = std.sync.Atomic.new<u64>(1u64)
+    let gate = CancelGate.new()
     scope {
         let t = fork {
-            if task_tid() == parent_tid {
-                ran_inline.store(1u64, std.sync.Ordering.Release)
-                started.notify_all()
-            } else {
-                started.notify_all()
-                if !release.wait_timeout(FC_WAIT_NS) {
-                    release_ok.store(0u64, std.sync.Ordering.Release)
-                }
-            }
+            gate.arrive()
             match make(ok) { .Ok(v) => v, .Err(e) => fail e }
         }
-        let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
-        let started_ok = if was_inline { true } else { started.wait_timeout(FC_WAIT_NS) }
+        let started_ok = gate.wait_started()
         cancel(move t)
-        release.notify_all()
+        gate.release_worker()
         assert started_ok
     }
-    assert release_ok.load(std.sync.Ordering.Acquire) == 1u64
+    gate.assert_released()
 }
 
 /// Concrete `cancel-first` helpers exercising `BoxDrop.DiscardThunk` (non-generic discardable `fork`).
 priv fn fc_cancel_first_str() needs { Tasks } {
-    let parent_tid = task_tid()
-    let started = std.sync.WaitFlag.new()
-    let release = std.sync.WaitFlag.new()
-    let ran_inline = std.sync.Atomic.new<u64>(0u64)
-    let release_ok = std.sync.Atomic.new<u64>(1u64)
+    let gate = CancelGate.new()
     scope {
         let t = fork {
-            if task_tid() == parent_tid {
-                ran_inline.store(1u64, std.sync.Ordering.Release)
-                started.notify_all()
-            } else {
-                started.notify_all()
-                if !release.wait_timeout(FC_WAIT_NS) {
-                    release_ok.store(0u64, std.sync.Ordering.Release)
-                }
-            }
+            gate.arrive()
             fc_big_str()
         }
-        let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
-        let started_ok = if was_inline { true } else { started.wait_timeout(FC_WAIT_NS) }
+        let started_ok = gate.wait_started()
         Task.cancel(move t)
-        release.notify_all()
+        gate.release_worker()
         assert started_ok
     }
-    assert release_ok.load(std.sync.Ordering.Acquire) == 1u64
+    gate.assert_released()
 }
 
 priv fn fc_cancel_first_fail_vec(fail_it: bool) needs { Tasks } {
-    let parent_tid = task_tid()
-    let started = std.sync.WaitFlag.new()
-    let release = std.sync.WaitFlag.new()
-    let ran_inline = std.sync.Atomic.new<u64>(0u64)
-    let release_ok = std.sync.Atomic.new<u64>(1u64)
+    let gate = CancelGate.new()
     scope {
         let t = fork {
-            if task_tid() == parent_tid {
-                ran_inline.store(1u64, std.sync.Ordering.Release)
-                started.notify_all()
-            } else {
-                started.notify_all()
-                if !release.wait_timeout(FC_WAIT_NS) {
-                    release_ok.store(0u64, std.sync.Ordering.Release)
-                }
-            }
+            gate.arrive()
             if fail_it { fail FcHeapErr { code: 59u64, msg: fc_big_str() } }
             fc_big_vec()
         }
-        let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
-        let started_ok = if was_inline { true } else { started.wait_timeout(FC_WAIT_NS) }
+        let started_ok = gate.wait_started()
         Task.cancel(move t)
-        release.notify_all()
+        gate.release_worker()
         assert started_ok
     }
-    assert release_ok.load(std.sync.Ordering.Acquire) == 1u64
+    gate.assert_released()
 }
 
 /// Forces `done-first` (parent drops payload) via `max_concurrency = 1` and a sentinel join

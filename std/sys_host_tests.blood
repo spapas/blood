@@ -153,10 +153,9 @@ test "tty answers ENOTTY for a descriptor that is no terminal" {
             std.sys.IoError { kind, .. } => kind,
         }
         std.sys.Fs.close(move f)?
-        let size_code: i32 = if std.os.target_os() == 2u8 { std.os.ENOSYS } else if std.os.linux() { 25 } else { 19 }
-        assert size_kind.eq(std.sys.IoKind.Other { code: size_code })
-        let raw_code: i32 = if std.os.target_os() == 2u8 || std.os.linux() { std.os.ENOTTY } else { 19 }
-        assert raw_kind.eq(std.sys.IoKind.Other { code: raw_code })
+        let expected = if std.os.target() is .Windows | .Linux { std.os.ENOTTY } else { 19 }
+        assert size_kind == .Other { code: expected }
+        assert raw_kind == .Other { code: expected }
     }
 }
 
@@ -548,8 +547,9 @@ test "std.sys.shell_command_for builds /bin/sh on POSIX and cmd.exe /d /s /c on 
     provide { std.sys.Env.Test } {
         let pcmd: std.sys.Command = std.sys.shell_command_for(p, "echo \"hi world\"")
         assert pcmd.program == "/bin/sh"
-        assert pcmd.args == ["-c", "echo \"hi world\""]
+        assert pcmd.args == ["-c", "--", "echo \"hi world\""]
         assert pcmd.raw_win_args is Option.None
+        assert std.sys.shell_command_for(p, "-x").args == ["-c", "--", "-x"]
 
         // Windows default fallback without ComSpec/SystemRoot.
         let wdef: std.sys.Command = std.sys.shell_command_for(w, "echo \"hi world\"")
@@ -578,6 +578,20 @@ test "std.sys.shell_command_for builds /bin/sh on POSIX and cmd.exe /d /s /c on 
         assert std.sys.win_command_line_for(wcom) == "\"C:\\Custom Shell\\cmd.exe\" /d /s /c \"echo ok\""
 
         assert std.sys.shell_command("echo 1") == std.sys.shell_command_for(std.path.host_flavor(), "echo 1")
+    }
+}
+
+test "std.sys.shell_command runs a POSIX script starting with a dash" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dash_cmd = std.sys.shell_command("-x")
+        dash_cmd.env = .Some(["PATH=/nonexistent"])
+        let dash_out = std.sys.run_bytes(dash_cmd, 0)?
+        assert dash_out.status is std.sys.Exit.Code { code: 127 }
+
+        let ok_out = std.sys.run_bytes(std.sys.shell_command("echo hi"), 0)?
+        assert ok_out.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.decode_utf8_lossy(ok_out.stdout) == "hi\n"
     }
 }
 
@@ -1097,8 +1111,12 @@ test "std.sys.Tty.Live raw_mode and restore reject negative fd, pipe, and regula
         let tk: std.sys.IoKind = try { std.sys.Tty.restore(bad, mock_tty_zero_mode())?; std.sys.IoKind.Invalid } catch {
             std.sys.IoError { kind, .. } => kind,
         }
+        let wk = try { let _ = std.sys.Tty.winsize(bad)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
         assert rk == std.sys.IoKind.Other { code: std.os.EBADF }
         assert tk == std.sys.IoKind.Other { code: std.os.EBADF }
+        assert wk == .Other { code: std.os.EBADF }
     }
     if std.os.target() is .Windows { return }
     let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_tty_reg")? }
@@ -1343,9 +1361,212 @@ test "Tty raw_mode bitmask helpers match Linux cfmakeraw and Win32 console masks
         | std.sys.WIN_ENABLE_ECHO_INPUT
         | std.sys.WIN_ENABLE_WINDOW_INPUT
         | std.sys.WIN_ENABLE_EXTENDED_FLAGS
-    let win_raw: u32 = std.sys.win_tty_raw_input_mode(win_cooked)
-    assert (win_raw & (std.sys.WIN_ENABLE_PROCESSED_INPUT | std.sys.WIN_ENABLE_LINE_INPUT | std.sys.WIN_ENABLE_ECHO_INPUT)) == 0u32
-    assert win_raw == (std.sys.WIN_ENABLE_WINDOW_INPUT | std.sys.WIN_ENABLE_EXTENDED_FLAGS)
+    let win_raw = std.sys.win_tty_raw_input_mode(win_cooked)
+    let clear_bits = std.sys.WIN_ENABLE_PROCESSED_INPUT
+        | std.sys.WIN_ENABLE_LINE_INPUT
+        | std.sys.WIN_ENABLE_ECHO_INPUT
+    let vt = std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT
+    assert (win_raw & clear_bits) == 0
+    assert (win_raw & vt) == vt
+    assert win_raw == (std.sys.WIN_ENABLE_WINDOW_INPUT | std.sys.WIN_ENABLE_EXTENDED_FLAGS | vt)
+    assert std.sys.win_tty_raw_input_mode(0x01F7) == 0x03F0
+    assert std.sys.win_tty_raw_input_mode(0) == vt
+    assert std.sys.win_tty_raw_input_mode(0x03F0) == 0x03F0
+
+    // Legacy console fallback clears only a newly added VT bit on ERROR_INVALID_PARAMETER.
+    let fb = win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_INVALID_PARAMETER)
+    assert fb is .Some(v) && v == 0x01F0
+    assert win_tty_raw_fallback_mode(0x03F7, 0x03F0, WIN_ERR_INVALID_PARAMETER) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_INVALID_HANDLE) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, WIN_ERR_ACCESS_DENIED) is .None
+    assert win_tty_raw_fallback_mode(0x01F7, 0x03F0, 0) is .None
+}
+
+test "win_tty_winsize_from_info decodes srWindow and rejects negative or inverted rects" {
+    let basic = std.sys.WinConsoleScreenBufferInfo {
+        size_x: 120,
+        size_y: 9001,
+        cur_x: 0,
+        cur_y: 0,
+        attrs: 7,
+        win_left: 0,
+        win_top: 0,
+        win_right: 119,
+        win_bottom: 29,
+        max_x: 120,
+        max_y: 30,
+    }
+    let got_basic = win_tty_winsize_from_info(basic)
+    assert got_basic is .Some(ws) && ws.rows == 30
+    assert got_basic is .Some(ws) && ws.cols == 120
+    assert got_basic is .Some(ws) && ws.x_pixels == 0
+    assert got_basic is .Some(ws) && ws.y_pixels == 0
+
+    let scrolled = win_tty_screen_buffer_info_zero()
+    scrolled.win_left = 10
+    scrolled.win_top = 50
+    scrolled.win_right = 89
+    scrolled.win_bottom = 73
+    let got_scrolled = win_tty_winsize_from_info(scrolled)
+    assert got_scrolled is .Some(ws) && ws.rows == 24
+    assert got_scrolled is .Some(ws) && ws.cols == 80
+
+    let one = win_tty_screen_buffer_info_zero()
+    one.win_left = 5
+    one.win_top = 5
+    one.win_right = 5
+    one.win_bottom = 5
+    let got_one = win_tty_winsize_from_info(one)
+    assert got_one is .Some(ws) && ws.rows == 1
+    assert got_one is .Some(ws) && ws.cols == 1
+
+    let max_span = win_tty_screen_buffer_info_zero()
+    max_span.win_right = 32767
+    max_span.win_bottom = 32767
+    let got_max = win_tty_winsize_from_info(max_span)
+    assert got_max is .Some(ws) && ws.rows == 32768
+    assert got_max is .Some(ws) && ws.cols == 32768
+
+    let inv_x = win_tty_screen_buffer_info_zero()
+    inv_x.win_left = 10
+    inv_x.win_right = 9
+    assert win_tty_winsize_from_info(inv_x) is .None
+
+    let inv_y = win_tty_screen_buffer_info_zero()
+    inv_y.win_top = 10
+    inv_y.win_bottom = 9
+    assert win_tty_winsize_from_info(inv_y) is .None
+
+    let neg_x = win_tty_screen_buffer_info_zero()
+    neg_x.win_left = -1
+    neg_x.win_right = 79
+    assert win_tty_winsize_from_info(neg_x) is .None
+
+    let neg_y = win_tty_screen_buffer_info_zero()
+    neg_y.win_top = -1
+    neg_y.win_bottom = 23
+    assert win_tty_winsize_from_info(neg_y) is .None
+
+    let wide_neg = win_tty_screen_buffer_info_zero()
+    wide_neg.win_left = -32768
+    wide_neg.win_right = 32767
+    assert win_tty_winsize_from_info(wide_neg) is .None
+
+    assert win_tty_winsize_errno(WIN_ERR_INVALID_HANDLE) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_INVALID_FUNCTION) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_FILE_NOT_FOUND) == std.os.ENOTTY
+    assert win_tty_winsize_errno(WIN_ERR_ACCESS_DENIED) == std.os.EACCES
+}
+
+/// Calls `std.rt.win_tty_winsize(raw)` and returns `None` on success or `Some(code)` on error.
+priv fn win_tty_test_winsize_errno(raw: i32) -> Option<i32> {
+    try {
+        let _ = std.rt.win_tty_winsize(raw)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+test "win_tty_winsize returns ENOSYS off Windows and EBADF/ENOTTY for non-consoles on Windows" {
+    let err_neg = win_tty_test_winsize_errno(-1)
+    if !(std.os.target() is .Windows) {
+        assert err_neg == .Some(std.os.ENOSYS)
+        return
+    }
+    assert err_neg == .Some(std.os.EBADF)
+    assert win_tty_test_winsize_errno(70000) == .Some(std.os.EBADF)
+    let flags = std.os.WIN_FD_FLAG_RDONLY | WIN_FD_FLAG_TEST_NOCLOSE
+    let null_fd = win_fd_alloc_flags(.Null, 0, flags)?
+    defer { let _ = try win_fd_close(null_fd) }
+    let pipe_fd = win_fd_alloc_flags(.Pipe, 0x4020, flags)?
+    defer { let _ = try win_fd_close(pipe_fd) }
+    let dir_fd = win_fd_alloc_flags(.Dir, 0x4010, flags)?
+    defer { let _ = try win_fd_close(dir_fd) }
+    let sock_fd = win_fd_alloc_flags(.Socket, 0x4030, flags)?
+    defer { let _ = try win_fd_close(sock_fd) }
+    let zero_h = win_fd_alloc_flags(.File, 0, flags)?
+    defer { let _ = try win_fd_close(zero_h) }
+    let inv_h = win_fd_alloc_flags(.File, WIN_INVALID_HANDLE, flags)?
+    defer { let _ = try win_fd_close(inv_h) }
+    assert win_tty_test_winsize_errno(null_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(pipe_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(dir_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(sock_fd) == .Some(std.os.ENOTTY)
+    assert win_tty_test_winsize_errno(zero_h) == .Some(std.os.EBADF)
+    assert win_tty_test_winsize_errno(inv_h) == .Some(std.os.EBADF)
+
+    let tmp_base = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    let root = provide { std.os.Libc } { std.os.temp_dir(tmp_base, "b2_tty_win")? }
+    defer { let _ = provide { std.os.Libc } { try std.os.remove_all(root) } }
+    let reg_path = std.path.join(root, "plain")
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live, std.os.Libc } {
+        let reg = std.sys.Fs.open(reg_path, .Truncate)?
+        defer std.sys.close_quiet(move reg)
+        let reg_ws = try { let _ = std.sys.Tty.winsize(reg)?; std.sys.IoKind.Invalid } catch {
+            std.sys.IoError { kind, .. } => kind,
+        }
+        assert reg_ws == .Other { code: std.os.ENOTTY }
+        let reg_tw: Option<i32> = try {
+            let _ = std.os.term_winsize(reg.raw)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert reg_tw == .Some(std.os.ENOTTY)
+
+        let nul_w = std.sys.Fs.open(std.os.NULL_DEVICE, .WriteOnly)?
+        defer std.sys.close_quiet(move nul_w)
+        assert win_tty_test_winsize_errno(nul_w.raw) == .Some(std.os.ENOTTY)
+
+        let closed = std.sys.Fs.open(std.os.NULL_DEVICE, .Read)?
+        let closed_raw = closed.raw
+        std.sys.Fs.close(move closed)?
+        assert win_tty_test_winsize_errno(closed_raw) == .Some(std.os.EBADF)
+
+        let conout = try std.sys.Fs.open("CONOUT$", .ReadWrite)
+        match move conout {
+            .Ok(co) => {
+                defer std.sys.close_quiet(move co)
+                let ws_co = std.sys.Tty.winsize(co)?
+                assert ws_co.rows > 0
+                assert ws_co.cols > 0
+                assert ws_co.x_pixels == 0
+                assert ws_co.y_pixels == 0
+                let tw_co = std.os.term_winsize(co.raw)?
+                assert tw_co == ws_co
+
+                let ci = std.sys.Fs.open("CONIN$", .ReadWrite)?
+                defer std.sys.close_quiet(move ci)
+                let ws_ci = std.sys.Tty.winsize(ci)?
+                assert ws_ci.rows > 0
+                assert ws_ci.cols > 0
+                assert ws_ci.x_pixels == 0
+                assert ws_ci.y_pixels == 0
+                let tw_ci = std.os.term_winsize(ci.raw)?
+                assert tw_ci == ws_ci
+
+                let cw = std.sys.Fs.open("CONOUT$", .WriteOnly)?
+                defer std.sys.close_quiet(move cw)
+                assert win_tty_test_winsize_errno(cw.raw) == .Some(std.os.EACCES)
+                let cw_ws: Option<std.sys.IoKind> = try {
+                    let _ = std.sys.Tty.winsize(cw)?
+                    .None
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some(kind),
+                }
+                assert cw_ws is .Some(.Denied)
+            },
+            .Err(err) => {
+                assert !std.sys.Stdio.is_tty(1)
+                let is_no_console = err.kind is .NotFound | .Denied | .Invalid
+                    || (err.kind is .Other { code } && code == std.os.EBADF)
+                if !is_no_console {
+                    fail err
+                }
+            },
+        }
+    }
 }
 
 /// Reads the Linux kernel `struct termios` of `fd` via `TCGETS` into a zeroed `SockValue`.
@@ -1521,7 +1742,7 @@ priv layer TtyTestRawErrStdio: std.sys.Stdio, RawErrFdControl {
     fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
         if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, "<stderr>") }
         let fd: i32 = std.sync.Shared.with_mutex<RawErrFdState, i32>(state, |mut st: RawErrFdState| -> i32 { st.fd })
-        linux_write_fd_no_sigpipe(fd, bytes)?
+        linux_write_fd_no_sigpipe(fd, "<stderr>", bytes)?
     }
     fn eprintln(_s: str) { () }
     fn is_tty(_fd: i32) -> bool { true }
@@ -1575,45 +1796,94 @@ test "win_volatile_zero_u16_vec wipes u16 buffer and tty_write_err_no_sigpipe su
     }
 }
 
-test "stderr_nosigpipe refcount transitions serialize ownership and overflow" {
+test "stdio_nosigpipe refcount transitions serialize ownership and overflow" {
     // Unowned initial state -> failed enter leaves depth at 0.
-    let st: StderrNosigpipeState = StderrNosigpipeState { depth: 0u32, owned: false }
-    assert !stderr_nosigpipe_try_fast_enter(mut st)?
+    let st = StdioNosigpipeState { depth: 0, owned: false }
+    assert !stdio_nosigpipe_try_fast_enter(mut st)?
     assert st.depth == 0u32 && !st.owned
 
     // Thread A acquires (0 -> 1, prev == 0 -> owned), Thread B enters (1 -> 2),
     // Thread A exits first (2 -> 1, must NOT restore), Thread B exits last (1 -> 0, restores).
-    stderr_nosigpipe_commit_enter(mut st, true)
+    stdio_nosigpipe_commit_enter(mut st, true)
     assert st.depth == 1u32 && st.owned
-    assert stderr_nosigpipe_try_fast_enter(mut st)?
+    assert stdio_nosigpipe_try_fast_enter(mut st)?
     assert st.depth == 2u32 && st.owned
-    assert !stderr_nosigpipe_step_exit(mut st)
+    assert !stdio_nosigpipe_step_exit(mut st)
     assert st.depth == 1u32 && st.owned
-    assert stderr_nosigpipe_step_exit(mut st)
+    assert stdio_nosigpipe_step_exit(mut st)
     assert st.depth == 0u32 && !st.owned
 
     // Unmatched exit at depth 0 is a no-op without underflow.
-    assert !stderr_nosigpipe_step_exit(mut st)
+    assert !stdio_nosigpipe_step_exit(mut st)
     assert st.depth == 0u32 && !st.owned
 
     // When F_GETNOSIGPIPE was already set (owned == false), neither exit clears it.
-    assert !stderr_nosigpipe_try_fast_enter(mut st)?
-    stderr_nosigpipe_commit_enter(mut st, false)
-    assert stderr_nosigpipe_try_fast_enter(mut st)?
-    assert !stderr_nosigpipe_step_exit(mut st)
-    assert !stderr_nosigpipe_step_exit(mut st)
+    assert !stdio_nosigpipe_try_fast_enter(mut st)?
+    stdio_nosigpipe_commit_enter(mut st, false)
+    assert stdio_nosigpipe_try_fast_enter(mut st)?
+    assert !stdio_nosigpipe_step_exit(mut st)
+    assert !stdio_nosigpipe_step_exit(mut st)
     assert st.depth == 0u32 && !st.owned
 
-    // Depth overflow at u32::MAX fails with ERANGE without wrapping.
-    let full: StderrNosigpipeState = StderrNosigpipeState { depth: 4294967295u32, owned: true }
+    // Depth overflow at std.u32.MAX fails with ERANGE without wrapping.
+    let full = StdioNosigpipeState { depth: std.u32.MAX, owned: true }
     let ov_code: Option<i32> = try {
-        let _ = stderr_nosigpipe_try_fast_enter(mut full)?
-        Option.None
+        let _ = stdio_nosigpipe_try_fast_enter(mut full)?
+        .None
     } catch {
-        std.os.Errno { code } => Option.Some(code),
+        std.os.Errno { code } => .Some(code),
     }
-    assert ov_code == Option.Some(std.os.ERANGE)
-    assert full.depth == 4294967295u32 && full.owned
+    assert ov_code == .Some(std.os.ERANGE)
+    assert full.depth == std.u32.MAX
+    assert full.owned
+}
+
+test "stdio_nosigpipe keeps stdout and stderr signal-table slots independent" {
+    assert stdio_output_fd(.Stdout) == 1
+    assert stdio_output_fd(.Stderr) == 2
+    assert stdio_output_label(.Stdout) == "<stdout>"
+    assert stdio_output_label(.Stderr) == "<stderr>"
+
+    with_nosigpipe_test_table { tbl =>
+        let spill = WinConsoleSpill { packed: 0x0041_4202, handle: 0x1234_5678 }
+        win_console_spill_store(tbl, spill)
+
+        let zero = StdioNosigpipeState { depth: 0, owned: false }
+        let out_two = StdioNosigpipeState { depth: 2, owned: true }
+        let err_one = StdioNosigpipeState { depth: 1, owned: false }
+        assert stdio_nosigpipe_load(tbl, .Stdout) == zero
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        let out_st = stdio_nosigpipe_load(tbl, .Stdout)
+        assert !stdio_nosigpipe_try_fast_enter(mut out_st)?
+        stdio_nosigpipe_commit_enter(mut out_st, true)
+        assert stdio_nosigpipe_try_fast_enter(mut out_st)?
+        stdio_nosigpipe_store(tbl, .Stdout, out_st)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == out_two
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        let err_st = stdio_nosigpipe_load(tbl, .Stderr)
+        assert !stdio_nosigpipe_try_fast_enter(mut err_st)?
+        stdio_nosigpipe_commit_enter(mut err_st, false)
+        stdio_nosigpipe_store(tbl, .Stderr, err_st)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == out_two
+        assert stdio_nosigpipe_load(tbl, .Stderr) == err_one
+
+        let out_exit = stdio_nosigpipe_load(tbl, .Stdout)
+        assert !stdio_nosigpipe_step_exit(mut out_exit)
+        stdio_nosigpipe_store(tbl, .Stdout, out_exit)
+        assert stdio_nosigpipe_step_exit(mut out_exit)
+        stdio_nosigpipe_store(tbl, .Stdout, out_exit)
+        assert stdio_nosigpipe_load(tbl, .Stdout) == zero
+        assert stdio_nosigpipe_load(tbl, .Stderr) == err_one
+
+        let err_exit = stdio_nosigpipe_load(tbl, .Stderr)
+        assert !stdio_nosigpipe_step_exit(mut err_exit)
+        stdio_nosigpipe_store(tbl, .Stderr, err_exit)
+        assert stdio_nosigpipe_load(tbl, .Stderr) == zero
+
+        assert win_console_spill_load(tbl) == spill
+    }?
 }
 
 priv fn check_no_sigpipe_non_system_layers() -> bool fails { std.sys.IoError, std.Malformed } {
@@ -1660,31 +1930,204 @@ priv fn check_no_sigpipe_non_system_layers() -> bool fails { std.sys.IoError, st
     cap_ok && null_ok && nested_ok && fwd_ok && custom_ok
 }
 
-/// Checks `write_err_bytes_no_sigpipe` while real fd `2` is closed inside an isolated child,
-/// returning `0` on success or a distinct exit code identifying the failing check.
-priv fn child_check_no_sigpipe_closed_fd2() -> i32 {
-    if std.os.target_os() >= 2u8 { return 0i32 }
-    provide { std.os.Libc } {
-        std.os.close_quiet(move std.os.from_raw(2i32))
+/// Queries whether `SIGPIPE` is blocked in a single-threaded POSIX child via `sigprocmask`.
+priv fn posix_sigpipe_blocked() -> Option<bool> {
+    if !(std.os.target() is .Linux | .MacOs) { return .Some(false) }
+    provide { std.sys.ProcSys } {
+        let empty = std.sys.SigSet { words: [0; 16] }
+        let cur = std.sys.SigSet { words: [0; 16] }
+        if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut cur) == 0 {
+            .Some((cur.words[0] & TTY_SIGPIPE_BIT) != 0)
+        } else {
+            .None
+        }
     }
-    let ns_ok: bool = (try check_no_sigpipe_non_system_layers()).ok() ?? false
-    if !ns_ok { return 11i32 }
-    let empty_ok: bool = provide { std.sys.SystemStdio } {
-        let empty: [u8] = []
-        (try std.sys.Stdio.write_err_bytes_no_sigpipe(empty)).is_ok()
+}
+
+/// Updates the `SIGPIPE` mask in a single-threaded POSIX child via `sigprocmask`.
+priv fn posix_set_sigpipe_mask(how: i32) -> bool {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    provide { std.sys.ProcSys } {
+        let set = tty_sigpipe_set()
+        let unused = std.sys.SigSet { words: [0; 16] }
+        std.sys.ProcSys.sigmask(how, mut set, mut unused) == 0
     }
-    if !empty_ok { return 12i32 }
-    let ebadf_ok: bool = provide { std.sys.SystemStdio } {
+}
+
+priv fn reset_sigpipe_default_unblocked() -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    // A forked child inherits its parent's signal mask with an empty pending set.
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+    posix_set_sigpipe_mask(std.os.SIG_UNBLOCK)
+}
+
+priv fn darwin_get_nosigpipe(fd: i32) -> Option<i32> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    (try std.os.Libc.fcntl(fd, DARWIN_F_GETNOSIGPIPE, 0)).ok()
+}
+
+priv fn call_write_no_sigpipe(
+    output: StdioOutput,
+    bytes: [u8],
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match output {
+        .Stdout => std.sys.Stdio.write_out_no_sigpipe(bytes)?,
+        .Stderr => std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?,
+    }
+}
+
+priv fn expect_broken_pipe(output: StdioOutput, bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    let want = stdio_output_label(output)
+    try {
+        call_write_no_sigpipe(output, bytes)?
+        false
+    } catch {
+        std.sys.IoError { kind, path } => kind is .BrokenPipe && path == want,
+    }
+}
+
+priv fn assert_child_ok(status: i32, out: str) needs { std.r#test.Asserts } {
+    assert (status & 127) == 0
+    assert ((status >> 8) & 255) == 0
+    assert out == ""
+}
+
+/// Custom `Stdio` layer omitting `write_out_no_sigpipe` so a forked POSIX child can verify the
+/// default body leaves `SIGPIPE` unmasked during `write_out` and propagates its own `IoError`.
+priv layer std.sys.Stdio.UnmaskedOut: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        if !(posix_sigpipe_blocked() is .Some(false)) {
+            fail std.sys.io_of(std.os.EINVAL, "/masked")
+        }
+        fail std.sys.io_of(std.os.EPIPE, "/custom/stdout")
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv struct WriteOutLayerResults {
+    priv capture_out: str,
+    priv capture_err: str,
+    priv null_ok: bool,
+    priv nested_out: str,
+    priv forwarded_out: str,
+    priv broken_pipe_ok: bool,
+    priv full_ok: bool,
+}
+
+priv fn run_write_out_no_sigpipe_non_system_layers() -> WriteOutLayerResults
+    fails { std.sys.IoError, std.Malformed } {
+    let (capture_out, capture_err) = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.write_out_no_sigpipe(b"a")?
+        std.sys.Stdio.write_out_no_sigpipe(b"")?
+        std.sys.Stdio.write_out_no_sigpipe(b"b")?
+        (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+    let null_ok = provide { std.sys.Stdio.Null } {
+        (try std.sys.Stdio.write_out_no_sigpipe(b"drop")).is_ok()
+    }
+    let nested_out = provide { std.sys.SystemStdio } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.write_out_no_sigpipe(b"in")?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+    }
+    let forwarded_out = provide { std.sys.Stdio.Capture } {
+        provide { ForwardReadInMaxStdio } {
+            std.sys.Stdio.write_out_no_sigpipe(b"fwd")?
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let broken_pipe_ok = provide { std.sys.Stdio.BrokenPipe } {
+        expect_broken_pipe(.Stdout, b"x")
+    }
+    let full_ok = provide { std.sys.Stdio.Full } {
         try {
-            std.sys.Stdio.write_err_bytes_no_sigpipe(b"x")?
+            std.sys.Stdio.write_out_no_sigpipe(b"x")?
             false
         } catch {
             std.sys.IoError { kind, path } =>
-                kind is std.sys.IoKind.Other { code } && code == std.os.EBADF && path == "<stderr>",
+                kind is .Other(code) && code == std.os.ENOSPC && path == "<stdout>",
         }
     }
-    if !ebadf_ok { return 13i32 }
-    0i32
+    WriteOutLayerResults {
+        capture_out,
+        capture_err,
+        null_ok,
+        nested_out,
+        forwarded_out,
+        broken_pipe_ok,
+        full_ok,
+    }
+}
+
+priv fn first_failed_write_out_layer(results: WriteOutLayerResults) -> i32 {
+    if results.capture_out != "ab" { return 71 }
+    if results.capture_err != "" { return 72 }
+    if !results.null_ok { return 73 }
+    if results.nested_out != "in" { return 74 }
+    if results.forwarded_out != "fwd" { return 75 }
+    if !results.broken_pipe_ok { return 76 }
+    if !results.full_ok { return 77 }
+    0
+}
+
+/// Checks `output`'s no-`SIGPIPE` op while its real descriptor is closed inside an isolated child,
+/// returning `0` on success or a distinct exit code identifying the failing check.
+priv fn child_check_no_sigpipe_closed_fd(output: StdioOutput) -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fd = stdio_output_fd(output)
+    let label = stdio_output_label(output)
+    provide { std.os.Libc } {
+        std.os.close_quiet(move std.os.from_raw(fd))
+    }
+    let layer_rc = match output {
+        .Stdout => try {
+            first_failed_write_out_layer(run_write_out_no_sigpipe_non_system_layers()?)
+        } catch {
+            std.sys.IoError { .. } => 11,
+            std.Malformed { .. } => 70,
+        },
+        .Stderr => if (try check_no_sigpipe_non_system_layers()).ok() ?? false { 0 } else { 11 },
+    }
+    if layer_rc != 0 { return layer_rc }
+    if output is .Stdout {
+        if !(provide { std.sys.ProcSys } { reset_sigpipe_default_unblocked() }) { return 14 }
+        let custom_ok = provide { std.sys.Stdio.UnmaskedOut } {
+            try {
+                std.sys.Stdio.write_out_no_sigpipe(b"x")?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is .BrokenPipe && path == "/custom/stdout",
+            }
+        }
+        if !custom_ok { return 15 }
+        if !(posix_sigpipe_blocked() is .Some(false)) { return 16 }
+        if !posix_set_sigpipe_mask(std.sys.SIG_BLOCK) { return 17 }
+        let blocked_ok = provide { std.sys.Stdio.Null } {
+            (try std.sys.Stdio.write_out_no_sigpipe(b"x")).is_ok()
+        }
+        if !blocked_ok || !(posix_sigpipe_blocked() is .Some(true)) { return 18 }
+        if !posix_set_sigpipe_mask(std.os.SIG_UNBLOCK) { return 19 }
+    }
+    let empty_ok = provide { std.sys.SystemStdio } {
+        let empty: [u8] = []
+        (try call_write_no_sigpipe(output, empty)).is_ok()
+    }
+    if !empty_ok { return 12 }
+    let ebadf_ok = provide { std.sys.SystemStdio } {
+        try {
+            call_write_no_sigpipe(output, b"x")?
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind is .Other(code) && code == std.os.EBADF && path == label,
+        }
+    }
+    if !ebadf_ok { return 13 }
+    0
 }
 
 test "Stdio.write_err_bytes_no_sigpipe and tty_write_err_no_sigpipe bypass fd 2 on non-system layers" {
@@ -1693,110 +2136,251 @@ test "Stdio.write_err_bytes_no_sigpipe and tty_write_err_no_sigpipe bypass fd 2 
     // inside a forked child so concurrent tests in the parent never race on descriptor 2.
     if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
-        let (status, out): (i32, str) = std.r#test.child_report(|| {
-            let code: i32 = child_check_no_sigpipe_closed_fd2()
-            if code != 0i32 {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_no_sigpipe_closed_fd(.Stderr)
+            if code != 0 {
                 provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
             }
-        })?
-        assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
-        assert out == ""
+        }?
+        assert_child_ok(status, out)
     }
 }
 
-/// Redirects real fd `2` onto a closed-read-end pipe under `SIG_DFL` inside an isolated child,
-/// verifying `SystemStdio.write_err_bytes_no_sigpipe` and `tty_write_err_no_sigpipe` return
-/// `BrokenPipe` without dying of `SIGPIPE` and restore the platform guard afterwards.
-priv fn child_check_system_stdio_broken_pipe() -> i32 {
-    if std.os.target_os() >= 2u8 { return 0i32 }
+test "Stdio.write_out_no_sigpipe bypasses fd 1 and signal mask on non-system layers" {
+    let results = run_write_out_no_sigpipe_non_system_layers()?
+    assert results.capture_out == "ab"
+    assert results.capture_err == ""
+    assert results.null_ok
+    assert results.nested_out == "in"
+    assert results.forwarded_out == "fwd"
+    assert results.broken_pipe_ok
+    assert results.full_ok
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_no_sigpipe_closed_fd(.Stdout)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+priv fn dup_closed_pipe_onto(target_fd: i32) -> i32 needs { std.os.Libc, std.r#test.TrapChild } {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    if !(try std.r#test.TrapChild.pipe(mut fds)).is_ok() { return 21 }
+    std.os.close_quiet(move std.os.from_raw(fds.read))
+    let dup_ok = (try std.r#test.TrapChild.dup2(fds.write, target_fd)).is_ok()
+    if fds.write != target_fd {
+        std.os.close_quiet(move std.os.from_raw(fds.write))
+    }
+    if !dup_ok { return 22 }
+    0
+}
+
+/// Redirects `output`'s real descriptor onto a closed-read-end pipe under `SIG_DFL` inside an
+/// isolated child, verifying `SystemStdio` returns `BrokenPipe` naming `output` without dying of
+/// `SIGPIPE` and restores the platform guard afterwards.
+priv fn child_check_system_stdio_broken_pipe(output: StdioOutput) -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let fd = stdio_output_fd(output)
     provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
-        let fds: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
-        if !(try std.r#test.TrapChild.pipe(mut fds)).is_ok() { return 21i32 }
-        std.os.close_quiet(move std.os.from_raw(fds.read))
-        let dup_ok: bool = (try std.r#test.TrapChild.dup2(fds.write, 2i32)).is_ok()
-        if fds.write != 2i32 {
-            std.os.close_quiet(move std.os.from_raw(fds.write))
-        }
-        if !dup_ok { return 22i32 }
+        let dup_rc = dup_closed_pipe_onto(fd)
+        if dup_rc != 0 { return dup_rc }
+        if !reset_sigpipe_default_unblocked() { return 24 }
 
-        let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(fd) is .Some(0)) { return 23 }
 
-        if std.os.target() is .MacOs {
-            let before_nosigpipe: i32 = (try std.os.Libc.fcntl(2i32, DARWIN_F_GETNOSIGPIPE, 0i32)).ok() ?? -1i32
-            if before_nosigpipe != 0i32 { return 23i32 }
-        }
-
-        let was_blocked_opt: Option<bool> = if std.os.target() is .Linux {
-            provide { TtyPipeSys } {
-                let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
-                let before: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
-                if TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, empty, mut before) == 0i32 {
-                    Option.Some((before.words[0] & TTY_SIGPIPE_BIT) != 0u64)
-                } else {
-                    Option.None
-                }
+        let (direct_ok, extra_ok) = provide { std.sys.SystemStdio } {
+            let d_ok = expect_broken_pipe(output, b"x")
+            let e_ok = match output {
+                .Stdout => {
+                    let raw: [u8; 4] = [0xFF, 0x00, 0xFE, 0x0A]
+                    expect_broken_pipe(.Stdout, raw)
+                },
+                .Stderr => try {
+                    tty_write_err_no_sigpipe(b"y")?
+                    false
+                } catch {
+                    std.sys.IoError { kind, path } => kind is .BrokenPipe && path == "<stderr>",
+                },
             }
-        } else {
-            Option.Some(false)
+            (d_ok, e_ok)
         }
-        let Option.Some(was_blocked) = was_blocked_opt else { return 24i32 }
+        if !direct_ok { return 25 }
+        if !extra_ok { return 26 }
 
-        let (direct_ok, helper_ok): (bool, bool) = provide { std.sys.SystemStdio } {
-            let d_ok: bool = try {
-                std.sys.Stdio.write_err_bytes_no_sigpipe(b"x")?
-                false
-            } catch {
-                std.sys.IoError { kind, path } =>
-                    kind is std.sys.IoKind.BrokenPipe && path == "<stderr>",
-            }
-            let h_ok: bool = try {
-                tty_write_err_no_sigpipe(b"y")?
-                false
-            } catch {
-                std.sys.IoError { kind, path } =>
-                    kind is std.sys.IoKind.BrokenPipe && path == "<stderr>",
-            }
-            (d_ok, h_ok)
-        }
-        if !direct_ok { return 25i32 }
-        if !helper_ok { return 26i32 }
-
-        if std.os.target() is .MacOs {
-            let after_nosigpipe: i32 = (try std.os.Libc.fcntl(2i32, DARWIN_F_GETNOSIGPIPE, 0i32)).ok() ?? -1i32
-            if after_nosigpipe != 0i32 { return 27i32 }
-        }
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(fd) is .Some(0)) { return 27 }
 
         if std.os.target() is .Linux {
-            let mask_ok: bool = provide { TtyPipeSys } {
-                let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
-                let after: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
-                if TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, empty, mut after) == 0i32 {
-                    ((after.words[0] & TTY_SIGPIPE_BIT) != 0u64) == was_blocked
-                } else {
-                    false
-                }
+            if !(posix_sigpipe_blocked() is .Some(false)) { return 28 }
+            if (try tty_sigpipe_pending()).ok() ?? true { return 29 }
+            if !posix_set_sigpipe_mask(std.sys.SIG_BLOCK) { return 30 }
+            let blocked_ok = provide { std.sys.SystemStdio } {
+                expect_broken_pipe(output, b"z")
             }
-            if !mask_ok { return 28i32 }
-            if !was_blocked {
-                let pending: bool = (try tty_sigpipe_pending()).ok() ?? true
-                if pending { return 29i32 }
+            if !blocked_ok { return 31 }
+            if !(posix_sigpipe_blocked() is .Some(true)) { return 32 }
+            if (try tty_sigpipe_pending()).ok() ?? true { return 33 }
+
+            let raw_epipe = try {
+                std.os.write_raw_all(fd, b"p")?
+                false
+            } catch {
+                std.os.Errno { code } => code == std.os.EPIPE,
             }
+            if !raw_epipe { return 34 }
+            if !((try tty_sigpipe_pending()).ok() ?? false) { return 35 }
+            let pending_ok = provide { std.sys.SystemStdio } {
+                expect_broken_pipe(output, b"w")
+            }
+            if !pending_ok { return 36 }
+            if !(posix_sigpipe_blocked() is .Some(true)) { return 37 }
+            if !((try tty_sigpipe_pending()).ok() ?? false) { return 38 }
         }
-        0i32
+        0
+    }
+}
+
+priv fn child_check_write_out_no_sigpipe_open_pipe() -> i32 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        if !(try std.r#test.TrapChild.pipe(mut fds)).is_ok() { return 40 }
+        if fds.read == 1 {
+            std.os.close_quiet(move std.os.from_raw(fds.read))
+            std.os.close_quiet(move std.os.from_raw(fds.write))
+            return 41
+        }
+        let pr = std.os.from_raw(fds.read)
+        defer std.os.close_quiet(move pr)
+        let dup_ok = (try std.r#test.TrapChild.dup2(fds.write, 1)).is_ok()
+        if fds.write != 1 {
+            std.os.close_quiet(move std.os.from_raw(fds.write))
+        }
+        if !dup_ok { return 42 }
+        if !reset_sigpipe_default_unblocked() { return 43 }
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(1) is .Some(0)) { return 44 }
+
+        let raw: [u8; 4] = [0xFF, 0x00, 0xFE, 0x0A]
+        let wrote = provide { std.sys.SystemStdio } {
+            (try std.sys.Stdio.write_out_no_sigpipe(raw)).is_ok()
+        }
+        if !wrote { return 45 }
+        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(1) is .Some(0)) { return 46 }
+        if std.os.target() is .Linux && !(posix_sigpipe_blocked() is .Some(false)) { return 47 }
+
+        std.os.close_quiet(move std.os.from_raw(1))
+        let got = std.bytes.Bytes.new()
+        let read_ok = try {
+            while got.read_from_fd_upto(pr, 16)? > 0 {}
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !read_ok { return 48 }
+        if !got.view_of().eq(raw) { return 49 }
+        0
+    }
+}
+
+priv fn child_check_darwin_nosigpipe_independent_fds() -> i32 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        let rc1 = dup_closed_pipe_onto(1)
+        if rc1 != 0 { return rc1 }
+        let rc2 = dup_closed_pipe_onto(2)
+        if rc2 != 0 { return rc2 + 10 }
+        if !reset_sigpipe_default_unblocked() { return 50 }
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 51 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 52 }
+
+        let in_out = try darwin_stdio_nosigpipe_enter(
+            .Stdout,
+            DARWIN_F_GETNOSIGPIPE,
+            DARWIN_F_SETNOSIGPIPE,
+        )
+        if !in_out.is_ok() { return 53 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 54 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 55 }
+
+        let in_err = try darwin_stdio_nosigpipe_enter(
+            .Stderr,
+            DARWIN_F_GETNOSIGPIPE,
+            DARWIN_F_SETNOSIGPIPE,
+        )
+        if !in_err.is_ok() { return 56 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 57 }
+        if !(darwin_get_nosigpipe(2) is .Some(1)) { return 58 }
+
+        darwin_stdio_nosigpipe_exit(.Stdout, DARWIN_F_SETNOSIGPIPE)
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 59 }
+        if !(darwin_get_nosigpipe(2) is .Some(1)) { return 60 }
+
+        darwin_stdio_nosigpipe_exit(.Stderr, DARWIN_F_SETNOSIGPIPE)
+        if !(darwin_get_nosigpipe(1) is .Some(0)) { return 61 }
+        if !(darwin_get_nosigpipe(2) is .Some(0)) { return 62 }
+
+        let preset = (try std.os.Libc.fcntl(1, DARWIN_F_SETNOSIGPIPE, 1)).is_ok()
+        if !preset { return 63 }
+        let pipe_ok = provide { std.sys.SystemStdio } { expect_broken_pipe(.Stdout, b"x") }
+        if !pipe_ok { return 64 }
+        if !(darwin_get_nosigpipe(1) is .Some(1)) { return 65 }
+        0
     }
 }
 
 test "SystemStdio.write_err_bytes_no_sigpipe survives closed stderr pipe under SIG_DFL and restores guard" {
     if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
-        let (status, out): (i32, str) = std.r#test.child_report(|| {
-            let code: i32 = child_check_system_stdio_broken_pipe()
-            if code != 0i32 {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_system_stdio_broken_pipe(.Stderr)
+            if code != 0 {
                 provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
             }
-        })?
-        assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
-        assert out == ""
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "SystemStdio.write_out_no_sigpipe survives closed stdout pipe and restores guard" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_system_stdio_broken_pipe(.Stdout)
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "SystemStdio.write_out_no_sigpipe writes raw bytes to an open stdout pipe" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_write_out_no_sigpipe_open_pipe()
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
+    }
+}
+
+test "Darwin stdio nosigpipe guards keep fd 1 and fd 2 independent" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = child_check_darwin_nosigpipe_independent_fds()
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert_child_ok(status, out)
     }
 }
 
@@ -2527,4 +3111,47 @@ test "win_console_spill and read_all_bytes handle 1..=3 byte caps and 4093..4100
             assert tail.view_of().eq(long_utf8.view_of()[cap + 1u64..4102u64])
         }
     }
+}
+
+namespace std.sys
+
+priv const NOSIGPIPE_TEST_SIGPIPE_SENTINEL: u64 = 0xA5A5_5A5A_1357_2468
+priv const NOSIGPIPE_TEST_WIN_LOCK_SENTINEL: u32 = 0x5A5A_A5A5
+
+/// Runs `body` against a fresh zeroed signal table, reusing the host-independent cell helpers in
+/// `pal/win/signals.blood`, and checks that the adjacent signal-table words stay untouched.
+priv fn std.with_nosigpipe_test_table(body: u64 -> () fails E)
+    needs { std.r#test.Asserts }
+    fails E {
+    let tbl = win_sig_table_alloc()
+    defer win_sig_table_free(tbl)
+    let sigpipe_tail = tbl + SIG_TBL_STDOUT_NOSIGPIPE - 8
+    let win_lock = tbl + SIG_TBL_WIN_CONSOLE_LOCK
+    std.rt.atomic_store_at<u64>(sigpipe_tail, NOSIGPIPE_TEST_SIGPIPE_SENTINEL, .Relaxed)
+    std.rt.atomic_store_at<u32>(win_lock, NOSIGPIPE_TEST_WIN_LOCK_SENTINEL, .Relaxed)
+    body(tbl)?
+    assert std.rt.atomic_load_at<u64>(sigpipe_tail, .Relaxed) == NOSIGPIPE_TEST_SIGPIPE_SENTINEL
+    assert std.rt.atomic_load_at<u32>(win_lock, .Relaxed) == NOSIGPIPE_TEST_WIN_LOCK_SENTINEL
+}
+
+test "signal table keeps stdout and stderr nosigpipe slots 8-aligned and disjoint" {
+    assert SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES == 8
+    assert SIG_TBL_STDOUT_NOSIGPIPE == SIG_TBL_SIGPIPE + SIG_TBL_SIGPIPE_BYTES
+    assert SIG_TBL_STDOUT_NOSIGPIPE == 3488
+    assert SIG_TBL_STDOUT_NOSIGPIPE % 8 == 0
+    assert SIG_TBL_STDERR_NOSIGPIPE == SIG_TBL_STDOUT_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+    assert SIG_TBL_STDERR_NOSIGPIPE == 3496
+    assert SIG_TBL_STDERR_NOSIGPIPE % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE == SIG_TBL_STDERR_NOSIGPIPE + SIG_TBL_STDIO_NOSIGPIPE_SLOT_BYTES
+    assert SIG_TBL_WIN_CONSOLE == 3504
+    assert SIG_TBL_WIN_CONSOLE % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE_OUT == SIG_TBL_WIN_CONSOLE + SIG_TBL_WIN_CONSOLE_BYTES
+    assert SIG_TBL_WIN_CONSOLE_OUT == 3520
+    assert SIG_TBL_WIN_CONSOLE_OUT % 8 == 0
+    assert SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES == 16
+    assert SIG_TBL_WIN_CONSOLE_OUT_SLOTS == 3
+    assert SIG_TBL_WIN_CONSOLE_OUT_BYTES == 48
+    assert SIG_TBL_BYTES == 3568
+    assert SIG_TBL_BYTES % 8 == 0
+    assert SIG_TBL_WORDS * 8 == SIG_TBL_BYTES
 }

@@ -34,11 +34,12 @@ pub shareable extern service std.sys.FsSys {
     @target(os = "macos") fn renamex_np(from: str, to: str, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
 }
 
-/// Raw Linux `renameat2(2)` via `syscall(2)`, kept private so callers cannot pass arbitrary
-/// syscall numbers while binaries stay within the `GLIBC_2.27` floor (`renameat2` is
-/// `GLIBC_2.28` and absent in musl `<= 1.2.5`).
+/// Raw Linux `renameat2(2)` via `syscall(2)` and macOS `renameatx_np(2)`, kept private so callers
+/// cannot pass arbitrary syscall numbers while Linux binaries stay within the `GLIBC_2.27` floor
+/// (`renameat2` is `GLIBC_2.28` and absent in musl `<= 1.2.5`).
 priv shareable extern service std.os.ExchangeSys {
-    @target(os = "linux") fn renameat2_sys(nr: i64, ...olddirfd: i64, oldpath: str, newdirfd: i64, newpath: str, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn renameat2_sys(nr: i64, ...olddirfd: i64, oldpath: str, newdirfd: i64, newpath: str, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "macos") fn renameatx_np_sys(from_dirfd: i32, from: str, to_dirfd: i32, to: str, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
 }
 
 /// Constants for the calls below: one value where Darwin and Linux agree, else chosen by
@@ -200,33 +201,32 @@ pub fn std.os.read(fd: std.os.Fd, mut buf: [u8]) -> u64 needs { std.os.Libc } fa
 /// Writes all of `bytes` to raw descriptor `raw`, retrying `EINTR` and continuing short writes.
 pub fn std.os.write_raw_all(raw: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
-        std.rt.win_write_all(raw, bytes)?;
+        std.rt.win_write_all(raw, bytes)?
         return
-    };
-    let total: u64 = bytes.len;
-    loop (at: u64 = 0) {
-        if at >= total {
-            break
-        } else {
-            let step: u64 = {
-                let tail: [u8] = bytes[at..std.os.io_end(at, total)];
-                let got: std.os.Attempt<u64> = try {
-                    std.os.Attempt.Done { value: provide { std.os.FdAtSys } { std.os.FdAtSys.write(raw, tail)? }.to_u64() }
-                } catch {
-                    std.os.Errno { code } => std.os.interrupted(code),
-                };
-                if std.os.settle(got)? is Option.Some(rc) {
-                    if rc == 0 {
-                        fail std.os.Errno { code: std.os.EPIPE }
-                    } else {
-                        rc
-                    }
-                } else {
-                    0
-                }
-            };
-            continue(at + step)
+    }
+    let written: u64 = 0
+    write_posix_all(raw, bytes, mut written)?
+}
+
+/// An interrupted write leaves the cursor in place. A successful write of zero bytes
+/// cannot make progress, so stop instead of retrying forever.
+priv fn write_step(got: std.os.Attempt<u64>, requested: u64, mut written: u64) fails { std.os.Errno } {
+    if std.os.settle(got)? is .Some(n) {
+        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        written += std.num.min(n, requested)
+    }
+}
+
+priv fn write_posix_all(raw: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } requires written == 0 {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    while written < bytes.len() {
+        let tail = bytes[written..std.os.io_end(written, bytes.len())]
+        let got: std.os.Attempt<u64> = try {
+            .Done(provide { std.os.FdAtSys } { std.os.FdAtSys.write(raw, tail)? }.to_u64())
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
         }
+        write_step(got, tail.len(), mut written)?
     }
 }
 
@@ -426,7 +426,7 @@ pub fn std.os.rename(from: str, to: str) needs { std.os.Libc } fails { std.os.Er
 
 /// Atomically exchanges the directory entries at `from` and `to` without following a trailing
 /// symbolic link on either path (`syscall(SYS_renameat2, AT_FDCWD, ..., RENAME_EXCHANGE)` on Linux;
-/// `renamex_np(..., RENAME_SWAP)` on macOS), retrying `EINTR`. Both entries must already exist
+/// `renameatx_np(AT_FDCWD, ..., RENAME_SWAP)` on macOS), retrying `EINTR`. Both entries must already exist
 /// and may differ in kind (for example a regular file and a directory, or a file and a symbolic
 /// link). Exchanging a path with itself is a no-op when it exists and fails `ENOENT` when missing.
 /// Never falls back to a non-atomic three-way rename: Windows fails `ENOTSUP`, WASM fails
@@ -447,55 +447,155 @@ pub fn std.os.exchange(from: str, to: str) needs { std.os.Libc } fails { std.os.
     if from.len == 0u64 || to.len == 0u64 {
         fail std.os.Errno { code: std.os.ENOENT }
     };
-    if std.os.target() is .Linux {
-        let nr: i64 = match std.rt.host_cpu_word() {
-            2u64 => 276i64,
-            1u64 => 316i64,
-            _ => match std.os.host_arch_raw() {
-                Option.Some(std.os.CpuArch.Aarch64) => {
-                    std.rt.set_host_cpu_word(2u64);
-                    276i64
-                },
-                Option.Some(std.os.CpuArch.X86_64) => {
-                    std.rt.set_host_cpu_word(1u64);
-                    316i64
-                },
-                Option.None => fail std.os.Errno { code: std.os.ENOSYS },
+    std.os.unix_rename_at_flags(std.os.AT_FDCWD, from, std.os.AT_FDCWD, to, std.os.RENAME_EXCHANGE, std.os.RENAME_SWAP)?
+}
+
+priv fn linux_renameat2_nr() -> i64 fails { std.os.Errno } {
+    match std.rt.host_cpu_word() {
+        2 => 276,
+        1 => 316,
+        _ => match std.os.host_arch_raw() {
+            .Some(.Aarch64) => {
+                std.rt.set_host_cpu_word(2)
+                276
             },
-        };
-        let dfd: i64 = std.os.AT_FDCWD.to_i64();
-        let flags: i64 = std.os.RENAME_EXCHANGE.to_i64();
+            .Some(.X86_64) => {
+                std.rt.set_host_cpu_word(1)
+                316
+            },
+            .None => fail std.os.Errno { code: std.os.ENOSYS },
+        },
+    }
+}
+
+/// Shared Linux `renameat2(2)` / macOS `renameatx_np(2)` helper with `EINTR` retry, used by
+/// [[std.os.exchange]], [[publish_rename_noreplace]], and `std/os/unix.blood`'s
+/// `unix_publish_noreplace`.
+priv fn std.os.unix_rename_at_flags(
+    from_dirfd: i32,
+    from: str,
+    to_dirfd: i32,
+    to: str,
+    linux_flags: u32,
+    macos_flags: u32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let nr = linux_renameat2_nr()?
+        let fdfd = from_dirfd.to_i64()
+        let tdfd = to_dirfd.to_i64()
+        let flags = linux_flags.to_i64()
         loop {
             let got: std.os.Attempt<()> = try {
                 provide { std.os.ExchangeSys } {
-                    let _ = std.os.ExchangeSys.renameat2_sys(nr, dfd, from, dfd, to, flags)?;
-                };
-                std.os.Attempt.Done { value: () }
+                    let _ = std.os.ExchangeSys.renameat2_sys(nr, fdfd, from, tdfd, to, flags)?
+                }
+                .Done(())
             } catch {
                 std.os.Errno { code } => std.os.interrupted(code),
-            };
-            if std.os.settle(got)? is Option.Some { .. } { break }
+            }
+            if std.os.settle(got)? is .Some(_) { break }
         }
     } else if std.os.target() is .MacOs {
         loop {
             let got: std.os.Attempt<()> = try {
-                provide { std.sys.FsSys } {
-                    let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_SWAP)?;
-                };
-                std.os.Attempt.Done { value: () }
+                provide { std.os.ExchangeSys } {
+                    let _ = std.os.ExchangeSys.renameatx_np_sys(from_dirfd, from, to_dirfd, to, macos_flags)?
+                }
+                .Done(())
             } catch {
                 std.os.Errno { code } => std.os.interrupted(code),
-            };
-            if std.os.settle(got)? is Option.Some { .. } { break }
+            }
+            if std.os.settle(got)? is .Some(_) { break }
         }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
 }
 
+/// Outcome of [[publish_rename_noreplace]]: keeps pre-syscall path validation errors (including
+/// Windows `EINVAL`) strictly separate from unsupported-filesystem fallback signals.
+@derive(Copy, Eq)
+priv enum RenameNoReplaceOutcome {
+    Renamed,
+    Unsupported,
+}
+
+/// Atomically renames `from` to `to` without replacing an existing entry or following a trailing
+/// symlink (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renameatx_np(..., RENAME_EXCL)` on
+/// macOS, `NtSetInformationFile(FileRenameInformation)` with `ReplaceIfExists = FALSE` on Windows
+/// for sibling names in the same directory).
+///
+/// Pre-syscall validation errors (`ENOENT` on empty paths, `EINVAL` on embedded NUL, and on
+/// Windows trailing separators, incomplete prefixes, `.`/`..` leaves, or non-verbatim trailing
+/// ASCII dots/spaces via `win_require_remove_path`) always fail and never return `.Unsupported`.
+/// Returns `.Unsupported` only when the OS/filesystem call itself reports no-replace rename
+/// unsupported ([[rename_noreplace_unsupported]] on POSIX; `ENOSYS`/`ENOTSUP` on Windows; always
+/// on Wasm).
+priv fn publish_rename_noreplace(
+    from: str,
+    to: str,
+) -> RenameNoReplaceOutcome needs { std.os.Libc } fails { std.os.Errno } {
+    if from.len() == 0 || to.len() == 0 {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    if std.text.find_byte_in(from, 0, from.len(), 0) < from.len()
+        || std.text.find_byte_in(to, 0, to.len(), 0) < to.len()
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        try {
+            std.os.unix_rename_at_flags(std.os.AT_FDCWD, from, std.os.AT_FDCWD, to, std.os.RENAME_NOREPLACE, std.os.RENAME_EXCL)?
+            .Renamed
+        } catch {
+            std.os.Errno { code } => if rename_noreplace_unsupported(code) { .Unsupported } else { fail std.os.Errno { code } }
+        }
+    } else if std.os.target() is .Windows {
+        let flavor = std.path.PathFlavor.Windows
+        if std.path.is_sep_in(flavor, from.byte(from.len() - 1))
+            || std.path.is_sep_in(flavor, to.byte(to.len() - 1))
+        {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        win_require_remove_path(from)?
+        win_require_remove_path(to)?
+        let raw_from_dir = std.path.parent_in(flavor, from) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let raw_to_dir = std.path.parent_in(flavor, to) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let from_dir = std.path.normalize_in(flavor, if raw_from_dir.len() == 0 { "." } else { raw_from_dir })
+        let to_dir = std.path.normalize_in(flavor, if raw_to_dir.len() == 0 { "." } else { raw_to_dir })
+        let dir_fd = std.os.DirFd.open_dir(from_dir)?
+        defer std.os.DirFd.close_quiet(move dir_fd)
+        // Note: on Windows volumes without `FileIdInfo`, `from_dir != to_dir` is case-sensitive
+        // and conservatively fails `EXDEV` rather than guessing case equivalence.
+        if from_dir != to_dir {
+            let to_dfd = std.os.DirFd.open_dir(to_dir)?
+            defer std.os.DirFd.close_quiet(move to_dfd)
+            let from_id = std.sys.stat_meta(dir_fd.borrow().fstat()?).file_id()
+            let to_id = std.sys.stat_meta(to_dfd.borrow().fstat()?).file_id()
+            let same_dir = match (from_id, to_id) {
+                (.Some(a), .Some(b)) => a == b
+                _ => false
+            }
+            if !same_dir { fail std.os.Errno { code: std.os.EXDEV } }
+        }
+        let from_leaf = std.path.file_name_in(flavor, from) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let to_leaf = std.path.file_name_in(flavor, to) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let old_bytes = std.bytes.of_str(from_leaf)
+        let new_bytes = std.bytes.of_str(to_leaf)
+        try {
+            std.rt.win_rename_at_noreplace(dir_fd.raw_fd(), old_bytes.view_of(), new_bytes.view_of())?
+            .Renamed
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOSYS || code == std.os.ENOTSUP { .Unsupported } else { fail std.os.Errno { code } }
+        }
+    } else {
+        .Unsupported
+    }
+}
+
 /// Gives `to` a second name for the file at `from`, one directory entry of the same bytes, and
-/// fails `EEXIST` when `to` already stands: the atomic publish of `FailIfExists`, where `rename`
-/// would replace.
+/// fails `EEXIST` when `to` already stands (also used as the `FailIfExists` publish fallback on
+/// hosts lacking atomic no-replace rename).
 pub fn std.os.link(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         std.rt.win_link(from, to)?;
@@ -1188,6 +1288,15 @@ pub fn std.os.copy_range_unsupported(code: i32) -> bool {
     code == std.os.EXDEV || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL || code == std.os.EPERM
 }
 
+/// Whether a failed POSIX `renameat2(RENAME_NOREPLACE)` or `renameatx_np(RENAME_EXCL)` syscall
+/// means this kernel or file system lacks atomic no-replace rename, so
+/// `CopyOverwrite.FailIfExists` should fall back to `link`+`unlink`. `EEXIST`, `EXDEV`, `EPERM`,
+/// `ENOSPC`, `ENOENT`, and `EIO` are real failures, not fallbacks.
+priv fn rename_noreplace_unsupported(code: i32) -> bool {
+    code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL
+        || (std.os.target() is .MacOs && code == std.rt.TH_EOPNOTSUPP)
+}
+
 /// Clones the file open as `src_fd` to the new path `dst_path` in one call on macOS
 /// (`fclonefileat`, which shares the bytes copy-on-write and copies the source's mode too).
 /// Answers `true` when the clone landed, and `false` when this host or file system cannot
@@ -1217,10 +1326,10 @@ pub fn std.os.clone_file_fd_to_path(src_fd: std.os.Fd, dst_path: str) -> bool ne
     }
 }
 
-/// Copies all of `src_fd`'s remaining bytes into `dst_fd` in the kernel (`copy_file_range`),
-/// answering the byte count, or `None` when the first call says this pair cannot be copied that
-/// way ([[std.os.copy_range_unsupported]]) and the caller must stream the bytes instead. Neither
-/// descriptor's own offset moves; macOS has no such call and answers `None` at once.
+/// Copies bytes from offset 0 in `src_fd` to offset 0 in `dst_fd` in the kernel
+/// (`copy_file_range`), answering the byte count, or `None` when the first call cannot copy this
+/// pair ([[std.os.copy_range_unsupported]]) or moves `0` bytes, so the caller streams the bytes
+/// instead. Neither descriptor's own offset moves; non-Linux targets answer `None` at once.
 pub fn std.os.copy_file_range_all(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.linux() {
         let raw_in: i32 = src_fd.borrow().raw_fd();
@@ -1250,8 +1359,11 @@ pub fn std.os.copy_file_range_all(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> Optio
                     Option.None => break Option<u64>.None,
                     Option.Some(n) => {
                         if n == 0 {
-                            break Option.Some(total)
-                        };
+                            // A 0-byte first call cannot distinguish EOF from a virtual file
+                            // reporting st_size == 0 (such as /proc or /sys); fall back to
+                            // streaming via read/write.
+                            break if total == 0 { .None } else { .Some(total) }
+                        }
                         total = total + n.to_u64();
                     },
                 }

@@ -5,7 +5,7 @@
 ///
 /// This rule proves a call's byte argument is `< 128` from what the source says — an ASCII
 /// literal, a `const`, `(x & 127)`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` / `if b == '+' ||
-/// b == 'h'` branch, a `match`
+/// b == 'h'` or `if std.text.is_ascii_*(b)` branch, a `match`
 /// whose arms are all ASCII, a `requires b < 128` parameter, a `std.text.Ascii` parameter — with a
 /// small range analysis over `u8` values (arithmetic, `&`, `|`, `%`, `>>`, widenings, `to_u8`,
 /// ASCII case folding), and flags every call that is not proven. Bytes copied in slice runs with
@@ -994,6 +994,57 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
     }
 }
 
+/// Whether `name` is one of `std.text`'s seven `u8 -> bool` ASCII predicates in
+/// `std/text/case.blood`. Excludes `std.text.is_ascii`, which inspects a `str`.
+pub fn is_std_ascii_pred_name(name: str) -> bool {
+    name == "std.text.is_ascii_space"
+        || name == "std.text.is_ascii_digit"
+        || name == "std.text.is_ascii_upper"
+        || name == "std.text.is_ascii_lower"
+        || name == "std.text.is_ascii_alpha"
+        || name == "std.text.is_ascii_alnum"
+        || name == "std.text.is_ascii_hexdigit"
+}
+
+priv fn push_env_row_trusted_ascii_pred(subject: LintSubject, row: u64) -> bool {
+    for r in subject.env_trusted_ascii_preds {
+        if r == row { return true }
+    }
+    false
+}
+
+/// Whether a non-member call at `eid` resolves through `subject.env` to a trusted public
+/// `std.text` ASCII byte predicate with a non-generic `(u8) -> bool` view-parameter signature.
+/// Fails closed on open dot calls, missing `env` rows, rows absent from `env_trusted_ascii_preds`
+/// (such as private or user-package bindings with the same name), missing signatures, and
+/// non-matching `env.names` entries (never falls back to `presentation.slots`).
+priv fn push_call_is_std_ascii_pred(
+    subject: LintSubject,
+    mut idx: PushIndex,
+    eid: u32,
+    callee: std.meta.Def,
+) -> bool {
+    if subject.env_trusted_ascii_preds.is_empty() { return false }
+    if push_open_member(subject, mut idx, eid).len() != 0 { return false }
+    if callee.id >= subject.def.refs.len() { return false }
+    let .External { slot } = subject.def.refs[callee.id] else { return false }
+    let .Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return false }
+    if !push_env_row_trusted_ascii_pred(subject, row) { return false }
+    if row >= subject.env.names.len() || !is_std_ascii_pred_name(subject.env.names[row]) {
+        return false
+    }
+    if row >= subject.env.sig_count() { return false }
+    let sig = subject.env.sig_view(row)
+    if !sig.generics.is_empty() { return false }
+    let .Fn { params, ret, .. } = sig.node else { return false }
+    if params.len() != 1 || !(params[0].binder is .View) { return false }
+    let p_idx = blood.Ordinal.index(params[0].ty)
+    let r_idx = blood.Ordinal.index(ret)
+    let nodes = sig.types.nodes
+    if p_idx >= nodes.len() || r_idx >= nodes.len() { return false }
+    nodes[p_idx] is .Int { signed: false, bits: 8 } && nodes[r_idx] is .Bool
+}
+
 /// Refine `facts` assuming `e` evaluates to `truth`. Callers (`push_scan_expr`,
 /// `push_scan_arms`, and `push_seed_pre`) must already have invalidated any pre-existing facts for
 /// bindings mutated while evaluating `e`; `push_apply_disjunction` also invalidates each arm's
@@ -1041,6 +1092,20 @@ priv fn push_apply_guard_budget(subject: LintSubject, mut facts: Vec<ByteFact>, 
                     if push_expr_is_key(subject, lhs) { push_apply_compare(mut facts, subject, mut idx, e.id.to_u32(), lhs, op, c, truth, rhs) }
                 },
                 _ => (),
+            }
+        },
+        std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+            if truth
+                && !has_member
+                && member.len() == 0
+                && type_args.is_empty()
+                && args.len() == 1
+                && args[0].convention is .Read
+                && e.id <= std.u32.MAX.to_u64()
+                && push_expr_is_key(subject, args[0].value)
+                && push_call_is_std_ascii_pred(subject, mut idx, e.id.to_u32(), callee)
+            {
+                push_refine(mut facts, subject, args[0].value, true, 0, true, 127)
             }
         },
         _ => (),
@@ -1203,21 +1268,28 @@ priv fn push_seed_binder(mut facts: Vec<ByteFact>, subject: LintSubject, binder:
 /// Whether `e` definitely leaves the block (a `fail`, `return`, `break` or `recur`), so the code
 /// after an `if e { ... }` statement can take the condition's negation as a fact. `?` is not one:
 /// it leaves only when the callee fails and otherwise yields the value it wraps.
+/// Uses a shared visit budget so shared `If` DAGs and cyclic arenas stay bounded.
 priv fn push_expr_diverges(subject: LintSubject, e: std.meta.Expr, fuel: u32) -> bool {
-    if fuel == 0u32 || e.id >= subject.def.exprs.len() { return false }
-    let next: u32 = fuel - 1u32
+    let budget: u64 = 256
+    diverges_within_budget(subject, e, fuel, mut budget)
+}
+
+priv fn diverges_within_budget(subject: LintSubject, e: std.meta.Expr, fuel: u32, mut budget: u64) -> bool {
+    if fuel == 0 || budget == 0 || e.id >= subject.def.exprs.len() { return false }
+    budget -= 1
+    let next = fuel - 1
     match subject.def.exprs[e.id] {
-        std.meta.ExprNode.Fail { .. } | std.meta.ExprNode.Return { .. }
-        | std.meta.ExprNode.Break { .. } | std.meta.ExprNode.Recur { .. } => true,
-        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
-            if has_tail { push_expr_diverges(subject, tail, next) }
-            else if stmts.len() == 0u64 { false }
-            else { push_expr_diverges(subject, stmts[stmts.len() - 1u64], next) }
-        },
-        std.meta.ExprNode.If { then_branch, else_branch, .. } => {
-            push_expr_diverges(subject, then_branch, next) && push_expr_diverges(subject, else_branch, next)
+        .Fail | .Return | .Break | .Recur => true
+        .Block { stmts, has_tail, tail } => {
+            if has_tail { diverges_within_budget(subject, tail, next, mut budget) }
+            else if stmts.len() == 0 { false }
+            else { diverges_within_budget(subject, stmts[stmts.len() - 1], next, mut budget) }
         }
-        _ => false,
+        .If { then_branch, else_branch, .. } => {
+            if !diverges_within_budget(subject, then_branch, next, mut budget) { return false }
+            diverges_within_budget(subject, else_branch, next, mut budget)
+        }
+        _ => false
     }
 }
 

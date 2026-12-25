@@ -147,22 +147,6 @@ pub fn Color.scale_alpha(c: ui.Color, factor: f32) -> ui.Color {
     ui.Color { a: c.a * clamp01(factor), ..c }
 }
 
-/// Unpacks a baked linear premultiplied RGBA8 `0xRRGGBBAA` word (as emitted by
-/// `ui.tokens.ThemeTable` / `ui.tokens.pack_linear_premul_rgba8`) into straight linear sRGB.
-/// Returns `Color.clear()` when the alpha byte is `0`, and clamps un-premultiplied RGB to `[0, 1]`.
-@budget(max_heap_allocs: 0)
-pub fn Color.from_packed_linear_premul(word: u32) -> ui.Color {
-    let a_u8: u32 = word & 255u32
-    if a_u8 == 0u32 { return ui.Color.clear() }
-    let inv_a: f32 = 1.0 / a_u8.to_f32()
-    ui.Color {
-        r: clamp01(((word >> 24) & 255u32).to_f32() * inv_a),
-        g: clamp01(((word >> 16) & 255u32).to_f32() * inv_a),
-        b: clamp01(((word >> 8) & 255u32).to_f32() * inv_a),
-        a: a_u8.to_f32() / 255.0,
-    }
-}
-
 namespace ui.engine
 
 /// One instanced quad as `mac/shaders.metal.inc` reads it: 80 bytes, 16-aligned, no padding.
@@ -256,7 +240,10 @@ pub fn text_run_is_wrapped(align: u8, size_pt: f32, rect_h: f32) -> bool {
 }
 /// Bit 3 in `TextRun.align`: when set (always paired with `RUN_CLIP_INDEX`), `clip` lane 0 holds
 /// the bit-cast `u32` clip slot (`0..fb_cn`, or `NO_CLIP` when unclipped) and lane 1 holds the
-/// bit-cast `u32` draw band (`0..=255`). Matches `UI_RUN_BANDED` in `ui_clips.h`.
+/// bit-cast `u32` draw band in the low byte and Font.run_style in the high bits. Lane 2 is the
+/// horizontal/uniform presentation scale (zero means identity); lane 3 is the total vertical
+/// presentation scale (zero inherits lane 2).
+/// Matches `UI_RUN_BANDED` in `ui_clips.h`.
 pub const RUN_BANDED: u8 = 8u8
 /// Bit 6 in `TextRun.align` and `IconRun.kind`: lane 0 of `clip` carries a bit-cast `u32` slot in
 /// `FrameBuffers.clips[0..fb_cn]` (supporting per-corner rounded clipping; for `TextRun` with
@@ -317,16 +304,18 @@ pub struct Gradient {
 /// The light a glass quad catches: its inner rim line's width in points, how far its Fresnel edge
 /// glow reaches in (points) and how bright it is, optional chromatic prism dispersion (packed in
 /// `border.w` when not frosted), the top sheen and corner catch-light on the rim, and the top-down
-/// wash over its fill.
+/// wash over its fill. `glow` and `wash` are additive linear-sRGB (default `0.0`, so glass is flat
+/// inside its rim); small values lift dark fills far more than light ones. `wash`'s top-down
+/// falloff e-fold caps at `6.0` pt so tall sheets are lit no deeper than buttons.
 @derive(Eq, Hash, Copy)
 pub struct GlassRim {
-    width: f32 = 1.0
-    glow_spread: f32 = 14.0
-    glow: f32 = 0.08
+    width: f32 = 0.5
+    glow_spread: f32 = 4.0
+    glow: f32 = 0.0
     prism: f32 = 0.0
     sheen: f32 = 0.6
     corner: f32 = 0.5
-    wash: f32 = 0.03
+    wash: f32 = 0.0
 }
 
 namespace ui.engine
@@ -595,6 +584,11 @@ pub struct TextRun {
     /// How far from `rect` the run is drawn right now, in points (`TextRun.shifted`). The glyphs
     /// are the ones the run rests with, moved by exactly this much, so a run on a spring travels
     /// by fractions of a pixel. At zero the run is drawn as it rests, pixel for pixel.
+    /// Under presentation scale != 1.0, `rect.xy` stays at the presented un-slid origin, `shift`
+    /// holds only the scaled slide offset, and `loose` is 1.0 (so hosts such as Metal can treat
+    /// `shift.x < 0` as horizontal scroll). Only when `Shown.snap_scaled_text_origin` is true
+    /// does a uniformly scaled live run store its unscaled resting origin in `rect.xy`, fold the
+    /// scale displacement into `shift`, and keep `loose` at 0.0.
     shift: simd<f32, 2>
     /// How much of the rest's pixel rounding a shifted run has let go of, 0..1: 0 keeps it, so
     /// the run lands on its rest without a step; 1 draws the run exactly at `rect` plus `shift`.
@@ -1087,6 +1081,34 @@ priv fn size_pt_to_milli(size_pt: f32) -> u16 {
         if q < 1.0 { 1u16 } else if q >= 65535.0 { 65535u16 } else { q.to_u16() }
     }
 }
+
+/// Vertically centers a single-line field's run rect inside `tr` and clamps its height to
+/// `2.0 * min(size_pt, decoded_pt) * sy`, where `sy` is the effective vertical presentation
+/// scale matching `ui_run_scale_y`. Keeps backends strictly below `RUN_WRAP_HEIGHT_RATIO`
+/// after `size_milli` 1/16 pt rounding and `ui_natural_run_xy` unscaling without `RUN_TRIM_CAP`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn single_line_field_text_band(tr: ui.Rect, size_pt: f32, zoom: f32, zoom_y: f32) -> ui.Rect {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) || !std.f32.is_finite(tr.h) { return tr }
+    let sx = if zoom > 0.0 && std.f32.is_finite(zoom) { zoom } else { 1.0 }
+    let sy = if zoom_y > 0.0 && std.f32.is_finite(zoom_y) { zoom_y } else { sx }
+    let decoded_pt = size_pt_to_milli(size_pt).to_f32() / 16.0
+    let max_h = std.num.min<f32>(size_pt, decoded_pt) * 2.0 * sy
+    if !(max_h > 0.0) || !std.f32.is_finite(max_h) || tr.h <= max_h { return tr }
+    ui.Rect { y: tr.y + (tr.h - max_h) * 0.5, h: max_h, ..tr }
+}
+
+namespace ui
+
+/// Same-package `namespace ui` forwarder so `layout_lint.blood` shares the private helper
+/// without adding a public `ui.engine` export.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn single_line_field_text_band(tr: ui.Rect, size_pt: f32, zoom: f32, zoom_y: f32) -> ui.Rect {
+    ui.engine.single_line_field_text_band(tr, size_pt, zoom, zoom_y)
+}
+
+namespace ui.engine
 
 @budget(max_heap_allocs: 0)
 pub fn text_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, face: u8, align: u8, r: u8, g: u8, b: u8, a: u8) -> ui.engine.TextRun {

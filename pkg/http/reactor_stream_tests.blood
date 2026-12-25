@@ -1317,7 +1317,8 @@ test "sse_arm_close_after_flush marks and wipes a paused slot rx" {
         assert wants_wipe_rx(r.slots[0].conn)
         assert r.slots[0].conn.rx.len() == 0u64 && r.slots[0].conn.at == 0u64
         let .Some(s2) = get_sse_slot(r, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
-        assert s2.close_after_flush && s2.pause_reads
+        assert s2.finish is .Close
+        assert s2.pause_reads
         r.close(mut t)
     }
 }
@@ -1456,7 +1457,7 @@ test "ready_before wipe-aware non-live read bounds flagged rx growth and sse dis
         assert r2.slot_kind[0] == KIND_SSE
         let .Some(s0) = get_sse_slot(r2, 0u64) else { fail std.sys.io(std.sys.IoKind.Invalid, "expected SSE slot") }
         s0.pause_reads = true
-        s0.close_after_flush = true
+        s0.finish = .Close
         r2.sse.insert(0u64, s0)
         r2.slots[0].conn.rx = std.bytes.Bytes.new()
         r2.slots[0].conn.rx.reserve(64u64)
@@ -1518,6 +1519,118 @@ test "pipelined offload copy on Respond does not leak into the kept connection" 
         }
         assert rs_text(t.peers[0].got).split("HTTP/1.1 200 OK\r\n").len() == 4u64
         r.close(mut t)
+    }
+}
+
+priv layer SocketTransportOps.PendingFlush(outcome: Flow): SocketTransportOps {
+    fn accept() -> Option<Accepted> { .None }
+    fn read(_fd: i32, mut _rx: std.bytes.Bytes, _spare: u64) -> Option<Flow> { .None }
+    fn write(_fd: i32, _tx: std.bytes.Bytes, _from: u64) -> Option<Flow> { .None }
+    fn shutdown_write(_fd: i32) -> bool { false }
+    fn close(_fd: i32) -> bool { false }
+    fn is_live() -> bool { false }
+    fn interest(_fd: i32, base: std.sys.Interest) -> std.sys.Interest { base.with(.Writable) }
+    fn flush_pending(_fd: i32) -> Flow { outcome }
+}
+
+test "flush_pending returning Flow.Ended on a Keep stream closes cleanly with shutdown_write" {
+    provide { std.sys.Poll.Test } {
+        // 1. Non-empty final push on a paused stream finishing with .Keep.
+        let t1 = rs_net(1, 1 << 20)
+        let h1 = RsHandler {}
+        let r1 = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r1.close(mut t1)
+        rs_turn(mut r1, mut t1, mut h1, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t1.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r1, mut t1, mut h1, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let .Some(s1) = get_sse_slot(r1, 0) else {
+            fail std.sys.io(.Invalid, "expected SSE slot")
+        }
+        s1.pause_reads = true
+        r1.sse.insert(0, s1)
+        let id1 = ConnId { slot: 0, gen: r1.gens[0] }
+        let st1 = provide { SocketTransportOps.PendingFlush(.Ended) } {
+            push_stream_raw_core(mut r1, mut t1, id1, b"0\r\n\r\n", 10, true, .Keep)
+        }
+        assert st1 is .Closed
+        assert t1.peers[0].shut
+        assert t1.peers[0].closed
+        assert r1.closed_streams.len() == 1
+        assert r1.closed_streams[0].reason == .Closed
+
+        // 2. Empty .Keep push with pending transport ciphertext flushes and arms Writable/deadline.
+        let t2 = rs_net(1, 1 << 20)
+        let h2 = RsHandler {}
+        let r2 = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r2.close(mut t2)
+        rs_turn(mut r2, mut t2, mut h2, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t2.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r2, mut t2, mut h2, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let .Some(s2) = get_sse_slot(r2, 0) else {
+            fail std.sys.io(.Invalid, "expected SSE slot")
+        }
+        s2.pause_reads = true
+        r2.sse.insert(0, s2)
+        let id2 = ConnId { slot: 0, gen: r2.gens[0] }
+        let st2_blk = provide { SocketTransportOps.PendingFlush(.Blocked) } {
+            push_stream_raw_core(mut r2, mut t2, id2, b"", 20, true, .Keep)
+        }
+        assert st2_blk is .Queued
+        assert !t2.peers[0].closed
+        assert r2.watched[0].contains(.Writable)
+        let .Some(s2_after) = get_sse_slot(r2, 0) else {
+            fail std.sys.io(.Invalid, "expected armed SSE slot")
+        }
+        assert s2_after.finish is .Keep
+        assert s2_after.write_deadline is .Some
+        let st2_end = provide { SocketTransportOps.PendingFlush(.Ended) } {
+            sse_flush_slot(mut r2, mut t2, 0, 25, false)
+        }
+        assert st2_end is .Closed
+        assert t2.peers[0].shut
+        assert t2.peers[0].closed
+        assert r2.closed_streams.len() == 1
+        assert r2.closed_streams[0].reason == .Closed
+
+        // 3. Empty .Keep push whose pending flush ends immediately also closes cleanly.
+        let t3 = rs_net(1, 1 << 20)
+        let h3 = RsHandler {}
+        let r3 = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r3.close(mut t3)
+        rs_turn(mut r3, mut t3, mut h3, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t3.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r3, mut t3, mut h3, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let .Some(s3) = get_sse_slot(r3, 0) else {
+            fail std.sys.io(.Invalid, "expected SSE slot")
+        }
+        s3.pause_reads = true
+        r3.sse.insert(0, s3)
+        let id3 = ConnId { slot: 0, gen: r3.gens[0] }
+        let st3 = provide { SocketTransportOps.PendingFlush(.Ended) } {
+            push_stream_raw_core(mut r3, mut t3, id3, b"", 30, true, .Keep)
+        }
+        assert st3 is .Closed
+        assert t3.peers[0].shut
+        assert t3.peers[0].closed
+        assert r3.closed_streams.len() == 1
+        assert r3.closed_streams[0].reason == .Closed
+
+        // 4. An .Open stream hitting Flow.Ended still reports PeerClosed without shutdown_write.
+        let t4 = rs_net(1, 1 << 20)
+        let h4 = RsHandler {}
+        let r4 = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r4.close(mut t4)
+        rs_turn(mut r4, mut t4, mut h4, [RS_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t4.peers[0].inbox.push_str("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        rs_turn(mut r4, mut t4, mut h4, [100], std.sys.ReadySet.of(.Readable), 1)?
+        let st4 = provide { SocketTransportOps.PendingFlush(.Ended) } {
+            sse_flush_slot(mut r4, mut t4, 0, 40, false)
+        }
+        assert st4 is .Closed
+        assert !t4.peers[0].shut
+        assert t4.peers[0].closed
+        assert r4.closed_streams.len() == 1
+        assert r4.closed_streams[0].reason == .PeerClosed
     }
 }
 

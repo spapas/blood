@@ -759,3 +759,188 @@ test "Sixel DCS uses MAX_SIXEL_DCS_BYTES and overflows cleanly above the cap" {
     dec.feed(b"m")
     assert dec.parser.str_overflow && dec.parser.str_buf.len() == 0u64
 }
+
+test "DECSDM (CSI ? 80 h/l) anchors Sixel at top-left without scrolling or moving cursor" {
+    let t = Terminal.new(4, 10)
+    t.pixel_size = .Some(PixelSize { width: 80, height: 64 })
+    assert !t.modes().sixel_display
+
+    // Default reset (2), enable via CSI ? 80 h (1); ANSI CSI 80 h/l must not toggle private ?80.
+    t.feed_str("\x1b[?80$$p\x1b[80h\x1b[?80$$p\x1b[?80h\x1b[80l\x1b[?80$$p")
+    assert t.modes().sixel_display
+    let replies = op_take_replies(mut t)
+    assert replies.len() == 3
+    assert replies[0] == "\x1b[?80;2$$y"
+    assert replies[1] == "\x1b[?80;2$$y"
+    assert replies[2] == "\x1b[?80;1$$y"
+
+    // Push lines into scrollback, capture live row 0's RowId independently via CUP 1;1 +
+    // cursor_row_loc(), then park cursor at the last cell (row 2, col 9) with pending_wrap.
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\n\x1b[1;1H")
+    assert t.scrollback_len() == 2
+    let loc0 = t.primary.cursor_row_loc()
+    let want_rid0 = std.buf.get<RowMeta>(t.primary.pages.pages[loc0.page_id.to_u64()].meta, loc0.row_in_page.to_u64()).row_id()
+    let want_live0 = t.primary.live_abs_row(0)
+    assert want_rid0 == t.primary.row_meta(want_live0).row_id()
+    let want_abs0 = wrap_add_u64(t.primary.evicted_rows, want_live0)
+    t.feed_str("\x1b[3;1H0123456789")
+    assert t.cursor().row == 2 && t.cursor().col == 9 && t.cursor().pending_wrap
+
+    // Tall Sixel (1x96 = 6 cell rows on a 4-row viewport): must anchor at (0, 0) with live row 0's
+    // RowId, leaving scrollback, cursor position, and pending_wrap untouched.
+    t.feed_str("\x1bPq\"1;1;1;96#1@\x1b\\")
+    assert t.kitty_placement_count() == 1
+    assert t.scrollback_len() == 2
+    assert t.cursor().row == 2 && t.cursor().col == 9 && t.cursor().pending_wrap
+    let p0 = t.sink.kitty.placements[0]
+    assert !p0.alt_screen
+    assert match p0.anchor {
+        .Absolute { row_id, abs_row, col } => row_id == want_rid0 && abs_row == want_abs0 && col == 0,
+        _ => false,
+    }
+
+    // Alt screen with DECSDM set also anchors at (0, 0) without moving the cursor.
+    t.feed_str("\x1b[?1049h\x1b[1;1H")
+    let alt_loc0 = t.alt.cursor_row_loc()
+    let want_alt_rid0 = std.buf.get<RowMeta>(t.alt.pages.pages[alt_loc0.page_id.to_u64()].meta, alt_loc0.row_in_page.to_u64()).row_id()
+    assert want_alt_rid0 == t.alt.row_meta(0).row_id()
+    t.feed_str("\x1b[4;7H\x1bPq#1@-#1@-#1@\x1b\\")
+    assert t.kitty_placement_count() == 2
+    assert t.cursor().row == 3 && t.cursor().col == 6
+    let p1 = t.sink.kitty.placements[1]
+    assert p1.alt_screen
+    assert match p1.anchor {
+        .Absolute { row_id, abs_row, col } => row_id == want_alt_rid0 && abs_row == 0 && col == 0,
+        _ => false,
+    }
+    t.feed_str("\x1b[?1049l")
+
+    // DECSTR preserves sixel_display (matching xterm and other non-DECSTR private modes);
+    // CSI ? 80 l restores sixel scrolling from the cursor.
+    t.feed_str("\x1b[!p")
+    assert t.modes().sixel_display
+    t.feed_str("\x1b[?80l\x1b[?80$$p")
+    assert !t.modes().sixel_display
+    let r_off = op_take_replies(mut t)
+    assert r_off.len() == 1 && r_off[0] == "\x1b[?80;2$$y"
+
+    t.feed_str("\x1b[2;4H\x1bPq#1@-#1@-#1@\x1b\\")
+    assert t.cursor().row == 3 && t.cursor().col == 3
+    let want_abs1 = wrap_add_u64(t.primary.evicted_rows, t.primary.live_abs_row(1))
+    let p2 = t.sink.kitty.placements[2]
+    assert match p2.anchor {
+        .Absolute { abs_row, col, .. } => abs_row == want_abs1 && col == 3,
+        _ => false,
+    }
+
+    // RIS resets sixel_display back to false.
+    t.feed_str("\x1b[?80h\x1bc")
+    assert !t.modes().sixel_display
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dc_t_push_slice_overflow_zero_alloc(chunk: [u8], limit: u64) -> bool {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, chunk, limit)
+    p.str_overflow && p.str_buf.len() == 0
+}
+
+priv fn dc_t_feed_both(mut bulk: Terminal, mut slow: Terminal, chunk: [u8]) {
+    bulk.feed(chunk)
+    // Call `vt_feed_slow_bytes` directly so the oracle exercises `feed_one_byte`, not `feed_active`.
+    vt_feed_slow_bytes(mut slow, chunk)
+}
+
+test "bulk DCS/APC scan matches feed_one_byte oracle" {
+    let pad = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bulk = Terminal.new(4, 40)
+    let slow = Terminal.new(4, 40)
+
+    // Part 1: ignored DCS/SOS/PM/APC, CAN/SUB cancel, Sixel, Kitty APC, stopping inside Glyph APC.
+    let seg1 = std.bytes.Bytes.new()
+    seg1.push_bytes(b"A\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x00\x07\x0a\x7f\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1b\\B\x1bX")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x1b\\C\x1b^")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x7f\x1b\\D\x1b_Z")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x01\x1b\\E\x1b_X")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x18F\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1aG\x1bPq#1@")
+    let si: u64 = 0
+    while si < 80 { seg1.push_byte(0x24); si += 1 }
+    seg1.push_bytes(b"\x00\x07\x7f\x1b\\H\x1b_Ga=t,i=7,f=32,s=1,v=1,q=0;\x07\x7fAQID/w==\x1b\\I")
+    seg1.push_bytes(b"\x1b_25a1;bad\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg1.view_of())
+
+    let want_glyph = std.bytes.Bytes.new()
+    want_glyph.push_bytes(b"bad\x90\x9c\xc3\xa9")
+    want_glyph.push_bytes(pad)
+    assert dc_t_eq(bulk.parser.str_buf, want_glyph.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_glyph.view_of())
+
+    // Part 2: finish Glyph APC, mismatched prefix `2x`, stop right before tmux `-CC` newline.
+    let seg2 = std.bytes.Bytes.new()
+    seg2.push_bytes(b"\x1b\\\x1b_2x")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\x1b\\J\x1bP1000p%output %0 \x90\x9c\xc3\xa9")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\t\r\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg2.view_of())
+
+    let want_tmux = std.bytes.Bytes.new()
+    want_tmux.push_bytes(b"%output %0 \x90\x9c\xc3\xa9")
+    want_tmux.push_bytes(pad)
+    want_tmux.push_bytes(b"\t\r")
+    assert dc_t_eq(bulk.parser.str_buf, want_tmux.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_tmux.view_of())
+
+    // Part 3: flush tmux line, exercise DECRQSS and XTGETTCAP.
+    dc_t_feed_both(mut bulk, mut slow, b"\n\x1b\\K\x1bP$q\x07m\x1b\\L\x1bP+q544e\x1b\\M")
+
+    let plain_b = bulk.format_plain(0)
+    assert plain_b == slow.format_plain(0) && plain_b.contains("ABCDEFGHIJKLM")
+    assert bulk.cursor() == slow.cursor()
+    assert bulk.kitty_image_count() == slow.kitty_image_count() && bulk.kitty_image_count() == 2
+    assert bulk.kitty_revision() == slow.kitty_revision()
+    let ev_b = Vec.new<Event>()
+    let ev_s = Vec.new<Event>()
+    bulk.drain_events(mut ev_b)
+    slow.drain_events(mut ev_s)
+    assert ev_b.len() == ev_s.len() && ev_b.len() == 6
+    let ei = 0
+    while ei < ev_b.len() {
+        assert ev_b[ei] == ev_s[ei]
+        ei += 1
+    }
+}
+
+test "bulk DCS overflow across DCS_MAX_BYTES latches and releases capacity" {
+    let ov = Terminal.new(4, 10)
+    ov.feed(b"\x1bP$q")
+    ov.parser.str_buf.resize(DCS_MAX_BYTES - 4, 0x6D)
+    ov.feed(b"1234567890")
+    assert ov.parser.str_overflow && ov.parser.str_buf.len() == 0 && ov.parser.str_buf.cap() == 0
+    ov.feed(b"\x1b\\")
+    assert !ov.parser.str_overflow
+}
+
+test "parser_str_push_bytes accepts exact limit and rejects overflow without allocating" {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, b"12345678", 8)
+    assert !p.str_overflow && p.str_buf.len() == 8
+    parser_str_push_bytes(mut p, b"9", 8)
+    assert p.str_overflow && p.str_buf.len() == 0
+
+    let big = std.bytes.Bytes.new()
+    big.resize(16, 0x41)
+    assert dc_t_push_slice_overflow_zero_alloc(big.view_of(), 8)
+}

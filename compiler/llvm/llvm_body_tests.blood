@@ -675,7 +675,6 @@ priv fn tf_emit_caller(m: BirModule, steps: StepCount) -> str fails { BodyGap } 
         steps,
         ops,
         scan: check_scan(),
-        loop_hint: LoopHint.Normal,
     }
     let def = emit_function(mut e, mut run, m)?
     def.body
@@ -686,24 +685,31 @@ priv fn tf_emit_spec(spec: TailFailSpec) -> str fails { BodyGap } {
     tf_emit_caller(tf_build_spec(spec), steps)?
 }
 
-priv fn tf_plan_spec(spec: TailFailSpec, ret: RetEmit, disabled: bool) -> bool fails { BodyGap } {
-    let m = tf_build_spec(spec)
+priv fn plan_tail_fail_module(
+    m: BirModule, ret: RetEmit, buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>,
+) -> TailFailPlan fails { BodyGap } {
     let f = m.functions[0].function.clone()
     let memo = emit_memo(m)
     let abi = for_function(m, mut memo.abi, f)
     let ops = body_ops(f)
-    let own = match move f.counted { Option.Some(value) => value, Option.None => fail BodyGap { reason: "missing ownership" } }
-    f.counted = Option<FnOwnership>.None
-    let ctx = FnCtx { f: move f, target: LlvmTarget.X86_64Linux, abi, ownership: move own, strings: static_strings() }
-    let plan = plan_tail_fail_calls(m, mut memo.abi, ctx, ops, ret, disabled)
-    plan.active
+    let own = match move f.counted { .Some(value) => value, .None => fail BodyGap { reason: "missing ownership" } }
+    f.counted = .None
+    let ctx = FnCtx { f: move f, target: .X86_64Linux, abi, ownership: move own, strings: static_strings() }
+    plan_tail_fail_calls(m, mut memo.abi, ctx, ops, ret, buf_pushes, vec_lits, .Enabled)
+}
+
+priv fn tf_plan_spec(spec: TailFailSpec, ret: RetEmit) -> bool fails { BodyGap } {
+    plan_tail_fail_module(tf_build_spec(spec), ret, [], [])?.active
+}
+
+priv fn emit_tail_fail_unit(move m: BirModule) -> str fails { Malformed, BodyGap } {
+    let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }
+    let unit_ir = emit_fn_unit(fixture_unit_input(w, 0, .Off, false)?)?
+    "target datalayout = \"${shard_layout(.X86_64Linux)}\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n${unit_ir}"
 }
 
 priv fn tf_emit_unit(spec: TailFailSpec) -> str fails { Malformed, BodyGap } {
-    let m = tf_build_spec(spec)
-    let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
-    let unit_ir = emit_fn_unit(fixture_unit_input(w, 0, StepCount.Off, false)?)?
-    "target datalayout = \"${shard_layout(LlvmTarget.X86_64Linux)}\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n${unit_ir}"
+    emit_tail_fail_unit(tf_build_spec(spec))?
 }
 
 priv fn tf_layout_encoding(payload_size: u64, payload_align: u64, packed: bool, total_size: u64, total_align: u64, encoding: EnumEncoding) -> EnumLayout {
@@ -828,12 +834,12 @@ test "tail fail: enum layout equality includes payload, total, packed, niche and
 }
 
 test "tail fail: shared return epilogue keeps the switch" {
-    assert tf_plan_spec(TailFailSpec { ok_node: ty_scalar(BirScalar.U32), err_node: BirTypeNode.Struct { def: 4u32 } }, RetEmit { plan: RetEpilogue.Inline, arms: [] }, false)?
-    assert !tf_plan_spec(TailFailSpec { ok_node: ty_scalar(BirScalar.U32), err_node: BirTypeNode.Struct { def: 4u32 } }, RetEmit { plan: RetEpilogue.Shared { slots: [0u32, 1u32] }, arms: [] }, false)?
+    assert tf_plan_spec(TailFailSpec { ok_node: ty_scalar(.U32), err_node: .Struct(4) }, RetEmit {})?
+    assert !tf_plan_spec(TailFailSpec { ok_node: ty_scalar(.U32), err_node: .Struct(4) }, RetEmit { plan: .Shared([0, 1]) })?
 }
 
 test "tail fail: arm block dead_on_entry keeps the switch" {
-    assert !tf_plan_spec(TailFailSpec { ok_node: ty_scalar(BirScalar.U32), err_node: BirTypeNode.Struct { def: 4u32 }, arm_dead_on_entry: true }, RetEmit { plan: RetEpilogue.Inline, arms: [] }, false)?
+    assert !tf_plan_spec(TailFailSpec { ok_node: ty_scalar(.U32), err_node: .Struct(4), arm_dead_on_entry: true }, RetEmit {})?
 }
 
 test "tail fail: inline cleanup drops an owning slot and call-site changes step it" {
@@ -874,6 +880,294 @@ test "tail fail: mixed coerced merge emits a direct return and a shared epilogue
         assert !ir.contains("%bb_2")
         ir_judge(cc, "tail_fail_mixed", ir)?
     }
+}
+
+@derive(Copy)
+priv enum SlotForwardCase {
+    PlainLocal,
+    PlainReplace,
+    OwningMove,
+    OwningReplace,
+    OwningAcquire,
+    OwningInitEntry,
+    OwningCopyLoad,
+    OwningTakeStaysInit,
+    ParamInout,
+    ExtraSlotChange,
+    JoinBoth,
+    JoinBothLoad,
+    JoinMixed,
+    JoinOwningBoth,
+    JoinDeadOnEntry,
+    PlainTakeNoOwn,
+}
+
+priv fn SlotForwardCase.build_module(case: SlotForwardCase) -> BirModule {
+    let owning = case is .OwningMove | .OwningReplace | .OwningAcquire | .OwningInitEntry | .OwningCopyLoad | .OwningTakeStaysInit | .JoinOwningBoth
+    let is_join = case is .JoinBoth | .JoinBothLoad | .JoinMixed | .JoinOwningBoth | .JoinDeadOnEntry
+    let m = empty_module()
+    m.refs = [tcallee(0x7F21), tcallee(0x7F22), tlayout(0x7F32), tlayout(0x7F33), tlayout(0x7F34)]
+    let ok_node = if owning { BirTypeNode.Str } else { ty_scalar(.U64) }
+    // 0: ok, 1: err, 2: caller res, 3: callee res, 4: u8, 5: bool
+    m.types = [ok_node, .Struct(4), ty_enum(2), ty_enum(3), ty_scalar(.U8), .Bool]
+    m.structs = [BirStructDef { def: 4, fields: [], field_ranges: [] }]
+    m.struct_order = [4]
+    let caller_e = tf_enum_def(2, 0, 1)
+    let callee_e = tf_enum_def(3, 0, 1)
+    m.enums = [caller_e.clone(), callee_e.clone()]
+    m.enum_order = [2, 3]
+
+    let pl0 = BirPlace { root: 0, projections: [] }
+    let slot_kind = if case is .ParamInout { BirSlotKind.ParamInout } else { BirSlotKind.Local }
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "r", ty: 0, kind: slot_kind }]
+    let params: Vec<BirParam> = []
+    if case is .ParamInout {
+        params.push(BirParam { name: "r", slot: 0, ty: 0, convention: .Inout })
+    }
+    let owner_slots: Vec<RcFlags> = [RcFlags { borrowed: false, needs_zero: false }]
+    let entry0 = if case is .OwningInitEntry | .ParamInout { SlotState.Init } else { SlotState.Uninit }
+    let base_entry: Vec<SlotState> = [entry0]
+    if case is .ExtraSlotChange {
+        slots.push(BirSlot { id: 1, name: "other", ty: 0, kind: .Local })
+        owner_slots.push(RcFlags { borrowed: false, needs_zero: false })
+        base_entry.push(.Uninit)
+    }
+    if is_join {
+        slots.push(BirSlot { id: 1, name: "cond", ty: 5, kind: .ParamValue })
+        params.push(BirParam { name: "cond", slot: 1, ty: 5, convention: .Read })
+        owner_slots.push(RcFlags { borrowed: true, needs_zero: false })
+        base_entry.push(.Init)
+    }
+
+    let st_own_op: Option<OwnershipOp> = match case {
+        .PlainReplace | .OwningReplace => .Some(.Replace { access: .Root(pl0.clone()), src: .Consume(2) })
+        .OwningAcquire => .Some(.Fill { access: .Root(pl0.clone()), src: .Acquire(2) })
+        _ => .Some(.Fill { access: .Root(pl0.clone()), src: .Consume(2) })
+    }
+    let use_take_op = case is .OwningMove | .JoinBoth | .JoinMixed | .JoinOwningBoth | .PlainTakeNoOwn
+    let ld_own_op: Option<OwnershipOp> = match case {
+        .OwningCopyLoad => .Some(.Copy { dst: 6, access: .Root(pl0.clone()) })
+        .PlainTakeNoOwn => .None
+        _ if owning || use_take_op => .Some(.Take { dst: 6, access: .Root(pl0.clone()) })
+        _ => .Some(.Copy { dst: 6, access: .Root(pl0.clone()) })
+    }
+    let st_changes: Vec<SlotChange> = [SlotChange { slot: 0, state: .Init }]
+    if case is .ExtraSlotChange { st_changes.push(SlotChange { slot: 1, state: .Init }) }
+    let ld_changes: Vec<SlotChange> = if owning && !(case is .OwningCopyLoad | .OwningTakeStaysInit) {
+        [SlotChange { slot: 0, state: .Uninit }]
+    } else { [] }
+    let st_row = InstOwnership { dead_uses: [2], single_use_dead: [], unused_def: .None, changes: st_changes }
+    let ld_row = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: ld_changes }
+
+    let st_inst = BirInst { origin: .None, op: .StorePlace { place: pl0.clone(), src: 2 }, body_start: 0, body_len: 0, ownership: st_own_op }
+    let ld_op: BirOp = if use_take_op { .TakeSlot { dst: 6, slot: 0 } } else { .LoadPlace { dst: 6, place: pl0.clone() } }
+    let ld_inst = BirInst { origin: .None, op: ld_op, body_start: 0, body_len: 0, ownership: ld_own_op }
+    let mk_ok = quiet_inst(.MakeEnum { dst: 3, enum_hash: 2, variant_idx: 0, fields: [6] })
+    let err_insts: Vec<BirInst> = [
+        quiet_inst(.ExtractEnumField { dst: 4, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        quiet_inst(.MakeEnum { dst: 5, enum_hash: 2, variant_idx: 1, fields: [4] }),
+    ]
+
+    let blocks: Vec<BirBlock> = []
+    let own_blocks: Vec<BlockOwnership> = []
+    let reg_types: Vec<u32> = [3, 4, 0, 2, 1, 2, 0]
+
+    if !is_join {
+        blocks.push(quiet_block(0, [
+            quiet_inst(.Call { dst: 0, callee: 1, args: [] }),
+            quiet_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }))
+        blocks.push(quiet_block(1, [
+            quiet_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 0, field_idx: 0, src: 0 }),
+            st_inst, ld_inst, mk_ok,
+        ], .Return { value: 3, origin: .None }))
+        blocks.push(quiet_block(2, err_insts, .Return { value: 5, origin: .None }))
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([]), tf_own([])] })
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([0]), st_row, ld_row, tf_own([6])] })
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry, insts: [tf_own([0]), tf_own([4])] })
+    } else {
+        // 7: cond, 8: call2, 9: tag2, 10: ok2, 11: err2, 12: ret_err2
+        reg_types.append_move([5, 3, 4, 0, 1, 2])
+        let pl_cond = BirPlace { root: 1, projections: [] }
+        let join_entry: Vec<SlotState> = [.Init, .Init]
+        blocks.push(quiet_block(0, [
+            BirInst { origin: .None, op: .LoadPlace { dst: 7, place: pl_cond.clone() }, body_start: 0, body_len: 0, ownership: .Some(.Copy { dst: 7, access: .Root(pl_cond) }) },
+        ], .Branch { cond: 7, then_bb: 1, else_bb: 4, weights: .None }))
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([])] })
+
+        // First fallible branch: bb_1 -> ok bb_2 -> join bb_3, err bb_5.
+        blocks.push(quiet_block(1, [
+            quiet_inst(.Call { dst: 0, callee: 1, args: [] }),
+            quiet_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 2 }], default_bb: 5 }))
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([]), tf_own([])] })
+
+        blocks.push(quiet_block(2, [
+            quiet_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 0, field_idx: 0, src: 0 }),
+            st_inst,
+        ], .Jump(3)))
+        own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([0]), st_row] })
+
+        let j_dead: Vec<u32> = if case is .JoinDeadOnEntry { [7] } else { [] }
+        blocks.push(quiet_block(3, [ld_inst, mk_ok], .Return { value: 3, origin: .None }))
+        own_blocks.push(BlockOwnership { dead_on_entry: j_dead, entry: join_entry, insts: [ld_row, tf_own([6])] })
+
+        let st2_inst = BirInst { origin: .None, op: .StorePlace { place: pl0.clone(), src: 10 }, body_start: 0, body_len: 0, ownership: .Some(.Fill { access: .Root(pl0), src: .Consume(10) }) }
+        let st2_row = InstOwnership { dead_uses: [10], single_use_dead: [], unused_def: .None, changes: [SlotChange { slot: 0, state: .Init }] }
+        if case is .JoinMixed {
+            blocks.push(quiet_block(4, [
+                quiet_inst(.Const { dst: 10, value: .Scalar { scalar: .U64, bits: 42 } }),
+                st2_inst,
+            ], .Jump(3)))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([]), st2_row] })
+            blocks.push(quiet_block(5, err_insts, .Return { value: 5, origin: .None }))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry, insts: [tf_own([0]), tf_own([4])] })
+        } else {
+            blocks.push(quiet_block(4, [
+                quiet_inst(.Call { dst: 8, callee: 1, args: [] }),
+                quiet_inst(.ExtractEnumTag { dst: 9, enum_hash: 3, src: 8 }),
+            ], .Switch { discr: 9, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 6 }], default_bb: 7 }))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([]), tf_own([])] })
+            blocks.push(quiet_block(5, err_insts, .Return { value: 5, origin: .None }))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([0]), tf_own([4])] })
+            blocks.push(quiet_block(6, [
+                quiet_inst(.ExtractEnumField { dst: 10, enum_hash: 3, variant_idx: 0, field_idx: 0, src: 8 }),
+                st2_inst,
+            ], .Jump(3)))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry.clone(), insts: [tf_own([8]), st2_row] })
+            blocks.push(quiet_block(7, [
+                quiet_inst(.ExtractEnumField { dst: 11, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 8 }),
+                quiet_inst(.MakeEnum { dst: 12, enum_hash: 2, variant_idx: 1, fields: [11] }),
+            ], .Return { value: 12, origin: .None }))
+            own_blocks.push(BlockOwnership { dead_on_entry: [], entry: base_entry, insts: [tf_own([8]), tf_own([11])] })
+        }
+    }
+
+    let nregs = reg_types.len()
+    let ownership = FnOwnership { regs: Vec.filled(nregs, RcFlags { borrowed: false, needs_zero: false }), slots: owner_slots, blocks: own_blocks }
+    let caller_fn = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: 2, slots, reg_types, blocks,
+        uses_arena: false, fails: .Some(caller_e), wired: [], needs: [], call_caps: [],
+        counted: .Some(ownership),
+    }
+    let callee_fn = BirFunction {
+        def: 1, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 3, slots: [], reg_types: [],
+        blocks: [quiet_block(0, [], .Trap { kind: .AssertionFailed, origin: .None })],
+        uses_arena: false, fails: .Some(callee_e), wired: [], needs: [], call_caps: [],
+        counted: .None,
+    }
+    m.functions = [BirFunctionEntry { def: 0, function: caller_fn }, BirFunctionEntry { def: 1, function: callee_fn }]
+    m
+}
+
+priv fn SlotForwardCase.emit_unit(case: SlotForwardCase) -> str fails { Malformed, BodyGap } {
+    emit_tail_fail_unit(case.build_module())?
+}
+
+test "tail fail: forwards through plain and owning local slots and shared join blocks" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        for case in [SlotForwardCase.PlainLocal, .PlainReplace] {
+            let ir = case.emit_unit()?
+            assert ir.contains("ret { i64, i64 } %callw_") && !ir.contains("switch ") && !ir.contains("bb_1:")
+            ir_judge(cc, "tail_fail_slot_plain", ir)?
+        }
+
+        let own_ir = SlotForwardCase.OwningMove.emit_unit()?
+        assert own_ir.contains("ret { i64, i64, i64 } %callb_") && !own_ir.contains("switch ") && !own_ir.contains("bb_1:")
+        assert !own_ir.contains("@__blood_drop_")
+        ir_judge(cc, "tail_fail_slot_own", own_ir)?
+
+        for jcase in [SlotForwardCase.JoinBoth, .JoinBothLoad] {
+            let jb_ir = jcase.emit_unit()?
+            assert !jb_ir.contains("switch ") && !jb_ir.contains("bb_2:") && !jb_ir.contains("bb_3:") && !jb_ir.contains("bb_6:")
+            assert std.text.count(jb_ir, "ret { i64, i64 } %callw_") == 2
+            ir_judge(cc, "tail_fail_join_both", jb_ir)?
+        }
+
+        let jbo_ir = SlotForwardCase.JoinOwningBoth.emit_unit()?
+        assert !jbo_ir.contains("switch ") && !jbo_ir.contains("bb_3:") && !jbo_ir.contains("@__blood_drop_")
+        assert std.text.count(jbo_ir, "ret { i64, i64, i64 } %callb_") == 2
+        ir_judge(cc, "tail_fail_join_own", jbo_ir)?
+
+        let jm_ir = SlotForwardCase.JoinMixed.emit_unit()?
+        assert !jm_ir.contains("switch ") && !jm_ir.contains("bb_2:") && !jm_ir.contains("bb_5:")
+        assert jm_ir.contains("bb_3:") && jm_ir.contains("ret { i64, i64 } %callw_")
+        ir_judge(cc, "tail_fail_join_mixed", jm_ir)?
+    }
+
+    // Negative cases must stay conservative and keep the switch.
+    for bad in [
+        SlotForwardCase.OwningReplace, .OwningAcquire, .OwningInitEntry,
+        .OwningCopyLoad, .OwningTakeStaysInit, .ParamInout,
+        .ExtraSlotChange, .JoinDeadOnEntry,
+    ] {
+        let ir = tf_emit_caller(bad.build_module(), .Off)?
+        assert ir.contains("switch ")
+    }
+    // `TakeSlot` without `OwnershipOp.Take` must not be forwarded (and is unemittable as-is).
+    let mno = SlotForwardCase.PlainTakeNoOwn.build_module()
+    assert !plan_tail_fail_module(mno, RetEmit {}, [], [])?.active
+}
+
+test "tail fail: allows non-overlapping DestBuf and VecLit plans and rejects overlaps" {
+    let m = SlotForwardCase.JoinMixed.build_module()
+    // Block starts in JoinMixed: 0:[0..1), 1:[1..3) tail call, 2:[3..5) ok arm, 3:[5..7) join,
+    // 4:[7..9) literal branch, 5:[9..11) err arm. Prepend 4 dummy consts to block 1 so [1..5)
+    // precedes the tail call at [5..7), shifting 2:[7..9), 3:[9..11), 4:[11..13), 5:[13..15).
+    let f = m.functions[0].function.clone()
+    let own = match move f.counted { .Some(v) => v, .None => fail BodyGap { reason: "missing ownership" } }
+    let b1_insts: Vec<BirInst> = []
+    let b1_own: Vec<InstOwnership> = []
+    for _ in 0..4 {
+        b1_insts.push(quiet_inst(.Const { dst: 10, value: .Scalar { scalar: .U64, bits: 0 } }))
+        b1_own.push(tf_own([]))
+    }
+    b1_insts.append_move(f.blocks[1].insts.clone())
+    b1_own.append_move(own.blocks[1].insts.clone())
+    f.blocks[1].insts = b1_insts
+    own.blocks[1].insts = b1_own
+    f.counted = .Some(own)
+    m.functions[0].function = f
+
+    // Unrelated block 4 and earlier-in-block-1 plans (tested disjointly) allow forwarding.
+    let bp_other: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 11, push_inst: 12, elem: 0, fields: [] }]
+    let bp_earlier: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 1, push_inst: 4, elem: 0, fields: [] }]
+    let vl_earlier: Vec<VecLitPlan> = [VecLitPlan { block_idx: 1, buf_new_inst: 1, count: 2, slot: 0, elem_ty: 0 }]
+    assert plan_tail_fail_module(m, RetEmit {}, bp_other, [])?.active
+    assert plan_tail_fail_module(m, RetEmit {}, bp_earlier, [])?.active
+    assert plan_tail_fail_module(m, RetEmit {}, [], vl_earlier)?.active
+    assert plan_tail_fail_module(m, RetEmit {}, bp_other, vl_earlier)?.active
+
+    // Overlapping op_call (5), arm block 2, join block 3, or malformed plans fail closed
+    // (including zero-width DestBuf and block-spilling VecLit in unrelated block 4).
+    let bp_overlap: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 3, push_inst: 5, elem: 0, fields: [] }]
+    let bp_arm: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 7, push_inst: 8, elem: 0, fields: [] }]
+    let bp_join: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 9, push_inst: 10, elem: 0, fields: [] }]
+    let bp_oob: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 1, push_inst: 99, elem: 0, fields: [] }]
+    let bp_empty: Vec<BufPushPlan> = [BufPushPlan { reserve_inst: 11, push_inst: 11, elem: 0, fields: [] }]
+    let vl_overlap: Vec<VecLitPlan> = [VecLitPlan { block_idx: 1, buf_new_inst: 1, count: 3, slot: 0, elem_ty: 0 }]
+    let vl_huge: Vec<VecLitPlan> = [VecLitPlan { block_idx: 1, buf_new_inst: 1, count: std.u64.MAX, slot: 0, elem_ty: 0 }]
+    let vl_zero: Vec<VecLitPlan> = [VecLitPlan { block_idx: 4, buf_new_inst: 11, count: 0, slot: 0, elem_ty: 0 }]
+    let vl_spill: Vec<VecLitPlan> = [VecLitPlan { block_idx: 4, buf_new_inst: 11, count: 1, slot: 0, elem_ty: 0 }]
+    assert !plan_tail_fail_module(m, RetEmit {}, bp_overlap, [])?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, bp_arm, [])?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, bp_join, [])?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, bp_oob, [])?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, bp_empty, [])?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, [], vl_overlap)?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, [], vl_huge)?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, [], vl_zero)?.active
+    assert !plan_tail_fail_module(m, RetEmit {}, [], vl_spill)?.active
+
+    // A valid in-bounds VecLit inside the 4-inst ok arm of PlainLocal ([2..6)) blocks skipping it.
+    let mp = SlotForwardCase.PlainLocal.build_module()
+    let vl_arm: Vec<VecLitPlan> = [VecLitPlan { block_idx: 1, buf_new_inst: 2, count: 1, slot: 0, elem_ty: 0 }]
+    assert !plan_tail_fail_module(mp, RetEmit {}, [], vl_arm)?.active
 }
 
 priv struct SwCoreFixture {
@@ -969,6 +1263,8 @@ priv fn sw_idiom(header: u32) -> LoopIdiom {
                 d0: IdiomScalar.Const { val: 0u64 },
                 s0: IdiomScalar.Const { val: 0u64 },
                 take: IdiomScalar.Const { val: 1u64 },
+                element: TypeLayout { size: 1, align: 1 },
+                alias: .Disjoint,
             },
         },
     }
@@ -1157,5 +1453,86 @@ test "emit_fn_unit lowers exhaustive fieldless default-repr enum switch default 
         let lbl: str = ir[lbl_at + 7u64..lbl_end].clone()
         assert ir.contains("${lbl}:\n  unreachable")
         ir_judge(cc, "switch_exhaustive_unreach", ir)?
+    }
+}
+
+@derive(Copy)
+priv enum LbtUnitCmpMode { Direct, Named, TwoCalls }
+
+priv fn lbt_unit_cmp_wire(triple: str, op: BirBinOp, mode: LbtUnitCmpMode) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: bool
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Bool]
+    m.refs = [tcallee(0x52A1), tcallee(0x52A2)]
+    let callee = ir_probe_fn(1, [], [], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    let caller = match mode {
+        LbtUnitCmpMode.TwoCalls => ir_probe_fn(0, [], [], 2, [0, 0, 2], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(BirOp.Call { dst: 1, callee: 1, args: [] }),
+            ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 0, op, lhs: 0, rhs: 1 }),
+        ], 2)
+        LbtUnitCmpMode.Named => {
+            let p0 = BirPlace { root: 0, projections: [] }
+            let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "r", ty: 0, kind: BirSlotKind.Local }], 2, [0, 0, 0, 2], [
+                ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+                ir_probe_inst(BirOp.StorePlace { place: p0.clone(), src: 0 }),
+                ir_probe_copy_load(1, p0),
+                ir_probe_const(2, BirLiteral.Unit),
+                ir_probe_inst(BirOp.Binary { dst: 3, operand_ty: 0, op, lhs: 1, rhs: 2 }),
+            ], 3)
+            let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+            own.blocks[0].entry = [SlotState.Uninit]
+            f.counted = Option.Some(own)
+            f
+        }
+        LbtUnitCmpMode.Direct => ir_probe_fn(0, [], [], 2, [0, 0, 2], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_const(1, BirLiteral.Unit),
+            ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 0, op, lhs: 0, rhs: 1 }),
+        ], 2)
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "emit_fn_unit lowers Unit Eq/Ne to constant bool without reading placeholder i8 or dropping calls" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+            for op in [BirBinOp.Eq, BirBinOp.Ne] {
+                let want = if op is BirBinOp.Eq { "true" } else { "false" }
+                for mode in [LbtUnitCmpMode.Direct, LbtUnitCmpMode.Named] {
+                    let dst: u32 = if mode is LbtUnitCmpMode.Named { 3u32 } else { 2u32 }
+                    let ir = emit_fn_unit(ir_probe_unit(lbt_unit_cmp_wire(triple, op, mode), [])?)?
+                    assert ir.contains("  %r_0 = call fastcc i8 @")
+                    assert ir.contains("  %r_${dst} = select i1 true, i1 ${want}, i1 ${want}")
+                    assert !ir.contains("icmp ")
+                    ir_judge(cc, "unit_cmp", ir)?
+                }
+            }
+        }
+        let ir_both = emit_fn_unit(ir_probe_unit(lbt_unit_cmp_wire("aarch64-apple-darwin", BirBinOp.Eq, LbtUnitCmpMode.TwoCalls), [])?)?
+        assert ir_both.contains("  %r_0 = call fastcc i8 @")
+        assert ir_both.contains("  %r_1 = call fastcc i8 @")
+        assert ir_both.contains("  %r_2 = select i1 true, i1 true, i1 true")
+        assert !ir_both.contains("icmp ")
+        ir_judge(cc, "unit_cmp_both", ir_both)?
+
+        // Build a valid `UnitInput` first, then mutate only the `Binary` op so `emit_fn_unit`
+        // reaches `push_scalar_op` and fails with its specific `BodyGap` (not `Malformed`).
+        let bad_u = ir_probe_unit(lbt_unit_cmp_wire("aarch64-apple-darwin", BirBinOp.Eq, LbtUnitCmpMode.Direct), [])?
+        for bad_op in [BirBinOp.IntAddWrap, BirBinOp.Lt] {
+            bad_u.function.blocks[0].insts[2].op = BirOp.Binary { dst: 2, operand_ty: 0, op: bad_op, lhs: 0, rhs: 1 }
+            let got_gap = try {
+                let _ = emit_fn_unit(bad_u)?
+                false
+            } catch {
+                BodyGap { reason } => reason == "unit binary op requires Eq or Ne"
+                Malformed { .. } => false
+            }
+            assert got_gap
+        }
     }
 }

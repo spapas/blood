@@ -1,4 +1,4 @@
-/// Tests for `BLOOD_STD_STORE` override parsing in `compiler/drive/cli_ctx.blood`.
+/// Tests for `BLOOD_STD_STORE` override parsing in `compiler/drive/cli/resolve.blood`.
 namespace blood.drive;
 
 test "resolve_std_store_with disables mounting for blank, 0, off, and none without ENOENT or fallback" {
@@ -42,5 +42,109 @@ test "resolve_std_store_with disables mounting for blank, 0, off, and none witho
         }
         assert missing_code == std.os.ENOENT
         assert missing_path.contains("BLOOD_STD_STORE='$dir/missing-std'")
+    }
+}
+
+test "guarded_host_obj_cache_dir rejects BLOOD_OBJ_CACHE inside checkout or git worktree" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-obj-cache-guard")?
+        defer { std.os.remove_all(root) ?? () }
+        let saved_env = bp_save_env(["BLOOD_OBJ_CACHE"])
+        defer { bp_restore_env(saved_env) }
+        let wt = "$root/wt"
+        let app = "$wt/app"
+        let outside = "$root/objs"
+        std.sys.Fs.make_dir_all("$wt/.git")?
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$app/objs")
+        assert guarded_host_obj_cache_dir(.Some(app.clone())) is .None
+
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$wt/objs")
+        assert guarded_host_obj_cache_dir(.Some(app.clone())) is .None
+
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", outside)
+        assert guarded_host_obj_cache_dir(.Some(app.clone())) == .Some(outside.clone())
+
+        for off in ["0", "off", "none"] {
+            blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", off)
+            assert guarded_host_obj_cache_dir(.Some(app.clone())) is .None
+        }
+    }
+}
+
+test "resolve_std_store and callers inspect target checkout root instead of process cwd" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        let saved_env = bp_save_env(["BLOOD_STD_STORE"])
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-std-store-root")?
+        defer {
+            let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
+            bp_restore_env(saved_env)
+            std.os.remove_all(dir) ?? ()
+        }
+        let disk = blood.drive_core.system_disk()
+        let outside = "$dir/outside"
+        let ws_std = "$dir/ws_std"
+        let ws_member = "$ws_std/app"
+        let nested_app = "$ws_std/unowned"
+        let bare_std = "$dir/bare_std"
+        let normal_app = "$dir/normal_app"
+        let valid_std = "$dir/valid-std"
+        let missing_std = "$dir/missing-std"
+        let db = "$dir/db"
+        for d in [outside.clone(), "$ws_std/std", ws_member.clone(), nested_app.clone(), "$bare_std/std", normal_app.clone(), valid_std.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.Fs.write("$ws_std/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+        std.sys.Fs.write("$ws_std/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("$ws_member/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
+        std.sys.Fs.write("$nested_app/package.blood", std.bytes.of_str("Package { name: \"unowned\" }\n"))?
+        std.sys.Fs.write("$bare_std/std/package.blood", std.bytes.of_str("Package { name: \"std\" }\n"))?
+        std.sys.Fs.write("$normal_app/package.blood", std.bytes.of_str("Package { name: \"normal\" }\n"))?
+        std.sys.Fs.write("$valid_std/$K2_MANIFEST_NAME", std.bytes.of_str("ok"))?
+
+        // Both CWD directions with a present `BLOOD_STD_STORE`.
+        blood.drive_core.host_setenv("BLOOD_STD_STORE", valid_std)
+        for cwd in [outside.clone(), ws_std.clone()] {
+            provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(cwd)? }
+            assert resolve_std_store(mut disk, db, ws_std)? is .None
+            assert resolve_std_store(mut disk, db, ws_member)? is .None
+            assert resolve_std_store(mut disk, db, bare_std)? is .None
+            assert (resolve_std_store(mut disk, db, normal_app)? ?? "").ends_with("valid-std")
+            assert (resolve_std_store(mut disk, db, nested_app)? ?? "").ends_with("valid-std")
+        }
+        // Empty `checkout_root` falls back to `.` (currently `ws_std`).
+        assert resolve_std_store(mut disk, db, "")? is .None
+
+        // Point `BLOOD_STD_STORE` at a missing path so callers prove suppression vs probing.
+        blood.drive_core.host_setenv("BLOOD_STD_STORE", missing_std)
+        let zero = blood.zero_hash()
+        let prof = blood.drive_core.RunProfile.off()
+        let srv = daemon_server_new(k2r_identity()?, 0u64)
+        defer daemon_server_close(mut srv)
+
+        // Direction A: CWD outside, target has `std/package.blood` -> suppressed (no ENOENT).
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(outside)? }
+        let load_ws = b2b_inv(db, .Load { dir: ws_std.clone(), mode: .StageOnly })
+        let .Ok((_, prep_lib, prep_root)) = qv2_prepare_dispatch(mut disk, load_ws, zero, mut prof)? else { assert false; return }
+        assert prep_lib.dir == "" && prep_root == ws_std
+        let (lib_ws, lib_root) = qv2_library(mut disk, load_ws, zero, mut prof)?
+        assert lib_ws.dir == "" && lib_root == ws_std
+        daemon_ensure_std(mut srv, mut disk, db, ws_std)?
+        assert srv.std_dir is .None
+        assert run_load_std(mut disk, load_ws, zero, .Default, false, .Some(ws_std.clone()))?.dir == ""
+
+        // Direction B: CWD inside `ws_std`, target is `normal_app` (or standalone) -> probed.
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(ws_std)? }
+        let load_app = b2b_inv(db, .Load { dir: normal_app.clone(), mode: .StageOnly })
+        assert try { let _ = qv2_prepare_dispatch(mut disk, load_app, zero, mut prof)?; false } catch { blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT, _ => ? }
+        assert try { let _ = qv2_library(mut disk, load_app, zero, mut prof)?; false } catch { blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT, _ => ? }
+        assert try { daemon_ensure_std(mut srv, mut disk, db, normal_app)?; false } catch { blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT, _ => ? }
+        assert try { let _ = run_load_std(mut disk, load_app, zero, .Default, false, .Some(normal_app.clone()))?; false } catch { blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT, _ => ? }
+        assert try { let _ = run_load_std(mut disk, load_app, zero, .Default, false, .None)?; false } catch { blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT, _ => ? }
     }
 }

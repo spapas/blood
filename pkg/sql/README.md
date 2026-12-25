@@ -49,6 +49,8 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
+A single `sql.sqlite.Open`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
+
 ## Run queries
 
 A `sql"..."` string builds a query, and these methods run it. The same names exist as functions that take SQL text and a list of values, such as `sql.query_one<Item>("SELECT id, name FROM items WHERE id = ?", [sql.int(1)])`. In plain SQL text, write `?` for each value, or `?1`, `?2` to use one value twice.
@@ -193,7 +195,7 @@ Layers you can stack on any database:
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
-- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement. SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies are split at their inner semicolons.
+- Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
 - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
 - If a savepoint inside `sql.InTx` fails to roll back, the transaction is marked broken and later calls fail with `Transaction`. Don't catch that error and carry on, because the outer commit can still succeed.
 - `u64` values above `std.i64.MAX` fail with `Usage`.

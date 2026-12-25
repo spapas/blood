@@ -382,11 +382,55 @@ priv struct FlowEscapeCtx {
     priv id: blood.cfg.OpId
 }
 
-priv fn flow_escape_source(ctx: FlowEscapeCtx, cur: StateCursor, source: blood.OriginSource, kind: blood.LoanKind, scoped: bool, want_slot: bool) -> Vec<u64> {
+/// A direct whole move between unprojected storage roots can use the same position-wise
+/// propagation as a local assignment. Keep the broad transfer for folded, special, or
+/// ambiguous actuals, including the copy-only bound an ordinary escape does not forward.
+priv fn flow_whole_move(
+    ctx: FlowEscapeCtx, cur: StateCursor, sig: blood.FactsSig,
+) -> Option<(u64, OwnPathId, OwnPathId)> {
+    let direct: Option<(u64, OwnPathId, OwnPathId)> = .None
+    for ri in 0..sig.escapes.len() {
+        let row = sig.escapes[ri]
+        if !(row.transfer is .MoveWhole) { continue }
+        if direct is .Some(_) || row.into_steps.len() != 0 || row.sources.len() != 1 { return .None }
+        let blood.OriginSource.Storage { input, steps } = row.sources[0] else { return .None }
+        let i = input.to_u64()
+        let j = row.into_param.to_u64()
+        if steps.len() != 0 || i >= ctx.args.len() || j >= ctx.args.len()
+            || !(ctx.g.ops.rows[blood.Ordinal.index(ctx.id)] is .Call { callee: .Slot { .. }, .. })
+            || check_arg_binder(ctx.g, ctx.oracle, ctx.id, i, ctx.args.len()) != blood.Binder.Move
+            || check_arg_binder(ctx.g, ctx.oracle, ctx.id, j, ctx.args.len()) != blood.Binder.Mut { return .None }
+        let ParamSourcePath.Path { path: source } = resolve_param_source_path(ctx.g, ctx.d, ctx.loans, ctx.id, ctx.args, row.sources[0]) else { return .None }
+        let into = flow_arg_path(ctx.g, ctx.d, ctx.args[j]) ?? return .None
+        let ty = sg_arg_ty(ctx.g, ctx.args[i])
+        if ty != sg_arg_ty(ctx.g, ctx.args[j]) || source == into
+            || ctx.d.tree.paths[blood.Ordinal.index(source)].steps.len() != 0 || ctx.d.tree.paths[blood.Ordinal.index(into)].steps.len() != 0
+            || path_handle(ctx.d, source) != HandleKind.Storage || path_handle(ctx.d, into) != HandleKind.Storage
+            || path_has_scope_frame(ctx.d, into) || path_has_closure(ctx.d, into)
+            || flow_path_is_cut(ctx.d, source) || flow_path_is_cut(ctx.d, into)
+            || flow_has_cut_sub(ctx.d, cur.origins, source, false) { return .None }
+        let own = ctx.d.type_own[blood.Ordinal.index(ty)]
+        if own.kind_refused is .Some(_) || own.has_closure || own.is_task || own.is_cancel_token || own.is_borrowed_fd
+            || (own_is_bits(own) && !own.holds_ref && !own.has_param) { return .None }
+        let bits = flow_path_words(ctx.d, cur.origins, source, true)
+        if own_bits(bits, ctx.loans.metas.len()).any({ li => flow_copy_bound(ctx.loans.metas[li]) }) { return .None }
+        direct = .Some((ri, source, into))
+    }
+    direct
+}
+
+priv fn flow_escape_source(
+    ctx: FlowEscapeCtx, mut cur: StateCursor, source: blood.OriginSource, kind: blood.LoanKind,
+    want_slot: bool, transfer: blood.EscapeTransfer,
+) -> Vec<u64> {
     let out = Vec.filled(cur.origins.word_stride.to_u64(), 0u64)
+    if source is blood.OriginSource.CopiedReadOnly {
+        if flow_copied_read_only(ctx.loans, ctx.id) is .Some(lid) { own_set(mut out, 0, blood.Ordinal.index(lid)) }
+        return out
+    }
     // A scoped service catches no argument: the callee minted arena memory of the caller's own
     // (or forwarded) arena into this formal, so the loan is the one this op minted for it.
-    if scoped && source is blood.OriginSource.ScopedService {
+    if source is .ScopedService { .. } {
         let op_loans = ctx.loans.op_loans[blood.Ordinal.index(ctx.id)]
         for i in 0..op_loans.len() {
             let li = blood.Ordinal.index(op_loans[i])
@@ -401,13 +445,27 @@ priv fn flow_escape_source(ctx: FlowEscapeCtx, cur: StateCursor, source: blood.O
         .SlotLoan(loan) => return flow_single(loan, cur.origins.word_stride.to_u64())
         .Path { path, input, steps } => {
             let arg = ctx.args[input]
-            out = flow_read_words(ctx.d, cur.origins, flow_read_path(ctx.d, path))
-            // An escape row lends the argument, it copies nothing: a read parameter's copy
-            // bound (`flow_copy_bound`) stays with copies of its value.
-            for li in own_bits(out, ctx.loans.metas.len()) { if flow_copy_bound(ctx.loans.metas[li]) { own_clear(mut out, 0, li) } }
+            out = if transfer is .MoveWhole { flow_path_words(ctx.d, cur.origins, path, false) } else { flow_read_words(ctx.d, cur.origins, flow_read_path(ctx.d, path)) }
+            // A read parameter's copy bound stays with copies of its value. An ordinary
+            // escape row lends the argument; an element-copy row copies its held handles.
+            if !(transfer is .CopyHeld) {
+                for li in own_bits(out, ctx.loans.metas.len()) { if flow_copy_bound(ctx.loans.metas[li]) { own_clear(mut out, 0, li) } }
+            } else if held {
+                // A bound introduced by an actual read-only view (or static data) survives
+                // the wrapper that copied it. A generic read formal's entry-only bound does
+                // not add authority restrictions to the caller's own element handles.
+                let expanded = out.clone()
+                flow_expand_bits(ctx.loans, cur.discover, mut cur.parent_reads, mut expanded)
+                if own_bits(expanded, ctx.loans.metas.len()).any({ li => flow_static_bound(ctx.loans.metas[li]) && !(ctx.loans.metas[li].role is .Entry) })
+                    && flow_copied_read_only(ctx.loans, ctx.id) is .Some(lid) {
+                    own_set(mut out, 0, blood.Ordinal.index(lid))
+                }
+            }
             // `Storage` also keeps the argument's own place lent; `Held` takes only what it
             // held, where those lenders are shared (`flow_sigma`).
-            if !(held && flow_all_shared(ctx.loans, out)) {
+            // A bulk copy duplicates the element handles themselves, including writable slice
+            // handles. Their own lenders and alias identity travel, never the source elements' cells.
+            if !(held && (transfer is .CopyHeld || flow_all_shared(ctx.loans, out))) {
                 let binder = check_arg_binder(ctx.g, ctx.oracle, ctx.id, input, ctx.args.len())
                 let want_kind = flow_seed_kind(ctx.g, ctx.d, ctx.id, binder, steps, path, kind, want_slot)
                 let seeded = false

@@ -93,11 +93,18 @@ pub struct LoanTable {
     /// Per call op (when any `sig.escapes` row ends in a synthetic trailing `Deref` in the
     /// callee's uninstantiated formal type): the row indices `ri` marking truncated escapes.
     esc_trunc_rows: Vec<Vec<u32>> = []
-    /// Per `TyId` (lazily populated in `flow_loans` when `g.evidence` is non-empty and a
-    /// `Callee.Local` callable-formal call passes a `mut` argument with `has_param`): true when
+    /// Per `TyId` (lazily populated in `flow_loans` when `g.evidence` is non-empty for
+    /// `Callee.Local` callable-formal `mut` arguments, and when a `std.Storable` grant is present
+    /// for non-lent `Release.Take` `Op.Read`s and `Held`/`CopiedReadOnly`, callable-escape, and
+    /// same-parameter-escape `flow_call` targets with `has_param`): true when
     /// `!sg_ty_may_borrow(g, env, d, ty)` proved every reachable parameter is body-own
     /// `std.Storable`. Empty or out-of-range entries fail closed in `flow_ty_may_borrow`.
     type_borrow_free: Vec<bool> = []
+    /// Per call op (lazily populated in `flow_loans` when an `Op.Call` returns `TyNode.Str` with
+    /// a summary whose `escapes` and non-zero-exit `result_origins` are all empty): true when
+    /// every `LoanRole.Result` loan of the call can land only in `dst`, never in a `mut` argument
+    /// or failure payload. Empty or out-of-range entries fail closed in `plan_loan_copied`.
+    priv call_str_dst_only: Vec<bool> = []
     /// Count of leading parameter slots (`0..spliced_captures`) that are inline-block captures
     /// summarized for `check_spliced_capture_rows` (`0` outside spliced capture summaries).
     /// Inline captures retain `Binder.View` even when the spliced body moves or writes through a
@@ -235,10 +242,47 @@ priv struct StateCursor {
     priv parent_edge_words: Vec<u64> = []
     priv parent_reads: Vec<blood.cfg.LoanId> = []
 }
-@inline
-priv fn flow_push_parent_edge(mut cur: StateCursor, lid: blood.cfg.LoanId, bits: Vec<u64>) {
+@derive(Copy)
+priv enum ParentEdge {
+    /// Physical-storage inheritance (`flow_inherited_words`, `flow_inherited_ancestors`, or a
+    /// `flow_sigma` `Storage` edge whose argument cannot hold a handle via
+    /// `flow_elem_ty_can_hold`): drops a `MoveParamStorage(param)` loan's own `BlockEntry`
+    /// `External` `Entry` parents while keeping other parameters' `Entry` loans, `.Static`
+    /// bounds, and copy taint.
+    Storage
+    /// Exact semantic provenance (`flow_sigma` on ref-capable or `Held` sources,
+    /// `flow_frame_alias_parents`, `SliceSplitAtMut`): keeps every bit so descendant handles
+    /// covered by a summary (e.g. `from { h }`) stay linked.
+    Direct
+}
+
+priv fn flow_push_parent_edge(mut cur: StateCursor, loans: LoanTable, lid: blood.cfg.LoanId, bits: Vec<u64>, edge: ParentEdge) {
     cur.parent_edge_lids.push(lid)
-    for k in 0..bits.len() { cur.parent_edge_words.push(bits[k]) }
+    let li = blood.Ordinal.index(lid)
+    let n = loans.metas.len()
+    let strip_param: Option<u32> = if edge is .Storage && li < n && loans.metas[li].source is .MoveParamStorage(param) {
+        .Some(param)
+    } else {
+        .None
+    }
+    for wi in 0..bits.len() {
+        let word = bits[wi]
+        if strip_param is .Some(param) {
+            let rem = word
+            while rem != 0 {
+                let b = rem.trailing_zeros()
+                let p = wi * 64 + b
+                if p >= n { break }
+                if loans.metas[p].starts is .BlockEntry && loans.metas[p].role is .Entry
+                    && loans.metas[p].source is .External(origin)
+                    && origin.input() == .Some(param) {
+                    word = word & ~(1 << b)
+                }
+                rem = rem & (rem - 1)
+            }
+        }
+        cur.parent_edge_words.push(word)
+    }
 }
 priv fn origin_scratch_new(num_slots: u32, word_stride: u32) -> OriginScratch {
     OriginScratch { word_stride, slot_off: Vec.filled(num_slots.to_u64(), std.u32.MAX), touched: [], words: [] }
@@ -340,6 +384,14 @@ priv fn flow_slot_address(g: blood.cfg.Cfg, loans: LoanTable, li: u64) -> bool {
     meta.role is LoanRole.Result && !(meta.starts is blood.cfg.Point.BlockEntry)
         && (meta.slot_addr || g.ops.rows[blood.Ordinal.index(meta.site)] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend } || flow_slot_arg_loan(loans, li))
 }
+/// Whether an entry loan's lender path can carry a reference handle whose copies share an
+/// allocation identity (shared by `flow_opaque_loan` and `flow_seed_entry_loans`).
+priv fn flow_entry_opaque_path(d: BodyDomains, path: OwnPathId) -> bool {
+    (path_handle(d, path) is .Slice | .Mut)
+        || flow_behind_handle(d, path)
+        || d.catch_all_roots.contains(path)
+        || d.cut_slots.contains(path)
+}
 /// Copies of a writable handle share a loan id. The lender of a Vec slice names the
 /// buffer, not the places reached through two different copies of its header. Compare
 /// the id there too, just as for lenderless arena and scope-cell slices. A transient
@@ -350,9 +402,8 @@ priv fn flow_opaque_loan(d: BodyDomains, loans: LoanTable, li: u64) -> bool {
         if meta.kind != blood.LoanKind.Mut { return false }
         if meta.role == LoanRole.Result { return true }
         if meta.role != LoanRole.Entry { return false }
-        let lender = loans.lender_pool[meta.lender_off.to_u64()]
         // Nested containers can fold a slice into a storage slot under the input handle.
-        return (path_handle(d, lender) is HandleKind.Slice | HandleKind.Mut) || flow_behind_handle(d, lender) || d.catch_all_roots.contains(lender)
+        return flow_entry_opaque_path(d, loans.lender_pool[meta.lender_off.to_u64()])
     }
     match meta.source {
         LoanSource.ScopedCell | LoanSource.Arena | LoanSource.SplitHalf => true

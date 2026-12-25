@@ -46,7 +46,9 @@
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_STROKES        4096u
-#define MAX_IMAGE_INSTS    1024u
+// Initial image-instance capacity; grows dynamically per ring slot up to MAX_IMAGE_INST_BYTES.
+#define INITIAL_IMAGE_INSTS  1024u
+#define MAX_IMAGE_INST_BYTES (2048uLL * 1024uLL * 1024uLL)
 #define MAX_IMAGES         256u
 #define MAX_IMAGE_DIM      16384u
 
@@ -498,7 +500,6 @@ struct UiGpu {
     uint64_t                    off_glyphs;
     uint64_t                    off_clips;
     uint64_t                    off_strokes;
-    uint64_t                    off_images;
 
     ID3D12Resource             *atlas_tex;
     ID3D12Resource             *atlas_upload;
@@ -528,27 +529,46 @@ struct UiGpu {
     ClipRect                   *clips;
     StrokeInst                 *strokes;
     ImageInst                  *imgs;
+    uint32_t                    imgs_cap;
+    uint64_t                    image_max_bytes;
+    ID3D12Resource             *img_buf[RING_COUNT];
+    uint8_t                    *img_ptr[RING_COUNT];
+    uint32_t                    img_cap[RING_COUNT];
+    bool                        image_short_reported;
     uint32_t                    prev_clip_count;
     uint32_t                    icon_run_prefix;
 };
 
+// Call the explicit out-parameter vtable slot directly: both the Windows SDK
+// (DirectX-Headers under _WIN32) and MinGW-w64 (v10+) declare the 2-argument
+// hidden-sret signature, while MinGW-w64's COBJMACROS wrapper takes 1 argument
+// (and fails to compile without WIDL_C_INLINE_WRAPPERS).
+static D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu_start(ID3D12DescriptorHeap *heap) {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = {0};
+    (void)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu_start(ID3D12DescriptorHeap *heap) {
+    D3D12_GPU_DESCRIPTOR_HANDLE h = {0};
+    (void)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &h);
+    return h;
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(UiGpu *g, uint32_t slot) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->srv_heap, &h);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu_start(g->srv_heap);
     h.ptr += (SIZE_T)slot * (SIZE_T)g->srv_inc;
     return h;
 }
 
 static D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(UiGpu *g, uint32_t slot) {
-    D3D12_GPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(g->srv_heap, &h);
+    D3D12_GPU_DESCRIPTOR_HANDLE h = heap_gpu_start(g->srv_heap);
     h.ptr += (UINT64)slot * (UINT64)g->srv_inc;
     return h;
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu(UiGpu *g, uint32_t slot) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->rtv_heap, &h);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu_start(g->rtv_heap);
     h.ptr += (SIZE_T)slot * (SIZE_T)g->rtv_inc;
     return h;
 }
@@ -771,7 +791,7 @@ static bool configure_targets(UiGpu *g) {
         return true;
     }
 
-    // Swapchain path (DirectComposition or HWND, ready for M2 PR 3).
+    // Swapchain path (DirectComposition or HWND).
     if (!g->swapchain) {
         DXGI_SWAP_CHAIN_DESC1 scd;
         memset(&scd, 0, sizeof(scd));
@@ -933,11 +953,86 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
         g->ring_ptr = NULL;
     }
     COM_RELEASE(g->ring_buf);
+    for (uint32_t i = 0u; i < RING_COUNT; i++) {
+        if (g->img_buf[i] && g->img_ptr[i]) {
+            ID3D12Resource_Unmap(g->img_buf[i], 0u, NULL);
+        }
+        g->img_ptr[i] = NULL;
+        COM_RELEASE(g->img_buf[i]);
+        g->img_cap[i] = 0u;
+    }
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
     COM_RELEASE(g->fence);
     COM_RELEASE(g->rtv_heap);
     COM_RELEASE(g->srv_heap);
+}
+
+static uint32_t next_image_inst_cap(uint32_t cur, uint32_t need, uint64_t max_bytes) {
+    if (need <= cur) return cur;
+    uint64_t bound = max_bytes < (uint64_t)SIZE_MAX ? max_bytes : (uint64_t)SIZE_MAX;
+    uint64_t limit = bound / sizeof(ImageInst);
+    if (limit > UINT32_MAX) limit = UINT32_MAX;
+    if (cur >= limit) return cur;
+    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)INITIAL_IMAGE_INSTS;
+    while (next < (uint64_t)need && next < limit) next *= 2uLL;
+    if (next > limit) next = limit;
+    return (uint32_t)next;
+}
+
+static void report_image_short(UiGpu *g, uint32_t cap, uint32_t need) {
+    if (g->image_short_reported) return;
+    g->image_short_reported = true;
+    fprintf(
+        stderr,
+        "ui d3d12: a frame is too large to draw all images: room for %u of %u\n",
+        cap, need
+    );
+}
+
+static void reserve_image_scratch(UiGpu *g, uint32_t need) {
+    uint32_t next = next_image_inst_cap(g->imgs_cap, need, g->image_max_bytes);
+    if (next <= g->imgs_cap) return;
+    ImageInst *items = calloc((size_t)next, sizeof(ImageInst));
+    if (!items) return;
+    free(g->imgs);
+    g->imgs = items;
+    g->imgs_cap = next;
+}
+
+// Grows ring slot `ri`'s image upload buffer and rewrites its t5 SRV. Call only while `ri` is
+// idle (from create_gpu_objects or after wait_fence_value on ring_fence[ri]). On failure, leaves
+// the previous buffer and SRV intact; returns true iff the slot now holds at least `need` items.
+static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
+    if (need <= g->img_cap[ri]) return true;
+    if (!g->shared || !g->shared->device || !g->srv_heap) return false;
+    uint32_t next = next_image_inst_cap(g->img_cap[ri], need, g->image_max_bytes);
+    if (next <= g->img_cap[ri]) return false;
+    uint64_t bytes = (uint64_t)next * sizeof(ImageInst);
+    ID3D12Resource *buf = create_buffer(
+        g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
+    );
+    if (!buf) return false;
+    D3D12_RANGE zero_r = { 0u, 0u };
+    uint8_t *ptr = NULL;
+    HRESULT mhr = ID3D12Resource_Map(buf, 0u, &zero_r, (void **)&ptr);
+    if (FAILED(mhr) || !ptr) {
+        if (SUCCEEDED(mhr)) ID3D12Resource_Unmap(buf, 0u, &zero_r);
+        COM_RELEASE(buf);
+        return false;
+    }
+    write_buf_srv(
+        g->shared->device, buf, 0uLL, next, sizeof(ImageInst),
+        srv_cpu(g, ri * SRV_RING_STRIDE + 5u)
+    );
+    if (g->img_buf[ri] && g->img_ptr[ri]) {
+        ID3D12Resource_Unmap(g->img_buf[ri], 0u, NULL);
+    }
+    COM_RELEASE(g->img_buf[ri]);
+    g->img_buf[ri] = buf;
+    g->img_ptr[ri] = ptr;
+    g->img_cap[ri] = next;
+    return next >= need;
 }
 
 static bool create_gpu_objects(UiGpu *g) {
@@ -986,7 +1081,6 @@ static bool create_gpu_objects(UiGpu *g) {
     g->off_glyphs  = off; off = align_up_any(off + (uint64_t)MAX_GLYPHS * sizeof(GlyphInst), RING_ALIGN);
     g->off_clips   = off; off = align_up_any(off + (uint64_t)MAX_CLIPS * sizeof(ClipRect), RING_ALIGN);
     g->off_strokes = off; off = align_up_any(off + (uint64_t)MAX_STROKES * sizeof(StrokeInst), RING_ALIGN);
-    g->off_images  = off; off = align_up_any(off + (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst), RING_ALIGN);
     g->ring_slot_bytes = off;
 
     g->ring_buf = create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, g->ring_slot_bytes * RING_COUNT, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -1003,8 +1097,9 @@ static bool create_gpu_objects(UiGpu *g) {
         write_buf_srv(dev, g->ring_buf, base + g->off_glyphs,  MAX_GLYPHS,      sizeof(GlyphInst),   srv_cpu(g, s + 2u));
         write_buf_srv(dev, g->ring_buf, base + g->off_clips,   MAX_CLIPS,       sizeof(ClipRect),    srv_cpu(g, s + 3u));
         write_buf_srv(dev, g->ring_buf, base + g->off_strokes, MAX_STROKES,     sizeof(StrokeInst),  srv_cpu(g, s + 4u));
-        write_buf_srv(dev, g->ring_buf, base + g->off_images,  MAX_IMAGE_INSTS, sizeof(ImageInst),   srv_cpu(g, s + 5u));
+        if (!grow_image_ring_buf(g, ri, INITIAL_IMAGE_INSTS)) return false;
     }
+    g->image_short_reported = false;
 
     // 4. R8 2048x2048 glyph atlas texture + upload buffer.
     g->atlas_tex = create_tex2d(dev, UI_ATLAS_DIM, UI_ATLAS_DIM, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL);
@@ -1035,7 +1130,9 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
     g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs     = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+    g->imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
+    if (g->imgs) g->imgs_cap = INITIAL_IMAGE_INSTS;
+    g->image_max_bytes = MAX_IMAGE_INST_BYTES;
     g->text     = ui_text_create(g->scale);
     g->shared   = shared_acquire(g->surf.prefer_warp);
 
@@ -1426,8 +1523,11 @@ uint64_t ui_gpu_render(
     qn = base_q + ov_q;
 
     // 2. Partition images (base then overlay, band-sorted).
+    uint32_t img_need = images ? image_count : 0u;
+    reserve_image_scratch(g, img_need);
+    if (img_need > g->imgs_cap) report_image_short(g, g->imgs_cap, img_need);
     uint32_t base_i = 0u, base_i_max = 0u, ov_i = 0u, ov_i_max = 0u;
-    ui_partition_images_banded(images, image_count, fb_cn, g->imgs, MAX_IMAGE_INSTS,
+    ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->imgs_cap,
         &base_i, &base_i_max, part_base_m, &ov_i, &ov_i_max, part_ov_m);
     ui_band_mask_or(base_mask, part_base_m);
     ui_band_mask_or(ov_mask, part_ov_m);
@@ -1559,7 +1659,20 @@ uint64_t ui_gpu_render(
     if (upload_cn > 0u) memcpy(slot_cpu + g->off_clips, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     if (sn > 0u) memcpy(slot_cpu + g->off_strokes, s_src, (size_t)sn * sizeof(StrokeInst));
-    if (in_n > 0u) memcpy(slot_cpu + g->off_images, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    if (in_n > 0u) {
+        if (in_n > g->img_cap[ri] && !grow_image_ring_buf(g, ri, in_n)) {
+            uint32_t cap = g->img_cap[ri];
+            report_image_short(g, cap, in_n);
+            if (base_i > cap) {
+                base_i = cap;
+                ov_i = 0u;
+            } else {
+                ov_i = cap - base_i;
+            }
+            in_n = base_i + ov_i;
+        }
+        if (in_n > 0u) memcpy(g->img_ptr[ri], g->imgs, (size_t)in_n * sizeof(ImageInst));
+    }
 
     // 8. Record D3D12 command list.
     ID3D12CommandAllocator *alloc = g->allocs[ri];

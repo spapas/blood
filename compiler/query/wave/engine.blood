@@ -353,13 +353,37 @@ pub fn run_query<S: blood_core.Stage<WaveRecorder> + std.Copy>(move owner: blood
 
 pub fn run_query_with<S: blood_core.Stage<WaveRecorder> + std.Copy>(move owner: blood.store_v2.Session, stage: S, request: QueryRequest, publication: Publication, allow_seed_parent: bool) -> Evaluation needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let reused = false
-    run_query_resident(move owner, stage, request, publication, allow_seed_parent, .None, mut reused)?
+    run_query_resident(
+        move owner, stage, request, publication, allow_seed_parent, .None, mut reused,
+    ) { _ => .None }?
+}
+
+/// Lifecycle step passed to a clean `.WhenClean` commit hook.
+pub enum CommitStep {
+    /// Before `k2/HEAD` commits; a returned `FileId` routes publication via `publish_nested`.
+    Before { base: blood_core.PublishFence, pin: CacheStamp }
+    /// After `k2/HEAD` commits (or is already at `pin`), before cache install. Skipped on commit
+    /// failure so callers keep any held lock for rollback; return value is ignored (use `.None`).
+    After
 }
 
 /// Like `run_query_with`, optionally reusing a retained `ResidentCache` when the live seal on disk
 /// still matches it. Sets `reused` to `true` iff the wave completed on the retained cache without
 /// falling back to a fresh reconcile, and always closes any rejected `resident` cache.
-priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move owner: blood.store_v2.Session, stage: S, request: QueryRequest, publication: Publication, allow_seed_parent: bool, move resident: Option<ResidentCache>, mut reused: bool) -> Evaluation needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+/// On a clean `.WhenClean` wave, calls `on_commit(.Before { base, pin })` before any `k2/HEAD`
+/// commit (excluded from `wave_ns` and `commit_ns`), then `on_commit(.After)` once commit succeeds
+/// (or the head is already at `pin`) and before cache install. Skipped on non-clean and `.ReadOnly`
+/// runs; `.After` is also skipped when `k2/HEAD` commit fails.
+priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    move owner: blood.store_v2.Session,
+    stage: S,
+    request: QueryRequest,
+    publication: Publication,
+    allow_seed_parent: bool,
+    move resident: Option<ResidentCache>,
+    mut reused: bool,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> Evaluation needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     reused = false
     let pin = CacheStamp.of(owner)
     let before = owner.owner()
@@ -388,7 +412,13 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             // head keep `request.catalog` pinned.
             let attach_req = if at_owner && publication is .ReadOnly { request.clone() } else { QueryRequest { catalog: .None, ..request.clone() } }
             let own = try { open_or_reuse_cache(parent, attach_req, move resident, mut reused_cache)? } catch { fault => fail QueryFault.Cache(fault) }
-            let own = if publication is .WhenClean && !at_owner && (own.parent is .Some(seal) && seal.mixed) {
+            let drop_mixed = publication is .WhenClean && !at_owner && (own.parent is .Some(seal) && seal.mixed)
+            // A workspace seal written with `collect_dependencies = true` skipped `Bake` and
+            // carries `unverified_roots = true`; decline it when `collect_dependencies` is false
+            // so untouched in-scope constants are baked instead of clearing `unverified_roots`.
+            let drop_unverified_ws = workspace_roots(request.scope) && !request.collect_dependencies &&
+                (own.parent is .Some(seal) && seal.unverified_roots)
+            let own = if drop_mixed || drop_unverified_ws {
                 let opened = own.opened
                 own.close()
                 reused_cache = false
@@ -461,20 +491,51 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             if reduced is .Some(q) { run_wave_seeded(mut cache, mut owner, stage, q, request.scope, request.durable.view_of(), publication, move view)? }
             else { run_wave(mut cache, mut owner, stage, request, publication, move view)? }
         } catch {
-            QueryFault.Cache(_) => {
+            QueryFault.Cache(fault) => {
                 let _ = owner.swap_table([])
                 // Nothing is published yet. Retry independently without any K1 data.
-                let repair = (cache.parent is .Some(_) || cache.seed is .Some(_)) && publication is .WhenClean
+                let was_seed = cache.seed is .Some(_)
+                let repair = (cache.parent is .Some(_) || was_seed) && publication is .WhenClean
+                let damaged_local_prefix = repair && (fault is .Damaged) && !was_seed &&
+                    !borrowed && !cache.foreign && !cache.read_only &&
+                    (cache.parent is .Some(seal) && seal.image.prefix is .Some(_) &&
+                        opened == .Some(seal))
                 let lib_changed = cache.stats.library_changed
                 cache.close()
+                if damaged_local_prefix {
+                    discard_damaged_std_packs(request.cache_dir, request.index, opened)
+                }
                 cache = engine_fresh(pin, request)
                 cache.stats.library_changed = lib_changed
                 borrowed = false
                 seed_parent = false
                 reused_cache = false
                 if repair { cache.opened = opened } else { cache.mode = .Cold }
-                let cold = pin_delta(mut owner, .None)?
-                run_wave(mut cache, mut owner, stage, request, publication, move cold)?
+                let reseeded: Option<QueryRequest> = if damaged_local_prefix {
+                    seed_std(mut cache, mut owner, request)
+                } else { .None }
+                let retry_view = pin_delta(mut owner, .None)?
+                if reseeded is .Some(q) {
+                    try {
+                        run_wave_seeded(
+                            mut cache, mut owner, stage, q, request.scope,
+                            request.durable.view_of(), publication, move retry_view,
+                        )?
+                    } catch {
+                        QueryFault.Cache(_) => {
+                            let _ = owner.swap_table([])
+                            cache.close()
+                            cache = engine_fresh(pin, request)
+                            cache.stats.library_changed = lib_changed
+                            cache.opened = opened
+                            let cold = pin_delta(mut owner, .None)?
+                            run_wave(mut cache, mut owner, stage, request, publication, move cold)?
+                        }
+                        _ => ?
+                    }
+                } else {
+                    run_wave(mut cache, mut owner, stage, request, publication, move retry_view)?
+                }
             }
             _ => ?
         }
@@ -488,8 +549,14 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             .ReadOnly => false
             .WhenClean => clean
         }
+        let t_wave_end = std.rt.monotonic_ns()
+        let outer_lock: Option<std.sys.FileId> =
+            if durable { on_commit(.Before { base: owner.owner(), pin }) } else { .None }
         let t_commit = std.rt.monotonic_ns()
-        if durable && (owner.owner() != pin.fence) { engine_commit(mut owner, request)? }
+        if durable && (owner.owner() != pin.fence) {
+            engine_commit(mut owner, request, outer_lock)?
+        }
+        if durable { let _ = on_commit(.After) }
         let published = if durable { pin.fence } else { before }
         // A checkout can select the same snapshot at a new generation. Its
         // answers still hold, but only a seal at the full new pin can repeat.
@@ -504,7 +571,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
         }
         cache.stats.seal_hit = !borrowed && at_pin && cache.stats.producers == 0
         let t_install = std.rt.monotonic_ns()
-        let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots)
+        let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots && !wave.unverified_roots)
         let did_install = false
         if durable && sealed && (cache.mode is .Incremental) && (behind || cache.stats.producers != 0 || cache.dirty.len() != 0) {
             engine_install(mut cache, request, pin.fence, mut wave)
@@ -527,7 +594,7 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             || (publication is .ReadOnly && cache.parent is .Some(_) && cache.seed is .None && cache.dirty.len() == 0)
         )
         let stats = cache.stats
-        stats.wave_ns = t_commit - t_wave
+        stats.wave_ns = t_wave_end - t_wave
         stats.commit_ns = t_install - t_commit
         stats.install_ns = std.rt.monotonic_ns() - t_install
         stats.work = stats.work.with_reads(owner.reads())
@@ -634,15 +701,18 @@ priv fn access_only_roots(scope: QueryScope) -> bool {
     true
 }
 
-/// A full workspace already holds the Access proofs a scoped check could seed. Keep
-/// that borrow read-only so the wave can use the workspace's verified rank frontier.
-/// A selection or a default scope skipping library roots may still benefit from seeding.
+/// A verified workspace seal (`.Workspace([])` or `.Default(durable)`) already holds the
+/// Access proofs a scoped check reuses. Keep that borrow read-only so the wave can use the
+/// workspace's verified rank frontier without redirecting `cache_dir` (preserving any warm
+/// `ResidentCache` for the workspace); selections, mixed seals, and unverified seals stay
+/// excluded.
 priv fn ranked_workspace_borrow(cache: Cache, request: QueryRequest, publication: Publication) -> bool {
     let .Some(seal) = cache.parent else { return false }
     publication is .ReadOnly && cache.foreign && !request.copy_answers && !request.collect_dependencies &&
         !cache.options_changed && !cache.instance_changed && !seal.mixed &&
         !seal.unverified_roots && !seal.unverified_ranks &&
-        seal.coverage == seal.facts && access_only_roots(request.scope)
+        access_only_roots(request.scope) &&
+        (seal.coverage == seal.facts || is_workspace_borrow_coverage(seal.coverage, request, false))
 }
 
 priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, publication: Publication, opened: Option<QueryIndex>, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
@@ -840,13 +910,32 @@ priv fn borrow_workspace_seal_at(parent: CacheStamp, request: QueryRequest, ws_d
     .Some(move attached)
 }
 
+/// Whether a non-exact `.Selection` envelope may attach as a parent for
+/// `request` (`options_changed = true`). Requires non-empty `.Roots` so
+/// `run_wave_seeded` never bypasses `mark_readers`/`retire_skipped`, verifies
+/// `group_roots_pinned` (since `shared_question` strips verified cohort params),
+/// enforces `std_proof_parent_ok` so explicit proofs still reach `seed_std`,
+/// and declines `collect_dependencies` (replayed memos skip planner tracing).
+priv fn selection_parent_ok(
+    seal: QueryIndex,
+    shared: Option<blood_core.ContentDigest>,
+    pin: CacheStamp,
+    request: QueryRequest,
+) -> bool {
+    let .Some(base) = shared else { return false }
+    if !(request.index is .Selection) || request.collect_dependencies { return false }
+    let .Roots(products) = request.scope else { return false }
+    if products.len() == 0 { return false }
+    admits_parent(seal, pin, request)
+        && std_proof_parent_ok(request, seal)
+        && group_roots_pinned(request)
+        && base == shared_question(request)
+}
+
 priv fn engine_attach(pin: CacheStamp, request: QueryRequest, envelope: Option<(QueryIndex, Option<blood_core.ContentDigest>)>) -> Cache needs { std.sys.Fs } fails { CacheFault } {
     let (seal, shared) = envelope ?? fail CacheFault.Missing
     let exact = reusable(seal, pin, request)
-    if !exact {
-        let .Some(base) = shared else { fail CacheFault.Stale }
-        if !admits_parent(seal, pin, request) || base != shared_question(request) { fail CacheFault.Stale }
-    }
+    if !exact && !selection_parent_ok(seal, shared, pin, request) { fail CacheFault.Stale }
     let (pack_dir, ordinals) = seal.open_packs(request.cache_dir)?
     Cache {
         pack_dir, ordinals, library: seal.library, pin, mode: request.mode,
@@ -856,13 +945,22 @@ priv fn engine_attach(pin: CacheStamp, request: QueryRequest, envelope: Option<(
 }
 
 /// K2's HEAD swap alone commits. The request's sync policy is the mode of every sync.
-priv fn engine_commit(mut owner: blood.store_v2.Session, request: QueryRequest) needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+priv fn engine_commit(
+    mut owner: blood.store_v2.Session,
+    request: QueryRequest,
+    outer: Option<std.sys.FileId> = .None,
+) needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let cuts = blood.store_v2.Cuts { mode: request.sync.mode() }
     if request.mode is .Incremental && request.upstream is .Some(key) {
         let share = provide { std.sys.SystemEnv } { blood.store_v2.default_backing_share() }
         owner.seal_backing_in(key, share)
     }
-    try { owner.publish(mut cuts)? } catch {
+    try {
+        match outer {
+            .Some(fid) => owner.publish_nested(fid, mut cuts)?
+            .None => owner.publish(mut cuts)?
+        }
+    } catch {
         blood.store_v2.DiskFault.Superseded => fail QueryFault.Source(.Superseded)
         blood.store_v2.DiskFault.Corrupt => fail QueryFault.Source(.Corrupt)
         blood.store_v2.DiskFault.Unavailable => fail QueryFault.Unavailable

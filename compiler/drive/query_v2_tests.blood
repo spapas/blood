@@ -144,7 +144,8 @@ test "bare query check discovery skips trusted packages only when std is mounted
                     }
                     let scope = qv2_scope(Command.Check { names: paths.clone() }, program, mounted_pkgs, upstream)
                     let wanted = [qv2_target(".", arg) for arg in paths]
-                    let picked: Vec<str> = [d.name.label.clone() for d in decls if qv2_wanted(d, blood.declared_join(d.name.ns, d.name.label), wanted, scope)]
+                    let wanted_args = qv2_prepare_wanted(decls.view_of(), wanted)
+                    let picked: Vec<str> = [d.name.label.clone() for d in decls if qv2_wanted_args(d, blood.declared_join(d.name.ns, d.name.label), wanted_args, scope)]
                     if explicit {
                         assert picked.len() == 1 && picked[0] == "library"
                     } else if mounted {
@@ -156,6 +157,32 @@ test "bare query check discovery skips trusted packages only when std is mounted
             }
         }
     }
+}
+
+test "query bench scope skips mounted std only when upstream is set and never accepts checkout" {
+    let lib = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false,
+    }
+    let app = blood.PkgMeta {
+        id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false,
+    }
+    let names = Map.new()
+    names.insert(lib.id, "std")
+    names.insert(app.id, "app")
+    let program = blood.drive_core.PkgProgram {
+        root: .None, files: [], pkgs: [lib.clone(), app], names,
+    }
+    let mounted: Vec<blood.PkgMeta> = [lib]
+    let upstream: Option<blood_core.ContentDigest> = .Some(blood_core.input_digest(b"std-store"))
+    let cmd = Command.Bench { req: BenchRequest {} }
+
+    assert qv2_scope(cmd, program, mounted, .None) is .Workspace(_)
+    assert qv2_scope(cmd, program, [], upstream) is .Workspace(_)
+    let scope = qv2_scope(cmd, program, mounted, upstream)
+    assert scope is .Default(skip) && skip == ["std"]
+    assert qv2_skips_mounted_std(cmd)
+    assert !qv2_bare_accept(cmd)
+    assert !qv2_accepts_checkout(cmd)
 }
 
 test "package pins make only a mounted upstream .Std package durable" {
@@ -268,7 +295,7 @@ test "qv2_export_symbols skips decoded non-export roots like V1 and fails closed
             let plain_id = qv2_id(mut owner, decls[plain_at].name)?
             let exported_id = qv2_id(mut owner, decls[exported_at].name)?
             let cs = blood.query.QuerySession.check(move owner, request)?
-            // An explicit non-export entry yields Some([]), matching V1 rather than refusing.
+            // A decoded non-export root is skipped and yields `[]` rather than refusing here.
             assert (qv2_export_symbols(mut cs, [plain_id])?).len() == 0
             let both = qv2_export_symbols(mut cs, [plain_id, exported_id])?
             assert both.len() == 1 && both[0] == "app_exported"
@@ -510,7 +537,7 @@ test "query v2 profile: charge the native batch once, then reuse its objects" {
         std.os.mkdir_all(root)?
         std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
         std.sys.Fs.write("$root/main.blood", std.bytes.of_str("namespace app;\nfn main() -> u8 { 37 }\n"))?
-        let cmd = Command.Build { entry: "app.main", out: "$dir/build" }
+        let cmd = Command.Build { entry: "app.main", out: "$dir/build.bin" }
         let inv = CliInvocation { db: "$dir/db", branch: "main", format: .Compact, cmd }
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
         let lib = QueryStd {}
@@ -531,15 +558,13 @@ test "query v2 profile: charge the native batch once, then reuse its objects" {
 
         let direct = qv2_test_profile()
         assert qv2_run(inv, root, mut lib, id, mut direct)?.code == 0
-        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" && blood.drive_core.VerifyMode.from_env() is .Remember &&
-            blood.drive_core.env_text("BLOOD_DEV_STATS") != "1" && blood.drive_core.env_text("BLOOD_DEV_FRESH") != "1" &&
-            blood.drive_core.env_text("BLOOD_KEEP_STAGE") != "1" {
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" && !build_cache_env_bypassed() {
             assert direct.stats[blood.drive_core.ProfileStage.Emit.wire_ordinal()].calls == 0
         }
         for stage in compilers { assert direct.stats[stage.wire_ordinal()].calls == 0 }
         qv2_check_coverage(mut direct)
 
-        std.sys.Fs.remove("$dir/build")?
+        std.sys.Fs.remove("$dir/build.bin")?
         let warm = qv2_test_profile()
         assert qv2_run(inv, root, mut lib, id, mut warm)?.code == 0
         assert warm.stats[blood.drive_core.ProfileStage.Lower.wire_ordinal()].calls == 0
@@ -548,6 +573,36 @@ test "query v2 profile: charge the native batch once, then reuse its objects" {
         assert kept.calls == 1 && kept.hits == emit.misses && kept.misses == 0
         for stage in compilers { assert warm.stats[stage.wire_ordinal()].calls == 0 }
         qv2_check_coverage(mut warm)
+    }
+}
+
+test "query v2 profile: --emit-ir releases the query session before export" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-emit-ir-rel")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str("namespace app\nfn main() -> u8 { 37 }\n"))?
+        let cmd = Command.Build { entry: "app.main", out: "$dir/ir", emit_ir: true }
+        let inv = CliInvocation { db: "$dir/db", branch: "main", format: .Json, cmd }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let lib = QueryStd {}
+        let prof = qv2_test_profile()
+        let out = qv2_run(inv, root, mut lib, id, mut prof)?
+        assert out.code == 0
+        let released: Vec<blood.drive_core.ProfileStage> = [.ArtifactPrep, .Close, .ReleaseForEmit, .Emit]
+        for stage in released { assert prof.stats[stage.wire_ordinal()].calls == 1 }
+        let skipped: Vec<blood.drive_core.ProfileStage> = [.ProductPrep, .NominalLabels, .Clang, .LibLlvm]
+        for stage in skipped { assert prof.stats[stage.wire_ordinal()].calls == 0 }
+        let release_seq: Option<u64> = .None
+        let emit_seq: Option<u64> = .None
+        for span in prof.spans {
+            if span.name == blood.drive_core.ProfileStage.ReleaseForEmit.name() { release_seq = .Some(span.open_seq) }
+            if span.name == blood.drive_core.ProfileStage.Emit.name() { emit_seq = .Some(span.open_seq) }
+        }
+        assert release_seq is .Some(rel_seq) && emit_seq is .Some(emit_span_seq) && rel_seq < emit_span_seq
+        qv2_check_coverage(mut prof)
     }
 }
 
@@ -873,6 +928,42 @@ test "query v2 admits only the commands its run implements and rejects removed f
     let pinned = qv2_inv(.Test { req: TestRequest { targets: [] } })
     pinned.branch_explicit = true
     assert query_v2_validate(pinned) is QueryAdmission.Unsupported
+}
+
+test "qv2_run refuses unsupported verbs without creating a store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-refuse-unsupported")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.os.mkdir_all(root)?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let cases: Vec<(CliInvocation, str)> = [
+            (tgt_inv(db, .Test { req: TestRequest { targets: ["main.blood"], engine: .Vm } }), "`blood test`"),
+            (parse_args(["test", "--engine", "vm", "main.blood"], db, .Compact)?, "`blood test`"),
+            (parse_args(["guide"], db, .Compact)?, "`blood guide`"),
+            (parse_args(["run"], db, .Compact)?, "`blood run`"),
+            (parse_args(["new", "demo"], db, .Compact)?, "`blood new`"),
+            (tgt_inv(db, .Guide {}), "this command is not handled"),
+        ]
+        for (inv, needle) in cases {
+            let lib = QueryStd {}
+            let prof = blood.drive_core.RunProfile.off()
+            let out = qv2_run(inv, root, mut lib, id, mut prof)?
+            assert out.code == 2u8 && out.text.contains(needle)
+        }
+        let frozen_json = CliInvocation {
+            frozen: true,
+            format: .Json,
+            ..tgt_inv(db, .Test { req: TestRequest { targets: ["main.blood"] } })
+        }
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let jout = qv2_run(frozen_json, root, mut lib, id, mut prof)?
+        assert jout.code == 2u8 && jout.text.contains("\"ok\":false") && jout.text.contains("`blood test`")
+        assert !lib.frozen
+        assert !(std.sys.Fs.exists(db)?)
+    }
 }
 
 test "query --json reports a workspace it cannot discover as a query-v2 refusal" {
@@ -1907,6 +1998,85 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
     }
 }
 
+test "cli refuses a symlinked k2-cache and check leaves a symlinked memo.tmp target alone" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-k2-cache-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(9102), "")?
+        let manifest = "Package { name: \"app\", version: \"0.1.0\", src: \"src\" }\n"
+        let src = "namespace app\npub fn main() -> u64 { 1 }\n"
+
+        // Live symlink at `.blood/store-main/k2-cache` is refused and its target stays empty.
+        let outside = "$dir/outside"
+        let proj = "$dir/proj"
+        let db = "$proj/.blood/store-main"
+        std.os.mkdir_all(outside)?
+        std.os.mkdir_all("$proj/src")?
+        std.os.mkdir_all(db)?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+        kf_make_symlink(outside, "$db/k2-cache")?
+        assert cli_symlinked_store_refusal(disk, db, .Compact) is .Some
+        let ref_chk = drive_run_default(
+            mut disk, ["--db", db.clone(), "check", proj.clone()], db, id,
+        )
+        assert ref_chk.code == 2 && ref_chk.text.contains("symlinked")
+        let ref_json = drive_run_default(
+            mut disk, ["--json", "--db", db.clone(), "check", proj], db, id,
+        )
+        assert ref_json.code == 2 && ref_json.text.contains("\"error\":\"symlinked_store\"")
+        assert std.sys.Fs.list(outside)?.len() == 0
+
+        // Dangling symlink at `.blood/store-main/k2-cache` is refused without creating its target.
+        let missing = "$dir/missing-cache"
+        let proj_dang = "$dir/proj-dang"
+        let db_dang = "$proj_dang/.blood/store-main"
+        std.os.mkdir_all("$proj_dang/src")?
+        std.os.mkdir_all(db_dang)?
+        std.sys.Fs.write("$proj_dang/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj_dang/src/main.blood", std.bytes.of_str(src))?
+        kf_make_symlink(missing, "$db_dang/k2-cache")?
+        assert cli_symlinked_store_refusal(disk, db_dang, .Compact) is .Some
+        let ref_dang = drive_run_default(
+            mut disk, ["--db", db_dang.clone(), "check", proj_dang], db_dang, id,
+        )
+        assert ref_dang.code == 2 && ref_dang.text.contains("symlinked")
+        assert (try std.sys.Fs.lstat(missing)) is .Err
+
+        // Planted `memo.tmp` symlinks under `k2-cache`, `k2-cache/build`, and
+        // `k2-tests/bundle/cohort` never overwrite the victim file on `qv2_run` check.
+        let victim = "$dir/victim.txt"
+        let keep = std.bytes.of_str("keep-me")
+        std.sys.Fs.write(victim, keep)?
+        let proj_tmp = "$dir/proj-tmp"
+        let db_tmp = "$proj_tmp/.blood/store-main"
+        std.os.mkdir_all("$proj_tmp/src")?
+        std.sys.Fs.write("$proj_tmp/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj_tmp/src/main.blood", std.bytes.of_str(src))?
+        for rel in ["k2-cache", "k2-cache/build", "k2-tests/bundle/cohort"] {
+            std.os.mkdir_all("$db_tmp/$rel")?
+            kf_make_symlink(victim, "$db_tmp/$rel/memo.tmp")?
+        }
+        let lib = QueryStd {}
+        let prof = qv2_test_profile()
+        let inv = CliInvocation {
+            db: db_tmp.clone(), branch: "main", db_explicit: true, format: .Compact,
+            cmd: .Check([]), verb: "check",
+        }
+        let rep = qv2_run(inv, proj_tmp, mut lib, id, mut prof)?
+        assert rep.code == 0
+        assert std.sys.Fs.read(victim)? == keep
+        assert (try std.sys.Fs.lstat("$db_tmp/k2-cache/memo.tmp")) is .Err
+        let _ = blood.query.read_seal("$db_tmp/k2-cache")?
+        let pack_st = (try std.sys.Fs.lstat("$db_tmp/k2-cache/memo.pack")).ok()
+        assert pack_st is .Some(st) && st.kind is .File
+    }
+}
+
 priv fn qv2_capture_root_warn(
     mut disk: blood.drive_core.Disk,
     cmd: Command,
@@ -2627,10 +2797,12 @@ test "query root keeps non-member package as its own root and checks its code" {
             assert qv2_target(fs_c73_only, "$fs_c73_only/") == "."
             let c73_scope = blood.query.QueryScope.Workspace([])
             let c73_want_bs: Vec<str> = [qv2_target(fs_c73_ws, "sub\\b/")]
-            assert !qv2_wanted(V2Decl { path: "sub/b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_want_bs, c73_scope)
-            assert qv2_wanted(V2Decl { path: "sub\\b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_want_bs, c73_scope)
+            let c73_args_bs = [Qv2WantedArg { key: k.clone() } for k in c73_want_bs]
+            assert !qv2_wanted_args(V2Decl { path: "sub/b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_args_bs, c73_scope)
+            assert qv2_wanted_args(V2Decl { path: "sub\\b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_args_bs, c73_scope)
             let c73_want_dotbs: Vec<str> = [qv2_target(fs_c73_ws, ".\\/")]
-            assert !qv2_wanted(V2Decl { path: "sub/b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_want_dotbs, c73_scope)
+            let c73_args_dotbs = [Qv2WantedArg { key: k.clone() } for k in c73_want_dotbs]
+            assert !qv2_wanted_args(V2Decl { path: "sub/b/ok.blood", ..qv2_held("app", "ok") }, "app.ok", c73_args_dotbs, c73_scope)
             assert qv2_rel_key("C:\\work\\repo", "C:\\work\\repo\\sub") == "sub"
             assert qv2_rel_key("C:\\work\\repo", "c:\\work\\repo\\bare_empty") == "bare_empty"
             assert qv2_rel_key("C:\\work\\repo", "C:\\work\\repo\\sub\\") == "sub"
@@ -2666,8 +2838,9 @@ test "query root keeps non-member package as its own root and checks its code" {
                 assert qv2_target(fs_tr, "$fs_tr/lib/") == "lib/"
                 let tr_scope = blood.query.QueryScope.Workspace([])
                 let tr_want: Vec<str> = [qv2_target(fs_tr, "$fs_tr/lib/")]
-                assert qv2_wanted(V2Decl { path: "lib/ok.blood", ..qv2_held("lib", "ok") }, "lib.ok", tr_want, tr_scope)
-                assert !qv2_wanted(V2Decl { path: "app/lib/bad.blood", ..qv2_held("lib", "ok") }, "lib.ok", tr_want, tr_scope)
+                let tr_args = [Qv2WantedArg { key: k.clone() } for k in tr_want]
+                assert qv2_wanted_args(V2Decl { path: "lib/ok.blood", ..qv2_held("lib", "ok") }, "lib.ok", tr_args, tr_scope)
+                assert !qv2_wanted_args(V2Decl { path: "app/lib/bad.blood", ..qv2_held("lib", "ok") }, "lib.ok", tr_args, tr_scope)
                 let tr_norm_rel: Vec<str> = match qv2_normalize_cmd_in(mut disk, "..", ".", Command.Check { names: ["../lib"] }) {
                     Result.Ok { value } => if value is Command.Check { names } { names.clone() } else { ["<non-check>"] }
                     Result.Err { error } => ["<err>", error.clone()]
@@ -2832,7 +3005,7 @@ test "build persists selected-build cache after check, keeps --frozen read-only,
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 8, c: 7, d: 6 }, "")?
         let lib = QueryStd {}
         let db = "$dir/db"
-        let out_bin = "$dir/out"
+        let out_bin = "$dir/out.bin"
         let chk = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
         let bld = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Build { entry: "app.main", out: out_bin.clone() } }
 
@@ -2921,7 +3094,7 @@ test "build persists selected-build cache after check, keeps --frozen read-only,
         // 7. Build before `check`: `build -> check -> edit -> build` stays sticky on `k2-cache/build`
         //    (writer 8) so `shard-history` never flips `8 -> 7` or wipes emitted shards.
         let pdb = "$dir/db-private"
-        let pout = "$dir/out-private"
+        let pout = "$dir/out-private.bin"
         let p_bld = CliInvocation { db: pdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "app.main", out: pout.clone() } }
         let p_chk = CliInvocation { db: pdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
         let pp1 = qv2_test_profile()
@@ -3008,7 +3181,7 @@ test "build after check uses private build cursor when workspace seal holds test
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 11, b: 12, c: 13, d: 14 }, "")?
         let lib = QueryStd {}
         let db = "$dir/db"
-        let out_bin = "$dir/out"
+        let out_bin = "$dir/out.bin"
         let chk = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
         let bld = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Build { entry: "app.main", out: out_bin.clone() } }
 
@@ -3092,7 +3265,7 @@ test "build after check uses private build cursor when workspace seal holds test
         std.sys.Fs.write("$ws/th/lib.blood", std.bytes.of_str("namespace th;\npub fn helper() -> u8 { 7u8 }\n"))?
         let tlib = QueryStd {}
         let tdb = "$dir/tdb"
-        let tout = "$dir/tout"
+        let tout = "$dir/tout.bin"
         let tchk = CliInvocation { db: tdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
         let tbld = CliInvocation { db: tdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "app.main", out: tout.clone() } }
 
@@ -3116,8 +3289,9 @@ test "build after check uses private build cursor when workspace seal holds test
         assert tp2.query is Option.Some(q) && (q.fallback is blood.drive_core.QueryFallback.NoFallback)
         assert tp2.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
 
-        // 8. A .Compiler root discovers LoadPurpose.Tool (which takes tests), so a build keeps
-        //    borrowing the workspace seal and never creates k2-cache/build.
+        // 8. A .Compiler root discovers LoadPurpose.Ordinary on unfrozen builds, so a build after
+        //    check routes onto k2-cache/build without touching the workspace seal, while --frozen
+        //    build stays on the checked Tool head and leaves k2-cache/build untouched.
         let ctool = "$dir/ctool"
         std.os.mkdir_all("$ctool/compiler")?
         std.sys.Fs.write("$ctool/workspace.blood", std.bytes.of_str("Workspace { members: [\"compiler\"] }\n"))?
@@ -3126,8 +3300,9 @@ test "build after check uses private build cursor when workspace seal holds test
         std.sys.Fs.write("$ctool/compiler/main_tests.blood", std.bytes.of_str("namespace blood.drive;\ntest \"t\" { () }\n"))?
         let clib = QueryStd {}
         let cdb = "$dir/cdb"
+        let cout = "$dir/cout"
         let cchk = CliInvocation { db: cdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
-        let cbld = CliInvocation { db: cdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "blood.drive.main", out: "$dir/cout" } }
+        let cbld = CliInvocation { db: cdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "blood.drive.main", out: cout.clone() } }
         let cp0 = qv2_test_profile()
         assert qv2_run(cchk, ctool, mut clib, id, mut cp0)?.code == 0
         let ck2_head = std.sys.Fs.read("$cdb/k2/HEAD")?
@@ -3136,12 +3311,49 @@ test "build after check uses private build cursor when workspace seal holds test
         let cb1_raw = qv2_run(cbld, ctool, mut clib, id, mut cp1)?
         assert cb1_raw.code == 0
         let cb1 = std.json.decode<V2Report>(cb1_raw.text.trim())?
-        assert cb1.ok && cb1.rechecked == 0
-        assert cp1.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
-        assert std.sys.Fs.exists("$cdb/k2-cache/selected-build/HEAD")?
-        assert !(std.sys.Fs.exists("$cdb/k2-cache/build") ?? true)
+        assert cb1.ok
+        assert std.sys.Fs.exists("$cdb/k2-cache/build/selection.index")?
+        assert std.sys.Fs.exists("$cdb/k2-cache/build/cursor/HEAD")?
+        assert !(std.sys.Fs.exists("$cdb/k2-cache/selected-build") ?? true)
         assert std.sys.Fs.read("$cdb/k2/HEAD")? == ck2_head
         assert std.sys.Fs.read("$cdb/k2-cache/HEAD")? == cws_head
+        std.sys.Fs.remove(cout)?
+        let cp2 = qv2_test_profile()
+        let cb2_raw = qv2_run(cbld, ctool, mut clib, id, mut cp2)?
+        assert cb2_raw.code == 0
+        let cb2 = std.json.decode<V2Report>(cb2_raw.text.trim())?
+        assert cb2.ok && cb2.rechecked == 0 && cb2.producers == 0
+        assert cp2.query is .Some(q) && (q.fallback is .NoFallback)
+        assert cp2.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
+        let cbuild_seal = std.sys.Fs.read("$cdb/k2-cache/build/selection.index")?
+        let cfrz = CliInvocation { db: cdb.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cout-frozen" } }
+        let cp_frz = qv2_test_profile()
+        assert qv2_run(cfrz, ctool, mut clib, id, mut cp_frz)?.code == 0
+        assert std.sys.Fs.read("$cdb/k2-cache/build/selection.index")? == cbuild_seal
+
+        // 8b. A staged .Compiler workspace omitting test_deps members still builds (including
+        //     --emit-ir) while check rejects the missing workspace test dependency.
+        let cboot = "$dir/cboot"
+        std.os.mkdir_all("$cboot/compiler")?
+        std.os.mkdir_all("$cboot/pkg/helper")?
+        std.sys.Fs.write("$cboot/workspace.blood", std.bytes.of_str("Workspace { members: [\"compiler\", \"pkg/helper\"] }\n"))?
+        std.sys.Fs.write("$cboot/compiler/package.blood", std.bytes.of_str("Package { name: \"blood\", trust: .Compiler, entry: \"blood.drive.main\", deps: [Dep { name: \"helper\", caps: [] }], test_deps: [Dep { name: \"missing_verify\" }] }\n"))?
+        std.sys.Fs.write("$cboot/compiler/main.blood", std.bytes.of_str("namespace blood.drive;\npub fn main() -> u8 { helper.val() }\n"))?
+        std.sys.Fs.write("$cboot/compiler/main_tests.blood", std.bytes.of_str("namespace blood.drive;\ntest \"t\" { missing_verify.nope() }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/package.blood", std.bytes.of_str("Package { name: \"helper\", caps: [], test_deps: [Dep { name: \"missing_verify\" }] }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/lib.blood", std.bytes.of_str("namespace helper;\npub fn val() -> u8 { 1 }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/lib_tests.blood", std.bytes.of_str("namespace helper;\ntest \"h\" { missing_verify.nope() }\n"))?
+        let blib = QueryStd {}
+        let bdb = "$dir/cboot-db"
+        let bp_chk = qv2_test_profile()
+        let bchk = qv2_run(CliInvocation { db: bdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, cboot, mut blib, id, mut bp_chk)?
+        assert bchk.code != 0 && bchk.text.contains("missing_verify") && bchk.text.contains("is not a workspace member")
+        let bp_bld = qv2_test_profile()
+        let bbld = qv2_run(CliInvocation { db: bdb.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cboot-out" } }, cboot, mut blib, id, mut bp_bld)?
+        assert bbld.code == 0 && std.sys.Fs.exists("$dir/cboot-out")?
+        let bp_ir = qv2_test_profile()
+        let bir = qv2_run(CliInvocation { db: "$dir/cboot-ir-db", branch: "main", format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cboot-ir", emit_ir: true } }, cboot, mut blib, id, mut bp_ir)?
+        assert bir.code == 0 && std.sys.Fs.exists("$dir/cboot-ir/MANIFEST.txt")?
 
         // 9. Deleting an ordinary file from a test-free workspace never forks the borrowed
         //    selected-build writer onto the sticky private build cursor.
@@ -3226,7 +3438,10 @@ priv fn qv2_probe_checkout_edit(db: str, root: str, lib: QueryStd, id: blood.emi
     let changed = Set.new<str>()
     let prof = blood.drive_core.RunProfile.off()
     let fallback = blood.drive_core.QueryFallback.NoFallback
-    checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, .Check, qv2_source_map(program, capture.digests.clone()), mut changed, mut prof, mut fallback, mut decls, mut sites)
+    match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, .Check, qv2_source_map(program, capture.digests.clone()), mut changed, mut prof, mut fallback, mut decls, mut sites) {
+        .Patch(ops) => .Some(move ops)
+        .Rejected | .Fallback => .None
+    }
 }
 
 test "query v2 profile: added decl records PendingDecl fallback and Telemetry sink skips sub-stages" {
@@ -3245,8 +3460,9 @@ test "query v2 profile: added decl records PendingDecl fallback and Telemetry si
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut tel_prof)?.code == 0u8
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()].calls == 0
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureReadHash.wire_ordinal()].calls == 0
-        // Adding a new declaration in the edited file leaves it pending in CheckoutBind -> PendingDecl.
-        std.sys.Fs.write("$root/lib.blood", std.bytes.of_str("namespace app;\npub fn one() -> u64 { 1 }\npub fn two() -> u64 { 2 }\n"))?
+        // Adding a non-plain declaration in the edited file leaves it pending -> PendingDecl.
+        let two_src = "namespace app\npub fn one() -> u64 { 1 }\npub struct Two { x: u64 }\n"
+        std.sys.Fs.write("$root/lib.blood", std.bytes.of_str(two_src))?
         let p2 = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut p2)?.code == 0u8
         assert p2.stats[blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()].calls > 0
@@ -3322,7 +3538,10 @@ priv fn qv2_probe_add_for(db: str, root: str, id: blood.emit.BinaryIdentity, cmd
     let ix = checkout_index(lib.key, capture.delta, capture.digests, program.files.view_of(), program.names, request, cmd, root) ?? fail NotFound {}
     let probe = Qv2AddProbe { edits: .None, fallback: .NoFallback, decls: [], changed: Set.new(), sites: ImportSites {} }
     let prof = blood.drive_core.RunProfile.off()
-    probe.edits = checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, demand, qv2_source_map(program, capture.digests.clone()), mut probe.changed, mut prof, mut probe.fallback, mut probe.decls, mut probe.sites)
+    probe.edits = match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, demand, qv2_source_map(program, capture.digests.clone()), mut probe.changed, mut prof, mut probe.fallback, mut probe.decls, mut probe.sites) {
+        .Patch(ops) => .Some(move ops)
+        .Rejected | .Fallback => .None
+    }
     probe
 }
 
@@ -3808,13 +4027,13 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         let bare_decls: Vec<V2Decl> = []
         let bare_sites = ImportSites {}
         let bare_changed = Set.new<str>()
-        assert checkout_edit(mut f_owner, f_bare, f_req.clone(), f_ix.clone(), f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut bare_changed, mut f_prof, mut f_fb, mut bare_decls, mut bare_sites) is .Some(_)
+        assert checkout_edit(mut f_owner, f_bare, f_req.clone(), f_ix.clone(), f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut bare_changed, mut f_prof, mut f_fb, mut bare_decls, mut bare_sites) is .Patch
         assert bare_decls.len() == 0
         let named_decls: Vec<V2Decl> = []
         let named_sites = ImportSites {}
         let named_changed = Set.new<str>()
         let f_named = Command.Check { names: ["app/lib.blood"] }
-        assert checkout_edit(mut f_owner, f_named, f_req, f_ix, f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut named_changed, mut f_prof, mut f_fb, mut named_decls, mut named_sites) is .Some(_)
+        assert checkout_edit(mut f_owner, f_named, f_req, f_ix, f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut named_changed, mut f_prof, mut f_fb, mut named_decls, mut named_sites) is .Patch
         assert named_decls.len() > 0
 
         // Unmatched target still returns `no matching definitions`.
@@ -3951,7 +4170,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         let before_tree = lc_tree(db)
         let before_stamps = qv2_tree_stamps(db)
 
-        let out_compact = "$dir/out-compact"
+        let out_compact = "$dir/out-compact.bin"
         let p_c = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_compact.clone() } }, root, mut lib, id, mut p_c)?.code == 0u8
         assert std.sys.Fs.exists(out_compact)?
@@ -3959,7 +4178,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         assert lc_tree(db) == before_tree && qv2_tree_stamps(db) == before_stamps
         assert qv2_no_k2_objs_scratch(scratch_root.clone())
 
-        let out_json = "$dir/out-json"
+        let out_json = "$dir/out-json.bin"
         let p_j = qv2_test_profile()
         let j_raw = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: out_json.clone() } }, root, mut lib, id, mut p_j)?
         assert j_raw.code == 0u8 && std.sys.Fs.exists(out_json)?
@@ -4011,7 +4230,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         // 2. Non-frozen cold-oracle builds (`BLOOD_QUERY_V2_COLD=1` and `BLOOD_VERIFY=1`) also stay out of `$db/k2-objects`.
         lc_chmod_tree("u+w", db)
         blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
-        let out_cold = "$dir/out-cold"
+        let out_cold = "$dir/out-cold.bin"
         let p_cold = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: out_cold.clone() } }, root, mut lib, id, mut p_cold)?.code == 0u8
         assert std.sys.Fs.exists(out_cold)?
@@ -4033,7 +4252,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         bp_unsetenv("BLOOD_QUERY_V2_COLD")
 
         blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
-        let out_verify = "$dir/out-verify"
+        let out_verify = "$dir/out-verify.bin"
         let p_ver = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: out_verify.clone() } }, root, mut lib, id, mut p_ver)?.code == 0u8
         bp_unsetenv("BLOOD_VERIFY")
@@ -4049,7 +4268,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         lc_chmod_tree("a-w", db)
         let warm_tree = lc_tree(db)
         let warm_stamps = qv2_tree_stamps(db)
-        let out_frozen_warm = "$dir/out-frozen-warm"
+        let out_frozen_warm = "$dir/out-frozen-warm.bin"
         let p_fw = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_frozen_warm.clone() } }, root, mut lib, id, mut p_fw)?.code == 0u8
         assert std.sys.Fs.exists(out_frozen_warm)?
@@ -4192,7 +4411,11 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         std.sys.Fs.write(staged_marker, trunc)?
         let trunc_chk = qv2_run(f_chk_inv.clone(), root, mut lib, id, mut p_f)?
         assert trunc_chk.code == 1u8 && trunc_chk.text.contains("checkout differs")
-        let wrong_head = blood.store_v2.envelope(STAGED_CHECKOUT_TAG, blood_core.packed((blood_core.ContentDigest.zero(), blood_core.ContentDigest.zero())))
+        let zero_digest = blood_core.ContentDigest.zero()
+        let wrong_marker = StagedMarker { stamp: zero_digest, digest: zero_digest }
+        let wrong_head = blood.store_v2.envelope(
+            STAGED_CHECKOUT_TAG, blood_core.packed(wrong_marker),
+        )
         std.sys.Fs.write(staged_marker, wrong_head)?
         let mismatch_chk = qv2_run(f_chk_inv.clone(), root, mut lib, id, mut p_f)?
         assert mismatch_chk.code == 1u8 && mismatch_chk.text.contains("checkout differs")
@@ -5820,7 +6043,7 @@ test "build fails closed with exit 2 without emitting a binary when an untouched
 
         // Body-edit `main.blood` so `build` keeps `helper.blood` lazy and runs `checkout_edit`.
         std.sys.Fs.write("$root/src/main.blood", std.bytes.of_str("namespace app;\npub fn main() -> u8 { helper() + 1u8 }\n"))?
-        let out_bin = "$dir/out-fail"
+        let out_bin = "$dir/out-fail.bin"
         let bld = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: out_bin.clone() } }
         let p1 = qv2_test_profile()
         provide { StagedStore } {
@@ -5863,7 +6086,7 @@ test "unclean borrowed build resolves untouched diagnostic span from cache_root 
         // Change `leaf`'s return type: `checkout_edit` updates `leaf` in place while untouched
         // `main.blood` stays unloaded under `LazySource` and fails with `type_mismatch`.
         std.sys.Fs.write("$root/src/leaf.blood", std.bytes.of_str("namespace app;\npub fn leaf() -> bool { true }\n"))?
-        let out_bin = "$dir/out-bad"
+        let out_bin = "$dir/out-bad.bin"
         let bld = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: out_bin.clone() } }
         let p1 = qv2_test_profile()
         let pack_path = checkout_file_in(cache, .Accepted).path
@@ -7102,6 +7325,81 @@ test "std-only show and map answer when a mounted checkout file cannot load, and
     }
 }
 
+test "std-only show and map answer when a mounted package has a manifest or lock error, and never touch the head" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "std-manifest-fault")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_source(dir, "namespace std.sample\npub fn ping(x: u64) -> u64 { x }\n")? == 0u8
+        let disk = blood.drive_core.system_disk()
+        let image = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+        let id = blood.emit.BinaryIdentity.from_hash(image, "")?
+        let lib = qv2_std_open(mut disk, dir, image)?
+        let prof = blood.drive_core.RunProfile.off()
+
+        // Fresh package with an unlocked external dependency.
+        let unlocked = "$dir/unlocked"
+        blood.drive_core.disk_make_dir_all(mut disk, "$unlocked/src")?
+        ing_put_text(mut disk, "$unlocked/package.blood", "Package { name: \"repro\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        ing_put_text(mut disk, "$unlocked/src/a.blood", "namespace app\npub fn one() -> u64 { 1 }\n")?
+        let db_unlocked = "$dir/db-unlocked"
+        let shown = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert shown.code == 0u8 && shown.text.contains("ping")
+        let mapped = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Query { cmd: .Map { req: MapRequest { patterns: ["std.*"], sig: true } } } }, unlocked, mut lib, id, mut prof)
+        assert mapped.code == 0u8 && mapped.text.contains("ping")
+        let app_show = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["app.one"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert app_show.code != 0u8 && app_show.text.contains("package.lock")
+        let prefix_show = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std_foo.bar"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert prefix_show.code != 0u8 && prefix_show.text.contains("package.lock")
+        let mixed = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping", "app.one"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert mixed.code != 0u8 && mixed.text.contains("package.lock")
+        let callers = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Callers } }, unlocked, mut lib, id, mut prof)
+        assert callers.code != 0u8 && callers.text.contains("package.lock")
+        let check_unlocked = qv2_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, unlocked, mut lib, id, mut prof)?
+        assert check_unlocked.code != 0u8 && check_unlocked.text.contains("package.lock")
+
+        // A local std/ directory fails closed instead of being shadowed by the mounted sysroot.
+        blood.drive_core.disk_make_dir_all(mut disk, "$unlocked/std")?
+        let shadowed = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert shadowed.code != 0u8 && shadowed.text.contains("package.lock")
+
+        // Existing accepted head stays untouched when package.blood becomes malformed.
+        let app = "$dir/app"
+        blood.drive_core.disk_make_dir_all(mut disk, "$app/src")?
+        let good_pkg = "Package { name: \"app\", version: \"0.1.0\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n"
+        ing_put_text(mut disk, "$app/package.blood", good_pkg)?
+        ing_put_text(mut disk, "$app/src/a.blood", "namespace app\npub fn one() -> u64 { 1 }\n")?
+        let db_app = "$dir/db-app"
+        assert qv2_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, app, mut lib, id, mut prof)?.code == 0u8
+        let before = blood.store_v2.recover_tip(k2_store_dir(db_app))?.owner()
+        ing_put_text(mut disk, "$app/package.blood", "Package { name: ")?
+        let bad_pkg_std = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_std.code == 0u8 && bad_pkg_std.text.contains("ping")
+        let bad_pkg_app = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["app.one"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_app.code != 0u8
+        let bad_pkg_frozen = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_frozen.code != 0u8
+        assert blood.store_v2.recover_tip(k2_store_dir(db_app))?.owner() == before
+
+        // An empty folder with no manifest still refuses instead of creating a store.
+        let empty = "$dir/empty"
+        blood.drive_core.disk_make_dir_all(mut disk, empty)?
+        let empty_db = "$dir/db-empty"
+        let empty_show = qv2_read_run(CliInvocation { db: empty_db.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, empty, mut lib, id, mut prof)
+        assert empty_show.code != 0u8 && empty_show.text.contains("manifest missing")
+        assert !std.sys.Fs.exists(empty_db)?
+
+        // Directories literally named package.blood/ or workspace.blood/ are not manifests and must not create a store.
+        let dir_manifest = "$dir/dir-manifest"
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir_manifest/package.blood")?
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir_manifest/workspace.blood")?
+        let dir_manifest_db = "$dir/db-dir-manifest"
+        let dir_manifest_show = qv2_read_run(CliInvocation { db: dir_manifest_db.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, dir_manifest, mut lib, id, mut prof)
+        assert dir_manifest_show.code != 0u8 && dir_manifest_show.text.contains("manifest missing")
+        assert !std.sys.Fs.exists(dir_manifest_db)?
+    }
+}
+
 test "std-only show answers over an in-tree std package but never hides a std/ fault" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
@@ -7386,8 +7684,8 @@ test "failed std-only retry returns the original user refusal" {
             let StdFile { path, rows } = f
             let new_rows: Vec<StdRow> = []
             for row in move rows {
-                let StdRow { binding, key, projection, form, snippet, source_map, trait_outputs, service_ops } = row
-                new_rows.push(StdRow { binding: blood.ingest.Binding { targets: [], ..binding }, key, projection, form, snippet, source_map, trait_outputs, service_ops })
+                let StdRow { binding, key, projection, form, snippet, source_map, trait_outputs, service_ops, reserved_members } = row
+                new_rows.push(StdRow { binding: blood.ingest.Binding { targets: [], ..binding }, key, projection, form, snippet, source_map, trait_outputs, service_ops, reserved_members })
             }
             corrupted.push(StdFile { path, rows: new_rows })
         }
@@ -7423,5 +7721,58 @@ test "std-only fallback refuses an unreadable file in a batch named std" {
         let prof = blood.drive_core.RunProfile.off()
         let shown = qv2_read_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, root, mut lib, id.clone(), mut prof)
         assert shown.code != 0u8 && shown.text.contains("bad_utf8.blood") && !shown.text.contains("ping")
+    }
+}
+
+test "member hint, checkout manifest probe, and dir build entry distinguish source workspace.blood from manifests" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qv2-src-ws")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let ws = "$dir/ws"
+        blood.drive_core.disk_make_dir_all(mut disk, "$ws/pkg/repro/src")?
+        blood.drive_core.disk_make_dir_all(mut disk, "$ws/pkg/dual")?
+        ing_put_text(mut disk, "$ws/workspace.blood", "Workspace { members: [\"pkg/repro\", \"pkg/dual\"] }\n")?
+        ing_put_text(mut disk, "$ws/pkg/repro/package.blood", "Package { name: \"repro\" }\n")?
+        ing_put_text(mut disk, "$ws/pkg/repro/workspace.blood", "namespace repro\n\npub struct Thing { pub x: u64 }\n")?
+        ing_put_text(mut disk, "$ws/pkg/repro/src/workspace.blood", "namespace repro\n\npub fn helper() -> u64 { 1 }\n")?
+        ing_put_text(mut disk, "$ws/pkg/dual/package.blood", "Package { name: \"dual\" }\n")?
+        ing_put_text(mut disk, "$ws/pkg/dual/workspace.blood", "Workspace { members: [\".\"] }\n")?
+
+        // Member with source workspace.blood still gets the load-from-workspace-root hint; real workspace suppresses it.
+        let hint_src = query_v2_load_member_hint(mut disk, "$ws/pkg/repro", ws)
+        assert hint_src is .Some(msg) && msg.contains("blood load .")
+        assert query_v2_load_member_hint(mut disk, "$ws/pkg/dual", ws) is .None
+
+        // checkout_dir_has_manifest rejects a dir holding only a Blood source workspace.blood, and accepts real manifests.
+        assert !checkout_dir_has_manifest("$ws/pkg/repro/src")
+        assert checkout_dir_has_manifest(ws)
+
+        // qv2_read_dir_build_entry reports missing package.blood for a dir holding a Blood source workspace.blood,
+        // and reports workspace root without package.blood for a real Workspace manifest (System and Mem "." disks).
+        match qv2_read_dir_build_entry(mut disk, "$ws/pkg/repro/src", "pkg/repro/src") {
+            .Err { error } => assert error.contains("no package.blood found") && !error.contains("workspace root without a package.blood")
+            .Ok { .. } => assert false
+        }
+        match qv2_read_dir_build_entry(mut disk, ws, ".") {
+            .Err { error } => assert error.contains("is a workspace root without a package.blood")
+            .Ok { .. } => assert false
+        }
+        let mem = blood.drive_core.mem_files()
+        ing_put_text(mut mem, "./workspace.blood", "Workspace { members: [] }\n")?
+        ing_put_text(mut mem, "./sub/workspace.blood", "Workspace { members: [] }\n")?
+        ing_put_text(mut mem, "plain/workspace.blood", "Workspace { members: [] }\n")?
+        match qv2_read_dir_build_entry(mut mem, ".", ".") {
+            .Err { error } => assert error.contains("is a workspace root without a package.blood")
+            .Ok { .. } => assert false
+        }
+        match qv2_read_dir_build_entry(mut mem, "sub", "sub") {
+            .Err { error } => assert error.contains("is a workspace root without a package.blood")
+            .Ok { .. } => assert false
+        }
+        match qv2_read_dir_build_entry(mut mem, "./plain", "./plain") {
+            .Err { error } => assert error.contains("is a workspace root without a package.blood")
+            .Ok { .. } => assert false
+        }
     }
 }

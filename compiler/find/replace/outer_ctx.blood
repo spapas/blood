@@ -34,8 +34,8 @@ struct OuterGates {
     /// Leftmost unparenthesized operand where a leading `{` is rejected (`requires` in
     /// `parse_contracts`) or ends the operand early (`try expr` in `parse_try_kind`).
     no_brace_head: bool = false
-    /// Leftmost unparenthesized operand of `fail`: `fail_is_name` treats `fail` as a plain
-    /// variable before `||`, `is`, or a leading newline, so wrap to keep `Fail` parsing intact.
+    /// Leftmost unparenthesized operand of `fail` or `try`: both parse as plain variables
+    /// before `||`, `is`, or a leading newline, so wrap to keep `Fail`/`TryResult` parsing intact.
     fail_head: bool = false
     /// Leftmost unparenthesized operand where a leading newline ends or cancels the enclosing form
     /// (`return` / `break` `control_value`, `defer` / `errdefer`).
@@ -99,10 +99,102 @@ struct OuterSlot {
     exempt_block: bool = false
     /// Whether `exempt_block` has been populated for the active worklist's slots.
     exempt_ready: bool = false
-    /// Precomputed `meta_non_stmt_blocks(d, spans)[i]` flag for the active worklist: synthetic
+    /// Precomputed `meta_non_stmt_blocks(d, spans, open)[i]` flag for the active worklist: synthetic
     /// non-statement lowering `Block`s (collection, string-interpolation, and tagged-format)
     /// withhold all statement gates from their statements and tail.
     non_stmt_block: bool = false
+    /// Whether this expression is reachable strictly inside a quote node (monotone join).
+    priv in_quote: bool = false
+}
+
+priv fn is_quote_expr(node: std.meta.ExprNode) -> bool {
+    node is .Quote | .Quoted | .QuoteRead | .QuoteLet
+}
+
+priv fn mark_in_quote(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if child == parent || child >= slots.len() || slots[child].in_quote { return }
+    slots[child].in_quote = true
+    if !in_work[child] {
+        in_work[child] = true
+        work.push(child)
+    }
+}
+
+priv fn mark_quote_child(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    child: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    mark_may_true(mut slots, parent, child, mut work, mut in_work)
+    mark_in_quote(mut slots, parent, child, mut work, mut in_work)
+}
+
+priv fn mark_quote_name(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    name: std.meta.QuoteName,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) {
+    if name is .Splice { expr } {
+        mark_quote_child(mut slots, parent, expr.id, mut work, mut in_work)
+    }
+}
+
+/// Mark every `std.meta.Expr` referenced by `tree` as strictly inside a quote.
+/// Returns `false` if `tree` exceeds `blood.MAX_PARSE_DEPTH` so callers fail closed.
+priv fn mark_quote_tree(
+    mut slots: Vec<OuterSlot>,
+    parent: u64,
+    tree: std.meta.QuoteTree,
+    depth: u64,
+    mut work: Vec<u64>,
+    mut in_work: Vec<bool>,
+) -> bool {
+    if depth > blood.MAX_PARSE_DEPTH.to_u64() { return false }
+    let next = depth + 1
+    match tree {
+        .Splice { expr } | .Block { stmts: expr } => {
+            mark_quote_child(mut slots, parent, expr.id, mut work, mut in_work)
+            true
+        }
+        .Binary { lhs, rhs, .. } => {
+            mark_quote_tree(mut slots, parent, lhs, next, mut work, mut in_work)
+                && mark_quote_tree(mut slots, parent, rhs, next, mut work, mut in_work)
+        }
+        .Field { base, field } => {
+            mark_quote_name(mut slots, parent, field, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, base, next, mut work, mut in_work)
+        }
+        .Method { base, member, args } => {
+            mark_quote_name(mut slots, parent, member, mut work, mut in_work)
+            mark_quote_child(mut slots, parent, args.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, base, next, mut work, mut in_work)
+        }
+        .Call { callee: a, args: b } | .Record { ty: a, fields: b } => {
+            mark_quote_child(mut slots, parent, a.id, mut work, mut in_work)
+            mark_quote_child(mut slots, parent, b.id, mut work, mut in_work)
+            true
+        }
+        .Match { scrutinee, arms } => {
+            mark_quote_child(mut slots, parent, arms.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, scrutinee, next, mut work, mut in_work)
+        }
+        .Let { ty, value, body, .. } => {
+            mark_quote_child(mut slots, parent, ty.id, mut work, mut in_work)
+            mark_quote_tree(mut slots, parent, value, next, mut work, mut in_work)
+                && mark_quote_tree(mut slots, parent, body, next, mut work, mut in_work)
+        }
+        .Lit | .Local => true
+    }
 }
 
 priv fn free_outer_slot() -> OuterSlot {
@@ -503,8 +595,9 @@ priv fn span_starts_with_kw(body: str, spans: Vec<blood.ingest.ExprSpan>, i: u64
 
 /// Monotone lattice join into `slots[child]` (height 2 on `OuterCtx`:
 /// `Free < other < Postfix { propagate: true }`, height 13 bitwise OR on `OuterGates`, height 2
-/// on `CtorMode`: `Unknown < AlwaysFalse < MayTrue`, height 2 on `first_no_prev`: `0 < 1 < 2`).
-/// Enqueues `child` at most 19 times, so propagation terminates in O(n) independent of arena order.
+/// on `CtorMode`: `Unknown < AlwaysFalse < MayTrue`, height 2 on `first_no_prev`: `0 < 1 < 2`,
+/// height 1 on `in_quote`: `false < true`).
+/// Enqueues `child` at most 20 times, so propagation terminates in O(n) independent of arena order.
 priv fn merge_slot(
     mut slots: Vec<OuterSlot>,
     parent: u64,
@@ -556,8 +649,9 @@ priv fn merge_slot_reach(
     let joined_gates = gates_or(cur.gates, next_gates)
     let joined_ctor = ctor_join(cur.ctor, next_ctor)
     let joined_first = if cur.first_no_prev > reach { cur.first_no_prev } else { reach }
-    if !ctx_eq(cur.ctx, joined_ctx) || cur.gates != joined_gates || cur.ctor != joined_ctor || cur.first_no_prev != joined_first {
-        slots[child] = OuterSlot { ctx: joined_ctx, gates: joined_gates, ctor: joined_ctor, first_no_prev: joined_first, exempt_block: cur.exempt_block, exempt_ready: cur.exempt_ready, non_stmt_block: cur.non_stmt_block }
+    let joined_quote = cur.in_quote || (parent < slots.len() && slots[parent].in_quote)
+    if !ctx_eq(cur.ctx, joined_ctx) || cur.gates != joined_gates || cur.ctor != joined_ctor || cur.first_no_prev != joined_first || cur.in_quote != joined_quote {
+        slots[child] = OuterSlot { ctx: joined_ctx, gates: joined_gates, ctor: joined_ctor, first_no_prev: joined_first, exempt_block: cur.exempt_block, exempt_ready: cur.exempt_ready, non_stmt_block: cur.non_stmt_block, in_quote: joined_quote }
         if !in_work[child] {
             in_work[child] = true
             work.push(child)
@@ -644,6 +738,7 @@ priv fn trailing_call_flags(
 priv fn propagate_outer_node(
     d: blood.Def,
     spans: Vec<blood.ingest.ExprSpan>,
+    open: [blood.Open],
     body: str,
     i: u64,
     mut slots: Vec<OuterSlot>,
@@ -653,12 +748,12 @@ priv fn propagate_outer_node(
 ) {
     if slots.len() > 0u64 && !slots[0u64].exempt_ready {
         let flags = meta_exempt_blocks(d)
-        let non_stmt = meta_non_stmt_blocks(d, spans)
+        let non_stmt = meta_non_stmt_blocks(d, spans, open)
         for k in 0..slots.len() {
             let s = slots[k]
             let exempt = k < flags.len() && flags[k]
             let non_stmt_k = k < non_stmt.len() && non_stmt[k]
-            slots[k] = OuterSlot { ctx: s.ctx, gates: s.gates, ctor: s.ctor, first_no_prev: s.first_no_prev, exempt_block: exempt, exempt_ready: true, non_stmt_block: non_stmt_k }
+            slots[k] = OuterSlot { ctx: s.ctx, gates: s.gates, ctor: s.ctor, first_no_prev: s.first_no_prev, exempt_block: exempt, exempt_ready: true, non_stmt_block: non_stmt_k, in_quote: s.in_quote }
         }
     }
     if propagate_outer_same_span(d, spans, body, i, mut slots, mut work, mut in_work) { return }
@@ -686,7 +781,7 @@ priv fn propagate_outer_same_span(
     let n = d.exprs.len()
     let cur = slots[i]
     // Same-span synthetic wrappers (`catch`'s `Propagate`, `inclusive_for_bound`'s 1-arg `Call`,
-    // `inclusive_upper_bound`'s `end + 1` with an empty RHS span, and `expr_hoist_compound`'s `Let`)
+    // and `expr_hoist_compound`'s `Let`)
     // share the exact bytes of their wrapped body, so forward `cur` verbatim. Parenthesizing
     // `expr_hoist_compound` widens only the outer `Let` span (so `same` is false and outer gates
     // stop, while `lbody` still receives `CtorMode.MayTrue` from `(...)`), and hoisted `Let.value`
@@ -698,10 +793,6 @@ priv fn propagate_outer_same_span(
         }
         std.meta.ExprNode.Call { args, .. } if args.len() == 1u64 && same_span(spans, i, args[0].value.id) => {
             merge_slot(mut slots, i, args[0].value.id, cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
-            return true
-        }
-        std.meta.ExprNode.Binary { op: std.meta.BinOp.Add, lhs, rhs } if same_span(spans, i, lhs.id) && span_of(spans, rhs.id, rhs.id) is .None => {
-            merge_slot(mut slots, i, lhs.id, cur.ctx, cur.gates, cur.ctor, mut work, mut in_work)
             return true
         }
         std.meta.ExprNode.Let { value, body: lbody, .. } if lbody.id < n => {
@@ -885,7 +976,10 @@ priv fn propagate_outer_gated_node(
             }
             std.meta.OnFail.Result { .. } => {
                 // `parse_try_kind` forwards `constructors` into non-brace `try` operands.
-                let tg = OuterGates { no_struct: g.no_struct, no_brace_head: true, no_range: g.no_range, no_bare_control: g.no_bare_control }
+                let tg = OuterGates {
+                    no_struct: g.no_struct, no_brace_head: true, fail_head: true,
+                    no_range: g.no_range, no_bare_control: g.no_bare_control,
+                }
                 merge_slot(mut slots, i, value.id, OuterCtx.TryOperand, tg, cur_ctor, mut work, mut in_work)
             }
         }
@@ -955,58 +1049,40 @@ priv fn meta_exempt_blocks(d: blood.Def) -> Vec<bool> {
     flags
 }
 
-/// Whether `val_idx` is a synthetic `tag.begin(holes, static_bytes)` initializer whose span sits
-/// strictly before `ihi` inside `[ilo, ihi)` (covering parenthesized `(tag"...")`) and whose two
-/// `U64` arguments both share the outer `Let` span.
-priv fn is_tagged_format_init(
-    d: blood.Def,
-    spans: Vec<blood.ingest.ExprSpan>,
-    let_idx: u64,
-    val_idx: u64,
-    ilo: u64,
-    ihi: u64,
-) -> bool {
-    let .Some((vlo, vhi)) = span_of(spans, val_idx, val_idx) else { return false }
-    if vlo < ilo || vhi >= ihi { return false }
-    let std.meta.ExprNode.Call { has_member: false, member, args, .. } = d.exprs[val_idx] else {
-        return false
-    }
-    if member != "" || args.len() != 2u64 { return false }
-    let n = d.exprs.len()
-    let a0 = args[0u64].value.id
-    let a1 = args[1u64].value.id
-    a0 < n && a1 < n
-        && same_span(spans, let_idx, a0) && same_span(spans, let_idx, a1)
-        && (d.exprs[a0] is std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { .. } })
-        && (d.exprs[a1] is std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { .. } })
-}
-
 /// Precompute, once per worklist, which `ExprNode.Block`s are synthetic non-statement lowering
 /// blocks: collection lowering (same-span zero-arg `Call` init) and string interpolation
 /// (same-span `Literal.Str` init), both ending in a synthetic `Local` tail, plus tagged-format
-/// strings (contained `tag.begin(holes, static_bytes)` 2-arg `U64` `Call` init ending strictly
-/// before the `Let`'s end whose synthetic args both share the outer `Let` span, with a same-span
-/// `Block` body where `has_tail: true`).
-priv fn meta_non_stmt_blocks(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>) -> Vec<bool> {
+/// strings whose `Let` initializer is recorded by `blood.Open.Interpolator` in `open` (with a
+/// same-span `Block` body where `has_tail: true`).
+priv fn meta_non_stmt_blocks(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, open: [blood.Open]) -> Vec<bool> {
     let n = d.exprs.len()
     let flags: Vec<bool> = Vec.filled(n, false)
+    let is_interp: Vec<bool> = []
+    for o in open {
+        if o is .Interpolator { expr, .. } {
+            let idx = expr.to_u64()
+            if idx < n {
+                if is_interp.len() == 0 { is_interp = Vec.filled(n, false) }
+                is_interp[idx] = true
+            }
+        }
+    }
     for i in 0..n {
-        let std.meta.ExprNode.Let { value, body: lbody, .. } = d.exprs[i] else { continue }
+        let .Let { value, body: lbody, .. } = d.exprs[i] else { continue }
         if value.id >= n || lbody.id >= n { continue }
-        let std.meta.ExprNode.Block { has_tail: true, tail, .. } = d.exprs[lbody.id] else { continue }
-        let .Some((ilo, ihi)) = span_of(spans, i, i) else { continue }
+        let .Block { has_tail: true, tail, .. } = d.exprs[lbody.id] else { continue }
         if !same_span(spans, i, lbody.id) { continue }
-        if same_span(spans, i, value.id) {
+        if value.id < is_interp.len() && is_interp[value.id] {
+            flags[lbody.id] = true
+        } else if same_span(spans, i, value.id) {
             let synth_init = match d.exprs[value.id] {
-                std.meta.ExprNode.Call { args, .. } => args.len() == 0u64
-                std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { .. } } => true
+                .Call { args, .. } => args.len() == 0
+                .Lit(.Str(_)) => true
                 _ => false
             }
-            if synth_init && tail.id < n && (d.exprs[tail.id] is std.meta.ExprNode.Local { .. }) {
+            if synth_init && tail.id < n && (d.exprs[tail.id] is .Local(_)) {
                 flags[lbody.id] = true
             }
-        } else if is_tagged_format_init(d, spans, i, value.id, ilo, ihi) {
-            flags[lbody.id] = true
         }
     }
     flags
@@ -1128,12 +1204,13 @@ priv fn propagate_outer_body_node(
         std.meta.ExprNode.All { arms } | std.meta.ExprNode.Race { arms } => {
             for a in arms { mark_may_true(mut slots, i, a.id, mut work, mut in_work) }
         }
-        std.meta.ExprNode.Quoted { expr, .. } => mark_may_true(mut slots, i, expr.id, mut work, mut in_work)
-        std.meta.ExprNode.QuoteRead { slot } => mark_may_true(mut slots, i, slot.id, mut work, mut in_work)
-        std.meta.ExprNode.QuoteLet { slot, value, body: qbody, .. } => {
-            mark_may_true(mut slots, i, slot.id, mut work, mut in_work)
-            mark_may_true(mut slots, i, value.id, mut work, mut in_work)
-            merge_slot(mut slots, i, qbody.id, OuterCtx.Free, stmt_sep_gates, CtorMode.MayTrue, mut work, mut in_work)
+        .Quoted { expr, .. } => mark_quote_child(mut slots, i, expr.id, mut work, mut in_work)
+        .QuoteRead { slot } => mark_quote_child(mut slots, i, slot.id, mut work, mut in_work)
+        .QuoteLet { slot, value, body: qbody, .. } => {
+            mark_quote_child(mut slots, i, slot.id, mut work, mut in_work)
+            mark_quote_child(mut slots, i, value.id, mut work, mut in_work)
+            merge_slot(mut slots, i, qbody.id, .Free, stmt_sep_gates, .MayTrue, mut work, mut in_work)
+            mark_in_quote(mut slots, i, qbody.id, mut work, mut in_work)
         }
         std.meta.ExprNode.Defer { action, body: dbody } | std.meta.ExprNode.Errdefer { action, body: dbody } => {
             merge_slot(mut slots, i, action.id, OuterCtx.Free, defer_gates, CtorMode.MayTrue, mut work, mut in_work)
@@ -1152,8 +1229,13 @@ priv fn propagate_outer_body_node(
             mark_may_true(mut slots, i, duration.id, mut work, mut in_work)
             mark_may_true(mut slots, i, dbody.id, mut work, mut in_work)
         }
+        .Quote { quote } => {
+            if !mark_quote_tree(mut slots, i, quote.tree, 0, mut work, mut in_work) {
+                for slot in mut slots { slot.in_quote = true }
+            }
+        }
         std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Local { .. } | std.meta.ExprNode.Def { .. }
-        | std.meta.ExprNode.Hole { .. } | std.meta.ExprNode.Quote { .. } | std.meta.ExprNode.Unit
+        | .Hole | .Unit
         | std.meta.ExprNode.Bool { .. } | std.meta.ExprNode.Int { .. } | std.meta.ExprNode.Uint { .. }
         | std.meta.ExprNode.LitU64 { .. } | std.meta.ExprNode.LitI64 { .. } | std.meta.ExprNode.Str { .. }
         | std.meta.ExprNode.Param { .. } => ()

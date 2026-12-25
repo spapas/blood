@@ -256,22 +256,9 @@ priv fn check_arg_is_open_callable(g: blood.cfg.Cfg, d: BodyDomains, arg: blood.
     }
 }
 
-/// True when `local` may be overwritten anywhere in `g` or its nested closure bodies (an `Op.Fill`
-/// or a `Use.Mut` rooted at `local`).
-priv fn check_local_written(g: blood.cfg.Cfg, local: blood.LocalId, depth: u64) -> bool {
-    let root = blood.cfg.Root.Local { local }
-    for op in g.ops.rows {
-        if op is blood.cfg.Op.Fill { dst } && g.places.rows[blood.Ordinal.index(dst)].root == root { return true }
-    }
-    for site in g.uses.rows {
-        if g.places.rows[blood.Ordinal.index(site.place)].root == root && site.how is blood.cfg.Use.Mut { return true }
-    }
-    if depth < 32u64 {
-        for cl in g.closures.rows {
-            if check_local_written(cl.body, local, depth + 1u64) { return true }
-        }
-    }
-    false
+/// True when `local` may be written anywhere in `g` or its nested closure bodies.
+priv fn check_local_written(g: blood.cfg.Cfg, local: blood.LocalId) -> bool {
+    !blood.cfg.local_immutable(g, local, .Unwritten, .MutOnly)
 }
 
 /// Index of the closure in `g.closures.rows` whose body constructs closure `ci`, if `ci` is nested
@@ -293,12 +280,12 @@ priv fn check_local_contract(g: blood.cfg.Cfg, cap_contracts: Vec<Option<Closure
     let lu = l.to_u64()
     if lu < cap_contracts.len() {
         if lu >= g.locals.rows.len() || !(g.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
-        if check_local_written(g, blood.Ordinal.of(lu), 0) { return Option.None }
+        if check_local_written(g, blood.Ordinal.of(lu)) { return .None }
         return cap_contracts[lu]
     }
     if l >= g.header.param_count || lu >= g.locals.rows.len() { return Option.None }
     if !(g.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
-    if check_local_written(g, blood.Ordinal.of(lu), 0) { return Option.None }
+    if check_local_written(g, blood.Ordinal.of(lu)) { return .None }
     match own_ceiling(g, l) {
         Option.Some(mine) => Option.Some(if mine.contains(l) { ClosureContract.AllowCaptures } else { ClosureContract.BorrowNothing })
         Option.None => {
@@ -318,7 +305,7 @@ priv fn check_capture_contract(g: blood.cfg.Cfg, cap_contracts: Vec<Option<Closu
             if pcl.params.contains(lid) {
                 let lu = blood.Ordinal.index(lid)
                 if lu >= pcl.body.locals.rows.len() || !(pcl.body.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
-                if check_local_written(g, lid, 0) { return Option.None }
+                if check_local_written(g, lid) { return .None }
                 let ty = pcl.body.locals.rows[lu].ty
                 if blood.Ordinal.index(ty) >= d.type_own.len() { return Option.None }
                 let open = check_callable_ty_is_open(g, d, ty)
@@ -477,8 +464,26 @@ priv fn check_remap_local_u32(index: u32, renames: blood.cfg.Renames) -> u32 fai
     let id: blood.LocalId = blood.Ordinal.of(index.to_u64())
     blood.Ordinal.index(blood.cfg.MapIds.map_ids(id, renames)?).to_u32()
 }
-/// A closure body that does not remap is malformed, refused where it starts.
-priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.cfg.Cfg fails { blood.Unsupported } {
+
+@derive(Copy)
+priv enum RemapLocals { Exact, PadPrefix }
+
+priv fn check_remap_closure(cl: blood.cfg.CfgClosure, mapping: Vec<blood.LocalId>, renames: blood.cfg.Renames, mode: RemapLocals) -> blood.cfg.CfgClosure fails { blood.Unsupported } {
+    blood.cfg.CfgClosure {
+        params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
+        captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
+        capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg(cl.body, mapping, mode)?,
+        // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
+        inline: cl.inline.clone(), adapter: cl.adapter
+    }
+}
+
+/// Remap `g`'s local ids through `mapping`; a closure body that does not remap is malformed and
+/// refused where it starts. `PadPrefix` grows a shorter `capture_facts` snapshot's local table to
+/// `mapping.len()` using `CfgLocal.unit_pad` (never `g.header.ret`), skipping empty placeholder
+/// closure bodies (such as those built in `crossing_judge_with_tbl`).
+priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: RemapLocals = .Exact) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    if g.blocks.rows.len() == 0 && g.locals.rows.len() == 0 { return g.clone() }
     let renames = blood.cfg.Renames {
         blocks: .Same, temps: .Same, sites: .Same, places: .Same,
         locals: .Prefix { rows: mapping.view_of() },
@@ -487,7 +492,7 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
     }
     let site = own_point_site(g, blood.cfg.Point.BlockEntry { block: g.entry })
     let out = g.clone()
-    // A closure inherits its parent's empty callback ceilings in the parent's local ids.
+    // A closure inherits its parent's empty or self-only callback ceilings in the parent's local ids.
     out.header.from = []
     for row in g.header.from {
         let (root, origins) = match row.root {
@@ -502,6 +507,10 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
     }
     if out.header.publish_local is Option.Some(pl) {
         out.header.publish_local = Option.Some(check_remap_local_u32(pl, renames)?)
+    }
+    if mode is .PadPrefix && g.locals.rows.len() < mapping.len() {
+        let pad = blood.cfg.CfgLocal.unit_pad(mut out.types)
+        out.locals = blood.Column.from_rows(Vec.filled(mapping.len(), pad))
     }
     for i in 0..g.locals.rows.len() {
         let src_id: blood.LocalId = blood.Ordinal.of(i)
@@ -522,16 +531,15 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
         let op = blood.cfg.MapIds.map_ids(g.ops.rows[i], renames)?
         own_put(mut out.ops, blood.Ordinal.of(i), move op, site)?
     }
+    for i in 0..g.spliced_calls.len() {
+        out.spliced_calls[i].callee = blood.cfg.MapIds.map_ids(g.spliced_calls[i].callee, renames)?
+    }
     for i in 0..g.closures.rows.len() {
-        let cl = g.closures.rows[i]
-        let mapped = blood.cfg.CfgClosure {
-            params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
-            captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
-            capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg(cl.body, mapping)?,
-            // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
-            inline: cl.inline.clone(), adapter: cl.adapter
-        }
+        let mapped = check_remap_closure(g.closures.rows[i], mapping, renames, mode)?
         own_put(mut out.closures, blood.Ordinal.of(i), move mapped, site)?
+    }
+    for i in 0..g.capture_facts.len() {
+        out.capture_facts[i] = check_remap_closure(g.capture_facts[i], mapping, renames, .PadPrefix)?
     }
     out
 }
@@ -555,6 +563,12 @@ priv fn check_unmap_diag(d: CheckDiag, ci: u32, order: Vec<blood.LocalId>) -> Ch
     let why = match d.why {
         Why.Local { local } => Why.Local { local: check_unmap_local(local, order) }
         Why.Moved { local, move_op, field } => Why.Moved { local: check_unmap_local_opt(local, order), move_op, field: field.clone() }
+        .Overwrite { local, field, subplace, mode } => Why.Overwrite {
+            local: check_unmap_local_opt(local, order),
+            field: field.clone(),
+            subplace,
+            mode,
+        }
         Why.Loan { local, lender, view_holder, borrow_op } => Why.Loan {
             local: check_unmap_local_opt(local, order),
             lender: check_unmap_local_opt(lender, order),
@@ -586,12 +600,18 @@ priv fn check_unmap_diag(d: CheckDiag, ci: u32, order: Vec<blood.LocalId>) -> Ch
     CheckDiag { code: d.code, site: d.site, why, from_closure }
 }
 
+/// How `check_closure_input_ordered` assigns binders to leading capture slots. `SplicedView` keeps
+/// `Binder.View` to match `LoanTable.spliced_captures` (shared `OriginSource.Storage` entry loans
+/// and local-copy rebind filtering in `flow_note_level`, while still tracking through-handle writes).
+@derive(Copy)
+priv enum CaptureBinderPolicy { Recorded, SplicedView }
+
 /// Closure bodies retain enclosing local IDs; put captures and formals at entry before solving,
 /// returning `order` (`order[new_id] == enclosing_id`) so closure diagnostics unmap cleanly.
 /// `outer` is the graph whose closure table holds `cl`: a call the closure makes of the
 /// enclosing body (`Callee.SelfRef`) or of its recursion group (`Callee.Member`) still names
 /// that body's formals and group (`sg_callee_formal`), never the captures put first here.
-priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure) -> (blood.cfg.Cfg, Vec<blood.LocalId>) fails { blood.Unsupported } {
+priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, binders: CaptureBinderPolicy = .Recorded) -> (blood.cfg.Cfg, Vec<blood.LocalId>) fails { blood.Unsupported } {
     let order: Vec<blood.LocalId> = cl.captures.clone()
     for id in cl.params { if !order.contains(id) { order.push(id) } }
     let count = order.len().to_u32()
@@ -606,7 +626,7 @@ priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosu
     body.header.param_count = count
     for i in 0..cl.captures.len() {
         let local = body.locals.rows[i]
-        local.binder = if i < cl.capture_modes.len() { cl.capture_modes[i] } else { blood.Binder.View }
+        local.binder = if binders is .Recorded && i < cl.capture_modes.len() { cl.capture_modes[i] } else { .View }
         own_put(mut body.locals, blood.Ordinal.of(i), move local, site)?
     }
     split_critical_edges(mut body)?
@@ -618,7 +638,7 @@ priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosu
     (body, order)
 }
 
-priv fn check_closure_input(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure) -> blood.cfg.Cfg fails { blood.Unsupported } {
-    let (body, _) = check_closure_input_ordered(outer, cl)?
+priv fn check_closure_input(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, binders: CaptureBinderPolicy = .Recorded) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    let (body, _) = check_closure_input_ordered(outer, cl, binders)?
     body
 }

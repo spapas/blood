@@ -15,6 +15,7 @@ priv struct ReactorSlot<H: ServerHandler> {
     want_write: bool
     read_paused: bool = false
     closing: bool = false
+    priv conn_failed: bool = false
     close_deadline: u64 = 0
     stall_deadline: u64 = 0
     conn: http.H2Conn
@@ -46,31 +47,7 @@ priv fn reactor_slot_new<H: ServerHandler>(gen: u64, fd: i32, move handler: H) -
 }
 
 priv fn ReactorSlot.flush<H: ServerHandler>(mut s: ReactorSlot<H>) -> RcFlush needs { std.sys.Net } {
-    if s.out_at >= s.output.len() {
-        s.output.clear()
-        s.out_at = 0
-        return .Drained
-    }
-    loop {
-        let res = rc_send(s.fd, s.output, s.out_at)
-        match res {
-            .Ok { value: n } => {
-                if n == 0 { return .Failed }
-                s.out_at += n
-                if s.out_at >= s.output.len() {
-                    s.output.clear()
-                    s.out_at = 0
-                    return .Drained
-                }
-            },
-            .Err { error } => {
-                match rc_step_of(error) {
-                    .Blocked => return .Blocked,
-                    .Failed => return .Failed,
-                }
-            },
-        }
-    }
+    flush_slot_output(s.fd, mut s.output, mut s.out_at)
 }
 
 priv const RC_CALL_TOMB: u32 = 0xffff_ffffu32
@@ -258,6 +235,12 @@ impl<H: ServerHandler> ServerResponseSink for ReactorSlot<H> {
     fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause) {
         sink.notify_cancel(mut call, cause)
     }
+    fn mark_conn_failed(mut sink: Self) {
+        sink.conn_failed = true
+    }
+    fn is_conn_failed(sink: Self) -> bool {
+        sink.conn_failed
+    }
 }
 
 priv fn ReactorSlot.cleanup_early_responses<H: ServerHandler>(mut s: ReactorSlot<H>) {
@@ -347,8 +330,13 @@ priv fn ReactorSlot.on_headers<H: ServerHandler>(
     } catch {
         status => call.finish(status)
     }
+    if !end_stream && !call.is_closed() && s.conn.expects_continue(stream) {
+        try { s.conn.send_continue(stream, mut s.output)? } catch {
+            err => server_handle_continue_error<ReactorSlot<H>>(mut s, mut call, err),
+        }
+    }
     s.apply_call_actions(mut call)
-    if end_stream && !call.is_closed() {
+    if end_stream && !call.is_closed() && !s.conn_failed {
         try {
             s.handler.half_close(mut call)?
         } catch {
@@ -489,7 +477,7 @@ priv fn ReactorSlot.on_data_slice<H: ServerHandler>(
     let fast_done: bool = false
     if !call.has_pending_deframer() && call.encoding() is .Identity && received >= 5 {
         let max_recv: u64 = call.max_recv_bytes()
-        let max_bytes = std.num.max<u64>(SERVER_RECV_MIN_BYTES, max_recv.saturating_mul(4u64))
+        let max_bytes = server_recv_max_bytes(max_recv)
         let src: [u8] = s.input.view_of()
         // Use the fast path only within the bounded deframer's per-feed message and byte budgets.
         // Larger inputs fall through so the 65th message fails with ResourceExhausted.
@@ -711,9 +699,10 @@ priv fn ReactorSlot.expire_due<H: ServerHandler>(mut s: ReactorSlot<H>, now: u64
             call.finish(status)
             s.apply_call_actions(mut call)
             s.retire_call(call)
+            if s.conn_failed { break }
         }
     }
-    if s.early_pending > 0 { s.cleanup_early_responses() }
+    if !s.conn_failed && s.early_pending > 0 { s.cleanup_early_responses() }
 }
 
 priv fn ReactorSlot.disconnect<H: ServerHandler>(mut s: ReactorSlot<H>) {
@@ -937,7 +926,19 @@ priv fn ReactorWorker.expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: 
     }
     if ok {
         let queued: u64 = rc_queued_len(s.out_at, s.output)
-        ok = reactor_slot_sync_interest<H>(mut w.poll, mut s, i, queued, queued < before_q)
+        if s.conn_failed {
+            s.disconnect()
+            if queued == 0 {
+                ok = false
+            } else {
+                s.closing = true
+                s.stall_deadline = 0
+                s.close_deadline = rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
+            }
+        }
+        if ok {
+            ok = reactor_slot_sync_interest<H>(mut w.poll, mut s, i, queued, queued < before_q)
+        }
     }
     if ok {
         w.slots[i] = Option.Some { value: move s }
@@ -1074,7 +1075,9 @@ priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>,
             match move fast_ev {
                 .DataSlice { stream, start, stop, end_stream } => {
                     if s.active_deadlines > 0 { s.expire_due(std.sys.Clock.now()) }
+                    if s.conn_failed { conn_failed = true; break }
                     s.on_data_slice(stream, start, stop, end_stream)
+                    if s.conn_failed { conn_failed = true; break }
                     continue
                 },
                 _ => {
@@ -1101,10 +1104,13 @@ priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>,
                 .None => break,
                 .Some { value: event } => {
                     if s.active_deadlines > 0 { s.expire_due(std.sys.Clock.now()) }
+                    if s.conn_failed { conn_failed = true; break }
                     s.handle_event(move event)
+                    if s.conn_failed { conn_failed = true; break }
                 },
             }
         }
+        if s.conn_failed { conn_failed = true }
         if !conn_failed && s.early_pending > 0 {
             s.cleanup_early_responses()
         }

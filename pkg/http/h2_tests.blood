@@ -209,6 +209,73 @@ test "HTTP/2 stream rejection preserves HPACK; malformed headers do not poison a
     assert at == wire.len()
 }
 
+test "HTTP/2 HPACK work on a reset stream is bounded across normal and fragmented blocks" {
+    let (_, server) = h2_pair(H2Config {})?
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let name = std.text.repeat("x", 4063)
+    let initial = std.bytes.Bytes.new()
+    hpack_encode(h2_get().headers, false, mut initial)
+    initial.push_byte(0x40)
+    hpack_put_str(mut initial, name)
+    hpack_put_str(mut initial, "a")
+    h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), initial)
+    let at: u64 = 0
+    assert server.receive(wire.view_of(), mut at, mut out)? is .None
+    server.cancel(1, mut out)
+    wire.clear()
+    out.clear()
+
+    // Ignored headers change the table, and a later live stream can use that entry.
+    let churn = std.bytes.Bytes.new()
+    for _i in 0..20 { churn.push_bytes([0x7e, 1, 'b']) }
+    h2_t_push_headers(mut wire, 1, H2Flags.none().with_end_headers(), churn)
+    let live = std.bytes.Bytes.new()
+    hpack_encode(h2_get().headers, false, mut live)
+    live.push_byte(0xbe)
+    h2_t_push_headers(mut wire, 3, H2Flags.none().with_end_stream().with_end_headers(), live)
+    at = 0
+    let .Some(.Message { stream, message }) = server.receive(wire.view_of(), mut at, mut out)? else { assert false; return }
+    assert stream == 3 && h2_text(message.headers, name)? == "b"
+
+    wire.clear()
+    out.clear()
+    at = 0
+    h2_prefix(mut wire, .Headers, H2Flags.none(), 1, 1)
+    wire.push_byte(0x7e)
+    h2_prefix(mut wire, .Continuation, H2Flags.none().with_end_headers(), 1, churn.len() - 1)
+    wire.push_bytes(churn.view_range(1, churn.len()))
+    assert (try server.receive(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert out.len() == 17 && out.byte(3) == 7 && out.byte(16) == 11
+}
+
+test "HTTP/2 clean stream completion permits one long HPACK name reinsert per request" {
+    let (_, server) = h2_pair(H2Config {})?
+    let name = std.text.repeat("x", 4063)
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.new()
+    for i in 0..192 {
+        block.clear()
+        hpack_encode(h2_get().headers, false, mut block)
+        if i == 0 {
+            block.push_byte(0x40)
+            hpack_put_str(mut block, name)
+        } else {
+            block.push_byte(0x7e)
+        }
+        hpack_put_str(mut block, "a")
+        let id = 1u32 + (i * 2).to_u32()
+        wire.clear()
+        out.clear()
+        h2_t_push_headers(mut wire, id, H2Flags.none().with_end_stream().with_end_headers(), block)
+        let at: u64 = 0
+        let .Some(.Message { stream, message }) = server.receive(wire.view_of(), mut at, mut out)? else { assert false; return }
+        assert stream == id && h2_text(message.headers, name)? == "a"
+        server.respond(id, H2Message.response(200, b""), mut out)?
+    }
+}
+
 test "HTTP/2 fields reject invalid pseudo-fields, mixed case, mismatched authority and connection-specific fields" {
     let (client, _) = h2_pair(H2Config {})?
     let out = std.bytes.Bytes.new()
@@ -323,6 +390,28 @@ test "HTTP/2 reset, zero window increment and length mismatch only terminate the
     assert server.active() == 0
     assert out.len() == 26
     assert !server.draining()
+}
+
+test "HTTP/2 fatal GOAWAY after drain is emitted once" {
+    let (_, server) = h2_pair(H2Config {})?
+    let out = std.bytes.Bytes.new()
+    server.drain(mut out)
+    assert out.len() == 17 && out.byte(3) == H2FrameKind.GoAway.to_u8()
+    assert h2_word(out.view_of(), 13) == h2_number(.NoError)
+
+    out.clear()
+    let wire = std.bytes.Bytes.new()
+    h2_prefix(mut wire, .Ping, H2Flags.none(), 0, 5)
+    wire.push_bytes(b"short")
+    let at: u64 = 0
+    assert (try server.receive(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .FrameSize })
+    assert out.len() == 17 && out.byte(3) == H2FrameKind.GoAway.to_u8()
+    assert h2_word(out.view_of(), 13) == h2_number(.FrameSize)
+    assert server.phase is .Failed && server.sent_goaway
+
+    at = 0
+    assert (try server.receive(wire.view_of(), mut at, mut out)) is .Err(H2Error { stream: 0, code: .Protocol })
+    assert out.len() == 17
 }
 
 test "HTTP/2 respects concurrency, cancels cleanly and GOAWAY blocks new work" {
@@ -1719,4 +1808,855 @@ test "HTTP/2 H2Conn.open_with_key clamps max_streams and preserves 0, 256, and H
     let at: u64 = 0u64
     assert (try server.receive(cwire.view_of(), mut at, mut swire)) is .Err(H2Error { stream: 1, code: .RefusedStream })
     assert server.active() == 0u64
+}
+
+priv fn h2_expect_post(path: str, content_length: Option<str>, expect: Option<str>) -> Vec<H2Field> {
+    let headers: Vec<H2Field> = [
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "https"),
+        H2Field.new(":authority", "example.com"),
+        H2Field.new(":path", path),
+    ]
+    if content_length is .Some(cl) { headers.push(H2Field.new("content-length", cl)) }
+    if expect is .Some(ex) { headers.push(H2Field.new("expect", ex)) }
+    headers
+}
+
+@derive(Copy)
+priv enum H2GrpcContinueFallback { Padded, Priority, Continuation }
+
+priv fn h2_grpc_continue_fallback(variant: H2GrpcContinueFallback) fails { H2Error, HpackError } {
+    let (client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let encoded = std.bytes.Bytes.new()
+    h2_emit(mut client, 1, [
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "http"),
+        H2Field.new(":authority", "localhost"),
+        H2Field.new(":path", "/svc.Echo/Say"),
+        H2Field.new("content-type", "application/grpc"),
+        H2Field.new("expect", "100-continue"),
+    ], false, mut encoded)
+    let block_len = encoded.len() - 9
+    let wire = std.bytes.Bytes.new()
+    match variant {
+        .Padded => {
+            h2_prefix(mut wire, .Headers, H2_PADDED.with_end_headers(), 1, block_len + 1)
+            wire.push_byte(0)
+            wire.push_bytes(encoded.view_range(9, encoded.len()))
+        },
+        .Priority => {
+            h2_prefix(mut wire, .Headers, H2_PRIORITY.with_end_headers(), 1, block_len + 5)
+            wire.push_bytes([0u8; 5])
+            wire.push_bytes(encoded.view_range(9, encoded.len()))
+        },
+        .Continuation => {
+            let split = block_len / 2
+            h2_prefix(mut wire, .Headers, H2Flags.none(), 1, split)
+            wire.push_bytes(encoded.view_range(9, 9 + split))
+            h2_prefix(mut wire, .Continuation, H2Flags.none().with_end_headers(), 1, block_len - split)
+            wire.push_bytes(encoded.view_range(9 + split, encoded.len()))
+        },
+    }
+
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    assert server.receive_grpc(wire.view_of(), mut at, mut out)? is .GrpcHeaders
+    assert at == wire.len() && out.len() > 9 && !server.expects_continue(1)
+    let hp = Hpack {}
+    let info = hp.decode(out.view_range(9, out.len()))?
+    assert (h2_text(info, ":status") ?? "") == "100"
+}
+
+test "HTTP/2 receive_grpc fallback HEADERS preserve automatic 100 Continue" {
+    h2_grpc_continue_fallback(.Padded)?
+    h2_grpc_continue_fallback(.Priority)?
+    h2_grpc_continue_fallback(.Continuation)?
+}
+
+test "HTTP/2 streaming defers 100 Continue until application approves and enforces stream state" {
+    let (client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+
+    // Open request with expect: 100-continue writes zero bytes before the application decides.
+    let s1 = client.open_stream(h2_expect_post("/upload", .Some("5"), .Some("100-continue")), false, mut to_server)?
+    let at: u64 = 0
+    let .Some(.Headers { stream: got_s1, headers: h1, end_stream: e1 }) = server.receive_stream(to_server.view_of(), mut at, mut to_client)? else { assert false; return }
+    assert got_s1 == s1 && !e1 && h2_text(h1, ":path")? == "/upload"
+    assert to_client.len() == 0
+    assert server.expects_continue(s1)
+    assert !client.expects_continue(s1)
+    assert !server.expects_continue(99)
+    to_server.clear()
+
+    // 103 Early Hints does not consume the pending 100 Continue decision.
+    server.send_headers(s1, [H2Field.new(":status", "103"), H2Field.new("link", "</a.css>")], false, mut to_client)?
+    assert server.expects_continue(s1)
+
+    // Approve via send_continue; client receives 103 then 100, uploads body, and server finishes cleanly with 200.
+    server.send_continue(s1, mut to_client)?
+    assert !server.expects_continue(s1)
+    let after_100 = to_client.len()
+    // Duplicate send_continue must fail without emitting bytes.
+    assert (try server.send_continue(s1, mut to_client)) is .Err(H2Error { stream: 1, code: .Protocol })
+    assert to_client.len() == after_100
+
+    at = 0
+    let .Some(.Informational { stream: i1, headers: ih1 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert i1 == s1 && h2_text(ih1, ":status")? == "103"
+    let .Some(.Informational { stream: i2, headers: ih2 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert i2 == s1 && h2_text(ih2, ":status")? == "100" && ih2.len() == 1
+    assert at == to_client.len()
+    to_client.clear()
+
+    client.send_data(s1, b"hello", true, mut to_server)?
+    at = 0
+    let .Some(.Data { stream: d1, bytes: b1, end_stream: de1 }) = server.receive_stream(to_server.view_of(), mut at, mut to_client)? else { assert false; return }
+    assert d1 == s1 && de1 && std.bytes.eq(b1.view_of(), b"hello")
+    assert !server.expects_continue(s1)
+    to_server.clear()
+
+    server.send_headers(s1, [H2Field.new(":status", "200")], true, mut to_client)?
+    assert server.active() == 0
+    at = 0
+    let .Some(.Headers { stream: r1, headers: rh1, end_stream: re1 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert r1 == s1 && re1 && h2_text(rh1, ":status")? == "200"
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .None
+    assert client.active() == 0
+    to_client.clear()
+
+    // Mixed-case 100-CONTINUE and explicit send_headers(":status", "100") mark continue_sent;
+    // subsequent explicit or raw 100 fails, and early final response after 100 stays full-duplex.
+    let s3 = client.open_stream(h2_expect_post("/mixed", .None, .Some("100-CONTINUE")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert to_client.len() == 0 && server.expects_continue(s3)
+    to_server.clear()
+    server.send_headers(s3, [H2Field.new(":status", "100")], false, mut to_client)?
+    assert !server.expects_continue(s3)
+    let len_s3 = to_client.len()
+    assert (try server.send_continue(s3, mut to_client)) is .Err(H2Error { stream: 3, code: .Protocol })
+    assert to_client.len() == len_s3
+    assert (try server.send_headers(s3, [H2Field.new(":status", "100")], false, mut to_client)) is .Err(H2Error { stream: 3, code: .Protocol })
+    assert to_client.len() == len_s3
+    server.send_headers(s3, [H2Field.new(":status", "200")], true, mut to_client)?
+    assert server.active() == 1
+    at = 0
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Informational { stream: 3, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Headers { stream: 3, end_stream: true, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .None
+    to_client.clear()
+    client.send_data(s3, b"", true, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Data { stream: 3, end_stream: true, .. })
+    assert server.active() == 0 && client.active() == 0
+    to_server.clear()
+    to_client.clear()
+
+    // Invalid send_continue calls: missing expect, end_stream already true, after final headers, client role, absent stream.
+    let s5 = client.open_stream(h2_expect_post("/plain", .None, .None), false, mut to_server)?
+    let s7 = client.open_stream(h2_expect_post("/empty", .Some("0"), .Some("100-continue")), true, mut to_server)?
+    let s9 = client.open_stream(h2_expect_post("/after-final", .None, .Some("100-continue")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 5, end_stream: false, .. })
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 7, end_stream: true, .. })
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 9, end_stream: false, .. })
+    assert to_client.len() == 0
+    assert !server.expects_continue(s5)
+    assert !server.expects_continue(s7)
+    assert server.expects_continue(s9)
+    assert (try server.send_continue(s5, mut to_client)) is .Err(H2Error { stream: 5, code: .Protocol })
+    assert (try server.send_continue(s7, mut to_client)) is .Err(H2Error { stream: 7, code: .Protocol })
+    assert (try client.send_continue(s9, mut to_server)) is .Err(H2Error { stream: 9, code: .Protocol })
+    assert (try server.send_continue(99, mut to_client)) is .Err(H2Error { stream: 99, code: .StreamClosed })
+    assert to_client.len() == 0
+    server.send_headers(s9, [H2Field.new(":status", "401")], false, mut to_client)?
+    assert !server.expects_continue(s9)
+    let len_s9 = to_client.len()
+    assert (try server.send_continue(s9, mut to_client)) is .Err(H2Error { stream: 9, code: .Protocol })
+    assert to_client.len() == len_s9
+
+    // Calling send_continue after client already sent its body (END_STREAM) fails without writing bytes.
+    to_server.clear()
+    let s11 = client.open_stream(h2_expect_post("/already-sent", .Some("2"), .Some("100-continue")), false, mut to_server)?
+    client.send_data(s11, b"ok", true, mut to_server)?
+    at = 0
+    to_client.clear()
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 11, end_stream: false, .. })
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Data { stream: 11, end_stream: true, .. })
+    assert to_client.len() == 0 && !server.expects_continue(s11)
+    assert (try server.send_continue(s11, mut to_client)) is .Err(H2Error { stream: 11, code: .Protocol })
+    assert to_client.len() == 0
+
+    // Peer header-list cap too small for ":status: 100" fails cleanly without consuming expects_continue.
+    let tight_client = H2Config.streaming()
+    tight_client.max_header_list = 32
+    tight_client.max_send_header_list = H2_MAX_LIST
+    let (tc, ts) = h2_s_pair(tight_client, H2Config.streaming())?
+    let t_c2s = std.bytes.Bytes.new()
+    let t_s2c = std.bytes.Bytes.new()
+    let tid = tc.open_stream(h2_expect_post("/tight", .None, .Some("100-continue")), false, mut t_c2s)?
+    at = 0
+    assert ts.receive_stream(t_c2s.view_of(), mut at, mut t_s2c)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert t_s2c.len() == 0 && ts.expects_continue(tid)
+    assert (try ts.send_continue(tid, mut t_s2c)) is .Err(H2Error { stream: 1, code: .EnhanceYourCalm })
+    assert t_s2c.len() == 0 && ts.expects_continue(tid)
+
+    // Buffered mode rejects send_continue and returns false from expects_continue.
+    let (bc, bs) = h2_pair(H2Config {})?
+    let b_c2s = std.bytes.Bytes.new()
+    let b_s2c = std.bytes.Bytes.new()
+    let bid = bc.request(h2_get(), mut b_c2s)?
+    assert !bs.expects_continue(bid)
+    assert (try bs.send_continue(bid, mut b_s2c)) is .Err(H2Error { stream: 1, code: .Protocol })
+    assert b_s2c.len() == 0
+}
+
+test "HTTP/2 client DATA cancels pending 100 Continue and rejects late raw 100" {
+    let (client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let at: u64 = 0
+
+    // Nonempty DATA without END_STREAM starts the body and cancels the pending decision.
+    let sid = client.open_stream(h2_expect_post("/nonterminal", .Some("4"), .Some("100-continue")), false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert server.expects_continue(sid) && to_client.len() == 0
+    to_server.clear()
+    at = 0
+    client.send_data(sid, b"ab", false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Data { stream: 1, end_stream: false, .. })
+    assert !server.expects_continue(sid) && to_client.len() == 0
+    assert (try server.send_continue(sid, mut to_client)) is .Err(H2Error { stream: 1, code: .Protocol })
+    assert (try server.send_headers(sid, [H2Field.new(":status", "100")], false, mut to_client)) is .Err(H2Error { stream: 1, code: .Protocol })
+    assert to_client.len() == 0
+
+    // An early final response after DATA started must not reset the stream as an unstarted upload.
+    server.send_headers(sid, [H2Field.new(":status", "200")], true, mut to_client)?
+    assert server.active() == 1
+    to_server.clear()
+    at = 0
+    client.send_data(sid, b"cd", true, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Data { stream: 1, end_stream: true, .. })
+    assert server.active() == 0
+
+    // Empty and padding-only nonterminal DATA with content-length > 0 keep 100 Continue pending
+    // on the general receive_stream path (RFC 9110 section 10.1.1).
+    to_server.clear()
+    to_client.clear()
+    at = 0
+    let zero = client.open_stream(
+        h2_expect_post("/empty-data", .Some("5"), .Some("100-continue")),
+        false,
+        mut to_server,
+    )?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)?
+        is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert server.expects_continue(zero)
+    to_server.clear()
+    at = 0
+    h2_prefix(mut to_server, .Data, H2Flags.none(), zero, 0)
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.expects_continue(zero)
+    to_server.clear()
+    at = 0
+    h2_prefix(mut to_server, .Data, H2_PADDED, zero, 4)
+    to_server.push_bytes([3u8, 0u8, 0u8, 0u8])
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.expects_continue(zero)
+    server.send_continue(zero, mut to_client)?
+    assert !server.expects_continue(zero)
+    to_server.clear()
+    at = 0
+    client.send_data(zero, b"hello", true, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)?
+        is .Some(.Data { stream: 3, end_stream: true, .. })
+    server.send_headers(zero, [H2Field.new(":status", "200")], true, mut to_client)?
+    assert server.active() == 0
+
+    // Same on the try_receive_data_slice fast path: empty and padding-only nonterminal DATA keep
+    // 100 Continue pending, so refusing without 100 still emits RST_STREAM(NO_ERROR) and spends
+    // the reset budget.
+    to_server.clear()
+    to_client.clear()
+    at = 0
+    let fast = client.open_stream(
+        h2_expect_post("/fast-pad", .Some("5"), .Some("100-continue")),
+        false,
+        mut to_server,
+    )?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)?
+        is .Some(.Headers { stream: 5, end_stream: false, .. })
+    assert server.expects_continue(fast)
+    to_server.clear()
+    at = 0
+    h2_prefix(mut to_server, .Data, H2Flags.none(), fast, 0)
+    assert server.try_receive_data_slice(to_server.view_of(), mut at, mut to_client)? is .None
+    assert at == to_server.len() && server.expects_continue(fast)
+    to_server.clear()
+    at = 0
+    h2_prefix(mut to_server, .Data, H2_PADDED, fast, 4)
+    to_server.push_bytes([3u8, 0u8, 0u8, 0u8])
+    assert server.try_receive_data_slice(to_server.view_of(), mut at, mut to_client)? is .None
+    assert at == to_server.len() && server.expects_continue(fast)
+    let resets_before = server.resets
+    server.send_headers(fast, [H2Field.new(":status", "413")], true, mut to_client)?
+    assert server.active() == 0 && server.resets == resets_before + 1
+
+    // Empty DATA with END_STREAM completes the request and cancels pending 100 Continue.
+    to_server.clear()
+    to_client.clear()
+    at = 0
+    let done = client.open_stream(
+        h2_expect_post("/empty-end", .Some("0"), .Some("100-continue")),
+        false,
+        mut to_server,
+    )?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)?
+        is .Some(.Headers { stream: 7, end_stream: false, .. })
+    assert server.expects_continue(done)
+    to_server.clear()
+    at = 0
+    h2_prefix(mut to_server, .Data, H2Flags.none().with_end_stream(), done, 0)
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)?
+        is .Some(.Data { stream: 7, end_stream: true, .. })
+    assert !server.expects_continue(done)
+    assert (try server.send_continue(done, mut to_client))
+        is .Err(H2Error { stream: 7, code: .Protocol })
+    assert to_client.len() == 0
+    server.send_headers(done, [H2Field.new(":status", "200")], true, mut to_client)?
+    assert server.active() == 0
+}
+
+test "HTTP/2 streaming refusal without 100 Continue skips interim and closes stream per RFC 9113" {
+    let client_cfg = H2Config.streaming()
+    client_cfg.initial_stream_window = 2
+    let (client, server) = h2_s_pair(client_cfg, H2Config.streaming())?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+
+    // 413 header-only refusal on a 20 MB upload: no 100 frame, server emits RST_STREAM(NO_ERROR) and retires.
+    let s1 = client.open_stream(h2_expect_post("/upload", .Some("20000000"), .Some("100-continue")), false, mut to_server)?
+    let at: u64 = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert to_client.len() == 0 && server.expects_continue(s1)
+    to_server.clear()
+
+    server.send_headers(s1, [H2Field.new(":status", "413")], true, mut to_client)?
+    assert server.active() == 0
+    let after_refusal = to_client.len()
+    // Explicit reset after refusal is a safe no-op (no duplicate RST_STREAM).
+    server.reset(s1, .NoError, mut to_client)
+    assert to_client.len() == after_refusal
+
+    at = 0
+    let .Some(.Headers { stream: r1, headers: rh1, end_stream: re1 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert r1 == s1 && re1 && h2_text(rh1, ":status")? == "413"
+    let .Some(.Reset { stream: rs1, code: rc1 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert rs1 == s1 && rc1 == H2Code.NoError.to_u32()
+    assert at == to_client.len()
+    assert client.active() == 0
+    to_client.clear()
+
+    // In-flight client DATA arriving after the refusal is cleanly ignored (not StreamClosed).
+    h2_prefix(mut to_server, .Data, H2Flags.none().with_end_stream(), s1, 4)
+    to_server.push_str("late")
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.active() == 0
+    to_server.clear()
+    to_client.clear()
+
+    // 401 refusal with a body stalled behind a 2-byte window: RST_STREAM(NO_ERROR) waits until final DATA flushes.
+    let s3 = client.open_stream(h2_expect_post("/secret", .Some("100"), .Some("100-continue")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert to_client.len() == 0
+    to_server.clear()
+
+    server.send_headers(s3, [H2Field.new(":status", "401")], false, mut to_client)?
+    server.send_data(s3, b"nope", true, mut to_client)?
+    assert server.active() == 1 && server.queued_out(s3) == 2
+
+    at = 0
+    let .Some(.Headers { stream: r3, headers: rh3, end_stream: re3 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert r3 == s3 && !re3 && h2_text(rh3, ":status")? == "401"
+    let .Some(.Data { stream: d3a, bytes: b3a, end_stream: de3a }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert d3a == s3 && !de3a && std.bytes.eq(b3a.view_of(), b"no")
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .None
+    to_client.clear()
+
+    client.release_stream_capacity(s3, 2, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.active() == 0
+    to_server.clear()
+
+    at = 0
+    let .Some(.Data { stream: d3b, bytes: b3b, end_stream: de3b }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert d3b == s3 && de3b && std.bytes.eq(b3b.view_of(), b"pe")
+    let .Some(.Reset { stream: rs3, code: rc3 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert rs3 == s3 && rc3 == H2Code.NoError.to_u32()
+    assert client.active() == 0
+    to_client.clear()
+
+    // 403 refusal ending with explicit empty DATA(END_STREAM) also appends RST_STREAM(NO_ERROR).
+    let s5 = client.open_stream(h2_expect_post("/empty-body", .Some("10"), .Some("100-continue")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 5, end_stream: false, .. })
+    assert to_client.len() == 0
+    to_server.clear()
+    server.send_headers(s5, [H2Field.new(":status", "403")], false, mut to_client)?
+    server.send_data(s5, b"", true, mut to_client)?
+    assert server.active() == 0
+    at = 0
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Headers { stream: 5, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Data { stream: 5, end_stream: true, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Reset { stream: 5, code: 0 })
+    assert client.active() == 0
+    to_client.clear()
+
+    // 403 refusal ending via send_trailers also appends RST_STREAM(NO_ERROR) and retires the stream.
+    let s7 = client.open_stream(h2_expect_post("/trailers-refuse", .Some("10"), .Some("100-continue")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 7, end_stream: false, .. })
+    assert to_client.len() == 0
+    to_server.clear()
+    server.send_headers(s7, [H2Field.new(":status", "403")], false, mut to_client)?
+    server.send_trailers(s7, [H2Field.new("x-reason", "denied")], mut to_client)?
+    assert server.active() == 0
+    at = 0
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Headers { stream: 7, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Trailers { stream: 7, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Reset { stream: 7, code: 0 })
+    assert client.active() == 0
+    to_client.clear()
+
+    // Unsupported expect values still auto-decline with 417 Expectation Failed (never 100 or Headers).
+    let s9 = client.open_stream(h2_expect_post("/bad-expect", .None, .Some("something-else")), false, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.active() == 0
+    to_server.clear()
+    at = 0
+    let .Some(.Headers { stream: r9, headers: rh9, end_stream: re9 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert r9 == s9 && re9 && h2_text(rh9, ":status")? == "417"
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Reset { stream: 9, code: 0 })
+    assert client.active() == 0
+    to_client.clear()
+
+    // Mixed valid and unsupported expect header values still auto-decline with 417.
+    let mixed_bad = h2_expect_post("/bad-mixed", .None, .Some("100-continue"))
+    mixed_bad.push(H2Field.new("expect", "other"))
+    let s11 = client.open_stream(move mixed_bad, true, mut to_server)?
+    at = 0
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .None
+    assert server.active() == 0
+    to_server.clear()
+    at = 0
+    let .Some(.Headers { stream: r11, headers: rh11, end_stream: re11 }) = client.receive_stream(to_client.view_of(), mut at, mut to_server)? else { assert false; return }
+    assert r11 == s11 && re11 && h2_text(rh11, ":status")? == "417"
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .None
+    assert client.active() == 0
+
+    client.finish()?
+    server.finish()?
+}
+
+test "HTTP/2 buffered mode preserves auto 100 Continue, max_body 413, and empty END_STREAM behavior" {
+    let (client, server) = h2_pair(H2Config { max_body: 4, max_buffered: 8 })?
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let hp = Hpack {}
+
+    // Stream 1: within max_body and !END_STREAM -> auto 100 Continue.
+    h2_emit(mut client, 1, h2_expect_post("/ok", .Some("3"), .Some("100-continue")), false, mut wire)
+    let at: u64 = 0
+    assert server.receive(wire.view_of(), mut at, mut out)? is .None
+    let info = hp.decode(out.view_range(9, out.len()))?
+    assert h2_text(info, ":status")? == "100"
+    assert !server.expects_continue(1)
+    out.clear()
+
+    // Stream 3: content-length > max_body -> auto 413 + RST_STREAM(NO_ERROR) with no 100 Continue.
+    h2_emit(mut client, 3, h2_expect_post("/big", .Some("10"), .Some("100-continue")), false, mut wire)
+    assert server.receive(wire.view_of(), mut at, mut out)? is .None
+    let f1_end = 9 + (h2_word(out.view_of(), 0) >> 8).to_u64()
+    let refusal = hp.decode(out.view_range(9, f1_end))?
+    assert h2_text(refusal, ":status")? == "413"
+    assert out.byte(f1_end + 3) == H2FrameKind.RstStream.to_u8()
+    assert h2_word(out.view_of(), f1_end + 9) == 0
+    out.clear()
+
+    // Stream 5: END_STREAM already true -> no 100 Continue emitted.
+    h2_emit(mut client, 5, h2_expect_post("/done", .Some("0"), .Some("100-continue")), true, mut wire)
+    assert server.receive(wire.view_of(), mut at, mut out)? is .Some(.Message { stream: 5, .. })
+    assert out.len() == 0
+
+    // Finish stream 1 cleanly and respond to both live buffered streams.
+    h2_prefix(mut wire, .Data, H2Flags.none().with_end_stream(), 1, 3)
+    wire.push_str("abc")
+    let .Some(.Message { stream: 1, message }) = server.receive(wire.view_of(), mut at, mut out)? else { assert false; return }
+    assert std.bytes.eq(message.body.view_of(), b"abc")
+    server.respond(1, H2Message.response(200, b""), mut out)?
+    server.respond(5, H2Message.response(200, b""), mut out)?
+    assert server.active() == 0
+    server.finish()?
+
+    // receive_grpc fast path retains automatic 100 Continue and clears expects_continue.
+    let (gc, gs) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let g_c2s = std.bytes.Bytes.new()
+    let g_s2c = std.bytes.Bytes.new()
+    let gid = gc.open_stream([
+        H2Field.new(":method", "POST"),
+        H2Field.new(":scheme", "http"),
+        H2Field.new(":authority", "localhost"),
+        H2Field.new(":path", "/svc.Echo/Say"),
+        H2Field.new("content-type", "application/grpc"),
+        H2Field.new("expect", "100-continue"),
+    ], false, mut g_c2s)?
+    let gat: u64 = 0
+    assert gs.receive_grpc(g_c2s.view_of(), mut gat, mut g_s2c)? is .GrpcHeaders
+    assert g_s2c.len() > 0 && !gs.expects_continue(gid)
+    gat = 0
+    g_c2s.clear()
+    let .Some(.Informational { stream: gi, headers: gh }) = gc.receive_stream(g_s2c.view_of(), mut gat, mut g_c2s)? else { assert false; return }
+    assert gi == gid && h2_text(gh, ":status")? == "100"
+}
+
+test "HTTP/2 unapproved 100 Continue refusals spend the reset budget" {
+    let server_cfg = H2Config.streaming()
+    server_cfg.max_resets = 1
+    let (client, server) = h2_s_pair(H2Config.streaming(), server_cfg)?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let at: u64 = 0
+
+    let first = client.open_stream(h2_expect_post("/first", .Some("10"), .Some("100-continue")), false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert server.expects_continue(first)
+    server.send_headers(first, [H2Field.new(":status", "401")], true, mut to_client)?
+    assert server.active() == 0
+
+    to_server.clear()
+    to_client.clear()
+    at = 0
+    let second = client.open_stream(h2_expect_post("/second", .Some("10"), .Some("100-continue")), false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert server.expects_continue(second)
+    assert (try server.send_headers(second, [H2Field.new(":status", "403")], true, mut to_client))
+        is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert server.phase is .Failed && server.active() == 0 && server.sent_goaway
+    // Pre-emit reservation emits only GOAWAY, with no 403 HEADERS ahead of it.
+    assert to_client.len() == 17
+    assert to_client.byte(3) == H2FrameKind.GoAway.to_u8()
+    assert h2_word(to_client.view_of(), 13) == H2Code.EnhanceYourCalm.to_u32()
+
+    // Zero initial window cannot queue uncharged refusals past max_resets, and stalled
+    // reservations refund when request content, peer END_STREAM, or peer RST_STREAM arrives.
+    let zero_client_cfg = H2Config.streaming()
+    zero_client_cfg.initial_stream_window = 0
+    let cap_cfg = H2Config.streaming()
+    cap_cfg.max_resets = 1
+    let (zc, zs) = h2_s_pair(zero_client_cfg, cap_cfg)?
+    let z_c2s = std.bytes.Bytes.new()
+    let z_s2c = std.bytes.Bytes.new()
+
+    // (a) Stalled refusal reserves 1; incoming content refunds it before END_STREAM drains.
+    let za = zc.open_stream(
+        h2_expect_post("/a", .Some("4"), .Some("100-continue")), false, mut z_c2s,
+    )?
+    at = 0
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)?
+        is .Some(.Headers { stream: 1, .. })
+    zs.send_headers(za, [H2Field.new(":status", "403")], false, mut z_s2c)?
+    zs.send_data(za, b"no", true, mut z_s2c)?
+    assert zs.resets == 0 && zs.reserved_resets == 1 && zs.queued_out(za) == 2
+    z_c2s.clear()
+    at = 0
+    zc.send_data(za, b"ab", false, mut z_c2s)?
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)? is .Some(.Data { stream: 1, .. })
+    assert zs.resets == 0 && zs.reserved_resets == 0
+
+    // (b) Stalled refusal reserves 1; peer END_STREAM refunds it before END_STREAM drains.
+    z_c2s.clear()
+    at = 0
+    let zb = zc.open_stream(
+        h2_expect_post("/b", .Some("0"), .Some("100-continue")), false, mut z_c2s,
+    )?
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)?
+        is .Some(.Headers { stream: 3, .. })
+    zs.send_headers(zb, [H2Field.new(":status", "403")], false, mut z_s2c)?
+    zs.send_data(zb, b"no", true, mut z_s2c)?
+    assert zs.resets == 0 && zs.reserved_resets == 1
+    z_c2s.clear()
+    at = 0
+    zc.send_data(zb, b"", true, mut z_c2s)?
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)?
+        is .Some(.Data { stream: 3, end_stream: true, .. })
+    assert zs.resets == 0 && zs.reserved_resets == 0
+
+    // (c) Stalled refusal reserves 1; peer RST_STREAM refunds before charging its own reset.
+    z_c2s.clear()
+    at = 0
+    let zd = zc.open_stream(
+        h2_expect_post("/d", .Some("4"), .Some("100-continue")), false, mut z_c2s,
+    )?
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)?
+        is .Some(.Headers { stream: 5, .. })
+    zs.send_headers(zd, [H2Field.new(":status", "403")], false, mut z_s2c)?
+    zs.send_data(zd, b"no", true, mut z_s2c)?
+    assert zs.resets == 0 && zs.reserved_resets == 1
+    z_c2s.clear()
+    at = 0
+    zc.reset(zd, .Cancel, mut z_c2s)
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)? is .Some(.Reset { stream: 5, .. })
+    assert zs.resets == 1 && zs.reserved_resets == 0 && zs.phase is .Open
+
+    // (d) With budget exhausted (1/1), queueing another stalled refusal fails before queueing.
+    z_c2s.clear()
+    z_s2c.clear()
+    at = 0
+    let ze = zc.open_stream(
+        h2_expect_post("/e", .Some("4"), .Some("100-continue")), false, mut z_c2s,
+    )?
+    assert zs.receive_stream(z_c2s.view_of(), mut at, mut z_s2c)?
+        is .Some(.Headers { stream: 7, .. })
+    zs.send_headers(ze, [H2Field.new(":status", "403")], false, mut z_s2c)?
+    z_s2c.clear()
+    assert (try zs.send_data(ze, b"no", true, mut z_s2c))
+        is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert zs.phase is .Failed && z_s2c.len() == 17
+    assert z_s2c.byte(3) == H2FrameKind.GoAway.to_u8()
+
+    // Interleaving a stalled refusal on A, a clean headers-only completion on B, and a second
+    // refusal on C: h2_credit on B must not decrement A's unspent reservation.
+    let (ic, isrv) = h2_s_pair(zero_client_cfg, cap_cfg)?
+    let i_c2s = std.bytes.Bytes.new()
+    let i_s2c = std.bytes.Bytes.new()
+    let ia = ic.open_stream(
+        h2_expect_post("/ia", .Some("4"), .Some("100-continue")), false, mut i_c2s,
+    )?
+    let ib = ic.open_stream(h2_expect_post("/ib", .Some("0"), .None), true, mut i_c2s)?
+    let ic_id = ic.open_stream(
+        h2_expect_post("/ic", .Some("4"), .Some("100-continue")), false, mut i_c2s,
+    )?
+    at = 0
+    assert isrv.receive_stream(i_c2s.view_of(), mut at, mut i_s2c)?
+        is .Some(.Headers { stream: 1, .. })
+    assert isrv.receive_stream(i_c2s.view_of(), mut at, mut i_s2c)?
+        is .Some(.Headers { stream: 3, end_stream: true, .. })
+    assert isrv.receive_stream(i_c2s.view_of(), mut at, mut i_s2c)?
+        is .Some(.Headers { stream: 5, .. })
+    isrv.send_headers(ia, [H2Field.new(":status", "403")], false, mut i_s2c)?
+    isrv.send_data(ia, b"no", true, mut i_s2c)?
+    assert isrv.resets == 0 && isrv.reserved_resets == 1
+    // Clean completion on B credits only spent resets, leaving A's reservation intact.
+    isrv.send_headers(ib, [H2Field.new(":status", "200")], true, mut i_s2c)?
+    assert isrv.resets == 0 && isrv.reserved_resets == 1
+    // Second refusal on C is rejected because A still holds the single reset slot.
+    isrv.send_headers(ic_id, [H2Field.new(":status", "403")], false, mut i_s2c)?
+    i_s2c.clear()
+    assert (try isrv.send_data(ic_id, b"no", true, mut i_s2c))
+        is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert isrv.phase is .Failed && isrv.reserved_resets == 0 && i_s2c.len() == 17
+
+    // With max_resets = 2, stalling A and C reserves 2; incoming DATA on A refunds only A's
+    // reservation and leaves C's reservation (and any spent reset) intact.
+    let cap2_cfg = H2Config.streaming()
+    cap2_cfg.max_resets = 2
+    let (mc, ms) = h2_s_pair(zero_client_cfg, cap2_cfg)?
+    let m_c2s = std.bytes.Bytes.new()
+    let m_s2c = std.bytes.Bytes.new()
+    let ma = mc.open_stream(
+        h2_expect_post("/ma", .Some("4"), .Some("100-continue")), false, mut m_c2s,
+    )?
+    let mb = mc.open_stream(h2_expect_post("/mb", .Some("0"), .None), true, mut m_c2s)?
+    let mc_id = mc.open_stream(
+        h2_expect_post("/mc", .Some("4"), .Some("100-continue")), false, mut m_c2s,
+    )?
+    at = 0
+    assert ms.receive_stream(m_c2s.view_of(), mut at, mut m_s2c)?
+        is .Some(.Headers { stream: 1, .. })
+    assert ms.receive_stream(m_c2s.view_of(), mut at, mut m_s2c)?
+        is .Some(.Headers { stream: 3, end_stream: true, .. })
+    assert ms.receive_stream(m_c2s.view_of(), mut at, mut m_s2c)?
+        is .Some(.Headers { stream: 5, .. })
+    ms.send_headers(ma, [H2Field.new(":status", "403")], false, mut m_s2c)?
+    ms.send_data(ma, b"no", true, mut m_s2c)?
+    ms.send_headers(mb, [H2Field.new(":status", "200")], true, mut m_s2c)?
+    ms.send_headers(mc_id, [H2Field.new(":status", "403")], false, mut m_s2c)?
+    ms.send_data(mc_id, b"no", true, mut m_s2c)?
+    assert ms.resets == 0 && ms.reserved_resets == 2
+    m_c2s.clear()
+    at = 0
+    mc.send_data(ma, b"ab", false, mut m_c2s)?
+    assert ms.receive_stream(m_c2s.view_of(), mut at, mut m_s2c)?
+        is .Some(.Data { stream: 1, .. })
+    assert ms.resets == 0 && ms.reserved_resets == 1
+    // Draining C moves its reservation from reserved_resets into spent resets.
+    m_c2s.clear()
+    at = 0
+    h2_control(mut m_c2s, .WindowUpdate, mc_id, 2)
+    assert ms.receive_stream(m_c2s.view_of(), mut at, mut m_s2c)? is .None
+    assert ms.resets == 1 && ms.reserved_resets == 0
+
+    // send_grpc_ok and begin_grpc_ok_into fail before emitting HEADERS or a 14-byte placeholder.
+    let no_reset_cfg = H2Config.streaming()
+    no_reset_cfg.max_resets = 0
+    let (gc1, gs1) = h2_s_pair(H2Config.streaming(), no_reset_cfg)?
+    let g1_in = std.bytes.Bytes.new()
+    let g1_out = std.bytes.Bytes.new()
+    let g1_req = h2_expect_post("/svc.Echo/Say", .Some("5"), .Some("100-continue"))
+    g1_req.push(H2Field.new("content-type", "application/grpc"))
+    let g1 = gc1.open_stream(move g1_req, false, mut g1_in)?
+    at = 0
+    assert gs1.receive_stream(g1_in.view_of(), mut at, mut g1_out)?
+        is .Some(.Headers { stream: 1, .. })
+    assert (try gs1.send_grpc_ok(g1, b"ok", mut g1_out))
+        is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert gs1.phase is .Failed && g1_out.len() == 17
+    assert g1_out.byte(3) == H2FrameKind.GoAway.to_u8()
+
+    let (gc2, gs2) = h2_s_pair(H2Config.streaming(), no_reset_cfg)?
+    let g2_in = std.bytes.Bytes.new()
+    let g2_out = std.bytes.Bytes.new()
+    let g2_req = h2_expect_post("/svc.Echo/Say", .Some("5"), .Some("100-continue"))
+    g2_req.push(H2Field.new("content-type", "application/grpc"))
+    let g2 = gc2.open_stream(move g2_req, false, mut g2_in)?
+    at = 0
+    assert gs2.receive_stream(g2_in.view_of(), mut at, mut g2_out)?
+        is .Some(.Headers { stream: 1, .. })
+    assert (try gs2.begin_grpc_ok_into(g2, mut g2_out))
+        is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+    assert gs2.phase is .Failed && g2_out.len() == 17
+    assert g2_out.byte(3) == H2FrameKind.GoAway.to_u8()
+}
+
+test "HTTP/2 gRPC fast responses clean up unapproved 100 Continue streams" {
+    let (client, server) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let at: u64 = 0
+
+    let first_req = h2_expect_post("/svc.Echo/Say", .Some("10"), .Some("100-continue"))
+    first_req.push(H2Field.new("content-type", "application/grpc"))
+    let first = client.open_stream(move first_req, false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert server.expects_continue(first)
+    assert server.send_grpc_ok(first, b"ab", mut to_client)?
+    assert server.active() == 0 && !server.expects_continue(first)
+
+    at = 0
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Headers { stream: 1, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Data { stream: 1, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Trailers { stream: 1, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Reset { stream: 1, code: 0 })
+    assert client.active() == 0
+
+    to_server.clear()
+    to_client.clear()
+    at = 0
+    let second_req = h2_expect_post("/svc.Echo/Say", .Some("10"), .Some("100-continue"))
+    second_req.push(H2Field.new("content-type", "application/grpc"))
+    let second = client.open_stream(move second_req, false, mut to_server)?
+    assert server.receive_stream(to_server.view_of(), mut at, mut to_client)? is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert server.expects_continue(second)
+    let .Some(frame_pos) = server.begin_grpc_ok_into(second, mut to_client)? else { assert false; return }
+    to_client.push_str("cd")
+    assert server.finish_grpc_ok_into(second, frame_pos, mut to_client)?
+    assert server.active() == 0 && !server.expects_continue(second)
+
+    at = 0
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Headers { stream: 3, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Data { stream: 3, end_stream: false, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Trailers { stream: 3, .. })
+    assert client.receive_stream(to_client.view_of(), mut at, mut to_server)? is .Some(.Reset { stream: 3, code: 0 })
+    assert client.active() == 0
+}
+
+test "HTTP/2 clients accept 100..=999 reply statuses while servers reject above 599" {
+    let (client, server) = h2_pair(H2Config {})?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let s600 = client.request(h2_get(), mut c2s)?
+    let s999 = client.request(h2_get(), mut c2s)?
+    let s_srv = client.request(h2_get(), mut c2s)?
+    for want in [1u32, 3, 5] {
+        let ev = server.receive(c2s.view_of(), mut at, mut out)?
+        assert ev is .Some(.Message { stream, .. }) && stream == want
+    }
+    let h600: Vec<H2Field> = [H2Field.new(":status", "600"), H2Field.new("content-length", "2")]
+    h2_emit(mut server, s600, h600, false, mut s2c)
+    h2_prefix(mut s2c, .Data, H2_END_STREAM, s600, 2)
+    s2c.push_str("hi")
+    let h999: Vec<H2Field> = [H2Field.new(":status", "999"), H2Field.new("x-tag", "v")]
+    h2_emit(mut server, s999, h999, true, mut s2c)
+    at = 0
+    let ev1 = client.receive(s2c.view_of(), mut at, mut out)?
+    let .Some(.Message { stream: r1, message: m1 }) = ev1 else { assert false; return }
+    assert r1 == s600
+    assert h2_text(m1.headers, ":status")? == "600"
+    assert std.bytes.eq(m1.body.view_of(), b"hi")
+    let ev2 = client.receive(s2c.view_of(), mut at, mut out)?
+    let .Some(.Message { stream: r2, message: m2 }) = ev2 else { assert false; return }
+    assert r2 == s999
+    assert h2_text(m2.headers, ":status")? == "999"
+    assert h2_text(m2.headers, "x-tag")? == "v"
+    for bad in ["099", "101", "99", "1000", "9x9", ":00", "/00", "99:"] {
+        let sid = client.request(h2_get(), mut c2s)?
+        s2c.clear()
+        h2_emit(mut server, sid, [H2Field.new(":status", bad)], false, mut s2c)
+        at = 0
+        out.clear()
+        let res = try client.receive(s2c.view_of(), mut at, mut out)
+        assert res is .Err(H2Error { stream, code: .Protocol }) && stream == sid
+    }
+    out.clear()
+    for pair in [(600u16, "600"), (999u16, "999")] {
+        let (high, text) = pair
+        assert (try server.respond(s_srv, H2Message.response(high, b""), mut out))
+            is .Err(H2Error { stream: 5, code: .Protocol })
+        assert (try server.respond_head(s_srv, [H2Field.new(":status", text)], true, mut out))
+            is .Err(H2Error { stream: 5, code: .Protocol })
+    }
+    assert out.len() == 0
+    assert server.active() == 3
+    s2c.clear()
+    server.respond(s_srv, H2Message.response(599, b"ok"), mut s2c)?
+    at = 0
+    let ev_ok = client.receive(s2c.view_of(), mut at, mut out)?
+    let .Some(.Message { stream: r_ok, message: m_ok }) = ev_ok else { assert false; return }
+    assert r_ok == s_srv
+    assert h2_text(m_ok.headers, ":status")? == "599"
+    assert std.bytes.eq(m_ok.body.view_of(), b"ok")
+    let (sc, ss) = h2_s_pair(H2Config.streaming(), H2Config.streaming())?
+    c2s.clear(); s2c.clear()
+    let s1 = sc.open_stream(h2_get().headers.clone(), true, mut c2s)?
+    let s2 = sc.open_stream(h2_get().headers.clone(), true, mut c2s)?
+    at = 0
+    assert ss.receive_stream(c2s.view_of(), mut at, mut out)? is .Some(.Headers { stream: 1, .. })
+    assert ss.receive_stream(c2s.view_of(), mut at, mut out)? is .Some(.Headers { stream: 3, .. })
+    h2_emit(mut ss, s1, [H2Field.new(":status", "999")], true, mut s2c)
+    at = 0
+    let ev_s = sc.receive_stream(s2c.view_of(), mut at, mut out)?
+    let .Some(.Headers { stream: rs, headers: sh, end_stream: se }) = ev_s else {
+        assert false; return
+    }
+    assert rs == s1
+    assert se
+    assert h2_text(sh, ":status")? == "999"
+    out.clear()
+    for high in ["600", "999"] {
+        assert (try ss.send_headers(s2, [H2Field.new(":status", high)], true, mut out))
+            is .Err(H2Error { stream: 3, code: .Protocol })
+    }
+    assert out.len() == 0
+    ss.send_headers(s2, [H2Field.new(":status", "599")], true, mut out)?
+    assert ss.active() == 1
+    assert http.h2.parse_status_bytes(b"599") == .Some(599)
+    assert http.h2.parse_status_bytes(b"600") is .None
+    assert http.h2.parse_status_bytes(b"999") is .None
 }

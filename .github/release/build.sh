@@ -5,7 +5,7 @@
 #
 # Builds in a trimmed copy of the repo (std, pkg/*, apps/<tool>, the release scripts and
 # .github/release/tools.json, whose homepage the README links) at the same paths so each per-target
-# `blood load .` skips the compiler and unrelated workspace members. linux runs
+# `blood load --stage-only .` skips the compiler and unrelated workspace members. linux runs
 # tools/build-linux-tarballs.sh (linux-x64, linux-x64-baseline, linux-arm64); macos runs
 # tools/build-macos-tarball.sh (macos-arm64). Both gate every archive with
 # tools/check-release-tarball.sh --strict and check it prints `<tool> <version>`.

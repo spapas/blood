@@ -1,0 +1,321 @@
+/// Internal span ID generation and active-span tracking shared by `log` and `log.otlp`.
+///
+/// Not public API and carries no stability promise; callers outside `pkg/log` should not
+/// reference `log.internal.*` directly.
+namespace log.internal
+
+priv const MAX_ACTIVE_SPANS: u64 = 1024u64
+priv const U63_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
+priv const HASHED_ID_BIT: u64 = 0x8000_0000_0000_0000u64
+
+/// Copy projection of `std.log.SpanOpen` used inside `Mutex.with` / `Shared.with_mutex` closures.
+@derive(Copy)
+pub struct SpanMeta {
+    pub ctx: std.log.SpanContext,
+    pub parent_id: Option<std.log.SpanId>,
+    pub start_ns: u64,
+}
+
+/// Unpacks an owned `std.log.SpanOpen` into a copyable `SpanMeta`.
+pub fn span_meta_unpack(move open: std.log.SpanOpen) -> SpanMeta {
+    let (ctx, parent_id, start_ns) = std.log.SpanOpen.into_parts(move open)
+    SpanMeta { ctx, parent_id, start_ns }
+}
+
+/// Packs a `SpanMeta` back into `std.log.SpanOpen`.
+pub fn span_meta_pack(m: SpanMeta) -> std.log.SpanOpen {
+    std.log.SpanOpen.new(m.ctx, m.parent_id, m.start_ns)
+}
+
+/// Unpacks an optional `std.log.SpanOpen` into an optional `SpanMeta`.
+pub fn span_meta_unpack_opt(move inner: Option<std.log.SpanOpen>) -> Option<SpanMeta> {
+    match move inner {
+        .Some(o) => .Some(span_meta_unpack(move o)),
+        .None => .None,
+    }
+}
+
+/// Packs an optional `SpanMeta` back into an optional `std.log.SpanOpen`.
+pub fn span_meta_pack_opt(m: Option<SpanMeta>) -> Option<std.log.SpanOpen> {
+    match m {
+        .Some(v) => .Some(span_meta_pack(v)),
+        .None => .None,
+    }
+}
+
+@derive(Copy)
+priv enum TrackedEmit {
+    Emitted,
+    Shadow,
+}
+
+/// One active span entry held by `SpanTracker`.
+pub struct ActiveSpan {
+    priv owner_id: u64,
+    pub ctx: std.log.SpanContext,
+    pub parent_id: Option<std.log.SpanId>,
+    pub start_wall_ns: i64,
+    pub start_ns: u64,
+    pub level: std.log.Level,
+    pub target: str,
+    pub name: str,
+    pub fields: Vec<log.OwnedField>,
+    priv emit: TrackedEmit,
+    priv downstream_opened: bool,
+}
+
+/// Process-unique span and trace ID generator (monotonic or process-seeded hashed).
+@derive(Copy)
+pub struct IdGen {
+    priv seed: u64,
+    priv hashed: bool,
+}
+
+/// Returns a monotonic ID generator for in-memory sinks (`[1, 2^63)`).
+pub fn id_gen_monotonic() -> IdGen { IdGen { seed: 0u64, hashed: false } }
+
+priv fn id_gen_with_seed(proc_seed: u64) -> IdGen { IdGen { seed: proc_seed, hashed: true } }
+
+/// Returns a hashed ID generator latched to the shared process-wide seed.
+@overflow(wrap)
+pub fn id_gen_seeded(wall_ns: u64, mono_ns: u64) -> IdGen {
+    let entropy = std.rand.splitmix_mix(wall_ns ^ std.rand.splitmix_mix(mono_ns + std.rand.SPLITMIX_GAMMA))
+    id_gen_with_seed(std.sync.latch_process_seed(entropy))
+}
+
+priv fn next_id_u63() -> u64 {
+    loop {
+        let v = std.sync.next_unique_id() & U63_MASK
+        if v != 0u64 { return v }
+    }
+}
+
+/// Bijective 63-bit mixer so hashed IDs (with `HASHED_ID_BIT` set) stay strictly disjoint
+/// both from one another across all sink instances and from monotonic `Ring` IDs in `[1, 2^63)`.
+@overflow(wrap)
+priv fn mix63(x: u64) -> u64 {
+    let v: u64 = x & U63_MASK
+    v = ((v ^ (v >> 31)) * 0xbf58_476d_1ce4_e5b9u64) & U63_MASK
+    v = ((v ^ (v >> 27)) * 0x94d0_49bb_1331_11ebu64) & U63_MASK
+    (v ^ (v >> 31)) & U63_MASK
+}
+
+/// Bijective 63-bit seeded mixer sharing one process-wide `proc_seed` across all hashed sinks so
+/// every in-process ID stays disjoint for `2^63` counters while separate processes diverge.
+@overflow(wrap)
+priv fn mix63_seeded(raw: u64, proc_seed: u64) -> u64 {
+    mix63((raw + proc_seed) & U63_MASK) | HASHED_ID_BIT
+}
+
+priv fn id_gen_mint_with(
+    g: IdGen,
+    parent: Option<std.log.SpanContext>,
+    start_ns: u64,
+    next_raw: || -> u64,
+) -> SpanMeta {
+    let sid = loop {
+        let s_raw = next_raw()
+        let candidate = if g.hashed { mix63_seeded(s_raw, g.seed) } else { s_raw }
+        if std.log.SpanId.from_u64(candidate) is .Some(id) {
+            if parent is .Some(p) && p.span_id == id { continue }
+            break id
+        }
+    }
+    match parent {
+        .Some(p) => SpanMeta {
+            ctx: std.log.SpanContext { trace_id: p.trace_id, span_id: sid, flags: p.flags },
+            parent_id: .Some(p.span_id),
+            start_ns,
+        },
+        .None => {
+            let tid = loop {
+                let t_raw = next_raw()
+                let candidate = if g.hashed {
+                    std.log.TraceId.from_u64s(
+                        std.rand.splitmix_mix(g.seed ^ t_raw),
+                        mix63_seeded(t_raw, g.seed),
+                    )
+                } else {
+                    std.log.TraceId.from_u64s(0, t_raw)
+                }
+                if candidate is .Some(id) { break id }
+            }
+            SpanMeta {
+                ctx: std.log.SpanContext { trace_id: tid, span_id: sid, flags: 1u8 },
+                parent_id: .None,
+                start_ns,
+            }
+        },
+    }
+}
+
+priv fn id_gen_mint(g: IdGen, parent: Option<std.log.SpanContext>, start_ns: u64) -> SpanMeta {
+    id_gen_mint_with(g, parent, start_ns, || -> u64 { next_id_u63() })
+}
+
+/// Reuses a downstream `SpanMeta` (inheriting `eff_parent` only within the same trace) or mints one.
+pub fn resolve_span_meta(
+    ids: IdGen,
+    eff_parent: Option<std.log.SpanContext>,
+    inner: Option<SpanMeta>,
+    now_ns: u64,
+) -> (SpanMeta, bool) {
+    match inner {
+        .Some(o) => {
+            let pid: Option<std.log.SpanId> = if o.parent_id is .Some {
+                o.parent_id
+            } else if eff_parent is .Some(p) && p.trace_id == o.ctx.trace_id {
+                .Some(p.span_id)
+            } else {
+                .None
+            }
+            (SpanMeta { ctx: o.ctx, parent_id: pid, start_ns: o.start_ns }, true)
+        },
+        .None => (id_gen_mint(ids, eff_parent, now_ns), false),
+    }
+}
+
+/// Outcome of checking active-span capacity and resolving the effective parent before `begin_span`.
+@derive(Copy)
+pub enum BeginPreflight {
+    Full,
+    Shadow(Option<std.log.SpanContext>),
+    Ready(Option<std.log.SpanContext>),
+}
+
+/// Active-span owner key: the per-job id (process-unique across concurrent, helped, and
+/// inline-forked jobs), falling back to `std.perf.thread_id()` only on a legacy 256-byte TLS host
+/// (`std.tasks.job_id() == 0`).
+@inline
+priv fn span_owner_id() -> u64 {
+    let id: u64 = std.tasks.job_id()
+    if id != 0u64 { id } else { std.perf.thread_id() }
+}
+
+/// Active span stack for one sink, keyed by `span_owner_id()` (`std.tasks.job_id()`), so a forked
+/// job never inherits its caller's active span, whether it is stolen, helped during `join`, or run
+/// inline on the parent's OS thread. Only a legacy 256-byte TLS host keys on
+/// `std.perf.thread_id()`, where jobs sharing a thread share a stack. To parent a forked child's
+/// span, pass an explicit `SpanContext` via `std.Log.span_at`.
+pub struct SpanTracker {
+    priv active: Vec<ActiveSpan>,
+}
+
+/// Creates an empty `SpanTracker`.
+pub fn span_tracker_new() -> SpanTracker { SpanTracker { active: [] } }
+
+/// Returns whether `t` has reached `MAX_ACTIVE_SPANS`.
+pub fn span_tracker_is_full(t: SpanTracker) -> bool { t.active.len() >= MAX_ACTIVE_SPANS }
+
+/// Returns the innermost active span opened by the running job.
+pub fn span_tracker_current(t: SpanTracker) -> Option<std.log.SpanContext> {
+    let n = t.active.len()
+    if n == 0 { return .None }
+    let me = span_owner_id()
+    for k in 0..n {
+        let i = n - 1 - k
+        if t.active[i].owner_id == me { return .Some(t.active[i].ctx) }
+    }
+    .None
+}
+
+/// Returns `ctx` when present, otherwise the running job's innermost active span.
+pub fn span_tracker_resolve_ctx(t: SpanTracker, ctx: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    match ctx {
+        .Some(c) => .Some(c),
+        .None => span_tracker_current(t),
+    }
+}
+
+/// Records an emitted active span if capacity permits, returning `false` when full.
+pub fn span_tracker_begin_emitted(
+    mut t: SpanTracker,
+    meta: SpanMeta,
+    level: std.log.Level,
+    target: str,
+    name: str,
+    downstream_opened: bool,
+    start_wall_ns: i64,
+    move fields: Vec<log.OwnedField>,
+) -> bool {
+    if span_tracker_is_full(t) { return false }
+    span_tracker_enter(mut t, meta, level, target.clone(), name.clone(), .Emitted, downstream_opened, start_wall_ns, move fields)
+}
+
+/// Checks capacity and resolves the effective parent context for a new span.
+pub fn span_tracker_preflight(t: SpanTracker, enabled: bool, parent: Option<std.log.SpanContext>) -> BeginPreflight {
+    if span_tracker_is_full(t) { return .Full }
+    let eff = span_tracker_resolve_ctx(t, parent)
+    if enabled { .Ready(eff) } else { .Shadow(eff) }
+}
+
+priv fn span_tracker_enter(
+    mut t: SpanTracker,
+    meta: SpanMeta,
+    level: std.log.Level,
+    move target: str,
+    move name: str,
+    emit: TrackedEmit,
+    downstream_opened: bool,
+    start_wall_ns: i64,
+    move fields: Vec<log.OwnedField>,
+) -> bool {
+    if t.active.len() >= MAX_ACTIVE_SPANS { return false }
+    t.active.push(ActiveSpan {
+        owner_id: span_owner_id(),
+        ctx: meta.ctx,
+        parent_id: meta.parent_id,
+        start_wall_ns,
+        start_ns: meta.start_ns,
+        level,
+        target,
+        name,
+        fields,
+        emit,
+        downstream_opened,
+    })
+    true
+}
+
+/// Records a downstream-only shadow span so nested events and spans still inherit its context.
+pub fn span_tracker_enter_shadow(mut t: SpanTracker, meta: SpanMeta, level: std.log.Level) {
+    let _entered: bool = span_tracker_enter(mut t, meta, level, "", "", .Shadow, true, 0i64, [])
+}
+
+/// Demotes the newest matching active span to a shadow entry so its end record is suppressed.
+pub fn span_tracker_demote_shadow(mut t: SpanTracker, ctx: std.log.SpanContext) {
+    let n = t.active.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if t.active[i].ctx.trace_id == ctx.trace_id && t.active[i].ctx.span_id == ctx.span_id {
+            t.active[i].emit = .Shadow
+            return
+        }
+    }
+}
+
+priv fn span_tracker_leave(mut t: SpanTracker, ctx: std.log.SpanContext) -> Option<ActiveSpan> {
+    let n = t.active.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if t.active[i].ctx.trace_id == ctx.trace_id && t.active[i].ctx.span_id == ctx.span_id {
+            return t.active.try_remove(i)
+        }
+    }
+    .None
+}
+
+/// Removes the newest matching active span, returning `(emitted_entry, should_forward_downstream)`.
+pub fn span_tracker_leave_emitted(mut t: SpanTracker, ctx: std.log.SpanContext) -> (Option<ActiveSpan>, bool) {
+    match span_tracker_leave(mut t, ctx) {
+        .Some(act) => {
+            let downstream = act.downstream_opened
+            if act.emit is .Shadow {
+                (.None, downstream)
+            } else {
+                (.Some(move act), downstream)
+            }
+        },
+        .None => (.None, true),
+    }
+}

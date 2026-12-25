@@ -161,6 +161,17 @@ priv fn std_archive_ensure_dir(path: str) -> std.os.DirFd needs { std.os.Libc } 
     move dfd
 }
 
+/// Refuse unsupported `std` archive targets and hosts lacking the target's archiver (Apple
+/// `libtool` for macOS) before creating staging files or compiling modules.
+priv fn std_archive_check_pack_host(target: compiler.LlvmTarget, triple: str) fails { EmitFault } {
+    if std.os.windows() || !std_archive_supported_target(target) {
+        fail .InvalidTarget(triple.clone())
+    }
+    if target is .Aarch64MacOs && !std.os.macos() {
+        fail .BodyGap { item: "std-archive", reason: "packing $triple requires a macOS host (Apple libtool)" }
+    }
+}
+
 /// Write a deterministic static archive at `<stage_dir>/archive.a.tmp` from sorted member object
 /// basenames under `<stage_dir>/members` (running the archiver with `cwd = <stage_dir>/members` so
 /// host paths never enter headers and relative staging directories stay valid), returning its path.
@@ -171,9 +182,7 @@ priv fn std_archive_pack_a(
     stage_dir: str,
     sorted_names: Vec<str>,
 ) -> str needs { std.os.Libc } fails { EmitFault } {
-    if std.os.windows() || !std_archive_supported_target(target) {
-        fail EmitFault.InvalidTarget { target: triple.clone() }
-    }
+    std_archive_check_pack_host(target, triple)?
     if sorted_names.len() == 0u64 {
         fail EmitFault.BodyGap { item: "std-archive", reason: "cannot archive zero object files" }
     }
@@ -247,7 +256,7 @@ pub fn std_archive_resolve_cc(
         cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs,
     )?)
     let spec = emit_backing_spec_for_std_archive(cc, purpose, false)
-    if !emit_backing_spec_eligible(spec) {
+    if cc.trust is .Unverified || !emit_backing_spec_eligible(spec) {
         fail EmitFault.BodyGap { item: "std-archive", reason: "compiler configuration is not eligible for std archive" }
     }
     (cc, spec)
@@ -380,7 +389,10 @@ priv fn std_archive_emit_fn_shards(
     } else {
         emit_direct_run_fn_specs_take(
             mut inp.table, arch_plan.shards, layout.fn_idxs, mut inp.fn_units, mut leaves,
-            compiler.LocateMode.Off, compiler.Sanitizer.None, true, workers,
+            .Off, .None,
+            // Archived std shards always emit optimized; only -Os/-Oz disables clmul cloning.
+            if libllvm_level_is_size(direct_emit_opt_level(inp.cc)) { .Size } else { .Speed },
+            workers,
         )?
     }
     let ordered = Map.with_capacity<ShardBucket, DirectBuiltShard>(built_list.len())
@@ -636,13 +648,26 @@ priv fn std_archive_build_members(
     members_out
 }
 
+/// Whether `purpose` belongs to the move-specialized `.Release` precompiled `std` archive class
+/// rather than the shared unspecialized `.Dev`/`.Test` class.
+pub fn std_archive_is_release(purpose: blood.drive_core.EmitPurpose) -> bool {
+    match purpose {
+        .Release => true
+        .Dev | .Test => false
+    }
+}
+
 /// Lower and render a closed `std` bundle into deterministic, archive-ready LLVM IR modules
-/// (up to 64 strong `hidden` `fn_XX` buckets with cross-bucket `available_externally` leaves,
-/// mirrored pure constants, and cross-bucket `clean` buffer facts; 16 `weak_odr` `glue_XX` buckets;
-/// 16 `weak_odr hidden` `const_XX` buckets; and `weak_odr hidden` `blame`), excluding `rt_unit` and
-/// `entry_unit`.
+/// under one `EmitPurpose` class: `.Dev | .Test` keep `std.dbg` and skip `$$own` move
+/// specialization, while `.Release` strips `std.dbg` and runs `$$own` move specialization with
+/// empty entry roots (keeping `prog.runtime`). Both scan and plan with `.Release` leaf
+/// candidates for cross-bucket `available_externally` leaves and `clean` buffer facts (up to 64
+/// strong `hidden` `fn_XX` buckets with mirrored pure constants; 16 `weak_odr` `glue_XX` buckets;
+/// 16 `weak_odr hidden` `const_XX` buckets; and `weak_odr hidden` `blame`), excluding `rt_unit`
+/// and `entry_unit`.
 pub fn prepare_std_archive_ir(
     move prog: blood.query.ClosedBundle,
+    purpose: blood.drive_core.EmitPurpose,
     cc: CcIdentity,
     emitter: compiler.UnitEmitterId,
     sources: Map<blood.link.UnitId, compiler.UnitSource>,
@@ -659,12 +684,20 @@ pub fn prepare_std_archive_ir(
     }
     prog.rt_mode = compiler.RtMode.Program
     prog.entry_abi = compiler.EntryAbi.Library
+    let orig_n = prog.units.len()
+    if std_archive_is_release(purpose) {
+        emit_strip_release_dbg(mut prog)?
+        // Archive bundles list every archived `std` root in `BundleEntry.Exports`, which
+        // `emit_specialize_owned` would skip as entry roots. Pass empty roots (keeping
+        // `prog.runtime`) to match downstream executables whose `main` is the sole root.
+        let _ = emit_specialize_owned_with_roots(mut prog, [], [])
+    }
     let labels = emit_program_label_map(prog)
     let blames = emit_entry_blames(prog, labels)?
     let blame_ir = emit_library_metadata_mode(triple, target, blames, true, false)
     let w = if workers == 0u64 { 1u64 } else { workers }
-    let (plan, inp, _, _) = emit_build_direct_input_labeled(
-        move prog, blood.drive_core.EmitPurpose.Release, "", cc, "", emitter, w, Option<str>.None, nominal_labels,
+    let (plan, inp, _, _) = emit_build_direct_input_prepared(
+        move prog, orig_n, .Release, "", cc, "", emitter, w, .None, nominal_labels,
     )?
     if inp.table.apple_objc {
         fail EmitFault.BodyGap { item: "std-archive", reason: "apple_objc bundle cannot be archived" }
@@ -674,11 +707,13 @@ pub fn prepare_std_archive_ir(
         fail EmitFault.BodyGap { item: "std-archive", reason: "missing pending shards" }
     }
 
-    // Inline conservative export-cone promotion without calling fenced `selection_full_export_cones`.
+    // Promote export cones conservatively without calling `selection_full_export_cones`. Keep
+    // `elide_heap_deadline` from the closed `std` bundle: `seed_alloc_cone` is callee-only and
+    // fails closed on missing callees, indirect closure calls, and missing local seeds, while
+    // `std_archive_unit_stamp_with_sources` and reverse-BFS still reject any mismatch.
     inp.fn_units.for_each_mut(|_node: blood.query.CloseNode, mut u: DirectFnUnit| -> () {
         u.uses_arena_cone = true
         u.uses_frame_cone = true
-        u.elide_heap_deadline = false
         u.counted = false
     })
 
@@ -700,6 +735,7 @@ pub fn prepare_std_archive_ir(
         Option.None => ()
     }
     inp.dep_index = Option.Some(move dep)
+    if std_archive_is_release(purpose) { inp.leaf_policy = .StdArchive }
     let StdArchiveEmittedFns { nodes, pending_consts, modules, pool, member_glue_buckets } =
         std_archive_emit_fn_shards(move plan, mut inp, mut layout, w)?
     let StdArchiveConstBuckets { fn_deps: const_fn_deps, id_to_bucket: const_id_to_bucket, sym_to_bucket: const_sym_to_bucket } =
@@ -719,6 +755,7 @@ pub fn prepare_std_archive_ir(
     StdArchivePrepared {
         target_triple: triple,
         target,
+        purpose,
         emitter: emitter.clone(),
         shared_rt,
         units: move layout.units_out,
@@ -729,7 +766,8 @@ pub fn prepare_std_archive_ir(
 
 /// Compile `prepared.modules` with `host_cache = .None, backing_objs = .None` under explicit
 /// `(purpose, opt)` (`lto = Off`, `pgo = Off`), pack them into a deterministic `.a`, and publish
-/// both `libblood_std-<digest>.a` and `index.pack` atomically into `out_dir`.
+/// both `libblood_std-<digest>.a` and `index.pack` atomically into `out_dir`. `purpose` must
+/// match `prepared`'s `.Release` vs `.Dev`/`.Test` class.
 pub fn build_prepared_std_archive_at(
     prepared: StdArchivePrepared,
     row_key: blood_core.ContentDigest,
@@ -738,6 +776,10 @@ pub fn build_prepared_std_archive_at(
     opt: blood.drive_core.OptLevel,
     cc_path: str,
 ) -> BuiltStdArchive needs { std.os.Libc } fails { EmitFault } {
+    if std_archive_is_release(prepared.purpose) != std_archive_is_release(purpose) {
+        fail EmitFault.BodyGap { item: "std-archive", reason: "prepared IR purpose does not match archive spec" }
+    }
+    std_archive_check_pack_host(prepared.target, prepared.target_triple)?
     let (cc, spec) = std_archive_resolve_cc(cc_path, prepared.target_triple, purpose, opt)?
     let key = std_archive_key(row_key, prepared.emitter, spec)
     let clean_out = emit_trim_slash(out_dir)

@@ -195,7 +195,7 @@ test "system poll wakes on a real pipe, times out when it drains, and reports th
 
 /// The caller the platform plan needs, checked under `--strict`: it opens a queue through
 /// `std.sys.Poll`, registers a descriptor under its own token, waits into the list it owns, and
-/// closes the queue, with no `provide` and no refused `borrowed_view` (b3989).
+/// closes the queue, with no `provide` and no refused `borrowed_view`.
 priv fn caller_open_register_wait() needs { std.sys.Poll } fails { std.sys.IoError } {
     let p: std.sys.Poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -307,6 +307,21 @@ test "KeventBatch64 layout, EVFILT_USER builders, and pwait2 fallback predicates
     assert !std.sys.is_pwait2_unsupported(std.os.EBADF)
     assert std.sys.poll_timeout_ms(Option.Some(1)) == 1
     assert std.sys.poll_timeout_ms(Option.Some(150000)) == 1
+}
+
+test "a failed kernel wake releases the pending bit and allows another send" {
+    let cell = wake_cell_new_win(WAKE_NO_SOCK, WAKE_NO_SOCK, 42)
+    defer wake_cell_dec(cell)
+    let w = waker_make(cell)
+    defer w.release()
+    w.wake()
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    w.wake()
+    assert w.signal_count() == 2
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    // A drain may belong to a later successful wake that raced failure cleanup.
+    assert wake_consume(cell)
+    assert !wake_consume(cell)
 }
 
 test "Poll.Test deterministic waker coalesces, combines with fd events, and seals on close" {
@@ -598,6 +613,125 @@ test "system poll delivers more than 8 simultaneous pipe events in one batch" {
             seen[tok - 1] = true
         }
     }
+}
+
+test "a Linux queue skips epoll_pwait2 on older Bionic even with an interposed global wrapper" {
+    // Older Bionic without epoll_pwait2 anywhere -> WaitMs.
+    assert linux_wait_mode(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    ) is .WaitMs
+    // Older Bionic where an app or dependency exports an interposed epoll_pwait2 wrapper in the
+    // global scope, while Bionic's libc.so itself does not -> WaitMs (never raw SYS_epoll_pwait2).
+    assert linux_wait_mode(
+        { _ => 1 },
+        { _ => .Some(0) },
+    ) is .WaitMs
+    // Bionic detected, but libc.so could not be opened -> fail safe to WaitMs.
+    assert linux_wait_mode(
+        { _ => 1 },
+        { _ => .None },
+    ) is .WaitMs
+    // Bionic API 35+: libc.so itself exports epoll_pwait2 -> Pwait2.
+    assert linux_wait_mode(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "epoll_pwait2" { .Some(1) } else { .Some(0) } },
+    ) is .Pwait2
+    // Non-Bionic Linux (glibc/musl): skips libc.so lookup and probes the kernel.
+    let libc_probes: u64 = 0
+    assert linux_wait_mode(
+        { name => if name == "epoll_pwait2" { 1 } else { 0 } },
+        { _ => libc_probes = libc_probes + 1; .None },
+    ) is .Pwait2
+    assert linux_wait_mode(
+        { _ => 0 },
+        { _ => libc_probes = libc_probes + 1; .None },
+    ) is .Pwait2
+    assert libc_probes == 0
+    if !std.os.linux() {
+        assert linux_symbol("free") == 0
+        assert linux_lib_symbol("libc.so", "free") is .None
+    } else if linux_symbol("free") != 0 {
+        assert linux_symbol("__blood_absent_sym_probe") == 0
+    } else {
+        // Static musl has no dynamic symbol table; tolerate null dlsym and verify Pwait2 fallback.
+        assert linux_lib_symbol("libc.so", "free") is .None
+        assert linux_default_wait_mode() is .Pwait2
+    }
+    // Cached host default stays stable across repeated queries.
+    let first = linux_default_wait_mode()
+    assert linux_default_wait_mode() == first
+}
+
+test "linux_syscall_gate_probeable matches Bionic seccomp floors and ignores global wrappers" {
+    // Non-Bionic Linux (glibc/musl): skips libc.so lookup for every gate.
+    let libc_probes: u64 = 0
+    assert linux_syscall_gate_probeable(.IoUring, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert linux_syscall_gate_probeable(.Membarrier, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert linux_syscall_gate_probeable(.Statx, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert libc_probes == 0
+
+    // Exact Bionic marker symbol triggers gating (API 28 / Android 9 -> all false).
+    assert !linux_syscall_gate_probeable(
+        .IoUring,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => libc_probes += 1; .Some(1) },
+    )
+    assert libc_probes == 0
+    assert !linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    )
+    assert !linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    )
+
+    // Interposed global wrappers and unloadable libc.so both fail safe to false on Bionic.
+    assert !linux_syscall_gate_probeable(.Membarrier, { _ => 1 }, { _ => .Some(0) })
+    assert !linux_syscall_gate_probeable(.Statx, { _ => 1 }, { _ => .Some(0) })
+    assert !linux_syscall_gate_probeable(.IoUring, { _ => 1 }, { _ => .None })
+    assert !linux_syscall_gate_probeable(.Membarrier, { _ => 1 }, { _ => .None })
+    assert !linux_syscall_gate_probeable(.Statx, { _ => 1 }, { _ => .None })
+
+    // Bionic API 29 (Android 10): LIBC_Q exports android_get_device_api_level (membarrier allowed).
+    assert linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" { .Some(1) } else { .Some(0) } },
+    )
+    assert !linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" { .Some(1) } else { .Some(0) } },
+    )
+
+    // Bionic API 30+ (Android 11+): LIBC_R also exports statx; io_uring stays blocked.
+    assert linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" || name == "statx" {
+            .Some(1)
+        } else {
+            .Some(0)
+        } },
+    )
+    assert linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" || name == "statx" {
+            .Some(1)
+        } else {
+            .Some(0)
+        } },
+    )
+    assert !linux_syscall_gate_probeable(
+        .IoUring,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(1) },
+    )
 }
 
 test "system poll supports sub-millisecond timeouts without spinning and preserves WaitMs fallback" {
@@ -1771,19 +1905,21 @@ test "Poll.wait clears out before validation on Poll.Test and Poll.Live" {
         // Cross-target backend helpers clear out before returning ENOSYS.
         if !(std.os.target() is .MacOs) {
             let intr: bool = false
+            let timed: Option<u64> = .None
             out.push(stale)
             let nosys: bool = provide { std.os.KqueueSys } {
                 try {
-                    let _ = darwin_wait(-1, 0u64, mut out, Option.Some(0), mut intr)?
+                    let _ = darwin_wait(-1, 0, mut out, .Some(0), mut intr, mut timed)?
                     false
                 } catch {
                     std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.ENOSYS,
                 }
             }
-            assert nosys && out.len() == 0u64 && out.cap() == cap0
+            assert nosys && timed is .None && out.len() == 0 && out.cap() == cap0
         }
         if !(std.os.target() is .Windows) {
             out.push(stale)
+            sp.timed_out_ns = .Some(1)
             let nosys: bool = try {
                 let _ = win_poll_wait(mut sp, mut out, Option.Some(0))?
                 false
@@ -1791,6 +1927,7 @@ test "Poll.wait clears out before validation on Poll.Test and Poll.Live" {
                 std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.ENOSYS,
             }
             assert nosys && out.len() == 0u64 && out.cap() == cap0
+            assert sp.timed_out_ns is .None
         }
     }
 }
@@ -1909,5 +2046,216 @@ test "Poll.Test ReadySet delivers Hangup and Failed and clears with empty" {
         std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.of(.Readable))?
         std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.empty())?
         assert std.sys.Poll.wait(mut p, mut out, .Some(0u64))? == 0
+    }
+}
+
+test "Poll.Live wait budget drains on stalled clocks and clamps timeout credit" {
+    // `poll_timeout_finish` clamps to `timeout_ns` (even above `std.i32.MAX` ms), not one slice.
+    let big_cap = 4_000_000_000_000_000u64
+    let big_sum = 5_000_000_000_000_000u64
+    assert poll_timeout_finish(.None, .None) is .None
+    assert poll_timeout_finish(.None, .Some(40)) is .None
+    assert poll_timeout_finish(.Some(50), .None) is .Some(50)
+    assert poll_timeout_finish(.Some(30), .Some(40)) is .Some(30)
+    assert poll_timeout_finish(.Some(50), .Some(40)) is .Some(40)
+    assert poll_timeout_finish(.Some(big_sum), .Some(big_cap)) is .Some(4_000_000_000_000_000)
+
+    // `poll_step_timeout` caps looping steps at `std.i32.MAX` ms and any active rescue slice.
+    assert (poll_step_timeout(.Some(std.u64.MAX), .Plain, 0) ?? 0) == std.u64.MAX
+    assert poll_step_timeout(.Some(std.u64.MAX), .Plain, 5_000) is .Some(5_000)
+    assert poll_step_timeout(.Some(std.u64.MAX), .Unscoped, 0) is .Some(2_147_483_647_000_000)
+    assert poll_step_timeout(.None, .Unscoped, 0) is .None
+    assert poll_step_timeout(.None, .Unscoped, 5_000) is .Some(5_000)
+    assert poll_step_timeout(.Some(50_000), .Live { slice_ns: 20_000 }, 10_000) is .Some(10_000)
+    assert poll_step_timeout(.Some(50_000), .Live { slice_ns: 20_000 }, 0) is .Some(20_000)
+    assert poll_step_timeout(.None, .Plain, std.u64.MAX) is .Some(2_147_483_647_000_000)
+
+    // Stalled non-zero clock, backward reading, and catch-up without double-charging.
+    let t0 = 1_000_000_000u64
+    let b0 = poll_budget_start(.Some(50_000), t0)
+    let b1 = poll_budget_charge(b0, t0, .Some(20_000))
+    assert poll_budget_left(b1) is .Some(30_000)
+    let b_back = poll_budget_charge(b1, t0 - 500, .Some(20_000))
+    assert poll_budget_left(b_back) is .Some(10_000)
+    let b_done = poll_budget_charge(b_back, t0, .Some(10_000))
+    assert poll_budget_left(b_done) is .Some(0)
+    assert poll_timeout_finish(b_done.served, .Some(50_000)) is .Some(50_000)
+    let b_catch = poll_budget_charge(b1, t0 + 25_000, .Some(10_000))
+    assert poll_budget_left(b_catch) is .Some(25_000)
+
+    // Single budget across a lagging clock (+1 ns every 50 slices) drains in exactly 100 slices.
+    let lag = poll_budget_start(.Some(2_000_000), t0)
+    for i in 1u64..101u64 {
+        let reading = t0 + i / 50
+        lag = poll_budget_charge(lag, reading, .Some(20_000))
+    }
+    assert poll_budget_left(lag) is .Some(0)
+    assert poll_timeout_finish(lag.served, .Some(2_000_000)) is .Some(2_000_000)
+
+    // Failed `0` baseline pins sleep-only accounting across `0 -> t0`; `u64.MAX` never overflows.
+    let z0 = poll_budget_start(.Some(10_000), 0)
+    let z1 = poll_budget_charge(z0, t0, .Some(4_000))
+    assert poll_budget_left(z1) is .Some(6_000)
+    assert poll_budget_left(poll_budget_observe(z1)) is .Some(6_000)
+    let mx = poll_budget_charge(poll_budget_start(.Some(std.u64.MAX), 0), std.u64.MAX, .Some(10))
+    assert (poll_budget_left(mx) ?? 0) == std.u64.MAX - 10
+
+    // Early-returning slice plus re-wait clamps accumulated credit to `timeout_ns`.
+    let e0 = poll_budget_start(.Some(10_000), t0)
+    let e1 = poll_budget_charge(e0, t0 + 9_900, .Some(10_000))
+    assert poll_budget_left(e1) is .Some(100)
+    let e2 = poll_budget_charge(e1, t0 + 10_000, .Some(100))
+    assert poll_timeout_finish(e2.served, .Some(10_000)) is .Some(10_000)
+
+    // `poll_budget_step` executes the real bounded nap on the 64th zero-credit stalled return and
+    // credits the completed nap into `served` so outer callers (`wait_any`) cannot multiply it.
+    let nap_cap = std.rt.WAIT_FALLBACK_INIT_NS
+    let p_cur = poll_budget_start(.Some(nap_cap + 500), 0)
+    for _ in 0u32..63u32 {
+        let (stepped, napped) = poll_budget_step(p_cur, .None)
+        assert !napped
+        p_cur = stepped
+    }
+    assert p_cur.served is .None
+    let (p_nap, did_nap) = poll_budget_step(p_cur, .None)
+    assert did_nap
+    assert poll_budget_left(p_nap) is .Some(500)
+    assert (p_nap.served ?? 0) == nap_cap
+
+    // Zero and unbounded budgets never nap past the 64-retry threshold; credit still records.
+    let z_cur = poll_budget_start(.Some(0), 0)
+    let inf_cur = poll_budget_start(.None, 0)
+    for _ in 0u32..65u32 {
+        let (z_next, z_nap) = poll_budget_step(z_cur, .None)
+        assert !z_nap
+        assert poll_budget_left(z_next) is .Some(0)
+        assert z_next.served is .None
+        z_cur = z_next
+        let (inf_next, inf_nap) = poll_budget_step(inf_cur, .None)
+        assert !inf_nap
+        assert poll_budget_left(inf_next) is .None
+        assert inf_next.served is .None
+        inf_cur = inf_next
+    }
+    let (z_step, z_nap) = poll_budget_step(z_cur, .Some(0))
+    assert !z_nap
+    assert poll_budget_left(z_step) is .Some(0)
+    assert z_step.served is .Some(0)
+    let (inf, inf_nap) = poll_budget_step(inf_cur, .Some(25))
+    assert !inf_nap
+    assert poll_budget_left(poll_budget_observe(inf)) is .None
+    assert poll_timeout_finish(inf.served, .None) is .Some(25)
+
+    // Empty-set `system_wait` (covering Windows' empty-set sleep branch) and sleep-only
+    // `system_wait_loop` drain both record exact timeout credit before any wake channel attaches.
+    if !(std.os.target() is .Wasm) {
+        provide { std.sys.Poll.Live } {
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            assert p.wake_cell == 0
+            let out: Vec<std.sys.PollEvent> = []
+            let saw_empty = false
+            for _ in 0..4 {
+                let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(1_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert n == 0
+                assert p.timed_out_ns is .Some(1_000_000)
+                saw_empty = true
+                break
+            }
+            assert saw_empty
+
+            let saw_loop = false
+            for _ in 0..4 {
+                let init = poll_budget_start(.Some(2_000_000), 0)
+                let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait_loop(mut p, mut out, .Some(2_000_000), .Unscoped, init)?
+                }
+                if p.was_interrupted() { continue }
+                assert n == 0
+                assert p.timed_out_ns is .Some(2_000_000)
+                saw_loop = true
+                break
+            }
+            assert saw_loop
+        }
+    }
+}
+
+test "Poll.Live records kernel timeout credit only on genuine zero-event waits" {
+    assert poll_served_cap_ns(.None) is .None
+    assert poll_served_cap_ns(.Some(0)) is .Some(0)
+    assert poll_served_cap_ns(.Some(500)) is .Some(500)
+    assert poll_served_cap_ns(.Some(std.u64.MAX)) is .Some(2_147_483_647_000_000)
+
+    assert poll_timeout_add(.None, .None) is .None
+    assert poll_timeout_add(.Some(20), .None) is .Some(20)
+    assert poll_timeout_add(.None, .Some(0)) is .Some(0)
+    assert poll_timeout_add(.Some(20), .Some(30)) is .Some(50)
+    assert poll_timeout_add(.Some(std.u64.MAX), .Some(1)) is .Some(std.u64.MAX)
+
+    provide { std.sys.Poll.Test } {
+        let mp = std.sys.Poll.open()?
+        let out: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut mp, mut out, .Some(1_000_000))? == 0
+        assert mp.timed_out_ns is .None
+        std.sys.Poll.close(mut mp)?
+        assert mp.timed_out_ns is .None
+    }
+
+    if !(std.os.target() is .Wasm) {
+        provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            // Open the internal cancellation wake channel via one short scoped wait.
+            let setup_ok = scope {
+                try {
+                    let _ = std.sys.Poll.wait(mut p, mut out, .Some(1_000_000))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            assert setup_ok && p.wake_cell != 0
+            // A stale cancellation signal is drained silently by `system_wait` (returning 0 with no
+            // `EINTR`), so it must not record timeout credit even for a 100 ms finite wait.
+            std.rt.poll_cancel_wake(p.wake_cell)
+            let saw_stale = false
+            for _ in 0..4 {
+                let stale_n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(100_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert stale_n == 0 && out.is_empty() && p.timed_out_ns is .None
+                saw_stale = true
+                break
+            }
+            assert saw_stale
+
+            // `poll_clear_wait_status` clears both `interrupted` and `timed_out_ns` on a live
+            // system queue so a wrapper skipping `Poll.Live` cannot inherit either field.
+            p.interrupted = true
+            p.timed_out_ns = .Some(42)
+            poll_clear_wait_status(mut p)
+            assert !p.was_interrupted() && p.timed_out_ns is .None
+
+            // A quiet finite wait records its exact kernel timeout credit, and `close` clears it.
+            let saw_timeout = false
+            for _ in 0..4 {
+                let quiet_n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(1_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert quiet_n == 0 && p.timed_out_ns is .Some(1_000_000)
+                saw_timeout = true
+                break
+            }
+            assert saw_timeout
+            std.sys.Poll.close(mut p)?
+            assert p.timed_out_ns is .None
+        }
     }
 }

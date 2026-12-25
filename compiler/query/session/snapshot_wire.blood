@@ -1,6 +1,6 @@
 namespace blood.query;
 
-priv const CLOSE_CACHE_VERSION: u32 = 4u32
+priv const CLOSE_CACHE_VERSION: u32 = 5
 priv const CLOSE_BUCKETS: u64 = 64u64
 priv const CLOSE_PAR_BUCKETS_MIN: u64 = 4u64
 priv const CLOSE_PAR_UNITS_MIN: u64 = 64u64
@@ -63,24 +63,9 @@ priv struct CloseContractMeta {
     priv fields_digest: Option<blood_core.ContentDigest>
 }
 
-@derive(bind.Pack)
-priv struct CloseTestWire {
-    priv lin: blood.ingest.Lineage
-    priv name: str
-    priv run_id: blood.Hash
-    priv unit_id: blood.link.UnitId
-}
-
-@derive(bind.Pack)
-priv enum CloseEntryWire {
-    Main { lineage: blood.ingest.Lineage, name: str, entry_unit: u64 }
-    Tests { cases: Vec<CloseTestWire>, dispatch_unit: u64 }
-    Exports { exports: Vec<CloseTestWire> }
-}
-
 /// Exact identity of a published cache seal used to prove unchanged slices of a `CloseManifest`
 /// without relying on file timestamps.
-@derive(Eq, bind.Pack, Copy)
+@derive(Eq, bind.Pack)
 priv struct CloseSealRef {
     priv pin: CacheStamp
     priv domains: StageDomains
@@ -106,7 +91,7 @@ priv struct CloseManifest {
     priv target_digest: blood_core.ContentDigest
     priv std_meta_seen: Option<blood_core.ContentDigest>
     priv request: LinkRequest
-    priv entry: CloseEntryWire
+    priv entry: BundleEntry
     priv total_units: u64
     priv dispatch_hash: Option<blood.Hash>
     priv tail_digest: blood_core.ContentDigest
@@ -191,6 +176,19 @@ priv struct PendingCloseWrite {
     priv buckets: Vec<(u64, Vec<u8>, blood_core.ContentDigest)>
     priv tail: Option<(Vec<u8>, blood_core.ContentDigest)>
     priv manifest: CloseManifest
+    priv prior: Option<CloseManifest.Head> = .None
+}
+
+/// Commit-time header of a verified `CloseManifest` frame, keyed by its BLAKE3 frame trailer digest
+/// so `close_commit_pending_write` skips re-inflating and re-unpacking the full manifest when the
+/// file on disk is unchanged. Construct only from a verified decode of the frame whose trailer is
+/// `digest`.
+@derive(Eq)
+priv struct CloseManifest.Head {
+    priv digest: blood_core.ContentDigest
+    priv seal: CloseSealRef
+    priv tail_digest: blood_core.ContentDigest
+    priv buckets: Vec<CloseBucketRef>
 }
 
 priv struct RawLazyChecked {
@@ -272,10 +270,6 @@ priv fn close_live_fence_holds(owner: blood.store_v2.Session, cache_pin: CacheSt
     live && owner.owner() == guard.expected_owner && CacheStamp.of(owner) == guard.pin && cache_pin == guard.pin
 }
 
-priv fn close_link_req_eq(a: LinkRequest, b: LinkRequest) -> bool {
-    a.roots == b.roots && a.target == b.target && a.exports == b.exports && a.state == b.state
-}
-
 priv fn close_frame_encode(tag: str, raw: [u8]) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
     let scratch = std.compress.zstd.CompressScratch.new()
     close_frame_encode_with(tag, raw, mut scratch)
@@ -328,12 +322,33 @@ priv fn close_frame_encode_with(tag: str, raw: [u8], mut scratch: std.compress.z
     .Some((move out, digest))
 }
 
-priv fn close_frame_decode(tag: str, bytes: [u8], expected: Option<blood_core.ContentDigest>) -> Option<Vec<u8>> {
-    if bytes.len < CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER || bytes.len > QUERY_UNPACK_LIMIT { return .None }
-    let end = bytes.len - CLOSE_FRAME_TRAILER
+/// Verify frame length bounds, optional expected trailer, and tagged BLAKE3 digest, returning the
+/// payload end offset (excluding the trailer) and the verified trailer digest.
+priv fn close_frame_verify(
+    tag: str,
+    bytes: [u8],
+    expected: Option<blood_core.ContentDigest>,
+) -> Option<(u64, blood_core.ContentDigest)> {
+    let min_len = CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER
+    if bytes.len() < min_len || bytes.len() > QUERY_UNPACK_LIMIT { return .None }
+    let end = bytes.len() - CLOSE_FRAME_TRAILER
     let stored = blood_core.ContentDigest.load_le(bytes, end) ?? return .None
     if expected is .Some(want) && stored != want { return .None }
     if blood_core.digest(tag, bytes[0..end]) != stored { return .None }
+    .Some((end, stored))
+}
+
+priv fn close_frame_decode(
+    tag: str,
+    bytes: [u8],
+    expected: Option<blood_core.ContentDigest>,
+) -> Option<Vec<u8>> {
+    let (end, _) = close_frame_verify(tag, bytes, expected) ?? return .None
+    close_frame_decode_verified(bytes, end)
+}
+
+/// Decode a frame whose bounds and trailer digest were already checked by `close_frame_verify`.
+priv fn close_frame_decode_verified(bytes: [u8], end: u64) -> Option<Vec<u8>> {
     let flags = bytes[0]
     let plain_len = std.bytes.load_u64_le(bytes, 1)
     if plain_len > QUERY_UNPACK_LIMIT { return .None }
@@ -372,17 +387,70 @@ priv fn close_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     .Some(out.into_vec())
 }
 
-priv fn close_file_matches_frame(path: str, tag: str, expected: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+/// Verify that `path` holds a frame matching `tag` and `expected` without inflating the payload.
+/// Callers pass a digest from a frame already encoded or decoded in this process.
+priv fn close_file_matches_frame(
+    path: str,
+    tag: str,
+    expected: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } {
     let raw = close_read_file(path) ?? return false
-    close_frame_decode(tag, raw.view_of(), .Some(expected)) is .Some(_)
+    close_frame_verify(tag, raw.view_of(), .Some(expected)) is .Some(_)
 }
 
-priv fn close_read_manifest(path: str) -> Option<CloseManifest> needs { std.sys.Fs } {
-    let raw = close_read_file(path) ?? return .None
-    let plain = close_frame_decode(CLOSE_MANIFEST_TAG, raw.view_of(), .None) ?? return .None
-    let manifest = (try blood_core.unpacked_within<CloseManifest>(plain.view_of(), QUERY_UNPACK_LIMIT)).ok() ?? return .None
-    if manifest.version != CLOSE_CACHE_VERSION || manifest.buckets.len() != CLOSE_BUCKETS { return .None }
+priv fn close_manifest_head(
+    digest: blood_core.ContentDigest,
+    manifest: CloseManifest,
+) -> CloseManifest.Head {
+    CloseManifest.Head {
+        digest,
+        seal: manifest.seal.clone(),
+        tail_digest: manifest.tail_digest,
+        buckets: manifest.buckets.clone(),
+    }
+}
+
+priv fn close_decode_manifest_verified(bytes: [u8], end: u64) -> Option<CloseManifest> {
+    let plain = close_frame_decode_verified(bytes, end) ?? return .None
+    let manifest = (try blood_core.unpacked_within<CloseManifest>(
+        plain.view_of(), QUERY_UNPACK_LIMIT,
+    )).ok() ?? return .None
+    if manifest.version != CLOSE_CACHE_VERSION || manifest.buckets.len() != CLOSE_BUCKETS {
+        return .None
+    }
     .Some(move manifest)
+}
+
+priv fn close_read_manifest_with_digest(
+    path: str,
+) -> Option<(CloseManifest, blood_core.ContentDigest)> needs { std.sys.Fs } {
+    let raw = close_read_file(path) ?? return .None
+    let bytes = raw.view_of()
+    let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
+    let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
+    .Some((move manifest, digest))
+}
+
+/// Read the commit-time header of `path`. When `prior` matches the verified BLAKE3 frame digest of
+/// the bytes currently on disk, reuse `prior` without re-inflating or re-unpacking the manifest;
+/// otherwise decode and validate the full frame.
+priv fn close_read_manifest_head(
+    path: str,
+    move prior: Option<CloseManifest.Head>,
+) -> Option<CloseManifest.Head> needs { std.sys.Fs } {
+    let raw = close_read_file(path) ?? return .None
+    let bytes = raw.view_of()
+    let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
+    if move prior is .Some(head) {
+        if head.digest == digest { return .Some(move head) }
+    }
+    let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
+    .Some(CloseManifest.Head {
+        digest,
+        seal: move manifest.seal,
+        tail_digest: manifest.tail_digest,
+        buckets: move manifest.buckets,
+    })
 }
 
 /// `blood_core.packed(close_origin_wire_owned(move o))` without cloning an instance key: the derived
@@ -502,32 +570,6 @@ priv fn close_unit_from_wire(move w: FinalUnitWire) -> FinalUnit {
             id: w.content, unit: move w.unit, refs: move w.refs
             nominals: move w.nominals, symbol: move w.symbol
             origin: close_origin(w.origin), inst_digest: w.inst_digest
-        }
-    }
-}
-
-priv fn close_entry_to_wire(entry: BundleEntry) -> CloseEntryWire {
-    match entry {
-        .Main { lineage, name, entry_unit } => .Main { lineage, name: name.clone(), entry_unit }
-        .Tests { cases, dispatch_unit } => .Tests {
-            cases: [CloseTestWire { lin: c.lin, name: c.name.clone(), run_id: c.run_id, unit_id: c.unit_id } for c in cases]
-            dispatch_unit
-        }
-        .Exports { exports } => .Exports {
-            exports: [CloseTestWire { lin: c.lin, name: c.name.clone(), run_id: c.run_id, unit_id: c.unit_id } for c in exports]
-        }
-    }
-}
-
-priv fn close_entry_from_wire(w: CloseEntryWire) -> BundleEntry {
-    match w {
-        .Main { lineage, name, entry_unit } => .Main { lineage, name: name.clone(), entry_unit }
-        .Tests { cases, dispatch_unit } => .Tests {
-            cases: [ClosedTest { lin: c.lin, name: c.name.clone(), run_id: c.run_id, unit_id: c.unit_id } for c in cases]
-            dispatch_unit
-        }
-        .Exports { exports } => .Exports {
-            exports: [ClosedTest { lin: c.lin, name: c.name.clone(), run_id: c.run_id, unit_id: c.unit_id } for c in exports]
         }
     }
 }

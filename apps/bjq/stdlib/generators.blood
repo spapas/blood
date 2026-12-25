@@ -128,6 +128,16 @@ priv struct LoopWork {
     priv stack: buf<LoopFrame>,
     priv steps: u64,
     priv pending: u64,
+    priv held: Option<HeldFault> = .None,
+}
+
+/// Holds a fault until the branches made before it have run. Every frame still waiting comes
+/// after the fault, so none of them is ever reached.
+priv fn LoopWork.hold(mut work: LoopWork, move held: HeldFault) {
+    drain_loop_frames(mut work.stack)
+    drop_held_fault(mut work.held)
+    work.pending = 0
+    work.held = .Some(move held)
 }
 
 priv fn drain_loop_frames(mut stack: buf<LoopFrame>) {
@@ -227,12 +237,16 @@ priv fn step_while_branch(
     let nexts: buf<Value> = std.buf.new<Value>();
     defer { drain_buf_iter(mut nexts) }
     if rem > 0u64 {
-        try { eval_into(mut ast, step, state, mut nexts)? } catch {
-            err => { drop_value_iter(move state); fail err },
-        };
-        work.stack.push(LoopFrame { state: move state, branches: LoopBranches.WhileRest(rem) })
+        let held = eval_held(mut ast, step, state, mut nexts)
+        if move held is .Some(fault) {
+            drop_value_iter(move state)
+            work.hold(move fault)
+        } else {
+            work.stack.push(LoopFrame { state: move state, branches: .WhileRest(rem) })
+        }
     } else {
-        eval_owned_into(mut ast, step, move state, mut nexts)?
+        let held = eval_owned_held(mut ast, step, move state, mut nexts)
+        if move held is .Some(fault) { work.hold(move fault) }
     }
     if nexts.len() == 0u64 {
         check_last_sink_item_depth(mut sink, at, conts.len(), start_len)?;
@@ -274,12 +288,16 @@ priv fn step_until_branch(
     let nexts: buf<Value> = std.buf.new<Value>();
     defer { drain_buf_iter(mut nexts) }
     if tail.len() > 0u64 {
-        try { eval_into(mut ast, step, state, mut nexts)? } catch {
-            err => { drop_value_iter(move state); fail err },
-        };
-        work.stack.push(LoopFrame { state: move state, branches: LoopBranches.UntilRest(move tail) })
+        let held = eval_held(mut ast, step, state, mut nexts)
+        if move held is .Some(fault) {
+            drop_value_iter(move state)
+            work.hold(move fault)
+        } else {
+            work.stack.push(LoopFrame { state: move state, branches: .UntilRest(move tail) })
+        }
     } else {
-        eval_owned_into(mut ast, step, move state, mut nexts)?
+        let held = eval_owned_held(mut ast, step, move state, mut nexts)
+        if move held is .Some(fault) { work.hold(move fault) }
     }
     push_next_loop_states(mut nexts, mut work, LoopKind.Until)?;
     false
@@ -303,7 +321,7 @@ priv fn loop_limited(
         steps: 0u64,
         pending: 1u64,
     };
-    defer { drain_loop_frames(mut work.stack) }
+    defer { drain_loop_frames(mut work.stack); drop_held_fault(mut work.held) }
     while work.stack.len() > 0u64 {
         let frame: LoopFrame = work.stack.pop();
         let state: Value = move frame.state;
@@ -326,9 +344,8 @@ priv fn loop_limited(
             LoopBranches.Eval => {
                 let conds: buf<Value> = std.buf.new<Value>();
                 defer { drain_buf_iter(mut conds) }
-                try { eval_into(mut ast, cond, state, mut conds)? } catch {
-                    err => { drop_value_iter(move state); fail err },
-                };
+                let held = eval_held(mut ast, cond, state, mut conds)
+                if move held is .Some(fault) { work.hold(move fault) }
                 match kind {
                     LoopKind.While => {
                         let count: u64 = drain_while_truthy_count(mut conds);
@@ -377,6 +394,7 @@ priv fn loop_limited(
     if kind is LoopKind.While {
         check_last_sink_item_depth(mut sink, at, conts.len(), start_len)?
     }
+    if !sink_reached(sink, stop) { raise_held(mut ast, mut work.held)? }
 }
 
 /// `while(cond; update)` streamed: every state runs through the rest of the pipe as it is made,
@@ -421,25 +439,12 @@ priv fn repeat_limited(
     stop: Option<u64>,
     mut sink: EvalSink,
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
-    let count: u64 = 0u64;
+    let count: u64 = 0
     loop {
         if sink_reached(sink, stop) { return }
         if count >= MAX_LOOP_STEPS { fail runtime("repeat ran too long") }
-        count = count + 1u64;
-        let vals: buf<Value> = std.buf.new<Value>();
-        eval_into(mut ast, expr, v, mut vals)?;
-        reverse_buf(mut vals);
-        try {
-            while vals.len() > 0u64 {
-                if sink_reached(sink, stop) { break }
-                let val: Value = vals.pop();
-                eval_pipe_owned_limited(mut ast, conts, at, move val, stop, mut sink)?
-            }
-        } catch {
-            err => { drain_buf_iter(mut vals); fail err },
-        }
-        drain_buf_iter(mut vals);
-        if sink_reached(sink, stop) { return }
+        count += 1
+        eval_stage_limited(mut ast, expr, conts, at, v, stop, mut sink)?
     }
 }
 
@@ -657,10 +662,14 @@ priv fn nth_by_into(
 
 /// `first(f)`: the first output of f, and nothing when f makes none.
 priv fn first_by_into(mut ast: Ast, expr: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    if !multiple(ast.flow, expr) {
+        eval_into(mut ast, expr, input, mut out)?
+        return
+    }
     let got: buf<Value> = std.buf.new<Value>();
     defer { drain_buf_iter(mut got) }
     eval_limited_buf(mut ast, expr, input, .Some(1u64), mut got)?;
-    if got.len() > 0u64 { out.push(clone_value(got.get(0u64))) }
+    if got.len() > 0 { out.push(take_slot_null(mut got, 0)) }
 }
 
 priv fn isempty_by_into(mut ast: Ast, expr: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {

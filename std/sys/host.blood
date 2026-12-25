@@ -172,6 +172,12 @@ pub shareable service std.sys.Stdio default std.sys.SystemStdio {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
     /// Writes all of `bytes` to standard output. A failure names `"<stdout>"`.
     fn write_out(bytes: [u8]) fails { std.sys.IoError };
+    /// Receives a zero cursor and records the accepted prefix even on failure. The default
+    /// can only record a successful whole write.
+    priv fn write_out_progress(bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        written = bytes.len()
+    }
     /// Writes all of `bytes` to standard error. A failure names `"<stderr>"`.
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError };
     /// Writes `s` and a newline to standard error in one write; a failed write is dropped.
@@ -200,18 +206,49 @@ pub shareable service std.sys.Stdio default std.sys.SystemStdio {
     fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "<stdin>")
     }
+    /// Writes all of `bytes` to standard output without letting a closed stdout pipe kill the
+    /// process via `SIGPIPE` when `SIGPIPE` is at `SIG_DFL` (Blood's startup default).
+    ///
+    /// On [[std.sys.SystemStdio]], empty `bytes` returns immediately without calling into the OS,
+    /// and any failure names `"<stdout>"`. Linux blocks `SIGPIPE` on only the calling thread via
+    /// `pthread_sigmask` around the write to descriptor `1`, drains a resulting broken-pipe signal
+    /// via zero-timeout `sigtimedwait` (preserving a `SIGPIPE` that was already blocked and
+    /// pending on entry), and unblocks `SIGPIPE` only if it started unblocked and draining
+    /// succeeded; macOS acquires a process-wide refcounted `F_SETNOSIGPIPE` guard on stdout's
+    /// open file description (fd `1`) under `SIG_TBL_LOCK` (`RtRoot[ROOT_SIGNALS_TABLE]`),
+    /// releasing the lock before writing and restoring `0` when the last concurrent caller exits
+    /// if the `0 -> 1` caller observed it clear, propagating any `fcntl` error before writing;
+    /// Windows and WebAssembly have no `SIGPIPE` and write directly. Because macOS tracks fd `1`
+    /// and fd `2` in separate refcount slots, this assumes fd `1` is not concurrently swapped via
+    /// `dup2` and does not share an open file description with fd `2` (such as `2>&1`), where the
+    /// first owning slot to exit can restore `0` while a concurrent write on the other descriptor
+    /// is still in flight.
+    ///
+    /// Layers inheriting the default body (neither overriding this op nor forwarding it with `..`)
+    /// delegate directly to [[std.sys.Stdio.write_out]]: the default body performs no descriptor
+    /// `1` or signal-mask operations of its own and propagates any `IoError` from `write_out`
+    /// unchanged. Forwarding wrappers using `..` without overriding this op forward it to the
+    /// captured `Stdio` provider, bypassing any `write_out` override on the wrapper.
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+    }
     /// Writes all of `bytes` to standard error without letting a closed stderr pipe kill the
     /// process via `SIGPIPE` when `SIGPIPE` is at `SIG_DFL` (Blood's startup default).
     ///
     /// On [[std.sys.SystemStdio]], empty `bytes` returns immediately without calling into the OS;
     /// Linux blocks `SIGPIPE` on only the calling thread via `pthread_sigmask` around the write
-    /// to descriptor `2` and drains any broken-pipe signal via zero-timeout `sigtimedwait` before
-    /// unblocking; macOS acquires a process-wide refcounted `F_SETNOSIGPIPE` guard on stderr's
+    /// to descriptor `2`, drains a resulting broken-pipe signal via zero-timeout `sigtimedwait`
+    /// (preserving a `SIGPIPE` that was already blocked and pending on entry), and unblocks
+    /// `SIGPIPE` only if it started unblocked and draining succeeded; macOS acquires a
+    /// process-wide refcounted `F_SETNOSIGPIPE` guard on stderr's
     /// open file description (fd `2`) under `SIG_TBL_LOCK` (`RtRoot[ROOT_SIGNALS_TABLE]`),
     /// releasing the lock before writing and restoring `0` when the last concurrent caller exits
-    /// if the `0 -> 1` caller observed it clear (assuming fd `2` is not concurrently swapped via
-    /// `dup2`), propagating any `fcntl` error before writing; Windows and WebAssembly have no
-    /// `SIGPIPE` and write directly.
+    /// if the `0 -> 1` caller observed it clear, propagating any `fcntl` error before writing;
+    /// Windows and WebAssembly have no `SIGPIPE` and write directly. Because macOS tracks fd `1`
+    /// and fd `2` in separate refcount slots, this assumes fd `2` is not concurrently swapped via
+    /// `dup2` and does not share an open file description with fd `1` (such as `2>&1`), where the
+    /// first owning slot to exit can restore `0` while a concurrent write on the other descriptor
+    /// is still in flight.
     ///
     /// Layers that do not override this op delegate to [[std.sys.Stdio.write_err_bytes]] without
     /// touching descriptor `2` or the thread's signal mask. A failure names `"<stderr>"`.
@@ -253,22 +290,45 @@ priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes:
     }
 }
 
-priv fn sys_write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
-    let tok = if bytes.len > 0u64 { stdio_enter_blocking() } else { std.rt.block_token_none() };
-    defer std.rt.exit_blocking(tok);
-    if std.os.target() is .Windows {
-        try {
-            win_write_std(2i32, bytes)?
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, "<stderr>"),
-        }
-    } else {
-        try {
-            provide { std.os.Libc } { std.os.write_raw_all(2, bytes)? }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, "<stderr>"),
-        }
+priv fn write_stdio(
+    output: StdioOutput,
+    bytes: [u8],
+    mut written: u64,
+) fails { std.sys.IoError } requires written == 0 {
+    if bytes.len() == 0 { return }
+    let tok = stdio_enter_blocking()
+    defer std.rt.exit_blocking(tok)
+    try {
+        write_std_raw(stdio_output_fd(output), bytes, mut written)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, stdio_output_label(output)),
     }
+}
+
+priv fn sys_write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+    let written: u64 = 0
+    write_stdio(.Stderr, bytes, mut written)?
+}
+
+priv fn write_stdio_no_sigpipe(output: StdioOutput, bytes: [u8]) fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    if std.os.target() is .MacOs {
+        try {
+            darwin_stdio_nosigpipe_enter(output, DARWIN_F_GETNOSIGPIPE, DARWIN_F_SETNOSIGPIPE)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, stdio_output_label(output)),
+        }
+        defer darwin_stdio_nosigpipe_exit(output, DARWIN_F_SETNOSIGPIPE)
+        let written: u64 = 0
+        write_stdio(output, bytes, mut written)?
+        return
+    }
+    if std.os.target() is .Linux {
+        linux_write_fd_no_sigpipe(stdio_output_fd(output), stdio_output_label(output), bytes)?
+        return
+    }
+    let written: u64 = 0
+    write_stdio(output, bytes, mut written)?
 }
 
 /// Terminal-query call `std.sys.SystemStdio.is_tty` makes (`isatty(3)`).
@@ -307,35 +367,19 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
         }
     }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
-        let tok = if bytes.len > 0u64 { stdio_enter_blocking() } else { std.rt.block_token_none() };
-        defer std.rt.exit_blocking(tok);
-        if std.os.target() is .Windows {
-            try {
-                win_write_std(1i32, bytes)?
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, "<stdout>"),
-            }
-        } else {
-            try {
-                provide { std.os.Libc } { std.os.write_raw_all(1, bytes)? }
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, "<stdout>"),
-            }
-        }
+        let written: u64 = 0
+        write_stdio(.Stdout, bytes, mut written)?
+    }
+    fn write_out_progress(bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+        write_stdio(.Stdout, bytes, mut written)?
     }
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
         sys_write_err_bytes(bytes)?
     }
     fn eprintln(s: str) {
-        let line: str = s.clone();
-        line.push("\n");
-        let tok = stdio_enter_blocking();
-        defer std.rt.exit_blocking(tok);
-        if std.os.target() is .Windows {
-            let _ = try win_write_std(2i32, line)
-        } else {
-            provide { std.os.Libc } { let _ = try std.os.write_raw_all(2, line) }
-        }
+        let line = s.clone()
+        line.push("\n")
+        let _ = try sys_write_err_bytes(line)
     }
     fn is_tty(fd: i32) -> bool {
         if fd < 0 {
@@ -361,23 +405,11 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
             sys_read_stdin_fd_max(0i32, mut into, max_bytes)?
         }
     }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        write_stdio_no_sigpipe(.Stdout, bytes)?
+    }
     fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
-        if bytes.len == 0u64 { return };
-        if std.os.target() is .MacOs {
-            try {
-                darwin_stderr_nosigpipe_enter(DARWIN_F_GETNOSIGPIPE, DARWIN_F_SETNOSIGPIPE)?
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, "<stderr>"),
-            };
-            defer darwin_stderr_nosigpipe_exit(DARWIN_F_SETNOSIGPIPE);
-            sys_write_err_bytes(bytes)?;
-            return
-        };
-        if std.os.target() is .Linux {
-            linux_write_fd_no_sigpipe(2i32, bytes)?;
-            return
-        };
-        sys_write_err_bytes(bytes)?
+        write_stdio_no_sigpipe(.Stderr, bytes)?
     }
 }
 
@@ -471,12 +503,14 @@ pub fn std.sys.Stdio.read_all_bytes(cap: u64) -> std.bytes.Bytes needs { std.sys
 /// Writes `bytes` to standard output, returning `false` only for `std.sys.IoKind.BrokenPipe`
 /// (how the system layer reports `EPIPE`); any other `IoError` propagates with its kind and path.
 ///
-/// Unlike [[std.sys.Stdio.write_err_bytes_no_sigpipe]], `write_out` on `SystemStdio` does not
-/// suppress `SIGPIPE`, and Blood does not alter its inherited disposition at startup (defaulting
-/// to `SIG_DFL` unless inherited as `SIG_IGN`). On POSIX, when `SIGPIPE` has its default
-/// disposition, call `std.sys.Process.ignore_sigpipe()` (on the native `std.sys.SystemProcess`
-/// layer) or hold `std.sys.ignore_sigpipe_scoped()` before writing to a pipe so a closed reader
-/// yields `EPIPE` (`false`) instead of terminating the process.
+/// Unlike [[std.sys.Stdio.write_out_no_sigpipe]] and [[std.sys.Stdio.write_err_bytes_no_sigpipe]],
+/// `write_out` on `SystemStdio` does not suppress `SIGPIPE`, and Blood does not alter its
+/// inherited disposition at startup (defaulting to `SIG_DFL` unless inherited as `SIG_IGN`). On
+/// POSIX, when `SIGPIPE` has its default disposition, call `std.sys.Process.ignore_sigpipe()`
+/// (on the native `std.sys.SystemProcess` layer) or hold `std.sys.ignore_sigpipe_scoped()` before
+/// writing to a pipe so a closed reader yields `EPIPE` (`false`) instead of terminating the
+/// process, or call [[std.sys.Stdio.write_out_no_sigpipe]] directly and handle
+/// `std.sys.IoKind.BrokenPipe`.
 pub fn std.sys.Stdio.write_out_or_broken_pipe(bytes: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     try {
         std.sys.Stdio.write_out(bytes)?
@@ -609,14 +643,25 @@ priv const DARWIN_PENDIN: u64 = 0x2000_0000u64;
 /// no terminal fails `Other` with `ENOTTY` (or `ENODEV` for `/dev/null` on Darwin); negative
 /// descriptors fail `EBADF`, and WebAssembly fails `ENOSYS`.
 pub service std.sys.Tty default std.sys.Tty.Live {
+    /// Returns the terminal's visible size in cells (and pixels when available; `0` on Windows).
+    /// Uses `TIOCGWINSZ` on POSIX and Win32 `GetConsoleScreenBufferInfo` (`srWindow`) on
+    /// Windows (console output handles are queried directly; validated console input handles
+    /// query `CONOUT$`; console handles without read access fail `IoKind.Denied`, translated from
+    /// `EACCES` by `io_of`); fails `Other` with `ENOSYS` on Wasm.
     fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError };
     /// Puts `fd` in raw mode: bytes arrive one at a time, unechoed and unedited. Uses
     /// `TCGETS`/`TCSETSF` (`cfmakeraw` bits) on Linux, `cfmakeraw` + `tcsetattr(TCSAFLUSH)` on
     /// macOS, and Win32 `GetConsoleMode`/`SetConsoleMode` on Windows (input console handles only;
-    /// console output handles fail `ENOTTY`); fails `ENOSYS` on Wasm.
-    /// Returns the mode it replaced, for `restore`.
+    /// console output handles fail `ENOTTY`, and write-only console handles without read access
+    /// fail `IoKind.Denied`, translated from `EACCES` via `win_tty_console_mode`), clearing
+    /// `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT` and setting
+    /// `ENABLE_VIRTUAL_TERMINAL_INPUT` (retrying without `ENABLE_VIRTUAL_TERMINAL_INPUT` if
+    /// `SetConsoleMode` returns `ERROR_INVALID_PARAMETER` on a legacy console, and best-effort
+    /// restoring the prior mode on failure); fails `Other` with `ENOSYS` on Wasm. Returns the mode
+    /// it replaced, for `restore`.
     fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError };
-    /// Puts back a mode `raw_mode` returned.
+    /// Puts back a mode `raw_mode` returned. On Windows, write-only console handles without read
+    /// access fail `IoKind.Denied` (translated from `EACCES` via `win_tty_console_mode`).
     fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError };
 }
 
@@ -728,11 +773,11 @@ priv fn tty_sigpipe_pending() -> bool fails { std.os.Errno } {
 
 /// Writes `bytes` to `fd` on Linux while blocking `SIGPIPE` on only the calling thread via
 /// `pthread_sigmask` and draining any broken-pipe signal via zero-timeout `sigtimedwait` before
-/// unblocking (Blood leaves `SIGPIPE` at `SIG_DFL` at startup).
-priv fn linux_write_fd_no_sigpipe(fd: i32, bytes: [u8]) fails { std.sys.IoError } {
+/// unblocking (Blood leaves `SIGPIPE` at `SIG_DFL` at startup). Any failure names `label`.
+priv fn linux_write_fd_no_sigpipe(fd: i32, label: str, bytes: [u8]) fails { std.sys.IoError } {
     if bytes.len == 0u64 { return }
     if !(std.os.target() is .Linux) {
-        fail std.sys.io_of(std.os.ENOSYS, "<stderr>")
+        fail std.sys.io_of(std.os.ENOSYS, label)
     }
     // Enter blocking before masking SIGPIPE so any carrier or rescue thread spawned via pool_block_hint does not inherit a blocked mask.
     let tok: std.rt.BlockToken = stdio_enter_blocking()
@@ -741,23 +786,23 @@ priv fn linux_write_fd_no_sigpipe(fd: i32, bytes: [u8]) fails { std.sys.IoError 
     let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
     let brc: i32 = provide { TtyPipeSys } { TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, set, mut old) }
     if brc != 0i32 {
-        fail std.sys.io_of(brc, "<stderr>")
+        fail std.sys.io_of(brc, label)
     }
     let was_blocked: bool = (old.words[0] & TTY_SIGPIPE_BIT) != 0u64
     let had_pending: bool = if was_blocked {
         try {
             tty_sigpipe_pending()?
         } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, "<stderr>"),
+            std.os.Errno { code } => fail std.sys.io_of(code, label),
         }
     } else {
         false
     }
     let res: Result<(), std.sys.IoError> = try {
         provide { std.os.Libc } { std.os.write_raw_all(fd, bytes)? }
-        Result.Ok(())
+        .Ok(())
     } catch {
-        std.os.Errno { code } => Result.Err(std.sys.io_of(code, "<stderr>")),
+        std.os.Errno { code } => .Err(std.sys.io_of(code, label)),
     }
     let may_have_sigpipe: bool = match res {
         Result.Err(e) => e.kind == std.sys.IoKind.BrokenPipe,
@@ -989,33 +1034,13 @@ pub fn std.sys.Tty.prompt_no_echo(
 
 /// The machine's terminal: `ioctl` (`TIOCGWINSZ`, plus Linux `TCGETS`/`TCSETSF`) through
 /// `std.os.Libc`, Darwin `termios` through `std.sys.TtySys` (each retrying `EINTR`), and Win32
-/// `GetConsoleMode`/`SetConsoleMode` on Windows.
+/// `GetConsoleMode`/`SetConsoleMode`/`GetConsoleScreenBufferInfo` on Windows.
 pub layer std.sys.Tty.Live: std.sys.Tty {
     fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
-        if std.os.target() is .Windows | .Wasm {
-            fail std.sys.io_of(std.os.ENOSYS, "")
-        };
-        let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] };
-        loop {
-            let got: std.os.Attempt<()> = try {
-                provide { std.os.Libc } { std.os.Libc.ioctl(fd.raw, std.os.TIOCGWINSZ, mut value)? };
-                std.os.Attempt.Done { value: () }
-            } catch {
-                std.os.Errno { code } => std.os.interrupted(code),
-            };
-            match got {
-                std.os.Attempt.Done { .. } => break,
-                std.os.Attempt.Again => continue,
-                std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
-            }
-        };
-        let cells: u32 = std.os.SockValue.load_u32_le(value, 0);
-        let pixels: u32 = std.os.SockValue.load_u32_le(value, 4);
-        std.sys.Winsize {
-            rows: (cells & 65535).to_u16(),
-            cols: (cells >> 16).to_u16(),
-            x_pixels: (pixels & 65535).to_u16(),
-            y_pixels: (pixels >> 16).to_u16(),
+        try {
+            provide { std.os.Libc } { std.os.term_winsize(fd.raw)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
         }
     }
     fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {

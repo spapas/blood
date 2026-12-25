@@ -28,8 +28,8 @@ let wire = w.finish()
 `fixed32`, `sfixed32`, `float`, `fixed64`, `sfixed64`, `double`, `string`, `bytes`.
 `float`/`double` omit only `+0.0` raw bits, so `-0.0` and NaN are written.
 
-Use `present_<type>` to always emit the tag for `optional` fields and active oneof arms, even at
-the default value. `message(field, payload)` always emits the tag and length, so an empty
+Use `present_<type>` for optional fields, active oneof arms and map entry keys and values,
+including defaults. `message(field, payload)` always emits the tag and length, so an empty
 submessage keeps presence. `group(field, payload)` writes start tag, content and matching end
 tag. Packed numeric writers (`packed_uint32`, `packed_uint64`, `packed_int32`,
 `packed_int64`, `packed_sint32`, `packed_sint64`, `packed_bool`, `packed_enum_i32`,
@@ -49,11 +49,11 @@ count unchanged on error.
 let r = proto.Reader.new(data, opts)?
 while r.next(data)? is .Some(f) {
     match f.number() {
-        1 => msg.run_id = r.string(data, f)?,
-        2 => msg.stage = Stage.from_i32(r.enum_i32(data, f)?),
-        3 => msg.duration_ms = .Some(r.uint64(data, f)?),
-        4 => r.read_repeated_uint32(data, f, mut msg.counts)?,
-        5 => {
+        1 if f.wire() is .LengthDelimited => msg.run_id = r.string(data, f)?,
+        2 if f.wire() is .Varint => msg.stage = Stage.from_i32(r.enum_i32(data, f)?),
+        3 if f.wire() is .Varint => msg.duration_ms = .Some(r.uint64(data, f)?),
+        4 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_uint32(data, f, mut msg.counts)?,
+        5 if f.wire() is .LengthDelimited => {
             let sub = r.child(data, f)?
             // decode field 5's submessage with `sub` and the same `data`
         },
@@ -140,8 +140,8 @@ pub fn Child.merge_reader(move c: Child, mut r: proto.Reader, data: [u8])
     let out: Child = c
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 => out.a = r.int32(data, f)?,
-            2 => out.note = r.string(data, f)?,
+            1 if f.wire() is .Varint => out.a = r.int32(data, f)?,
+            2 if f.wire() is .LengthDelimited => out.note = r.string(data, f)?,
             _ => r.keep_unknown(data, f, mut out.unknown)?,
         }
     }
@@ -149,15 +149,20 @@ pub fn Child.merge_reader(move c: Child, mut r: proto.Reader, data: [u8])
 }
 ```
 
+Generated decoders treat a known number with an incompatible wire type as unknown.
+Malformed payloads on a matching wire type still fail. Packable repeated fields accept
+both packed and unpacked values regardless of the schema's encoding preference.
+
 Open enums emit `Unknown(i32)` and an explicit `impl std.Default` (Blood does not derive
 `Default` on enums). Nested messages use `r.child` + `Type.merge_reader` so repeated
-occurrences merge; map entries are child readers with key 1/value 2 defaults. The hand-written
-codecs in `codec_tests.blood` exercise this pattern against exact wire vectors.
+occurrences merge. Map entries use a child reader and supply defaults for missing keys
+(field 1) and values (field 2). The [generated codec tests](../../apps/bproto/generated_tests.blood)
+check these rules against exact wire vectors.
 
 ## Tests
 
 ```sh
-blood test pkg/proto/
+blood test apps/bproto/ pkg/proto/
 ```
 
 Vectors include the Protobuf encoding guide's `uint64 150` (`08 96 01`), `"testing"`,

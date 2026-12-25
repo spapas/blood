@@ -1,5 +1,5 @@
 /// Worker layer-shareability, spawn, and callback-argument crossing checks for `crossing.blood`.
-/// Covers service/layer reachability (`cx_worker_layers`, `cx_layer_violation`), `cx_spawn`, `cx_callback_arg`, and `cx_multi_arm_slot`.
+/// Covers service/layer reachability (`cx_worker_layers`, `cx_layer_violation`), `cx_spawn`, `cx_thread_spawn`, `cx_callback_arg`, and `cx_multi_arm_slot`.
 namespace blood.own;
 
 /// Whether `row` is a Blood service a `CallbackShareable` worker closure may forward
@@ -11,6 +11,22 @@ priv fn cx_blood_service_shareable(env: blood.Sigs, row: u32) -> bool {
         shareable || origin == STD_TASKS_ORIGIN
     } else {
         true
+    }
+}
+
+/// Whether `row` is a resolved non-foreign Blood `Service` that a detached thread may reach
+/// (`shareable service` or `std.tasks.Tasks`). Unlike `cx_blood_service_shareable`, non-service
+/// and foreign rows return `false` so `Layer.services` fails closed under `ServiceCrossing.Stateless`.
+priv fn cx_layer_service_shareable(env: blood.Sigs, row: u32) -> bool {
+    row.to_u64() < env.sig_count()
+        && env.sig_view(row.to_u64()).node is .Service { foreign: false, .. }
+        && cx_blood_service_shareable(env, row)
+}
+
+priv fn cx_service_violation(req: ServiceCrossing) -> Option<blood.WorkerViolation> {
+    match req {
+        .Scoped | .Shareable => cx_not_portable()
+        .Stateless => .Some(.DetachedService)
     }
 }
 
@@ -134,7 +150,7 @@ priv fn cx_bound_need_unshareable(owner: blood.cfg.Cfg, self_row: Option<u32>, e
 @derive(Copy)
 priv enum LayerVisit { Unseen, Visiting, Done }
 
-priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, oracle: CalleeOracle, ci: blood.ClosureId, require_shareable: bool, mut seen: Vec<LayerVisit>, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, oracle: CalleeOracle, ci: blood.ClosureId, req: ServiceCrossing, mut seen: Vec<LayerVisit>, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
     let i = blood.Ordinal.index(ci)
     // A closure nests only inside another: one reached again inside itself, or an id outside the
     // table, is a malformed graph, never a job that reaches nothing.
@@ -157,15 +173,15 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
                 }
                 if bad is Option.None {
                     bad = for ev in evidence {
-                        if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, require_shareable, mut bounds)? is Option.Some { value: v } { break Option.Some { value: v } }
+                        if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, req, mut bounds)? is .Some(v) { break .Some(v) }
                     } else { Option.None }
                 }
-                if bad is Option.None && require_shareable && cx_callee_blood_unshareable(owner, self_row, env, callee) {
-                    bad = cx_not_portable()
+                if bad is .None && !(req is .Scoped) && cx_callee_blood_unshareable(owner, self_row, env, callee) {
+                    bad = cx_service_violation(req)
                 }
                 bad
             }
-            blood.cfg.Op.Closure { closure, .. } => cx_worker_layers(root, owner, self_row, env, oracle, closure, require_shareable, mut seen, mut bounds)?
+            .Closure { closure, .. } => cx_worker_layers(root, owner, self_row, env, oracle, closure, req, mut seen, mut bounds)?
             _ => Option<blood.WorkerViolation>.None
         }
         if held is Option.Some { return held }
@@ -174,32 +190,36 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
     // the site keeps the evidence the call passed.
     for sc in body.spliced_calls {
         for ev in sc.evidence {
-            if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, require_shareable, mut bounds)? is Option.Some(v) { return Option.Some(v) }
+            if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, req, mut bounds)? is .Some(v) { return .Some(v) }
         }
-        if require_shareable && cx_callee_blood_unshareable(owner, self_row, env, sc.callee) {
-            return cx_not_portable()
+        if !(req is .Scoped) && cx_callee_blood_unshareable(owner, self_row, env, sc.callee) {
+            return cx_service_violation(req)
         }
     }
     seen[i] = .Done
     Option<blood.WorkerViolation>.None
 }
 
-/// Checks evidence row `ev` for worker shareability: rejects non-`Shareable+Portable` layer state,
-/// foreign `extern service`s not marked `shareable`, and a layer or impl whose ops reach one (its
-/// published `FactsSig.unshared_extern`, a stateless `SystemEnv` included, or declared unshared
-/// `needs`/`op_needs`); records `SlotBoundKind.ServiceShareable` for open `needs` and trait bounds
+/// Checks evidence row `ev` under `req`: rejects non-`Shareable+Portable` layer state (or any
+/// layer state at all under `ServiceCrossing.Stateless`), foreign `extern service`s not marked
+/// `shareable`, and a layer or impl whose ops reach one (its published `FactsSig.unshared_extern`,
+/// a stateless `SystemEnv` included, or declared unshared `needs`/`op_needs`); records
+/// `ServiceStateless` (under `Stateless`) or `ServiceShareable` for open `needs` and trait bounds
 /// (including `bound != 0`, since `put_type_params_with` can sort a real trait past a marker like
-/// `std.Copy` — e.g. `blood.query.frontier_share<S: std.Copy + Stage>`). `cx_generics_ev_range`
-/// conservatively checks every bound of `param` at call sites until `SlotBound` stores a bound ordinal.
-priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, depth: u32, require_shareable: bool, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+/// `std.Copy`, e.g. `blood.query.frontier_share<S: std.Copy + Stage>`). Under `Stateless`, also
+/// fails closed on unresolved or unexpected `Evidence.Impl` rows (admitting only structural marker
+/// `SigNode.Trait` rows) and requires every service of a non-empty `Layer.services` to resolve and
+/// be `shareable` or `std.tasks.Tasks`. `cx_generics_ev_range` conservatively checks every bound of
+/// `param` at call sites until `SlotBound` stores a bound ordinal.
+priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, depth: u32, req: ServiceCrossing, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
     let i = blood.Ordinal.index(ev)
     if depth > 64 || i >= g.evidence.len() { fail sg_malformed(0) }
     match g.evidence[i] {
         blood.Evidence.Bound { param, .. } => {
-            if require_shareable && cx_bound_need_unshareable(owner, self_row, env, param) {
-                return cx_not_portable()
+            if !(req is .Scoped) && cx_bound_need_unshareable(owner, self_row, env, param) {
+                return cx_service_violation(req)
             }
-            note_slot_bound(mut bounds, blood.SlotBound { slot: param, kind: blood.SlotBoundKind.ServiceShareable })
+            note_slot_bound(mut bounds, blood.SlotBound { slot: param, kind: service_crossing_bound(req) })
             return .None
         }
         blood.Evidence.Impl { slot, args, inner } => {
@@ -207,29 +227,42 @@ priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Opt
             if impl_evidence_slot(env, slot) is .Some(si) && si < oracle.slot_sigs.len() && oracle.slot_sigs[si] is .Some(ls) && ls.unshared_extern is .Some(origin) {
                 return .Some(blood.WorkerViolation.UnsharedExtern { origin })
             }
-            let inner_require = require_shareable
+            let inner_req = req
             if blood.row_from(env, std.u32.MAX, slot) is .Some(row) && row.to_u64() < env.sig_count() {
                 let sig = env.sig_view(row.to_u64())
                 match sig.node {
-                    blood.SigNode.Service { origin, foreign: true, shareable } =>
+                    .Service { origin, foreign: true, shareable, .. } =>
                         if !shareable { return .Some(blood.WorkerViolation.UnsharedExtern { origin }) }
-                    blood.SigNode.Layer { services, needs, .. } => {
-                        let strict = require_shareable || cx_layer_is_tasks(env, row, services)
-                        inner_require = strict
+                    .Layer { services, needs, state, .. } => {
+                        let strict: ServiceCrossing = if req is .Scoped && cx_layer_is_tasks(env, row, services) { .Shareable } else { req }
+                        inner_req = strict
                         if blood.layer_has_state(sig) {
+                            if strict is .Stateless {
+                                return .Some(.DetachedLayerState { field: state[0].name.clone() })
+                            }
                             if layer_thread_local(g.header.hash, g.types, env, mut m, row, args, mut bounds)? is .Some(field) { return .Some(blood.WorkerViolation.LayerState { field }) }
                         }
                         if sg_needs_unshared(env, row, needs) is .Some(origin) {
                             return .Some(blood.WorkerViolation.UnsharedExtern { origin })
                         }
-                        if strict && cx_needs_blood_unshareable(env, row, needs) {
-                            return cx_not_portable()
+                        if !(strict is .Scoped) && cx_needs_blood_unshareable(env, row, needs) {
+                            return cx_service_violation(strict)
                         }
-                        if strict && services.len() != 0 {
-                            let ok = for sp in services {
-                                if blood.row_from(env, row, sp) is .Some(sr) && cx_blood_service_shareable(env, sr) { break true }
-                            } else { false }
-                            if !ok { return cx_not_portable() }
+                        match strict {
+                            .Scoped => ()
+                            .Shareable => if services.len() != 0 {
+                                let ok = for sp in services {
+                                    if blood.row_from(env, row, sp) is .Some(sr) && cx_blood_service_shareable(env, sr) { break true }
+                                } else { false }
+                                if !ok { return cx_service_violation(strict) }
+                            }
+                            .Stateless => {
+                                if services.len() == 0 { return cx_service_violation(strict) }
+                                for sp in services {
+                                    let .Some(sr) = blood.row_from(env, row, sp) else { return cx_service_violation(strict) }
+                                    if !cx_layer_service_shareable(env, sr) { return cx_service_violation(strict) }
+                                }
+                            }
                         }
                     }
                     blood.SigNode.Impl { op_needs, .. } => {
@@ -238,18 +271,25 @@ priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Opt
                                 return .Some(blood.WorkerViolation.UnsharedExtern { origin })
                             }
                         }
-                        if require_shareable {
+                        if !(req is .Scoped) {
                             for on in op_needs {
                                 if cx_needs_blood_unshareable(env, row, on.needs) {
-                                    return cx_not_portable()
+                                    return cx_service_violation(req)
                                 }
                             }
                         }
                     }
-                    _ => ()
+                    .Trait => {
+                        if req is .Stateless && !blood.structural_trait_sig(sig) {
+                            return cx_service_violation(req)
+                        }
+                    }
+                    _ => if req is .Stateless { return cx_service_violation(req) }
                 }
+            } else if req is .Stateless {
+                return cx_service_violation(req)
             }
-            for child in inner { if cx_layer_violation(g, owner, self_row, env, mut m, oracle, child, depth + 1, inner_require, mut bounds)? is .Some(v) { return .Some(v) } }
+            for child in inner { if cx_layer_violation(g, owner, self_row, env, mut m, oracle, child, depth + 1, inner_req, mut bounds)? is .Some(v) { return .Some(v) } }
             .None
         }
     }
@@ -272,28 +312,15 @@ priv fn cx_tasks_op(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.OpId, name:
 
 /// The one write of a never-mutated root local, so its value is statically known.
 priv fn cx_fill_source(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> Option<blood.cfg.TempId> {
-    let p = g.places.rows[blood.Ordinal.index(place)]
-    let blood.cfg.Root.Local { local } = p.root else { return Option<blood.cfg.TempId>.None }
-    if p.steps.len() != 0 { return Option<blood.cfg.TempId>.None }
-    let found: Option<blood.cfg.TempId> = Option.None
-    for op in g.ops.rows {
-        match op {
-            blood.cfg.Op.Fill { dst, src } => if g.places.rows[blood.Ordinal.index(dst)].root == p.root {
-                if found is Option.Some || g.places.rows[blood.Ordinal.index(dst)].steps.len() != 0 { return Option<blood.cfg.TempId>.None }
-                found = Option.Some(src)
-            }
-            blood.cfg.Op.Bind { local: bound, site } => if bound == local {
-                if found is Option.Some { return Option.None }
-                let src = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
-                let blood.cfg.Root.Temp { temp } = src.root else { return Option.None }
-                if src.steps.len() != 0 { return Option.None }
-                found = Option.Some(temp)
-            }
-            _ => ()
-        }
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() { return .None }
+    let p = g.places.rows[pi]
+    let .Local { local } = p.root else { return .None }
+    if p.steps.len() != 0 { return .None }
+    match blood.cfg.local_writes(g, local, .MutOnly) {
+        .Once { src } => src
+        .Unwritten | .Mutated => .None
     }
-    for site in g.uses.rows { if site.how is blood.cfg.Use.Mut && g.places.rows[blood.Ordinal.index(site.place)].root == p.root { return Option<blood.cfg.TempId>.None } }
-    found
 }
 
 /// The closure literal a worker operand names, through at most `CX_WORKER_HOPS` reads of
@@ -327,36 +354,188 @@ priv fn cx_worker_closure(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, a
 /// `all`/`race` result slot (`Portable`). A fork's view of the body's own callable formal
 /// (`par_map`'s `f`) is no value to judge here: it records `CallbackShareable` on that formal,
 /// and each caller proves it of the closure it passes (`cx_callback_arg`).
-priv fn cx_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, at_root: bool, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>, op: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+priv fn cx_spawn(
+    g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>,
+    at_root: bool, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle,
+    defs: Vec<Option<blood.cfg.OpId>>, op: blood.cfg.OpId, site: blood.Site,
+    args: Vec<blood.cfg.Arg>, mut bounds: Vec<blood.SlotBound>,
+) -> Option<CheckDiag> fails { blood.Unsupported } {
     let n = blood.Ordinal.index(op).to_u32()
     if args.len() < 2 { fail sg_malformed(n) }
-    let ci = cx_worker_closure(g, defs, args[1]) ?? return cx_not_portable()
+    let ci = cx_worker_closure(g, defs, args[1])
+        ?? return .Some(cx_worker_diag(site, .CaptureNotPortable))
     if blood.Ordinal.index(ci) >= g.closures.rows.len() { fail sg_malformed(n) }
-    let seen: Vec<LayerVisit> = Vec.filled(root.closures.rows.len(), LayerVisit.Unseen)
-    if cx_worker_layers(root, owner, self_row, env, oracle, ci, false, mut seen, mut bounds)? is Option.Some(v) { return Option.Some(v) }
+    let seen: Vec<LayerVisit> = Vec.filled(root.closures.rows.len(), .Unseen)
+    if cx_worker_layers(
+        root, owner, self_row, env, oracle, ci, .Scoped, mut seen, mut bounds,
+    )? is .Some(v) {
+        return .Some(cx_worker_diag(site, v))
+    }
     let cl = g.closure(ci)
     let child_memo = type_memo_new()
     for body_op in cl.body.ops.rows {
-        if body_op is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.CellStoreAt, type_args, .. } && type_args.len() == 1 {
-            if !cx_meets(cl.body, env, mut child_memo, type_args[0], blood.SlotBoundKind.Portable, mut bounds)? { return cx_not_portable() }
+        if body_op is .Intrinsic { row: .CellStoreAt, type_args, .. } && type_args.len() == 1 {
+            if !cx_meets(cl.body, env, mut child_memo, type_args[0], .Portable, mut bounds)? {
+                return .Some(cx_worker_diag(site, .CaptureNotPortable))
+            }
         }
     }
     for k in 0..cl.captures.len() {
         let cap = cl.captures[k]
         if blood.Ordinal.index(cap) >= g.locals.rows.len() { fail sg_malformed(n) }
         let ty = g.local_of(cap).ty
-        let how = if k < cl.capture_modes.len() { cl.capture_modes[k] } else { blood.Binder.View }
+        let how: blood.Binder = if k < cl.capture_modes.len() { cl.capture_modes[k] } else { .View }
+        let multi_arm = how is .Mut && cx_multi_arm_slot(g, env, op, ci, cap)
         let ok = match how {
-            blood.Binder.View => if at_root && blood.Ordinal.index(cap) < g.header.param_count.to_u64() && cx_callable(g, ty) {
-                note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(cap).to_u32(), kind: blood.SlotBoundKind.CallbackShareable })
+            .View => if at_root && blood.Ordinal.index(cap) < g.header.param_count.to_u64()
+                && cx_callable(g, ty)
+            {
+                note_slot_bound(mut bounds, blood.SlotBound {
+                    slot: blood.Ordinal.index(cap).to_u32(), kind: .CallbackShareable,
+                })
                 true
-            } else { cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Shareable, mut bounds)? }
-            blood.Binder.Move => cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Portable, mut bounds)?
-            blood.Binder.Mut => cx_multi_arm_slot(g, env, op, ci, cap) && cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Portable, mut bounds)?
+            } else { cx_meets(g, env, mut m, ty, .Shareable, mut bounds)? }
+            .Move => cx_meets(g, env, mut m, ty, .Portable, mut bounds)?
+            .Mut => multi_arm && cx_meets(g, env, mut m, ty, .Portable, mut bounds)?
         }
-        if !ok { return cx_not_portable() }
+        if !ok {
+            let violation: blood.WorkerViolation =
+                if how is .View && declared_linear_capture(g, env, ty) { .LinearCapture }
+                else { .CaptureNotPortable }
+            let capture: Option<WorkerCapture> = if multi_arm {
+                .None
+            } else {
+                match g.local_of(cap).pres_local {
+                    .Some(pres_local) => .Some(WorkerCapture {
+                        pres_local, mode: how, ty: blood.detach_ty(g.types, ty),
+                    })
+                    .None => .None
+                }
+            }
+            return .Some(cx_worker_diag(site, violation, capture))
+        }
     }
-    Option<blood.WorkerViolation>.None
+    .None
+}
+
+/// Explain only the declaration's own rule, not linearity inherited from a field
+/// or a synchronization type with its own crossing rule.
+priv fn declared_linear_capture(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId) -> bool {
+    let .Some(blood.TyNode.Named { slot, .. }) = g.type_node(ty) else { return false }
+    let row = blood.row_at(env, slot) ?? return false
+    let sig = env.sig_view(row.to_u64())
+    let origin = sig_origin(sig) ?? return false
+    crossing_nominal_rule(origin, sig) is .Linear
+}
+
+/// Whether `ty` is a non-forwarding `TyNode.Closure` (copied by value as a 16-byte `{ code, env }`
+/// pair in task packets). `TyNode.Fn` stays excluded because `fn` values remain outside
+/// `Portable`/`Shareable` crossing checks (`CrossingNode.One` in `types/classify.blood`) and
+/// `CallbackDetached` only traces `TyNode.Closure` formals.
+priv fn cx_detached_closure_ty(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    g.type_node(ty) is .Some(.Closure { forwards_fails: false, .. })
+}
+
+/// Whether `ty` has the `() -> ()` non-forwarding closure shape that both LLVM and the dev backend
+/// pack as a self-contained by-value task packet.
+priv fn cx_task_packet_ty(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    match g.type_node(ty) {
+        .Some(.Closure { params, ret, forwards_fails: false }) =>
+            params.len() == 0 && g.type_node(ret) is .Some(.Unit)
+        _ => false
+    }
+}
+
+/// `Threads.spawn_raw(job, ...)`: the sealed wrapper closure runs on a dedicated OS thread that
+/// may outlive the caller's frame. Requires a traceable, non-inline `() -> ()` closure with
+/// `CallbackAdapter.None`, `ServiceCrossing.Stateless` reach, and strictly `Binder.View` captures
+/// limited to:
+/// - an unwritten root `Binder.View` `TyNode.Closure { forwards_fails: false }` formal with
+///   `Portable` parameter and return types (recording `CallbackDetached` on that formal), or
+/// - an immutable non-parameter `u64` local (parameters are excluded so instantiated `u64`
+///   layer-state parameters cannot slip through).
+/// To prevent hiding `cell_load_at`/`cell_store_at` inside a helper, the wrapper body may contain
+/// no nested `Op.Closure`, no `spliced_calls`, no `Op.Call` except `Callee.Local` targeting one of
+/// those validated captured closure formals, and no `Op.Intrinsic` other than `CellLoadAt` or
+/// `CellStoreAt` with `Portable` payload types.
+priv fn cx_thread_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, scope: CrossingScope, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>, op: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+    let n = blood.Ordinal.index(op).to_u32()
+    if args.len() < 1 { fail sg_malformed(n) }
+    if !cx_task_packet_ty(g, sg_arg_ty(g, args[0])) { return cx_detached_capture() }
+    let ci = cx_worker_closure(g, defs, args[0]) ?? return cx_detached_capture()
+    if blood.Ordinal.index(ci) >= g.closures.rows.len() { fail sg_malformed(n) }
+    let cl = g.closure(ci)
+    if cl.params.len() != 0 || cl.inline is .Some || !(cl.adapter is .None) { return cx_detached_capture() }
+    if !(cl.body.type_node(cl.ret) is .Some(.Unit)) { return cx_detached_capture() }
+    if cl.capture_modes.len() != 0 && cl.capture_modes.len() != cl.captures.len() { return cx_detached_capture() }
+    let pending: Vec<blood.SlotBound> = []
+    let entries: Vec<u32> = []
+    let at_root = scope is .Root && !g.header.lifted
+    for k in 0..cl.captures.len() {
+        let cap = cl.captures[k]
+        let idx = blood.Ordinal.index(cap)
+        if idx >= g.locals.rows.len() { fail sg_malformed(n) }
+        let how: blood.Binder = if k < cl.capture_modes.len() { cl.capture_modes[k] } else { .View }
+        if !(how is .View) { return cx_detached_capture() }
+        let loc = g.local_of(cap)
+        if idx < g.header.param_count.to_u64() {
+            if !at_root || !(loc.binder is .View) || !blood.cfg.local_immutable(g, cap, .Unwritten, .AnyNonView) {
+                return cx_detached_capture()
+            }
+            let .Some(.Closure { params, ret, forwards_fails: false }) = g.type_node(loc.ty) else {
+                return cx_detached_capture()
+            }
+            for p in params {
+                if !cx_meets(g, env, mut m, p.ty, .Portable, mut pending)? { return cx_not_portable() }
+            }
+            if !cx_meets(g, env, mut m, ret, .Portable, mut pending)? { return cx_not_portable() }
+            let slot = idx.to_u32()
+            note_slot_bound(mut pending, blood.SlotBound { slot, kind: .CallbackDetached })
+            if !entries.contains(slot) { entries.push(slot) }
+        } else {
+            let is_u64 = g.type_node(loc.ty) is .Some(.Int { signed: false, bits: 64u8 })
+            if loc.binder is .Mut || !is_u64 || !blood.cfg.local_immutable(g, cap, .AtMostOnce, .AnyNonView) {
+                return cx_detached_capture()
+            }
+        }
+    }
+    let seen: Vec<LayerVisit> = Vec.filled(root.closures.rows.len(), .Unseen)
+    if cx_worker_layers(root, owner, self_row, env, oracle, ci, .Stateless, mut seen, mut pending)? is .Some(v) { return .Some(v) }
+    if cl.body.spliced_calls.len() != 0 { return cx_not_portable() }
+    let child_memo = type_memo_new()
+    for body_op in cl.body.ops.rows {
+        match body_op {
+            .Closure => return cx_not_portable()
+            .Call { callee, .. } => {
+                if !(callee is .Local { local } && entries.contains(local)) {
+                    return cx_not_portable()
+                }
+            }
+            .Intrinsic { dst, row, args: iargs, type_args } => {
+                // `Want.CellValue` also allows `view T` on a `cell_load_at` declaration, so check
+                // the actual result/value type alongside `type_args[0]` when they differ.
+                let val_ty = match row {
+                    .CellLoadAt => {
+                        let di = blood.Ordinal.index(dst)
+                        if type_args.len() != 1 || di >= cl.body.temps.rows.len() { fail sg_malformed(n) }
+                        cl.body.temps.rows[di]
+                    }
+                    .CellStoreAt => {
+                        if type_args.len() != 1 || iargs.len() != 2 { fail sg_malformed(n) }
+                        sg_arg_ty(cl.body, iargs[1])
+                    }
+                    _ => return cx_not_portable()
+                }
+                if !cx_meets(cl.body, env, mut child_memo, type_args[0], .Portable, mut pending)?
+                    || (val_ty != type_args[0] && !cx_meets(cl.body, env, mut child_memo, val_ty, .Portable, mut pending)?) {
+                    return cx_not_portable()
+                }
+            }
+            _ => ()
+        }
+    }
+    for b in pending { note_slot_bound(mut bounds, b) }
+    .None
 }
 
 priv fn cx_callable(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
@@ -380,23 +559,39 @@ priv fn cx_arg_local(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, arg: b
     match p.root { blood.cfg.Root.Local { local } => Option.Some(local), _ => Option<blood.LocalId>.None }
 }
 
-/// A call's argument for a callee formal bound `CallbackShareable`: the callee runs it on worker
-/// threads while this body waits. A closure literal (or a named function, written as one) must
-/// reach no unshared extern service or thread-local layer, and capture only by view. Concrete
-/// captures are scoped to the call; open ones still require `Shareable` at every instantiation.
-priv fn cx_callback_arg(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, at_root: bool, env: blood.Sigs, domains: BodyDomains, mut m: TypeMemo, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>, args: Vec<blood.cfg.Arg>, slot: u32, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+/// A call's argument for a callee formal bound `CallbackShareable` (`Scoped`) or
+/// `CallbackDetached` (`Detached`). `Scoped` allows view captures while the caller waits (open
+/// captures require `Shareable`). `Detached` may outlive the caller's frame, so it requires
+/// `ServiceCrossing.Stateless` reach and zero captures (no inline block or failure adapter), or
+/// direct forwarding of an unwritten root `Binder.View` non-forwarding `TyNode.Closure` formal.
+priv fn cx_callback_arg(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, at_root: bool, env: blood.Sigs, domains: BodyDomains, mut m: TypeMemo, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>, args: Vec<blood.cfg.Arg>, slot: u32, kind: CallbackCrossing, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
     let k = slot.to_u64()
     if k >= args.len() { fail sg_malformed(0) }
-    if cx_arg_local(g, defs, args[k]) is Option.Some(local) && blood.Ordinal.index(local) < g.header.param_count.to_u64() && cx_callable(g, g.local_of(local).ty) {
-        if !at_root { return cx_not_portable() }
-        note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(local).to_u32(), kind: blood.SlotBoundKind.CallbackShareable })
-        return Option<blood.WorkerViolation>.None
+    if cx_arg_local(g, defs, args[k]) is .Some(local) && blood.Ordinal.index(local) < g.header.param_count.to_u64() && cx_callable(g, g.local_of(local).ty) {
+        match kind {
+            .Scoped => if !at_root { return cx_not_portable() }
+            .Detached => {
+                let loc = g.local_of(local)
+                if !at_root || g.header.lifted || !(loc.binder is .View) || !cx_detached_closure_ty(g, loc.ty) || !blood.cfg.local_immutable(g, local, .Unwritten, .AnyNonView) {
+                    return cx_detached_capture()
+                }
+            }
+        }
+        note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(local).to_u32(), kind: callback_crossing_bound(kind) })
+        return .None
     }
-    let ci = cx_worker_closure(g, defs, args[k]) ?? return cx_not_portable()
+    let ci = cx_worker_closure(g, defs, args[k]) ?? return match kind { .Scoped => cx_not_portable(), .Detached => cx_detached_capture() }
     if blood.Ordinal.index(ci) >= g.closures.rows.len() { fail sg_malformed(0) }
-    let seen: Vec<LayerVisit> = Vec.filled(root.closures.rows.len(), LayerVisit.Unseen)
-    if cx_worker_layers(root, owner, self_row, env, oracle, ci, true, mut seen, mut bounds)? is Option.Some(v) { return Option.Some(v) }
+    let seen: Vec<LayerVisit> = Vec.filled(root.closures.rows.len(), .Unseen)
+    let req: ServiceCrossing = match kind { .Scoped => .Shareable, .Detached => .Stateless }
+    if cx_worker_layers(root, owner, self_row, env, oracle, ci, req, mut seen, mut bounds)? is .Some(v) { return .Some(v) }
     let cl = g.closure(ci)
+    if kind is .Detached {
+        if cl.captures.len() != 0 || cl.capture_modes.len() != 0 || cl.inline is .Some || !(cl.adapter is .None) {
+            return cx_detached_capture()
+        }
+        return .None
+    }
     for i in 0..cl.captures.len() {
         let cap = cl.captures[i]
         if blood.Ordinal.index(cap) >= g.locals.rows.len() { fail sg_malformed(0) }

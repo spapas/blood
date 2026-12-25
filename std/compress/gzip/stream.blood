@@ -53,7 +53,7 @@ priv fn copy_repeat_wild(mut dst: [u8], pos: u64, dist: u64, length: u64) {
 /// `dst_safe = dlen - 640u64` so `prove` discharges every hot load/store bounds check.
 /// Unrolls up to 4 root literals or `lit -> root match` per refill. Returns `0` at `in_safe`/
 /// `dst_safe`, `1` on EOB, or `2` on corrupt input.
-@cold
+@inline(never)
 @overflow(wrap)
 priv fn step_compressed_fast(
     input: [u8], mut bits: Bits, lit_table: [u32], lit_root: u64,
@@ -169,7 +169,7 @@ priv fn step_compressed_fast(
 /// Decodes literals and matches until the block ends, the window needs handing over, or the
 /// input runs out. Runs `step_compressed_fast` while `>= 8` unread bytes and `> 262` bytes of
 /// `max_out` headroom remain, then falls through to the exact canonical tail walker.
-priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool, eof: bool) -> Step fails { Error } {
+priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool) -> Step fails { Error } {
     if d.win_ring { linearize_win(mut d) }
     if d.emitted > WINDOW && d.win.len() >= EMIT_HIGH { compact_keep(mut d) }
     let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
@@ -210,9 +210,13 @@ priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool, e
 
     while true {
         if pending(d) >= EMIT_HIGH { d.bits = bits; return Step.WindowFull }
-        if !eof && bits.count + ((in_len - bits.at) << 3) < 48 { d.bits = bits; return Step.NeedInput }
+        let saved: Bits = bits
         let tail_sym: Option<u16> = if fixed { fixed_lit_slow(input, mut bits) } else { hdecode_slow(input, mut bits, d.lit)? }
-        let symbol: u64 = match tail_sym { .Some(s) => s.to_u64(), .None => { d.bits = bits; return Step.NeedInput } }
+        let .Some(s) = tail_sym else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let symbol: u64 = s.to_u64()
         if symbol < 256 {
             if !room(d, 1) { d.bits = bits; fail Error.OutputTooLarge }
             d.win.push(symbol.to_u8()); d.total += 1; d.member_out += 1; continue
@@ -220,15 +224,21 @@ priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool, e
         if symbol == 256 { d.bits = bits; finish_block(mut d); return Step.BlockEnd }
         if symbol > 285 { d.bits = bits; fail Error.Corrupt }
         let li: u64 = symbol - 257
-        let length_extra: u64 = match take_bits(input, mut bits, std.compress.deflate.LENGTH_EXTRA[li].to_u64()) {
-            .Some(v) => v, .None => { d.bits = bits; return Step.NeedInput },
+        let .Some(length_extra) = take_bits(input, mut bits, std.compress.deflate.LENGTH_EXTRA[li].to_u64()) else {
+            d.bits = saved
+            return .NeedInput
         }
         let length: u64 = std.compress.deflate.LENGTH_BASE[li].to_u64() + length_extra
         let tail_dist: Option<u16> = if fixed { fixed_dist_slow(input, mut bits) } else { hdecode_slow(input, mut bits, d.dist)? }
-        let dsym: u64 = match tail_dist { .Some(s) => s.to_u64(), .None => { d.bits = bits; return Step.NeedInput } }
+        let .Some(ds) = tail_dist else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let dsym: u64 = ds.to_u64()
         if dsym > 29 { d.bits = bits; fail Error.Corrupt }
-        let dist_extra: u64 = match take_bits(input, mut bits, std.compress.deflate.DIST_EXTRA[dsym].to_u64()) {
-            .Some(v) => v, .None => { d.bits = bits; return Step.NeedInput },
+        let .Some(dist_extra) = take_bits(input, mut bits, std.compress.deflate.DIST_EXTRA[dsym].to_u64()) else {
+            d.bits = saved
+            return .NeedInput
         }
         let distance: u64 = std.compress.deflate.DIST_BASE[dsym].to_u64() + dist_extra
         if distance > d.member_out || distance > d.win.len() || distance > WINDOW { d.bits = bits; fail Error.Corrupt }
@@ -237,12 +247,6 @@ priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool, e
     }
     d.bits = bits
     Step.BlockEnd
-}
-
-@inline
-priv fn avail_bits_in(bits: Bits, in_len: u64) -> u64 {
-    let left: u64 = if bits.at < in_len { in_len - bits.at } else { 0u64 }
-    bits.count + (left << 3u64)
 }
 
 @inline
@@ -384,23 +388,35 @@ priv fn run_src(mut d: Decoder, ext: [u8], use_ext: bool, eof: bool) -> bool fai
             if d.part != (d.hcrc & 0xffff).to_u64() { fail Error.ChecksumMismatch }
             begin_member(mut d)
         } else if d.phase is .BlockHeader {
-            if !eof && avail_bits_in(d.bits, in_len) < 4_096 { return true }
             let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
-            let last: u64 = match take_bits(input, mut d.bits, 1) { .Some(v) => v, .None => return true }
-            let kind: u64 = match take_bits(input, mut d.bits, 2) { .Some(v) => v, .None => return true }
-            d.last_block = last != 0
+            let bits: Bits = d.bits
+            let .Some(hdr) = take_bits(input, mut bits, 3) else { return true }
+            let last: bool = (hdr & 1u64) != 0u64
+            let kind: u64 = hdr >> 1u64
             if kind == 0 {
-                d.have = 0; d.part = 0; d.phase = .StoredLen
+                d.have = 0
+                d.part = 0
+                d.phase = .StoredLen
             } else if kind == 1 {
-                d.fixed_block = true; d.phase = .Compressed
+                d.fixed_block = true
+                d.phase = .Compressed
             } else if kind == 2 {
-                match dynamic_tables(input, mut d.bits, mut d.lit, mut d.dist)? {
-                    .Some(()) => { d.fixed_block = false; d.phase = .Compressed },
-                    .None => { if eof { fail Error.Truncated }; return true },
+                match dynamic_tables(input, mut bits, mut d.lit, mut d.dist)? {
+                    .Some(()) => {
+                        d.fixed_block = false
+                        d.phase = .Compressed
+                    },
+                    .None => {
+                        if eof { fail Error.Truncated }
+                        return true
+                    },
                 }
             } else {
+                d.bits = bits
                 fail Error.Corrupt
             }
+            d.bits = bits
+            d.last_block = last
         } else if d.phase is .StoredLen {
             align_byte(mut d.bits)
             let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
@@ -443,11 +459,17 @@ priv fn run_src(mut d: Decoder, ext: [u8], use_ext: bool, eof: bool) -> bool fai
             else { return true }
         } else if d.phase is .Compressed {
             if pending(d) >= EMIT_HIGH { return false }
-            if !eof && avail_bits_in(d.bits, in_len) < 48 { return true }
-            match step_compressed(mut d, ext, use_ext, d.fixed_block, eof)? {
-                Step.WindowFull => return false,
-                Step.NeedInput => { if eof { fail Error.Truncated }; return true },
-                Step.BlockEnd => (),
+            if d.bits.count == 0 && d.bits.at >= in_len {
+                if eof { fail Error.Truncated }
+                return true
+            }
+            match step_compressed(mut d, ext, use_ext, d.fixed_block)? {
+                .WindowFull => return false,
+                .NeedInput => {
+                    if eof { fail Error.Truncated }
+                    return true
+                },
+                .BlockEnd => (),
             }
         } else if d.phase is .Trailer {
             // Drain prefetched bytes without over-refilling so the next member starts with

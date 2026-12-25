@@ -22,7 +22,8 @@
 - Async and shared I/O: `uring.blood`, `advise.blood`, `shared_map.blood`, `shared_rw_map.blood`, `timer_heap.blood`
 - Processes and shell: `env.blood`, `sh.blood`, `read_pipe.blood`
 - Terminal: `color.blood`
-- Runtime and capabilities: `caps.blood`, `telemetry.blood`, `clotmon.blood`, `swep.blood`, `width_ctl.blood`
+- Threads: `thread.blood` (`Threads`, `Thread<T>`, `ThreadId`; backed by `../rt/thread.blood`, excluded from `Host`)
+- Runtime and capabilities: `caps.blood`, `telemetry.blood`, `clotmon.blood`, `width_ctl.blood`
 - Other top-level services and facades: `host.blood`, `poll.blood`, `process.blood`, `signals.blood`, `win_process.blood`
 
 Each root facade fronts the folder of the same name:

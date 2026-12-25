@@ -1,8 +1,63 @@
 namespace blood.check;
 
+/// A site word is an address, not an integer a caller can supply. Check at the common call
+/// emitter as well as when minting so adapters, static defaults and generated calls cannot
+/// bypass the rule. `expect`'s own fallback uses literal zero to mean no source location.
+priv fn v_diagnostic_call(env: Env, s: State, callee: blood.Callee, args: Vec<CArg>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let row: Option<u64> = match callee {
+        .Slot { slot } => {
+            // Dot-candidate slots may be in the signature table's tail, beyond env.d.slots.
+            if slot.to_u64() >= env.sigs.slot.len() { fail missing(at, .UnsignedDep) }
+            .Some(env.sigs.slot[slot.to_u64()].to_u64())
+        }
+        .Member { index } => {
+            let slot = try { sig_type_slot_ref(env.d, env.sigs, .Member { index })? } catch {
+                blood.Unsupported { feature, rule, .. } => fail blood.Unsupported { feature, site: at, rule }
+            }
+            match slot {
+                .Some(i) => .Some(env.sigs.slot[i.to_u64()].to_u64())
+                .None => .None
+            }
+        }
+        .SelfRef => .None
+        .Op { .. } | .Local { .. } => return
+    }
+    let name: view str = match row {
+        .None => env.home
+        .Some(r) => {
+            if r >= env.sigs.names.len() || env.sigs.names[r] == "" {
+                // K2 ties the name to the same lineage as the called body. Only standalone
+                // checker fixtures may omit names; a production call cannot skip this check.
+                if env.subject is .Some(_) && env_own_pkg_id(env) is .Some(_) { fail missing(at, .UnsignedDep) }
+                return
+            }
+            env.sigs.names[r]
+        }
+    }
+    let helper = diagnostic_site_helper(name)
+    if helper is .Other | .RuntimeSink(_) { return }
+    // A known user definition outside the std package cannot name the raw runtime. A missing
+    // package vouch also reads as User; never let it exempt the real std package's helpers.
+    match row {
+        .Some(r) if r < env.row_pkgs.len() && r < env.row_trusts.len() && env.row_trusts[r] is .User && env.row_pkgs[r] != blood.PackageId.of_root("std") => return
+        .None if provide_env_trust(env) is .Some(.User) && env_own_pkg_id(env) is .Some(id) && id != blood.PackageId.of_root("std") => return
+        _ => ()
+    }
+    let .Sink(i) = helper else {
+        fail reject(at, .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+    }
+    if i < args.len() && args[i].value.to_u64() < s.vals.len() {
+        let value = args[i].value.to_u64()
+        if s.vals[value].info is .DiagnosticSite { return }
+        if i == 2 && env.home == "std.test.expect" && provide_row_trusted(env, blood.SlotPath { slots: [] }, true) && s.vals[value].info is .Lit { bits: 0, .. } { return }
+    }
+    fail reject(at, .UnsupportedType, [.Word { text: "a diagnostic site must come directly from `std.dbg_site()`; use `dbg(value)` or `std.test.expect(got, content)`" }])
+}
+
 /// A call: its operands formed, then the op; a call that can fail ends its block in Fallible, and
 /// one that never returns ends it Unreachable. A view of a small value is passed by value.
-pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, errors: Vec<blood.SlotPath>, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, errors: Vec<blood.SlotPath>, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    v_diagnostic_call(env, s, callee, args, site(origin))?
     let first = v_first(s, args)
     let passed: Vec<CArg> = [CArg { access: if a.access is blood.Binder.View && v_small(s, a.value) { blood.Binder.Move } else { a.access }, ..a } for a in args]
     let Option.Some(pending) = v_operands(env, mut s, passed, VForming.Read, first)? else { return v_dead(mut s, ty, origin) }
@@ -110,11 +165,82 @@ priv fn v_check_atomic_addr(mut s: State, k: u32, arg: VArg) fails { blood.Rejec
     if !is_local { fail v_reject_atomic_addr(at, false) }
 }
 
+priv fn v_intrinsic_offset_of(env: Env, mut s: State, args: Vec<CArg>, type_args: Vec<blood.TyId>, out_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    if args.len() != 1 { fail missing(at, .Malformed) }
+    if type_args.len() != 1 {
+        fail reject(at, .TypeArgument, [.Num { n: 1 }, .Num { n: type_args.len() }])
+    }
+    let av = args[0].value.to_u64()
+    if av >= s.vals.len() { fail missing(at, .Malformed) }
+    let field_site = site(v_origin(s, args[0].value))
+    let field_path: str = match s.vals[av].info {
+        .Text { value } if s.vals[av].shape is .Text => value.clone()
+        _ => fail reject(field_site, .InvalidConstExpression, [.Word { text: "`std.mem.offset_of` field name must be a plain string literal (e.g. `\"field\"` or `\"a.b\"`)" }])
+    }
+    call_close_empty_gaps(mut s, args)?
+    let segs = std.text.split(field_path, ".")
+    let empty_seg = segs.len() == 0 || for seg in segs { if seg.len() == 0 { break true } } else { false }
+    if empty_seg {
+        fail reject(field_site, .InvalidConstExpression, [.Word { text: "`std.mem.offset_of` field path `$field_path` must be a non-empty field name or dot-separated path (e.g. `\"field\"` or `\"a.b\"`)" }])
+    }
+    let cur_ty = type_args[0]
+    let steps: Vec<(blood.TyId, u64)> = Vec.with_capacity(segs.len())
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        cur_ty = elab_try_zonk(mut s, cur_ty)? ?? cur_ty
+        let ci = blood.Ordinal.index(cur_ty)
+        if ci >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+        let why = if si == 0 {
+            "`std.mem.offset_of` requires a concrete `struct` type"
+        } else {
+            let prev = segs[si - 1]
+            "`std.mem.offset_of` field `$prev` is not a concrete `struct` type"
+        }
+        let err_site = if si == 0 { at } else { field_site }
+        let slot: blood.SlotPath = match s.b.g.types.nodes[ci] {
+            .Named { slot, .. } => slot.clone()
+            .Infer => fail reject(err_site, .TypeArgument, [.Word { text: why }])
+            _ => fail reject(err_site, .TypeArgument, [scalar_arg(s.b.g.types, cur_ty), .Word { text: why }])
+        }
+        let sig = nominal_sig_view(env, slot, err_site)?
+        let .Struct { fields, .. } = sig.node else {
+            fail reject(err_site, .TypeArgument, [scalar_arg(s.b.g.types, cur_ty), .Word { text: why }])
+        }
+        let fi = agg_read_member(env, fields, slot, seg, field_site)?
+        steps.push((cur_ty, fi))
+        if si + 1 < segs.len() {
+            let field_ty = fields[fi].ty
+            let sub = nominal_subst(env, s, cur_ty, err_site)?
+            cur_ty = import_inst(env, mut s, sig.types, slot, field_ty, sub, err_site)?
+        }
+    }
+    if s.b.is_dead() { return v_dead(mut s, out_ty, origin) }
+    let acc: u32 = 0
+    for k in 0..steps.len() {
+        let (sty, fi) = steps[k]
+        let idx_v = v_lit(mut s, fi, out_ty, origin)?
+        let step_v = v_intrinsic_args(env, mut s, .OffsetOf, [v_carg(s, idx_v, .View)], [sty], out_ty, origin)?
+        acc = if k == 0 {
+            step_v
+        } else {
+            v_intrinsic_args(env, mut s, .WrappingAdd, [v_carg(s, acc, .View), v_carg(s, step_v, .View)], [], out_ty, origin)?
+        }
+    }
+    acc
+}
+
 /// An intrinsic over checked arguments, `op` by name. A `buf_get` stays lazy (Get), so a projection
 /// can read the element where it is; `layer_lend`/`layer_unlend` are unit.
 pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if op == "layer_lend" || op == "layer_unlend" { return v_unit(mut s, ty, origin)? }
     let row: blood.intrinsics.IntrinsicId = blood.intrinsics.id_of(op) ?? fail missing(site(origin), blood.Construct.IntrinsicBody)
+    if row is .SiteHere {
+        fail reject(site(origin), .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+    }
+    if row is .OffsetOf {
+        return v_intrinsic_offset_of(env, mut s, args, type_args, ty, origin)?
+    }
     if row is blood.intrinsics.IntrinsicId.BufGet && args.len() == 2 {
         // Closing the gaps empty: the get forms its buffer where it is consumed.
         for a in args {
@@ -134,9 +260,44 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
     v_intrinsic_args(env, mut s, row, args, type_args, ty, origin)?
 }
 
+/// Atomic operations need the indexed cell's address. Only lend a buffer rooted
+/// in a local (never an unresolved or non-local alias), and reject `view`
+/// dereferences on writing ops so lowering stays within `atom_target_holds`.
+priv fn v_indexed_cell(env: Env, s: State, row: blood.intrinsics.IntrinsicId, k: u32) -> bool {
+    let types = blood.intrinsics.row_at(row).types
+    if types.len() == 0 || !(types[0] is .Cell) { return false }
+    let .Some(get) = v_lent_get(s, k) else { return false }
+    let .Some(base) = s.vals.get_view(get.place.to_u64()) else { return false }
+    let .Place { local, path } = base.shape else { return false }
+    let origin = v_origin(s, k)
+    if origin.id >= env.d.exprs.len() || !(env.d.exprs[origin.id] is .Index) { return false }
+    let (root, alias_viewed) = match v_resolve_alias(s, local) {
+        .Direct => (local, false)
+        .Local { root } => (root, false)
+        .ThroughView { root } => (root, true)
+        .Unresolved => return false
+    }
+    let li = local.to_u64()
+    let ri = root.to_u64()
+    if li >= s.b.g.locals.rows.len() || ri >= s.b.g.locals.rows.len() { return false }
+    if row is .AtomicLoad { return true }
+    if alias_viewed { return false }
+    if v_view_elem(s, s.b.g.locals.rows[li].ty) is .Some { return false }
+    if v_view_elem(s, s.b.g.locals.rows[ri].ty) is .Some { return false }
+    for st in path {
+        let st_ty = match st {
+            .Field { ty, .. } | .VariantField { ty, .. }
+            | .Index { ty, .. } | .UnionField { ty, .. } => ty
+        }
+        if v_view_elem(s, st_ty) is .Some { return false }
+    }
+    true
+}
+
 priv fn v_intrinsic_operands(env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>) -> Option<Vec<VArg>> fails { blood.Unsupported } {
     let first = v_first(s, args)
     let read_place = v_reads_place(row)
+        || (args.len() > 0 && v_indexed_cell(env, s, row, args[0].value))
     let passed: Vec<CArg> = Vec.with_capacity(args.len())
     for i in 0..args.len() {
         let a = args[i]
@@ -154,6 +315,13 @@ priv fn v_intrinsic_emit(mut s: State, row: blood.intrinsics.IntrinsicId, pendin
     let dst = s.b.intrinsic(ty, row, operands, type_args.clone())?
     if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; return v_dead(mut s, ty, origin) }
     v_temp(mut s, dst, ty, origin)
+}
+
+/// The only way to mint a diagnostic record address: a checked sink argument or `@caller`.
+priv fn v_site_here(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let n = v_intrinsic_emit(mut s, .SiteHere, [], [], ty, origin)?
+    s.vals[n.to_u64()].info = .DiagnosticSite
+    n
 }
 
 priv fn v_intrinsic_args(env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
@@ -183,7 +351,11 @@ pub fn v_bind(env: Env, mut s: State, local: u32, n: u32) -> bool fails { blood.
     // are the element's own, so binding it copies nothing.
     if s.b.names_place(blood.Ordinal.of(local.to_u64())) { return true }
     let want = s.b.g.locals.rows[local.to_u64()].ty
-    let Option.Some(temp) = v_value_as(env, mut s, n, want)? else { return false }
+    let role = s.b.g.locals.rows[local.to_u64()].role
+    let source = if role is .PatternRoot { exit: .Whole } {
+        pat_root_source(env, mut s, n)
+    } else { n }
+    let .Some(temp) = v_value_as(env, mut s, source, want)? else { return false }
     let dst = v_local_place(mut s, local)?
     v_at_val(mut s, n)
     let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: temp })?

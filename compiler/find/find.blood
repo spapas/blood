@@ -84,9 +84,13 @@ pub fn Scope.parse(scope: Scope, text: str) -> Pattern fails { PatFault } {
 @derive(std.Json, std.Eq)
 pub struct CaptureVal { name: str, code: str }
 
-/// How a pattern scan treats open dot sites: `Query` keeps conservative recall and matches when
-/// any candidate at the site belongs to the pattern's target set, whereas `Rewrite` additionally
-/// requires every matched open dot site to resolve to one unambiguous target.
+/// How a pattern scan treats open dot sites, resolved call type arguments, and quotes: `Query`
+/// keeps conservative recall (matching any candidate at an open dot site, any call type arguments
+/// when `Pat.Call.type_args` is empty, and hits inside `quote`), whereas `Rewrite` requires one
+/// unambiguous open dot target, empty resolved call type arguments (including resolver-synthesized
+/// `[self_ty]` on `T.op(..)` / `Self.op(..)`) when `Pat.Call.type_args` is empty, and (in
+/// `scan_with` / `plan`) skips hits inside, equal to, or straddling `quote` expressions (failing
+/// closed when a `Quote` or hit span is missing).
 @derive(Copy)
 pub enum ScanMode {
     Query
@@ -127,25 +131,8 @@ pub struct Hit { first: u64, last: u64, caps: Vec<Capture> }
 /// One definition's matches: its identity, printed form and each hit whose holes agree.
 pub struct Found { id: blood_core.DefId, symbol: str, path: str, source: str, spans: Vec<blood.ingest.ExprSpan>, prefix: u32, printed: blood.Printed, hits: Vec<Hit>, vals: Vec<Vec<CaptureVal>> }
 
-fn dot_builtin_eq(a: blood.DotBuiltin, b: blood.DotBuiltin) -> bool {
-    match (a, b) {
-        (.Text, .Text) | (.Slice, .Slice) | (.Buf, .Buf) | (.Bool, .Bool) | (.Bytes, .Bytes) => true
-        (.Scalar { kind: ka }, .Scalar { kind: kb }) => blood.print.scalar_terminal(ka) == blood.print.scalar_terminal(kb)
-        (.Simd { lane: la, width: wa }, .Simd { lane: lb, width: wb }) => wa == wb && blood.print.scalar_terminal(la) == blood.print.scalar_terminal(lb)
-        _ => false
-    }
-}
-
-fn dot_owner_eq(a: blood.DotOwner, b: blood.DotOwner) -> bool {
-    match (a, b) {
-        (blood.DotOwner.Nominal { hash: ha }, blood.DotOwner.Nominal { hash: hb }) => ha == hb
-        (blood.DotOwner.Builtin { head: ba }, blood.DotOwner.Builtin { head: bb }) => dot_builtin_eq(ba, bb)
-        _ => false
-    }
-}
-
 fn dot_cand_eq(a: blood.DotCandidate, b: blood.DotCandidate) -> bool {
-    a.member == b.member && a.target == b.target && dot_owner_eq(a.owner, b.owner)
+    a.member == b.member && a.target == b.target && a.owner == b.owner
 }
 
 /// Delegates to `blood.check.is_unrouted_pinned_dot` so `find` retains the exact same unrouted
@@ -452,21 +439,6 @@ priv fn literal_kind_tag(lit: std.meta.Literal) -> u8 {
     }
 }
 
-priv fn is_int_one(lit: std.meta.Literal) -> bool {
-    match lit {
-        std.meta.Literal.Int { high, low } => high == 0 && low == 1
-        std.meta.Literal.U8 { value } => value == 1
-        std.meta.Literal.U16 { value } => value == 1
-        std.meta.Literal.U32 { value } => value == 1
-        std.meta.Literal.U64 { value } => value == 1
-        std.meta.Literal.I8 { value } => value == 1
-        std.meta.Literal.I16 { value } => value == 1
-        std.meta.Literal.I32 { value } => value == 1
-        std.meta.Literal.I64 { value } => value == 1
-        _ => false
-    }
-}
-
 /// Whether `raw` parses as a single standalone literal of the same surface kind as `lit`
 /// (rejecting synthetic literals that inherit the span of `"id=$n"`, `s[..2]`, or `c"x"`).
 priv fn is_standalone_literal_source(raw: str, lit: std.meta.Literal) -> bool {
@@ -536,6 +508,50 @@ priv fn is_standalone_literal_cached(body: str, lit: std.meta.Literal, llo: u64,
     ok
 }
 
+priv fn match_call_type_args(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, mode: ScanMode, depth: u64) -> bool {
+    if want.len() == 0 { return (mode is .Query) || got.len() == 0 }
+    match_type_arg_list(p, want, s, got, depth)
+}
+
+priv fn match_type_arg_list(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, depth: u64) -> bool {
+    if want.len() != got.len() { return false }
+    for i in 0..want.len() {
+        if !match_type_arg(p, want[i], s, got[i], depth) { return false }
+    }
+    true
+}
+
+priv fn match_type_arg(p: Pattern, id: PatTyId, s: Subject, t: std.meta.Ty, depth: u64) -> bool {
+    if depth > MAX_PATTERN_DEPTH || id.raw.to_u64() >= p.types.len() || t.id >= s.d.types.len() {
+        return false
+    }
+    let got_node = s.d.types[t.id]
+    if ty_node_is_self(s.d, got_node) {
+        return match self_owner(s.d) {
+            .Type(st) => match_type_arg(p, id, s, st, depth + 1)
+            .Nominal { generic } => !generic
+                && p.types[id.raw.to_u64()] is .Named { targets, args }
+                && args.len() == 0
+                && has(targets, s.self_id)
+            .Absent => false
+        }
+    }
+    match p.types[id.raw.to_u64()] {
+        .Unit => got_node is .Unit
+        .Bool => got_node is .Bool
+        .Str => got_node is .Str
+        .Scalar { kind } => got_node is .Scalar { kind: got } && kind == got
+        .Named { targets, args: want_args } => got_node is .Named { def, args: got_args }
+            && has(targets, subj_ref_id(s, def))
+            && match_type_arg_list(p, want_args, s, got_args, depth + 1)
+        .Slice { elem } => got_node is .Slice { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+        .Buf { elem } => got_node is .Buf { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+        .Array { elem, len } => got_node is .Array { elem: got, len: got_len } && len == got_len && match_type_arg(p, elem, s, got, depth + 1)
+        .Tuple { items } => got_node is .Tuple { items: got } && match_type_arg_list(p, items, s, got, depth + 1)
+        .View { elem } => got_node is .View { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+    }
+}
+
 fn match_expr(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>) -> bool {
     match_expr_depth(p, id, s, e, mode, mut caps, 0u64)
 }
@@ -547,8 +563,8 @@ priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mo
         Pat.Rest { .. } | Pat.Run { .. } => false
         Pat.Lit { text } => s.d.exprs[e.id] is std.meta.ExprNode.Lit { lit } && (blood.print.literal_text(lit) ?? return false) == text
         Pat.Ref { targets } => s.d.exprs[e.id] is std.meta.ExprNode.Def { target, type_args } && type_args.len() == 0 && target.id < s.refs.len() && has(targets, s.refs[target.id])
-        Pat.Call { targets, member, args, recv_dot } => {
-            if s.d.exprs[e.id] is std.meta.ExprNode.Call { callee, has_member, member: call_member, args: got, .. } {
+        .Call { targets, member, args, recv_dot, type_args } => {
+            if s.d.exprs[e.id] is .Call { callee, type_args: got_targs, has_member, member: call_member, args: got } {
                 let is_open = callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.Open
                 let arg_list: ArgList = if is_open && !has_member {
                     .OpenRecvCall
@@ -559,6 +575,7 @@ priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mo
                 }
                 !(recv_dot && is_open && has_member)
                     && callee_is(s, e.id, callee, has_member, call_member, targets, member, mode)
+                    && match_call_type_args(p, type_args, s, got_targs, mode, depth + 1)
                     && (if depth == 0u64 {
                         // Depth 0 keeps the bare `match_args` compatibility-preserving wrapper wired.
                         match_args(p, args, s, got, arg_list, mode, mut caps)
@@ -708,13 +725,35 @@ fn lit_ty(lit: std.meta.Literal) -> str {
 
 priv const MAX_EXPR_TY_DEPTH: u64 = 64u64
 
+@derive(Copy)
+priv enum SelfOwner {
+    Type(std.meta.Ty)
+    Nominal { generic: bool }
+    Absent
+}
+
+priv fn self_owner(d: blood.Def) -> SelfOwner {
+    match d.kind {
+        .Impl { self_type, .. } => .Type(self_type)
+        .Layer { self_type: .Some(st), .. } => .Type(st)
+        .Struct { type_params, .. } | .Enum { type_params, .. } => .Nominal { generic: type_params.len() > 0 }
+        .Refined => .Nominal { generic: false }
+        .Fn | .Const | .Test | .Service | .Layer { self_type: .None, .. }
+        | .Trait | .Bundle | .Unsupported => .Absent
+    }
+}
+
+priv fn ty_node_is_self(d: blood.Def, node: std.meta.TyNode) -> bool {
+    node is .SelfType
+        || (node is .Named { def, args } && args.len() == 0 && def.id < d.refs.len() && d.refs[def.id] is .SelfRef)
+}
+
 priv fn self_type_name(scope: Scope, d: blood.Def, slots: Vec<blood_core.DefId>, self_id: Option<blood_core.DefId>, depth: u64) -> str {
     if depth > MAX_EXPR_TY_DEPTH { return "" }
-    match d.kind {
-        blood.DefKind.Impl { self_type, .. } => ty_name_at(scope, d, slots, self_id, self_type, depth + 1u64)
-        blood.DefKind.Layer { self_type: .Some(st), .. } => ty_name_at(scope, d, slots, self_id, st, depth + 1u64)
-        blood.DefKind.Struct { .. } | blood.DefKind.Enum { .. } | blood.DefKind.Refined { .. } => lineage_name(scope, self_id)
-        _ => ""
+    match self_owner(d) {
+        .Type(st) => ty_name_at(scope, d, slots, self_id, st, depth + 1u64)
+        .Nominal => lineage_name(scope, self_id)
+        .Absent => ""
     }
 }
 
@@ -780,12 +819,7 @@ fn binder_ty(b: std.meta.Binder) -> std.meta.Ty {
 
 fn ty_is_self_in_def(d: blood.Def, t: std.meta.Ty) -> bool {
     let inner = peel_ty_view_mut(d, t)
-    if inner.id >= d.types.len() { return false }
-    match d.types[inner.id] {
-        std.meta.TyNode.SelfType => true
-        std.meta.TyNode.Named { def, args } => args.len() == 0 && def.id < d.refs.len() && d.refs[def.id] is blood.DefRef.SelfRef
-        _ => false
-    }
+    inner.id < d.types.len() && ty_node_is_self(d, d.types[inner.id])
 }
 
 fn expr_ty(scope: Scope, s: Subject, e: u64) -> str {

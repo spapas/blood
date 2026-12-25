@@ -21,7 +21,8 @@ pub enum CloseFinishFault {
     MissingRuntimeUnit { name: str }, Unsupported { item: str, gap: blood.Unsupported }, Malformed { item: str, at: u64 },
 }
 
-/// One test case entry in a closed test batch.
+/// One test case entry in a closed test batch (field order is part of `CLOSE_CACHE_VERSION`).
+@derive(bind.Pack)
 pub struct ClosedTest {
     lin: blood.ingest.Lineage
     name: str
@@ -31,7 +32,9 @@ pub struct ClosedTest {
 
 /// What a closed program enters: its `main`, the dispatch unit of a test batch whose `cases`
 /// are in dispatch order (`close_sort_lineages` order, which `finish_closed_program` fixed), or a
-/// multi-root library export bundle with no process entry or test dispatch unit.
+/// multi-root library export bundle with no process entry or test dispatch unit. Variant and field
+/// order are part of `CLOSE_CACHE_VERSION`.
+@derive(bind.Pack)
 pub enum BundleEntry {
     Main { lineage: blood.ingest.Lineage, name: str, entry_unit: u64 }
     Tests { cases: Vec<ClosedTest>, dispatch_unit: u64 }
@@ -72,6 +75,9 @@ pub struct ClosedBundle {
     test_cones: Vec<TestConeSpec> = []
     /// Per-test case plans derived from each closed test unit's report-ABI signature.
     test_case_plans: Vec<TestCasePlanRow> = []
+    /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`LinkInputs.native_roots`),
+    /// seeded as live roots by target-dead pruning (`emit_target_dead_units`).
+    pub native_roots: Vec<blood.link.UnitId> = []
     /// Every definition the close read, with the digests a later patch compares.
     tracked: Vec<TrackedDef> = []
     /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization
@@ -109,11 +115,18 @@ priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 6] = [
 
 priv const RUNNER_PARK_TIMEOUT_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.rt.park_u32_timeout"))
+priv const RUNNER_PARK_POINT_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.park_point"))
 
 /// `std.sync.mutex_lock_slow_inner` guards its `std.rt.park_u32_timeout` call behind
 /// `std.rt.pool_host_wait_slice_ns() != 0` (always `0` under the BIR VM).
 priv const RUNNER_MUTEX_LOCK_SLOW_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.sync.mutex_lock_slow_inner"))
+
+/// `std.sync.sem_park_once` calls `std.rt.park_u32` and returns when
+/// `fibers || std.perf.steps() != 0`, so `std.rt.park_point` runs only natively.
+priv const RUNNER_SEM_PARK_ONCE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.sem_park_once"))
 
 /// pool_scope_link keeps the host unwinder linked with a dead call. A deterministic
 /// job reaches it only at nonzero export depth, which the VM never enters. Visiting
@@ -126,14 +139,47 @@ const RUNNER_SCOPE_LINK_SYM: compiler.SymbolHash =
 const RUNNER_SCOPE_UNLINK_SYM: compiler.SymbolHash =
     compiler.symbol_hash(compiler.public_symbol("std.rt.scope_unlink_linked"))
 
+/// `std.rt.fibers_active` only probes whether cooperative VM fibers are already running, returning
+/// `false` natively when `std.perf.steps() == 0` before calling `fiber_spawn`/`fiber_join`.
+/// Skipping it in `vm_case_flags` avoids routing probe-only callers to the VM without clearing
+/// `vm_safe` or widening `is_vm_safe_boundary` / `is_host_runtime_root`.
+priv const RUNNER_FIBERS_ACTIVE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.fibers_active"))
+
+/// `std.rt.vm_wait_arm` and `std.rt.vm_wait_disarm` require callers to have verified
+/// `std.rt.fibers_active()` first (`std/tasks.blood`), so their internal `fiber_now`,
+/// `fiber_spawn`, and `fiber_yield` calls do not request VM fiber execution on their own.
+priv const RUNNER_VM_WAIT_ARM_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.vm_wait_arm"))
+priv const RUNNER_VM_WAIT_DISARM_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.vm_wait_disarm"))
+
+/// `std.tasks.cancel_wait_drain` and `std.sync.chan_wait_drain` call `std.tasks.fiber_yield` only
+/// to cooperate with an already-active VM fiber scheduler while spinning on a waiter's `firing`
+/// pin before falling back to timed futex parks (`std.rt.park_u32_timeout` / `std.rt.park_point`);
+/// natively `fiber_yield` is a no-op, and neither drain helper requests VM fiber execution.
+priv const RUNNER_CANCEL_WAIT_DRAIN_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.cancel_wait_drain"))
+priv const RUNNER_CHAN_WAIT_DRAIN_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.chan_wait_drain"))
+
+/// Whether `close_build_test_cones` keeps a boundary's internal `TestTier` flags or drops
+/// `.HostEffectful` paths reaching host ops only through it to uncached `TestTier.RunDependent`
+/// (matching `UNIT_FLAG_VM_STRING_ALLOC`, while keeping the boundary and its callees inside
+/// `cone_obj_digest`).
+@derive(Copy, Eq)
+priv enum RtBoundaryTier { Inherit, RunDependent }
+
 /// One short `std.rt` label treated as a trusted in-process boundary by
-/// `is_rt_process_boundary`, with whether `vm_case_flags` may skip it as VM-safe.
+/// `is_rt_process_boundary`, with whether `vm_case_flags` may skip it as VM-safe and how
+/// `close_build_test_cones` treats its internal host effects (`tier`).
 priv struct RtProcessBoundary {
     priv label: str
     priv vm_safe: bool
+    priv tier: RtBoundaryTier = .Inherit
 }
 
-priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 10] = [
+priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
     RtProcessBoundary { label: "rt_alloc", vm_safe: true },
     RtProcessBoundary { label: "rt_free", vm_safe: true },
     RtProcessBoundary { label: "pool_block_hint", vm_safe: true },
@@ -144,13 +190,17 @@ priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 10] = [
     RtProcessBoundary { label: "enter_blocking", vm_safe: true },
     RtProcessBoundary { label: "exit_blocking", vm_safe: true },
     RtProcessBoundary { label: "det_sched_dispatch", vm_safe: true },
+    RtProcessBoundary { label: "ScratchU64.new", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU64.wipe", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU32.new", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU32.wipe", vm_safe: true, tier: .RunDependent },
 ]
 
 priv fn rt_process_boundary_sym(label: str) -> compiler.SymbolHash {
     compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
 }
 
-priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 10] = [
+priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[0].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[1].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[2].label),
@@ -161,6 +211,10 @@ priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 10] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[7].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[8].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[9].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[10].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[11].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[12].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[13].label),
 ]
 
 /// Trusted `std.rt` runtime boundaries listed in `RT_PROCESS_BOUNDARIES` whose
@@ -180,6 +234,20 @@ pub fn is_rt_process_boundary(id: blood.link.UnitId) -> bool {
 priv fn is_rt_vm_safe_process_boundary(sym: compiler.SymbolHash) -> bool {
     for i in 0..RT_PROCESS_BOUNDARIES.len() {
         if RT_PROCESS_BOUNDARIES[i].vm_safe && RT_PROCESS_BOUNDARY_SYMS[i] == sym { return true }
+    }
+    false
+}
+
+/// Trusted `std.rt` one-shot zeroed scratch-buffer boundaries (`ScratchU{32,64}.{new,wipe}`)
+/// whose BIR VM branch (`std.perf.steps() != 0`) uses ordinary `std.buf.filled(n, 0)` and drops
+/// it after `volatile_zero_slice`, so cones reaching host effects only through them drop to
+/// uncached `TestTier.RunDependent` rather than `TestTier.HostEffectful` (never `TestTier.Pure`).
+priv fn is_rt_scratch_boundary(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    for i in 0..RT_PROCESS_BOUNDARIES.len() {
+        if RT_PROCESS_BOUNDARIES[i].tier is .RunDependent && RT_PROCESS_BOUNDARY_SYMS[i] == sym {
+            return true
+        }
     }
     false
 }
@@ -224,10 +292,18 @@ pub fn fiber_hook(id: blood.link.UnitId) -> bool {
     for s in RUNNER_FIBER_SYMS { if s == sym { break true } } else { false }
 }
 
-/// Runtime boundaries skipped for `fiber_case` traversal parity (guarded in fiber/task callers)
-/// that are NOT unconditionally VM-safe when called directly by a non-fiber taped test.
+/// Runtime and wait-drain boundaries skipped for `fiber_case` traversal parity (guarded in
+/// fiber/task callers, requiring `std.rt.fibers_active()` first, or yielding cooperatively only
+/// while draining a waiter's `firing` pin) that are NOT unconditionally VM-safe when called
+/// directly by a non-fiber taped test.
 fn is_fiber_only_boundary(sym: compiler.SymbolHash) -> bool {
-    sym == RUNNER_PARK_TIMEOUT_SYM || sym == RUNNER_SCOPE_LINK_SYM || sym == RUNNER_SCOPE_UNLINK_SYM
+    sym == RUNNER_PARK_TIMEOUT_SYM ||
+        sym == RUNNER_SCOPE_LINK_SYM ||
+        sym == RUNNER_SCOPE_UNLINK_SYM ||
+        sym == RUNNER_VM_WAIT_ARM_SYM ||
+        sym == RUNNER_VM_WAIT_DISARM_SYM ||
+        sym == RUNNER_CANCEL_WAIT_DRAIN_SYM ||
+        sym == RUNNER_CHAN_WAIT_DRAIN_SYM
 }
 
 /// Runtime symbols where `vm_case_flags` stops walking without rejecting VM eligibility.
@@ -235,16 +311,24 @@ fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
     is_rt_vm_safe_process_boundary(sym)
 }
 
-/// Whether `parent -> child` is the guarded `std.rt.park_u32_timeout` call inside
-/// `std.sync.mutex_lock_slow_inner`, which only runs when `std.rt.pool_host_wait_slice_ns()`
-/// returns non-zero (always `0` under the BIR VM, where `ROOT_POOL_PAGE` stays `0`). Skipping
-/// only this edge (without marking `child` visited) rejects any unguarded call to
-/// `park_u32_timeout` in the same graph regardless of traversal order.
+/// Whether `parent -> child` is a native-only park edge guarded off under the BIR VM:
+/// `std.sync.mutex_lock_slow_inner -> std.rt.park_u32_timeout` (runs only when
+/// `std.rt.pool_host_wait_slice_ns() != 0`, always `0` in the VM where `ROOT_POOL_PAGE` stays `0`)
+/// or `std.sync.sem_park_once -> std.rt.park_point` (runs only when
+/// `!fibers && std.perf.steps() == 0`). Skipping only this edge (without marking `child` visited)
+/// rejects any unguarded call to either park helper in the same graph regardless of traversal
+/// order.
 fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, nodes: Map<blood.Hash, FiberNode>) -> bool {
     let .Symbol { sym: psym } = parent else { return false }
-    if psym != RUNNER_MUTEX_LOCK_SLOW_SYM { return false }
+    let want = if psym == RUNNER_MUTEX_LOCK_SLOW_SYM {
+        RUNNER_PARK_TIMEOUT_SYM
+    } else if psym == RUNNER_SEM_PARK_ONCE_SYM {
+        RUNNER_PARK_POINT_SYM
+    } else {
+        return false
+    }
     match nodes.get_view(child) {
-        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == RUNNER_PARK_TIMEOUT_SYM
+        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == want
         .None => false
     }
 }
@@ -257,10 +341,15 @@ fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, no
 /// `std.rt.arg_at`, and `std.rt.print_*`): reaching one (as `root` or as an edge `child`, whether
 /// or not it is in `runtime`) clears `vm_safe` while leaving `uses_fibers` unchanged, so guarded
 /// fiber tests (such as `std.sync.wait_any`) keep `uses_fibers: true` while non-fiber taped tests
-/// refuse host calls at selection time instead of failing with a VM gap. Fiber-only boundaries
+/// refuse host calls at selection time instead of failing with a VM gap. `std.rt.fibers_active`
+/// stops traversal without setting `uses_fibers` or clearing `vm_safe` (leaving
+/// `is_vm_safe_boundary` and `root_reaches_vm_host_op` unchanged). Fiber-only boundaries
 /// (`std.rt.park_u32_timeout` outside the guarded `mutex_lock_slow_inner` edge,
-/// `std.rt.pool_scope_link`, and `std.rt.scope_unlink_linked`) are still skipped for `fiber_case`
-/// traversal parity but clear `vm_safe` when reached.
+/// `std.rt.pool_scope_link`, `std.rt.scope_unlink_linked`, `std.rt.vm_wait_arm`,
+/// `std.rt.vm_wait_disarm`, `std.tasks.cancel_wait_drain`, and `std.sync.chan_wait_drain`) are
+/// still skipped without setting `uses_fibers`, and clear `vm_safe` when reached. The guarded
+/// `sem_park_once -> std.rt.park_point` edge is likewise skipped without marking `park_point`
+/// visited.
 ///
 /// An absent `root` fails closed with `VmCaseFlags {}`; a dangling non-runtime `child` absent from
 /// `nodes` clears `vm_safe` while leaving `uses_fibers` parity with `fiber_case`.
@@ -279,12 +368,15 @@ pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtim
             // in `vm_fibers`, `pool_block_hint` returns when idle, `lockdep_dispatch` and
             // `det_sched_dispatch` are pure no-ops under the BIR VM (`std.perf.steps() != 0`). `enter_blocking` and
             // `exit_blocking` also return immediately under the BIR VM (`std.perf.steps() != 0`,
-            // and never map `ROOT_POOL_PAGE`). `str_with_capacity` and `str_reserve` stay
-            // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (string allocators need an
-            // ABI check in `prepare_unit`, so this symbol-only walk still follows their callees).
+            // and never map `ROOT_POOL_PAGE`). `ScratchU{64,32}.{new,wipe}` guard their native
+            // Linux `mmap`/`munmap` and header-disarm paths behind `std.perf.steps() == 0`, so
+            // under the BIR VM they only run `std.buf.filled`, `volatile_zero_slice`, and ordinary
+            // buffer drop. `str_with_capacity` and `str_reserve` stay
+            // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (this symbol-only walk has
+            // no ABI proof; `linked_vm_flags_many` adds `UNIT_FLAG_VM_STRING_ALLOC` units to `runtime`).
             // Fiber-only boundaries still stop traversal for `fiber_case` parity but clear `vm_safe`
             // when reached.
-            if is_vm_safe_boundary(sym) { continue }
+            if is_vm_safe_boundary(sym) || sym == RUNNER_FIBERS_ACTIVE_SYM { continue }
             if is_fiber_only_boundary(sym) { saw_host = true; continue }
             if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return VmCaseFlags {} }
             if fiber_hook(node.id) { fibers = true }

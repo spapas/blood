@@ -71,11 +71,17 @@ priv struct CommandOutputJson {
 }
 
 /// Render a self-opening command's human text, wrapping it in a JSON envelope when the
-/// invocation asked for `--json` / `--format=json`.
+/// invocation asked for `--json` / `--format=json`. Failures also attach `HumanDoc` because they
+/// are written to stderr, which can be a TTY even when stdout is piped and `fmt` defaulted to
+/// `Compact`.
 priv fn render_command_output(verb: str, text: str, code: u8, ok: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     match fmt {
-        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: text.clone(), code }
-        blood.diag.RenderFormat.Json => blood.diag.Rendered { text: "${std.json.encode(CommandOutputJson { ok, verb: verb.clone(), code, output: text.clone() })}\n", code }
+        .Tty | .Compact => {
+            let outcome: CommandOutcome = if ok { .Ok } else { .Error }
+            let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || !ok { build_command_output_doc(verb, text, code, outcome) } else { .None }
+            blood.diag.Rendered { text: text.clone(), code, doc }
+        }
+        .Json => blood.diag.Rendered { text: "${std.json.encode(CommandOutputJson { ok, verb: verb.clone(), code, output: text.clone() })}\n", code }
     }
 }
 
@@ -113,14 +119,20 @@ priv fn command_store_policy(inv: CliInvocation) -> StorePolicy {
     }
 }
 
-/// Run a `StorePolicy.NoStore` verb (`new`, `run`, `pkg`, `cache`, `guide`, `build --std-store`),
-/// before the CLI opens the default `--db` store.
+/// Run a `StorePolicy.NoStore` verb (`new`, `run`, `rewrite`, `pkg`, `cache`, `guide`,
+/// `build --std-store`), before the CLI opens the default `--db` store.
 priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut tel: blood.diag.CallTelemetry) -> blood.diag.Rendered needs { std.os.Libc } {
     match inv.cmd {
         Command.New { path, name, kind } => exec_new(path, name, kind, inv.format)
         Command.Run { target_entry, dev, symbols, target, args } => exec_run(mut disk, inv, identity, target_entry, dev, symbols, target, args, mut tel)
+        .Rewrite { target, apply, dirty, in_dirs } => exec_rewrite(
+            mut disk, inv.format, target.clone(), apply, dirty, in_dirs.clone(),
+        )
         Command.Pkg { req, offline } => exec_pkg_with_opts(req, inv.frozen, offline, inv.format)
-        Command.Cache { req } => exec_cache(req, inv.frozen, inv.format, inv.db)
+        .Cache { req } => match cli_resolve_invocation_db(mut disk, inv, .ReadOnly, .OptionalEmpty, .EmitStderr) {
+            .Ok(resolved) => exec_cache(req, inv.frozen, inv.format, resolved.db)
+            .Err(refusal) => refusal
+        }
         Command.Toolchain { args } => {
             let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_exec(args) }
             render_command_output("toolchain", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
@@ -139,7 +151,7 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
                 .Err(err) => return blood.diag.render_store_error(blood.diag.StoreError.Corrupt { store: inv.db.clone(), what: blood.emit.emit_fault_to_fault(err, "emitter").item, at: 0 }, inv.format)
             }
             let db = if inv.db_explicit { inv.db.clone() } else { "" }
-            blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, branch: inv.branch.clone(), identity: id }) }
+            blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), identity: id }) }
         }
         Command.Guide { topic } => exec_guide(topic, inv.format)
         Command.BuildStdStore { dir } => {
@@ -154,7 +166,7 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
                 blood.drive_core.IoFailed { path, code } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Io { path, code }, fmt)
                 NotFound {} => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.NotFound { what: "std source or main branch for '$dir'" }, fmt)
                 blood.Unsupported { feature, site } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Unsupported { gap: blood.Unsupported { feature, site } }, fmt)
-                std.sys.IoError { kind, path } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Io { path: "$path: ${kind.message()}", code: std.os.EIO }, fmt)
+                std.sys.IoError { kind, path } => blood.diag.CallTelemetry.fail_store(mut tel, .IoError { err: std.sys.io(kind, path), fallback: dir.clone() }, fmt)
                 std.os.Errno { code } => blood.diag.CallTelemetry.fail_store(mut tel, blood.diag.StoreError.Io { path: dir.clone(), code }, fmt)
             }
         }
@@ -166,6 +178,13 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
 /// plus exit 1 for `blood update --check`, which reports that an update is available).
 priv fn cli_exit_is_non_error(cmd: Command, code: u8) -> bool {
     code == 0u8 || (code == 1u8 && cmd is Command.Update { check: true, .. })
+}
+
+/// Whether `out` is a rendered `blood lint --dead` report (exit 1 when dead definitions or lint
+/// warnings are reported) that belongs on stdout. Check failures, missing `--entry` errors, store
+/// faults, and plain `blood lint` warnings stay on stderr.
+priv fn cli_report_to_stdout(cmd: Command, out: blood.diag.Rendered) -> bool {
+    out.code == 1u8 && cmd is .Lint { dead: true, fix: .None, .. } && is_lint_dead_doc(out.doc)
 }
 
 priv fn record_rendered_fallback_fault(mut tel: blood.diag.CallTelemetry, verb: str, out: blood.diag.Rendered, non_error: bool) {
@@ -591,6 +610,8 @@ priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, id
         blood.drive_core.add_instant_event(mut prof, "cli.start", "cli", blood.drive_core.PROFILE_MAIN_TID, blood.drive_core.json_obj([("verb", blood.drive_core.json_str(inv.verb))]))
         blood.drive_core.record_counter_rss(mut prof)
     }
+    let store_lease: Option<blood.drive_core.WorkspaceStore.Lease> = .None
+    defer release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut store_lease, .None))
     let db = inv.db.clone()
     let sp_open = blood.drive_core.start_span(mut prof, blood.drive_core.ProfileStage.Discover)
     // A store-opening verb in a plain directory refuses before it creates an empty `.blood/`.
@@ -599,11 +620,17 @@ priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, id
         _ => false
     }
     let preflight: Option<blood.diag.Rendered> = if standalone_profdata {
-        Option<blood.diag.Rendered>.None
+        .None
     } else {
-        match cli_no_project_refusal(mut disk, db.clone(), inv.argv.clone(), inv.format, inv.cmd is Command.Load { .. }) {
-            Option.Some(value) => Option<blood.diag.Rendered>.Some(value)
-            Option.None => cli_symlinked_store_refusal(disk, db, inv.format)
+        let access: blood.host.CacheAccess = if inv.frozen { .ReadOnly } else { .ReadWrite }
+        let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, access, .Require, .EmitStderr)
+        match move opened_db {
+            .Ok((resolved, lease)) => {
+                db = resolved.db
+                release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut store_lease, move lease))
+                .None
+            }
+            .Err(refusal) => .Some(refusal)
         }
     }
     if preflight is Option.Some(refusal) {
@@ -611,10 +638,11 @@ priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, id
         finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, refusal.code, identity.image)
         return refusal
     }
+    let resolved_inv = CliInvocation { db: db.clone(), ..inv.clone() }
     blood.drive_core.finish_span(mut prof, sp_open)
     let result = match route {
-        DriveRoute.K2Test => dispatch_test_plan_k2(inv, identity, mut prof)
-        DriveRoute.K2Query => dispatch_query_v2(inv, identity, mut prof, mut tel)
+        DriveRoute.K2Test => dispatch_test_plan_k2(resolved_inv, identity, mut prof)
+        DriveRoute.K2Query => dispatch_query_v2(resolved_inv, identity, mut prof, mut tel)
         DriveRoute.Refused { .. } | DriveRoute.NoStore => blood.diag.Rendered { text: "", code: 2u8 }
     }
     if live && route is DriveRoute.K2Query && result.code != 0u8 && result.text.contains(SUPERSEDED_MSG) {
@@ -622,8 +650,9 @@ priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, id
             result = cli_annotate_superseded(move result, inv.format, disk, db, k2_store_dir(db))
         }
     }
-    finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, result.code, identity.image)
-    result
+    let timed = attach_elapsed_and_stages(move result, prof, t_start)
+    finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, timed.code, identity.image)
+    timed
 }
 
 /// Snapshots the calling thread's heap-allocation delta (and optional all-thread total) before
@@ -696,31 +725,29 @@ priv fn profile_trace_write(path: str, prof: blood.drive_core.RunProfile, pid: u
     }
 }
 
-/// Render `blood --version` / `blood -V` without opening a store or dumping usage: the image hash
-/// names this build, and the store vintage digests the live identity domains and wire formats
-/// (`store_vintage()` feeds `--version` output only; opening a store does not check it).
-priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, json: bool) -> blood.diag.Rendered needs { std.os.Libc } {
+/// Render `blood --version` / `blood -V` / `blood version` without opening a store or dumping
+/// usage: the image hash names this build, and the store vintage digests the live identity domains
+/// and wire formats (`store_vintage()` feeds version output only; opening a store does not check it).
+priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
     let resolved: Option<blood.emit.BinaryIdentity> = match identity {
-        Option.Some(value) => Option<blood.emit.BinaryIdentity>.Some(value.clone())
-        Option.None => (try blood.emit.resolve_binary_identity_cached()).ok()
+        .Some(value) => .Some(value.clone())
+        .None => (try blood.emit.resolve_binary_identity_cached()).ok()
     }
     let vintage = blood.drive_core.store_vintage()
-    let vintage_short = "store vintage ${blood.drive_core.short_hash(vintage)}"
-    match resolved {
-        Option.Some(value) => {
-            let short = blood.drive_core.short_hash(value.image)
-            if json {
-                blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, compiler: blood.Hash.hex(value.image), store_vintage: blood.Hash.hex(vintage) }, 0)
-            } else {
-                blood.diag.Rendered { text: "$DRIVE_CLI_NAME ${blood.BLOOD_VERSION} ($short, $vintage_short)\n", code: 0u8 }
-            }
-        }
-        Option.None => if json {
-            blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, compiler: "", store_vintage: blood.Hash.hex(vintage) }, 0)
-        } else {
-            blood.diag.Rendered { text: "$DRIVE_CLI_NAME ${blood.BLOOD_VERSION} ($vintage_short)\n", code: 0u8 }
-        }
+    let store_short = blood.drive_core.short_hash(vintage)
+    let vintage_short = "store vintage $store_short"
+    let (compiler_hex, compiler_short) = match resolved {
+        .Some(value) => (blood.Hash.hex(value.image), blood.drive_core.short_hash(value.image))
+        .None => ("", "")
     }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, compiler: compiler_hex, store_vintage: blood.Hash.hex(vintage) }, 0)
+    }
+    let detail = if compiler_short.len() > 0 { "$compiler_short, $vintage_short" } else { vintage_short }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+        .Some(.Version { version: blood.BLOOD_VERSION, compiler: compiler_short, store: store_short, host: blood.drive_core.host_target_triple() })
+    } else { .None }
+    blood.diag.Rendered { text: "$DRIVE_CLI_NAME ${blood.BLOOD_VERSION} ($detail)\n", code: 0, doc }
 }
 
 /// The identity a verb that never reads `env.identity` carries: `#00000001`, "this run resolved no
@@ -729,19 +756,11 @@ priv fn store_only_identity() -> blood.emit.BinaryIdentity fails { blood.emit.Em
     blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 0, c: 0, d: 0 }, "")?
 }
 
-/// The format a bare invocation takes: `Compact` whenever stdout is not a terminal (an agent
-/// shell call, a pipe, a CI log) or `NO_COLOR`/`TERM=dumb` asks for plain text; else `Tty`.
+/// The format a bare invocation takes: `Compact` whenever stdout is not a terminal, the
+/// environment signals an agent harness or CI runner, or non-empty `NO_COLOR` / `TERM=dumb` asks
+/// for plain text; else `Tty`.
 pub fn cli_default_format() -> blood.diag.RenderFormat needs { std.os.Libc } {
-    let tty = provide { std.sys.SystemStdio } { std.sys.Stdio.is_tty(1) }
-    if !tty { return blood.diag.RenderFormat.Compact }
-    let plain = match provide { std.sys.SystemEnv } { std.sys.Env.var("NO_COLOR") } {
-        Option.Some { .. } => true
-        Option.None => match provide { std.sys.SystemEnv } { std.sys.Env.var("TERM") } {
-            Option.Some(t) => t == "dumb"
-            Option.None => false
-        }
-    }
-    if plain { blood.diag.RenderFormat.Compact } else { blood.diag.RenderFormat.Tty }
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } { cli_default_format_in_env() }
 }
 
 /// The compiler identity an invocation keys its state by.
@@ -770,7 +789,8 @@ fn IdentityRoute.resolve(r: IdentityRoute) -> blood.emit.BinaryIdentity needs { 
 /// then read from the machine-wide cache), and lands one telemetry row through `drive_run_parsed`.
 /// `to_stdout` says where the answer goes: a `--json` answer is for the program that asked,
 /// whatever its exit code; a non-error human answer (exit 0, or `blood update --check`'s exit 1
-/// update notice) goes to stdout, and human text that failed goes to stderr.
+/// update notice) and `blood lint --dead`'s exit 1 report go to stdout, and human text that failed
+/// goes to stderr.
 priv fn drive_route(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>) -> DriveOutput needs { std.os.Libc } {
     drive_route_fmt(mut disk, args, default_db, identity, cli_default_format())
 }
@@ -784,18 +804,20 @@ priv fn drive_route_fmt(mut disk: blood.drive_core.Disk, args: Vec<str>, default
 priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<str>, default_db: str, identity: Option<blood.emit.BinaryIdentity>, default_format: blood.diag.RenderFormat, default_db_explicit: bool) -> DriveOutput needs { std.os.Libc } {
     let inv = try { parse_args(args, default_db, default_format)? } catch {
         err => {
-            let json = scan_json_flag(args)
-            let format: blood.diag.RenderFormat = if json { blood.diag.RenderFormat.Json } else { default_format }
+            let format = scan_format_choice(args, default_format)
+            let json = format is .Json
             let color = scan_color_choice(args)
             let verb_hint = scan_verb(args)
             if err is CliError.VersionRequested {
+                let rendered = render_version(identity, format)
+                let style_eligible = rendered.doc is .Some
                 return DriveOutput {
-                    rendered: render_version(identity, json),
+                    rendered,
                     to_stdout: true,
                     color,
                     format,
                     profile: ProfileOutput.Off,
-                    style_eligible: false,
+                    style_eligible,
                 }
             }
             if err is CliError.UnknownCommand { verb } && retired_verb_hint(verb) is Option.Some { .. } {
@@ -821,17 +843,30 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
             } else {
                 "${render_cli_error_for(err, verb_hint)}\n"
             }
+            let doc = build_help_error_doc(err, format)
+            let has_doc = doc is .Some
             return DriveOutput {
-                rendered: blood.diag.Rendered { text, code },
+                rendered: blood.diag.Rendered { text, code, doc },
                 to_stdout: code == 0u8 || json,
                 color,
                 format,
                 profile: ProfileOutput.Off,
-                style_eligible: code != 0u8,
+                style_eligible: code != 0u8 || has_doc,
             }
         }
     }
     if default_db_explicit { inv.db_explicit = true }
+    if inv.db_explicit && inv.slot is .Some {
+        let rendered = cli_slot_db_conflict_refusal(inv.format)
+        return DriveOutput {
+            rendered,
+            to_stdout: inv.format is .Json,
+            color: inv.color,
+            format: inv.format,
+            profile: .Off,
+            style_eligible: true,
+        }
+    }
     let json = inv.format is blood.diag.RenderFormat.Json
     let color = inv.color
     let format = inv.format
@@ -868,9 +903,10 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
         StyleScope.OnFailureOnly => !non_error
         StyleScope.Never => false
     }
+    let to_stdout = non_error || json || (executed_ok && cli_report_to_stdout(inv.cmd, out))
     DriveOutput {
         rendered: out.clone(),
-        to_stdout: non_error || json,
+        to_stdout,
         color,
         format,
         profile,
@@ -879,13 +915,13 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
 }
 
 
-/// The store a bare command reads: `$BLOOD_DB`, else the `.blood/store` a branch write-back
-/// wrote, else `.blood/store-main` (the name a fresh store takes).
+/// The store a bare command reads: `$BLOOD_DB` when set, else `""` so the command resolves its
+/// external workspace store under the user cache.
 priv fn cli_default_db() -> (str, bool) needs { std.os.Libc } {
+    // compat: expires: 2027-01-23 (#3969) remove once CI/seed use --slot and BLOOD_CACHE_DIR
     let db: str = blood.drive_core.env_text("BLOOD_DB")
     if db != "" { return (db, true) }
-    let cloned: bool = try { std.os.exists(".blood/store")? } catch { std.os.Errno { .. } => false }
-    (if cloned { ".blood/store" } else { DRIVE_DEFAULT_DB }, false)
+    ("", false)
 }
 
 /// Process entrypoint for the new driver CLI.
@@ -899,13 +935,29 @@ pub fn main() -> u8 {
     if fast_args.len() > 0 && fast_args[0] == blood.dev_arm64.WORKER_FLAG {
         return blood.dev_arm64.worker_main(fast_args)
     }
-    if fast_args.len() > 0 && fast_args[0] == blood.comptime.WORKER_FLAG {
-        return blood.comptime.worker_main(fast_args)
-    }
     if fast_args.len() > 0 && fast_args[0] == DAEMON_INTERNAL_FLAG {
         return daemon_internal_main(fast_args)
     }
-    if provide { std.os.Libc } { blood.drive_core.toolchain_maybe_dispatch(fast_args) } is Option.Some(code) {
+    if provide { std.sys.SystemEnv, std.os.Libc } {
+        cli_invalid_rewrite_args_from_env(fast_args)
+    } is .Some((msg, to_stdout)) {
+        provide { std.os.Libc } {
+            let _ = if to_stdout { try std.os.print(msg) } else { try std.os.eprint(msg) }
+        }
+        return 2u8
+    }
+    let install_mode: blood.drive_core.ToolchainInstallMode = if scan_disables_toolchain_install(fast_args) {
+        .Deny
+    } else {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+            if !is_agent_env() && !is_ci_env() && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) {
+                .Interactive
+            } else {
+                .NonInteractive
+            }
+        }
+    }
+    if provide { std.os.Libc } { blood.drive_core.toolchain_maybe_dispatch(fast_args, install_mode) } is .Some(code) {
         return code
     }
     let disk = blood.drive_core.system_disk()

@@ -803,28 +803,55 @@ pub fn diff_tree_to_index(
     out
 }
 
-/// Computes the blob OID and Git mode of a working-tree path (regular file or symlink).
+/// Resolves the canonical Git mode for a working-tree entry matching Git's `ce_mode_from_stat`.
+/// Under `FileMode.Ignore`, regular files keep their tracked regular-file `old_mode` (ignoring
+/// only `0o100755 <-> 0o100644`) or fall back to `0o100644` when replacing a non-regular entry
+/// (such as a symlink). Symlinks (`0o120000`), directories, and other kinds are never masked.
+priv fn effective_worktree_mode(
+    st: std.sys.Stat,
+    old_mode: u32,
+    file_mode: git.internal.FileMode,
+) -> u32 {
+    match st.kind {
+        .Symlink => 0xA000,
+        .File => {
+            let old_is_file = (old_mode & 0xF000) == 0x8000
+            match file_mode {
+                .Ignore => if old_is_file { canonical_file_mode(old_mode) } else { 0x81A4 },
+                .Track => if st.mode != 0 {
+                    canonical_file_mode((st.mode.to_u32() & 0x0FFF) | 0x8000)
+                } else if old_is_file {
+                    canonical_file_mode(old_mode)
+                } else {
+                    0x81A4
+                },
+            }
+        },
+        .Dir | .Other => 0x4000,
+    }
+}
+
+/// Computes the blob OID of a working-tree path (regular file or symlink).
 priv fn hash_worktree_entry(
     abs_path: str, st: std.sys.Stat, fmt: git.ObjectFormat,
-) -> (u32, git.Oid) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     match st.kind {
         .Symlink => {
-            let target: str = std.sys.Fs.read_link(abs_path)?
-            let oid: git.Oid = git.Oid.hash_object(fmt, git.ObjectKind.Blob, target)
-            (0xA000u32, oid)
+            let target = std.sys.Fs.read_link(abs_path)?
+            git.Oid.hash_object(fmt, .Blob, target)
         },
         .File => {
-            let raw: std.bytes.Bytes = try {
+            let raw = try {
                 std.sys.Fs.read_regular_bounded_nofollow(abs_path, MAX_WORKTREE_FILE)?
             } catch {
-                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.ObjectTooLarge { size: MAX_WORKTREE_FILE },
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => {
+                    fail git.Error.ObjectTooLarge { size: MAX_WORKTREE_FILE }
+                },
                 _ => ?,
             }
-            let oid: git.Oid = git.Oid.hash_object(fmt, git.ObjectKind.Blob, raw.view_of())
-            let mode: u32 = if (st.mode & 0x40u16) != 0u16 { 0x81EDu32 } else { 0x81A4u32 }
-            (mode, oid)
+            git.Oid.hash_object(fmt, .Blob, raw.view_of())
         },
-        .Dir | .Other => (0x4000u32, git.Oid.zero(fmt)),
+        .Dir | .Other => git.Oid.zero(fmt),
     }
 }
 
@@ -839,17 +866,34 @@ priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff
 }
 
 /// Compares one stage-0 index entry at an already-constructed `abs_path` against the working tree,
-/// using stat-cache fast-path with racy-git protection (`index_mtime_s`). Allocates no relative
-/// path string when the entry is clean.
+/// using stat-cache fast-path with racy-git protection (`index_mtime_s`). Because this entry point
+/// takes no `Repo`, it does not read repository `config` and always applies the host default
+/// `core.filemode` policy (ignored on Windows, tracked on POSIX); call [[check_worktree_entry]] or
+/// [[diff_index_to_worktree]] to honor an explicit `core.filemode`. Allocates no relative path
+/// string when the entry is clean.
 pub fn check_worktree_entry_at(
     abs_path: str,
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    git.internal.check_worktree_entry_at(
+        abs_path, ix, idx, index_mtime_s, git.internal.default_file_mode(),
+    )?
+}
+
+/// Compares one stage-0 index entry at `abs_path` against the working tree under `file_mode`.
+/// Package-internal for `git.diff` and `git.status`; not public API.
+pub fn git.internal.check_worktree_entry_at(
+    abs_path: str,
+    ix: git.index.Index,
+    idx: u64,
+    index_mtime_s: i64,
+    file_mode: git.internal.FileMode,
+) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some(e) = ix.entry(idx) else { return .None }
     if !e.stage0() || e.skip_worktree() { return .None }
-    let old_mode: u32 = canonical_file_mode(e.mode)
+    let old_mode = canonical_file_mode(e.mode)
 
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs_path)?) } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
@@ -860,23 +904,23 @@ pub fn check_worktree_entry_at(
     if e.intent_to_add() {
         if st.kind is std.sys.FileKind.Dir {
             return .Some(FileDiff {
-                path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
-                old_mode: old_mode, new_mode: 0u32,
-                old_oid: .None, new_oid: .None,
+                path: std.text.from_utf8_lossy(e.path(ix)), kind: .Deleted,
+                old_mode, new_mode: 0, old_oid: .None, new_oid: .None,
             })
         }
-        let (wm, woid): (u32, git.Oid) = hash_worktree_entry(abs_path, st, ix.object)?
+        let woid = hash_worktree_entry(abs_path, st, ix.object)?
+        let wm = effective_worktree_mode(st, old_mode, file_mode)
         return .Some(FileDiff {
-            path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Added,
-            old_mode: 0u32, new_mode: wm, old_oid: .None, new_oid: .Some(woid),
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .Added,
+            old_mode: 0, new_mode: wm, old_oid: .None, new_oid: .Some(woid),
         })
     }
     // Submodule / gitlink: only check existence as directory
     if (old_mode & 0xF000u32) == 0xE000u32 {
         if st.kind is std.sys.FileKind.Dir { return .None }
         return .Some(FileDiff {
-            path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.TypeChanged,
-            old_mode: old_mode, new_mode: 0x81A4u32,
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
+            old_mode, new_mode: effective_worktree_mode(st, old_mode, file_mode),
             old_oid: ix.entry_oid(idx), new_oid: .None,
         })
     }
@@ -894,22 +938,16 @@ pub fn check_worktree_entry_at(
     let is_symlink: bool = st.kind is std.sys.FileKind.Symlink
     let is_file: bool = st.kind is std.sys.FileKind.File
     if want_symlink != is_symlink || (!want_symlink && !is_file) {
-        let (wm, woid): (u32, git.Oid) = hash_worktree_entry(abs_path, st, ix.object)?
+        let woid = hash_worktree_entry(abs_path, st, ix.object)?
+        let wm = effective_worktree_mode(st, old_mode, file_mode)
         return .Some(FileDiff {
-            path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.TypeChanged,
-            old_mode: old_mode, new_mode: wm,
-            old_oid: ix.entry_oid(idx), new_oid: if is_file || is_symlink { .Some(woid) } else { .None },
+            path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
+            old_mode, new_mode: wm, old_oid: ix.entry_oid(idx),
+            new_oid: if is_file || is_symlink { .Some(woid) } else { .None },
         })
     }
-    // Check executable bit change for regular files on POSIX
-    let wt_mode: u32 = if is_symlink {
-        0xA000u32
-    } else if st.mode != 0u16 {
-        if (st.mode & 0x40u16) != 0u16 { 0x81EDu32 } else { 0x81A4u32 }
-    } else {
-        old_mode
-    }
-    let mode_changed: bool = wt_mode != old_mode
+    let wt_mode = effective_worktree_mode(st, old_mode, file_mode)
+    let mode_changed = wt_mode != old_mode
     // Fast stat-cache check when not racily clean and mode/size/mtime match
     let stat_match: bool = if !mode_changed && st.modified.ns >= 0i64 && st.len == e.size.to_u64() {
         let st_s: i64 = st.modified.ns / 1_000_000_000i64
@@ -924,16 +962,14 @@ pub fn check_worktree_entry_at(
     if stat_match { return .None }
 
     // Hash actual content to be 100% certain (eliminates false positives on touch / racy writes)
-    let (wm, woid): (u32, git.Oid) = hash_worktree_entry(abs_path, st, ix.object)?
-    let final_mode: u32 = if st.mode != 0u16 || is_symlink { wm } else { old_mode }
-    let old_oid: Option<git.Oid> = ix.entry_oid(idx)
+    let woid = hash_worktree_entry(abs_path, st, ix.object)?
+    let old_oid = ix.entry_oid(idx)
     if old_oid is .Some(expected) {
-        if woid == expected && final_mode == old_mode { return .None }
+        if woid == expected && wt_mode == old_mode { return .None }
     }
     .Some(FileDiff {
-        path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Modified,
-        old_mode: old_mode, new_mode: final_mode,
-        old_oid: old_oid, new_oid: .Some(woid),
+        path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+        old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(woid),
     })
 }
 
@@ -969,6 +1005,7 @@ priv fn check_worktree_entry_below(
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
+    file_mode: git.internal.FileMode,
     mut verified_parent: Option<str>,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let slash: Option<u64> = std.bytes.rfind_byte(rel, '/')
@@ -981,30 +1018,38 @@ priv fn check_worktree_entry_below(
         }
         verified_parent = .Some(parent)
     }
-    check_worktree_entry_at(abs_path, ix, idx, index_mtime_s)?
+    git.internal.check_worktree_entry_at(abs_path, ix, idx, index_mtime_s, file_mode)?
 }
 
-/// Compares one stage-0 index entry against the working tree, using stat-cache fast-path with
-/// racy-git protection (`index_mtime_s`). Returns `None` when clean.
+/// Compares one stage-0 index entry against the working tree, honoring `repo`'s `core.filemode`
+/// (defaulting to ignored on Windows, tracked on POSIX) and using stat-cache fast-path with
+/// racy-git protection (`index_mtime_s`). Reads `<common_dir>/config` per call; prefer
+/// [[diff_index_to_worktree]] when checking multiple entries. Returns `None` when clean or bare.
 pub fn check_worktree_entry(
     repo: git.Repo,
     ix: git.index.Index,
     idx: u64,
     index_mtime_s: i64,
 ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if repo.bare { return .None }
+    let file_mode = git.internal.repo_file_mode(repo)?
     let .Some(e) = ix.entry(idx) else { return .None }
     if !e.stage0() || e.skip_worktree() { return .None }
     let rel: str = std.text.from_utf8_lossy(e.path(ix))
     let abs: str = std.path.join_in(std.path.host_flavor(), repo.root, rel)
     let verified_parent: Option<str> = .None
-    check_worktree_entry_below(repo.root, rel, abs, ix, idx, index_mtime_s, mut verified_parent)?
+    check_worktree_entry_below(
+        repo.root, rel, abs, ix, idx, index_mtime_s, file_mode, mut verified_parent,
+    )?
 }
 
-/// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree.
+/// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree,
+/// honoring `repo`'s `core.filemode` (defaulting to ignored on Windows, tracked on POSIX).
 pub fn diff_index_to_worktree(
     repo: git.Repo, ix: git.index.Index, options: TreeDiffOptions,
 ) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if repo.bare { return [] }
+    let file_mode = git.internal.repo_file_mode(repo)?
     let index_mtime_s: i64 = try {
         std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
     } catch { std.sys.IoError { .. } => 0i64 }
@@ -1021,9 +1066,10 @@ pub fn diff_index_to_worktree(
         if has_prefix && !matches_prefix(rel, options.prefix) { continue }
         if is_win {
             let abs: str = std.path.join_in(flavor, repo.root, rel)
-            if check_worktree_entry_below(repo.root, rel, abs, ix, i, index_mtime_s, mut verified_parent)? is .Some(fd) {
-                out.push(fd)
-            }
+            let fd_opt = check_worktree_entry_below(
+                repo.root, rel, abs, ix, i, index_mtime_s, file_mode, mut verified_parent,
+            )?
+            if fd_opt is .Some(fd) { out.push(fd) }
         } else {
             let raw: [u8] = e.path(ix)
             std.text.clear(mut path_scratch)
@@ -1033,9 +1079,10 @@ pub fn diff_index_to_worktree(
             if !utf8_ok {
                 std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw))
             }
-            if check_worktree_entry_below(repo.root, rel, path_scratch, ix, i, index_mtime_s, mut verified_parent)? is .Some(fd) {
-                out.push(fd)
-            }
+            let fd_opt = check_worktree_entry_below(
+                repo.root, rel, path_scratch, ix, i, index_mtime_s, file_mode, mut verified_parent,
+            )?
+            if fd_opt is .Some(fd) { out.push(fd) }
         }
     }
     out

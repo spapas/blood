@@ -956,7 +956,7 @@ priv fn qv2_json_render(mut cs: blood.query.QuerySession, records: u64, request:
     let (obs, count, names) = match move resolved {
         .Some(value) => value
         .None => try { cs.replay_evidence()? } catch {
-            fault => return blood.diag.Rendered { text: "error: evidence: ${qv2_query_fault_text(fault)}\n", code: 2u8 }
+            fault => return k2_render_query_message(k2_query_fault_kind(fault), "evidence: ${qv2_query_fault_text(fault)}", .Json)
         }
     }
     if used_replay {
@@ -1017,6 +1017,65 @@ fn qv2_repeat_json(owner: blood.store_v2.Session, request: blood.query.QueryRequ
     .Some(qv2_report_json(move report, e.obs.exit_code, []))
 }
 
+priv const SCOPED_DECLS_TAG: str = "blood.drive.scoped-decls.v1"
+priv const SCOPED_DECLS_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(bind.Pack)
+priv struct ScopedDeclsEntry {
+    priv catalog: blood_core.ContentDigest
+    priv slot_tag: u8
+    priv wanted: Vec<str>
+    priv decls: Vec<V2Decl>
+}
+
+priv fn scoped_decls_slot_tag(slot: CatalogSlot) -> u8 {
+    match slot { .Accepted => 1, .Staged => 2 }
+}
+
+priv fn scoped_decls_file(cache_root: str, catalog: blood_core.ContentDigest, slot_tag: u8, wanted: Vec<str>) -> CheckoutFile {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(catalog, mut raw.items)
+    bind.Pack.pack(slot_tag, mut raw.items)
+    bind.Pack.pack(wanted, mut raw.items)
+    let hex = qv2_hex(blood_core.digest(SCOPED_DECLS_TAG, raw))
+    // 16 fixed buckets keep on-disk entries O(1) while letting alternating targets stay warm,
+    // stored directly under `cache_root` alongside other catalog sidecars so repeat hits against
+    // the workspace seal do not materialize `$cache_root/selected`.
+    CheckoutFile { path: "$cache_root/scoped-decls-${hex[0..1]}", limit: SCOPED_DECLS_MAX_BYTES + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+priv fn qv2_scoped_decls_read(cache_root: str, catalog: blood_core.ContentDigest, slot: CatalogSlot, wanted: Vec<str>) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    if wanted.len() == 0 { return .None }
+    let tag = scoped_decls_slot_tag(slot)
+    let raw = scoped_decls_file(cache_root, catalog, tag, wanted).read() ?? return .None
+    let entry = (try blood.store_v2.open_envelope<ScopedDeclsEntry>(SCOPED_DECLS_TAG, raw.view_of())).ok() ?? return .None
+    if entry.catalog != catalog || entry.slot_tag != tag || entry.wanted != wanted || entry.decls.len() == 0 { return .None }
+    .Some(move entry.decls)
+}
+
+/// Persist a filtered `V2Decl` subset for `wanted` under `WriteCap` when it is at most half of
+/// `decls` and fits within `SCOPED_DECLS_MAX_BYTES`.
+priv fn qv2_scoped_decls_write(_cap: blood.drive.admit.WriteCap, cache_root: str, catalog: blood_core.ContentDigest, slot: CatalogSlot, wanted: Vec<str>, decls: Vec<V2Decl>) needs { std.sys.Fs } {
+    if wanted.len() == 0 || decls.len() == 0 { return }
+    // Keep every decl matching `wanted` under `.Workspace([])` (independent of `.Default(skip)`),
+    // with empty `disk_files` so an absent-from-catalog `.blood` operand also retains any
+    // same-titled declaration if an untracked/empty file later disappears; both
+    // `qv2_scoped_repeat_hit` and `qv2_host_roots` re-run `qv2_prepare_wanted` with live
+    // `disk_files` against this subset (and verbatim `r#` / `decl.path` matches stay preserved).
+    let prepared = qv2_prepare_wanted(decls.view_of(), wanted)
+    let subset: Vec<V2Decl> = []
+    for d in decls {
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if qv2_wanted_args(d, full, prepared, .Workspace([])) { subset.push(d.clone()) }
+    }
+    if subset.len() == 0 || subset.len() > decls.len() / 2 { return }
+    let tag = scoped_decls_slot_tag(slot)
+    let bytes = blood_core.packed(ScopedDeclsEntry { catalog, slot_tag: tag, wanted: wanted.clone(), decls: move subset })
+    if bytes.len() > SCOPED_DECLS_MAX_BYTES { return }
+    blood.drive_core.fs_make_store_dir_checked(cache_root) ?? return
+    let _ = scoped_decls_file(cache_root, catalog, tag, wanted).save(blood.store_v2.envelope(SCOPED_DECLS_TAG, bytes.view_of()))
+}
+
 /// Whether a scoped `blood check <names>` with zero imported edits is already proven clean by the
 /// workspace `BranchGreen` seal. Every matched declaration must exist in the pinned owner, and a
 /// `.Default(durable)` seal (which skips uncalled `trust: .Std` packages) only answers when none
@@ -1025,13 +1084,15 @@ fn qv2_repeat_json(owner: blood.store_v2.Session, request: blood.query.QueryRequ
 /// unfrozen `records == 0` semantic no-op verified by `checkout_edit`.
 fn qv2_scoped_repeat_hit(mut owner: blood.store_v2.Session, request: blood.query.QueryRequest, catalog: blood_core.ContentDigest, checkout: blood_core.ContentDigest, decls: Vec<V2Decl>, root: str, names: Vec<str>) -> bool needs { std.sys.Fs } {
     if request.index is .Selection || request.mode is .Cold { return false }
-    let wanted = [qv2_target(root, arg) for arg in names]
+    let raw_wanted = [qv2_target(root, arg) for arg in names]
+    let disk_files = qv2_existing_blood_files_fs(root, raw_wanted)
+    let wanted = qv2_prepare_wanted(decls.view_of(), raw_wanted, .All, disk_files)
     let matched: Vec<bool> = [false for _ in 0..wanted.len()]
     let any_matched = false
     let all_non_durable = true
     for d in decls {
         let full = blood.declared_join(d.name.ns, d.name.label)
-        if !qv2_wanted_mark(d, full, wanted, .Workspace([]), mut matched) { continue }
+        if !qv2_wanted_mark_args(d, full, wanted, .Workspace([]), mut matched) { continue }
         if qv2_maybe_id(mut owner, d.name) is Option.None { return false }
         any_matched = true
         if request.durable.contains(d.name.pkg) { all_non_durable = false }
@@ -1129,7 +1190,7 @@ priv fn qv2_render_verdict(issues: [blood.query.QueryIssue], fmt: blood.diag.Ren
 /// it and is disposable; neither is the checkout's business.
 priv fn qv2_open(dir: str) -> Result<blood.store_v2.Session, str> needs { std.sys.Fs } {
     try { .Ok(blood.query.QuerySession.open(dir)?) } catch {
-        std.sys.IoError { kind, path } => .Err("$path: ${kind.message()}")
+        std.sys.IoError { kind, path } => .Err(blood.drive_core.io_error_text(std.sys.io(kind, path), dir))
         fault => .Err("store recovery failed: $fault")
     }
 }
@@ -1142,15 +1203,19 @@ fn qv2_open_writer(dir: str, writer: u64, branch: str) -> Result<blood.store_v2.
     }
     let cuts = blood.store_v2.Cuts {}
     try { blood.store_v2.initialize_atomic(dir, writer, branch, mut cuts)? } catch {
-        std.sys.IoError { kind, path } => return .Err("initialization failed at $path: ${kind.message()}")
+        std.sys.IoError { kind, path } => return .Err("initialization failed at ${blood.drive_core.io_error_text(std.sys.io(kind, path), dir)}")
         fault => return .Err("store initialization failed: $fault")
     }
     qv2_open(dir)
 }
 
-priv fn qv2_mkdir(mut disk: blood.drive_core.Disk, dir: str) needs { std.os.Libc } {
+priv fn qv2_mkdir(mut disk: blood.drive_core.Disk, dir: str) {
     let _ = try {
-        blood.drive_core.disk_make_dir_all(mut disk, dir)?
+        if disk.is_system() {
+            provide { std.sys.SystemFs } { blood.drive_core.fs_make_store_dir_checked(dir)? }
+        } else {
+            blood.drive_core.disk_make_dir_all(mut disk, dir)?
+        }
         Result<bool, bool>.Ok { value: true }
     } catch {
         _ => Result<bool, bool>.Err { error: true }

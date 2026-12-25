@@ -11,6 +11,38 @@ priv fn map_flate_err(err: std.compress.deflate.Error) -> Error {
     }
 }
 
+/// Controls whether a `FlateDecode` stage accepts one trailing PDF EOL marker after Adler-32.
+/// Only the outermost (stage 0) filter reads raw stream bytes bounded by `/Length`.
+@derive(Copy)
+priv enum TailMode {
+    AllowTrailingEol,
+    Exact,
+}
+
+/// Accepts an empty tail or one PDF EOL marker (LF, CR, or CRLF) after a complete zlib stream.
+/// Some PDF writers count the EOL before `endstream` in `/Length` (ISO 32000-1 7.3.8.1-7.3.8.2);
+/// checking after inflate preserves Adler-32 trailers ending in 0x0A or 0x0D while still rejecting
+/// non-EOL trailing bytes.
+priv fn check_flate_tail(raw: [u8], consumed: u64) fails { Error } {
+    let tail = raw[consumed..raw.len()]
+    let ok = match tail.len() {
+        0 => true,
+        1 => tail[0] == '\n' || tail[0] == '\r',
+        2 => tail[0] == '\r' && tail[1] == '\n',
+        _ => false,
+    }
+    if !ok { fail map_flate_err(.Malformed) }
+}
+
+priv fn flate_options(raw_len: u64, limit: u64) -> std.compress.deflate.Options {
+    let hint = if raw_len <= 209_715u64 {
+        std.num.min<u64>(limit, std.num.max<u64>(raw_len * 5u64, 256u64))
+    } else {
+        0u64
+    }
+    std.compress.deflate.Options { max_out: limit, max_blocks: MAX_DEFLATE_BLOCKS, size_hint: hint }
+}
+
 priv fn apply_flate_parms(main: [u8], arena: ObjArena, objstm: [u8], parms_opt: Option<ObjId>, move inflated: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
     if parms_opt is .Some(pid) {
         match arena_get(arena, pid) {
@@ -51,9 +83,14 @@ priv fn decode_stream_fast(
             let pool = arena.pool.view_of()
             if span_eq(main, pool, objstm, sp, "FlateDecode") || span_eq(main, pool, objstm, sp, "Fl") {
                 out_buf.clear()
-                let hint = if raw.len() <= 209_715u64 { std.num.min<u64>(limit, std.num.max<u64>(raw.len() * 5u64, 256u64)) } else { 0u64 }
-                let opts = std.compress.deflate.Options { max_out: limit, max_blocks: MAX_DEFLATE_BLOCKS, size_hint: hint }
-                let _ = std.compress.deflate.inflate_zlib_with_scratch_into(raw, opts, mut scratch, mut out_buf) catch { e => fail map_flate_err(e) }
+                let opts = flate_options(raw.len(), limit)
+                let res = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+                    raw, opts, mut scratch, mut out_buf,
+                ) catch { e => fail map_flate_err(e) }
+                check_flate_tail(raw, res.consumed) catch { e => {
+                    out_buf.clear()
+                    fail e
+                } }
                 let parms = dict_get(main, arena, objstm, dict_id, "DecodeParms")
                 if parms is .Some(_) { out_buf = apply_flate_parms(main, arena, objstm, parms, std.mem.replace(mut out_buf, []), limit)? }
                 return if raw.len() > 209_715u64 { 2u8 } else { 0u8 }
@@ -77,7 +114,7 @@ pub fn decode_stream_with_dict(
     let .Some(fid) = filter_opt else { return copy_raw_stream(raw, limit)? }
     let parms_opt = dict_get(main, arena, objstm, dict_id, "DecodeParms")
     match arena_get(arena, fid) {
-        .Name(sp) => apply_single_filter(main, arena, objstm, sp, parms_opt, raw, limit)?,
+        .Name(sp) => apply_single_filter(main, arena, objstm, sp, parms_opt, raw, limit, .AllowTrailingEol)?,
         .Array { start, len } => {
             if len == 0 { return copy_raw_stream(raw, limit)? }
             if len == 1 {
@@ -86,7 +123,7 @@ pub fn decode_stream_with_dict(
                     fail .Unsupported { what: "non-name stream filter" }
                 }
                 let p0 = extract_array_parm(arena, parms_opt, 0)?
-                return apply_single_filter(main, arena, objstm, sp, p0, raw, limit)?
+                return apply_single_filter(main, arena, objstm, sp, p0, raw, limit, .AllowTrailingEol)?
             }
             // Apply filter chain in order (bounded to <= 8 filters); avoid copying raw up front.
             if len > 8 { fail .LimitExceeded { what: "filter chain length" } }
@@ -95,14 +132,14 @@ pub fn decode_stream_with_dict(
                 fail .Unsupported { what: "non-name stream filter" }
             }
             let p0 = extract_array_parm(arena, parms_opt, 0u64)?
-            let cur = apply_single_filter(main, arena, objstm, sp0, p0, raw, limit)?
+            let cur = apply_single_filter(main, arena, objstm, sp0, p0, raw, limit, .AllowTrailingEol)?
             for i in 1u64..len.to_u64() {
                 let item = arena.items[start.to_u64() + i]
                 let .Name(sp) = arena_get(arena, item) else {
                     fail .Unsupported { what: "non-name stream filter" }
                 }
                 let pi = extract_array_parm(arena, parms_opt, i)?
-                cur = apply_single_filter(main, arena, objstm, sp, pi, cur.view_of(), limit)?
+                cur = apply_single_filter(main, arena, objstm, sp, pi, cur.view_of(), limit, .Exact)?
             }
             cur
         },
@@ -143,11 +180,24 @@ priv fn apply_single_filter(
     parms_opt: Option<ObjId>,
     raw: [u8],
     limit: u64,
+    tail: TailMode,
 ) -> Vec<u8> fails { Error } {
     let pool = arena.pool.view_of()
     if span_eq(main, pool, objstm, name_span, "FlateDecode") || span_eq(main, pool, objstm, name_span, "Fl") {
-        let opts = std.compress.deflate.Options { max_out: limit, max_blocks: MAX_DEFLATE_BLOCKS }
-        let inflated = std.compress.deflate.inflate_zlib(raw, opts) catch { e => fail map_flate_err(e) }
+        let opts = flate_options(raw.len(), limit)
+        let inflated = match tail {
+            .AllowTrailingEol => {
+                let decoded: Vec<u8> = []
+                let result = std.compress.deflate.inflate_zlib_consumed_into(
+                    raw, opts, mut decoded,
+                ) catch { error => fail map_flate_err(error) }
+                check_flate_tail(raw, result.consumed)?
+                decoded
+            },
+            .Exact => std.compress.deflate.inflate_zlib(raw, opts) catch {
+                error => fail map_flate_err(error)
+            },
+        }
         return apply_flate_parms(main, arena, objstm, parms_opt, move inflated, limit)?
     }
     if span_eq(main, pool, objstm, name_span, "ASCIIHexDecode") || span_eq(main, pool, objstm, name_span, "AHx") {

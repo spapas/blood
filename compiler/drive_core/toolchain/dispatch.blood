@@ -14,11 +14,22 @@
 /// pins older than `OLDEST_CHECKOUT_PIN` are rejected unless the caller sets `BLOOD_TOOLCHAIN`
 /// explicitly (or is already running that exact version).
 ///
+/// When the selected version is missing or incomplete, an unset or blank `BLOOD_TOOLCHAIN_AUTO`
+/// asks on stderr in an interactive terminal and fails closed with an install hint otherwise. A
+/// truthy `BLOOD_TOOLCHAIN_AUTO` downloads without asking, even non-interactively. Any other
+/// non-blank `BLOOD_TOOLCHAIN_AUTO` value, `BLOOD_OFFLINE=1`, `--offline`, or `--frozen` always
+/// fails closed.
+///
 /// `blood --version` and `blood -V` (in pre-verb position) still exec a complete local install of
-/// the selected toolchain when present, never trigger an automatic download, and run in place when
-/// a manifest pin is missing, incomplete, below `OLDEST_CHECKOUT_PIN`, or has no configured
-/// toolchain root directory (invalid or duplicate manifest pins and missing explicit
-/// `BLOOD_TOOLCHAIN` overrides still fail closed).
+/// the selected toolchain when present, never prompt or download, and run in place silently when
+/// a manifest pin is missing, incomplete, below `OLDEST_CHECKOUT_PIN`, or has no valid toolchain
+/// root directory. `blood lsp` follows the same rule, printing a notice on stderr instead of
+/// prompting or downloading so stdout stays clean. Invalid or duplicate manifest pins and missing
+/// explicit `BLOOD_TOOLCHAIN` overrides still fail closed for both. `blood rewrite --to` runs in
+/// place on the invoked binary for manifest pins at or above `OLDEST_CHECKOUT_PIN` that are
+/// strictly older than the invoked binary (so upgrades do not exec an older pinned compiler);
+/// newer manifest pins, pins below `OLDEST_CHECKOUT_PIN`, and explicit `BLOOD_TOOLCHAIN`
+/// overrides keep their normal behavior.
 namespace blood.drive_core;
 
 pub const TOOLCHAIN_ENV: str = "BLOOD_TOOLCHAIN"
@@ -28,55 +39,68 @@ pub const TOOLCHAIN_ACTIVE_ENV: str = "BLOOD_TOOLCHAIN_ACTIVE"
 /// constant when a release closes a security issue so a manifest cannot downgrade dispatch to
 /// an earlier version. Setting `BLOOD_TOOLCHAIN=X.Y.Z` (or `BLOOD_TOOLCHAIN=local`) still runs
 /// any explicitly chosen version.
-pub const OLDEST_CHECKOUT_PIN: str = "0.0.18"
+pub const OLDEST_CHECKOUT_PIN: str = "0.0.23"
+
+/// Whether `version` is strictly older than `than`, or `.None` when either string is not valid
+/// semver.
+priv fn toolchain_version_is_older(version: str, than: str) -> Option<bool> {
+    (try { lock_later(lock_semver(than)?, lock_semver(version)?) }).ok()
+}
 
 /// Whether `version` is strictly older than `OLDEST_CHECKOUT_PIN`. Unparseable strings fail
 /// closed and return `true`.
 priv fn tc_pin_too_old(version: str) -> bool {
-    try {
-        lock_later(lock_semver(OLDEST_CHECKOUT_PIN)?, lock_semver(version)?)
-    } catch {
-        ManifestError.ExpectedTag { .. } => true
-        ManifestError.MissingField { .. } => true
-        ManifestError.UnknownField { .. } => true
-        ManifestError.WrongShape { .. } => true
-        ManifestError.Interpolated { .. } => true
-        ManifestError.DuplicateKey { .. } => true
-        ManifestError.UnknownWord { .. } => true
-        ManifestError.BadNumber { .. } => true
-        ManifestError.UnsafeLink { .. } => true
-        ManifestError.LockRefused { .. } => true
-        ManifestError.PinConflict { .. } => true
-    }
+    toolchain_version_is_older(version, OLDEST_CHECKOUT_PIN) ?? true
+}
+
+/// How the CLI caller permits pre-load dispatch to download a missing toolchain.
+@derive(Copy, std.Eq, std.Show)
+pub enum ToolchainInstallMode {
+    /// Never prompt or download, even with `BLOOD_TOOLCHAIN_AUTO=1` (`--offline` / `--frozen`).
+    Deny
+    /// Never prompt; download only when `BLOOD_TOOLCHAIN_AUTO` is truthy (and not offline).
+    NonInteractive
+    /// Prompt on stderr when `BLOOD_TOOLCHAIN_AUTO` is unset or blank; download when truthy.
+    Interactive
 }
 
 /// Where the requested toolchain version came from during pre-load dispatch.
 @derive(std.Eq, std.Show)
-pub enum ToolchainPinSource {
+priv enum ToolchainPinSource {
     Env
     Manifest { path: str }
 }
 
 /// Outcome of deciding whether to dispatch to another installed toolchain before opening a store.
 @derive(std.Eq, std.Show)
-pub enum ToolchainDispatchPlan {
-    RunInPlace
+priv enum ToolchainDispatchPlan {
+    RunInPlace { notice: Option<str> }
     Exec { version: str, bin: str, unset_std_store: bool }
     Install { version: str, source: ToolchainPinSource, unset_std_store: bool }
+    PromptInstall { version: str, source: ToolchainPinSource, unset_std_store: bool }
     Fail { message: str }
 }
 
-/// Root directory holding installed Blood toolchains (`~/.blood` on POSIX, `%LOCALAPPDATA%/Blood`
-/// on Windows). Returns `""` when the platform home variable is unset or empty.
+/// Validate a platform home directory for `flavor` and append the toolchain root leaf. Returns
+/// `""` when `raw` is empty, padded, relative, holds NUL or dot segments, or uses a Windows
+/// device or verbatim prefix.
+priv fn toolchain_root_dir_for(flavor: std.path.PathFlavor, raw: str) -> str {
+    let .Some(clean) = blood.host.cache_override_dir(flavor, raw) else { return "" }
+    let leaf = match flavor {
+        .Windows => "Blood"
+        .Posix => ".blood"
+    }
+    std.path.join_in(flavor, clean, leaf)
+}
+
+/// Root directory holding installed Blood toolchains (`~/.blood` on POSIX, `%LOCALAPPDATA%\Blood`
+/// on Windows). Returns `""` when the platform home variable is unset, empty, or invalid.
 pub fn toolchain_root_dir() -> str needs { std.os.Libc } {
     if std.os.target() is .Windows {
-        let la = env_text("LOCALAPPDATA")
-        if la != "" { return "$la/Blood" }
-        return ""
+        toolchain_root_dir_for(.Windows, env_text("LOCALAPPDATA"))
+    } else {
+        toolchain_root_dir_for(.Posix, env_text("HOME"))
     }
-    let home = env_text("HOME")
-    if home != "" { return "$home/.blood" }
-    ""
 }
 
 /// Executable path for toolchain version `ver` (`X.Y.Z`) under `root` for `style`.
@@ -100,7 +124,7 @@ pub fn toolchain_bin_path(root: str, ver: str) -> str {
 
 /// Whether global pre-verb `flag` consumes the following argv token as its value.
 priv fn tc_global_flag_takes_value(flag: str) -> bool {
-    flag == "--db" || flag == "--store-branch" || flag == "--self-profile-trace" || flag == "--color" || flag == "--format"
+    flag == "--db" || flag == "--slot" || flag == "--store-branch" || flag == "--self-profile-trace" || flag == "--color" || flag == "--format"
 }
 
 /// Whether global pre-verb `flag` is a recognized switch-only (no-value) flag.
@@ -108,13 +132,13 @@ priv fn tc_global_flag_is_switch(flag: str) -> bool {
     flag == "--json" || flag == "--no-color" || flag == "--frozen" || flag == "--self-profile" || flag == "--self-profile-json" || flag == "--all-errors"
 }
 
-/// Whether `args` (with `argv[0]` omitted) asks for `--version` or `-V` in the pre-verb position
-/// before any verb, `--`, help flag, or unknown flag (matching `parse_args`).
+/// Whether `args` (with `argv[0]` omitted) asks for `--version`, `-V`, or the `version` alias
+/// before any other verb, `--`, help flag, or unknown flag (matching `parse_args`).
 priv fn tc_is_version_request(args: Vec<str>) -> bool {
     let i: u64 = 0u64
     while i < args.len() {
         let tok = args[i]
-        if tok == "--version" || tok == "-V" { return true }
+        if tok == "--version" || tok == "-V" || tok == "version" { return true }
         if !tok.starts_with("-") || tok == "--" { return false }
         if tc_global_flag_takes_value(tok) {
             i += 2u64
@@ -136,23 +160,57 @@ priv fn tc_is_version_request(args: Vec<str>) -> bool {
     false
 }
 
-/// Whether `args` (with `argv[0]` omitted) invokes the `toolchain` or `update` subcommand.
-pub fn toolchain_is_self_verb(args: Vec<str>) -> bool {
-    let i: u64 = 0u64
-    while i < args.len() {
-        let tok = args[i]
-        if tok == "--" { return false }
-        if tok.starts_with("-") {
-            if !tok.contains("=") && tc_global_flag_takes_value(tok) {
-                i += 2u64
+/// Index of the first positional verb in `args` (with `argv[0]` omitted), skipping leading flags
+/// and the value token after global flags that take one, and stopping at `--`.
+priv fn toolchain_first_verb_index(args: Vec<str>) -> Option<u64> {
+    let index: u64 = 0
+    while index < args.len() {
+        let token = args[index]
+        if token == "--" { return .None }
+        if token.starts_with("-") {
+            if !token.contains("=") && tc_global_flag_takes_value(token) {
+                index += 2
             } else {
-                i += 1u64
+                index += 1
             }
             continue
         }
-        return tok == "toolchain" || tok == "update"
+        return .Some(index)
+    }
+    .None
+}
+
+/// First positional verb in `args` (with `argv[0]` omitted), skipping leading flags and the value
+/// token after global flags that take one, and stopping at `--`.
+priv fn toolchain_first_verb(args: Vec<str>) -> Option<str> {
+    let .Some(index) = toolchain_first_verb_index(args) else { return .None }
+    .Some(args[index].clone())
+}
+
+/// Whether `args` (with `argv[0]` omitted) invokes `rewrite` with `--to` (or `--to=...`), skipping
+/// value operands of global flags and `--pass`/`--in`/`--from`, and stopping at `--`.
+priv fn tc_is_rewrite_to(args: Vec<str>) -> bool {
+    let .Some(verb_idx) = toolchain_first_verb_index(args) else { return false }
+    if args[verb_idx] != "rewrite" { return false }
+    let index = verb_idx + 1
+    while index < args.len() {
+        let token = args[index]
+        if token == "--" { return false }
+        if token == "--to" || token.starts_with("--to=") { return true }
+        let takes_value = tc_global_flag_takes_value(token)
+            || token == "--pass" || token == "--in" || token == "--from"
+        if !token.contains("=") && takes_value {
+            index += 2
+        } else {
+            index += 1
+        }
     }
     false
+}
+
+/// Whether `args` (with `argv[0]` omitted) invokes the `toolchain` or `update` subcommand.
+pub fn toolchain_is_self_verb(args: Vec<str>) -> bool {
+    toolchain_first_verb(args) is .Some(verb) && (verb == "toolchain" || verb == "update")
 }
 
 /// Whether `std_store_env` should be unset before execing the target toolchain so it mounts its
@@ -178,22 +236,9 @@ priv fn tc_read_manifest_pin(mut disk: Disk, start_dir: str) -> Result<Option<(s
     let Option.Some(root) = pkg_root_above(mut disk, start_dir) else {
         return Result.Ok(Option<(str, str)>.None)
     }
-    let ws_path = join_root_rel(root, "workspace.blood")
-    let pkg_path = join_root_rel(root, "package.blood")
-    let has_ws = try { pkg_has_file(mut disk, ws_path)? } catch {
-        WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => {
-            return Result.Ok(Option<(str, str)>.None)
-        }
-    }
-    let chosen: str = if has_ws {
-        ws_path
-    } else {
-        let has_pkg = try { pkg_has_file(mut disk, pkg_path)? } catch {
-            WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => {
-                return Result.Ok(Option<(str, str)>.None)
-            }
-        }
-        if has_pkg { pkg_path } else { return Result.Ok(Option<(str, str)>.None) }
+    let chosen = match (try pkg_root_manifest_path(mut disk, root)) {
+        .Ok(.Some(path)) => path
+        .Ok(.None) | .Err => return .Ok(.None)
     }
     let text = try { pkg_file_text(mut disk, chosen)? } catch {
         WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => {
@@ -212,8 +257,49 @@ priv fn tc_read_manifest_pin(mut disk: Disk, start_dir: str) -> Result<Option<(s
     }
 }
 
+/// Format a manifest path for stderr, quoting it when it contains ASCII control bytes.
+priv fn toolchain_display_path(path: str) -> str {
+    for index in 0..path.len() {
+        let byte = path.byte(index)
+        if byte < 0x20 || byte == 0x7f {
+            return std.text.fmt_quoted(path)
+        }
+    }
+    path.clone()
+}
+
+/// Error message when a requested toolchain is absent and cannot be installed automatically.
+priv fn toolchain_missing_message(version: str, policy: ToolchainInstallPolicy) -> str {
+    let override_hint = match policy {
+        .Prompt => "$TOOLCHAIN_AUTO_ENV=1 or $TOOLCHAIN_ENV=local"
+        .Deny | .Auto => "$TOOLCHAIN_ENV=local"
+    }
+    "toolchain $version is not installed; run `blood toolchain install $version` (or set $override_hint)"
+}
+
+@derive(Copy)
+priv enum ToolchainRequestKind {
+    Version
+    Lsp
+    Other
+}
+
+/// Run-in-place fallback for manifest-pinned `--version` and `lsp` requests when the pinned
+/// toolchain cannot be used without failing or downloading.
+priv fn toolchain_manifest_fallback(
+    source: ToolchainPinSource,
+    request: ToolchainRequestKind,
+    lsp_notice: str,
+) -> Option<ToolchainDispatchPlan> {
+    match (source, request) {
+        (.Manifest, .Version) => .Some(.RunInPlace { notice: .None })
+        (.Manifest, .Lsp) => .Some(.RunInPlace { notice: .Some(lsp_notice.clone()) })
+        _ => .None
+    }
+}
+
 /// Compute the dispatch plan for `args` using explicit environment and filesystem state.
-pub fn toolchain_plan_dispatch(
+priv fn toolchain_plan_dispatch(
     mut disk: Disk,
     start_dir: str,
     args: Vec<str>,
@@ -222,64 +308,91 @@ pub fn toolchain_plan_dispatch(
     env_std_store: Option<str>,
     tc_root: str,
     current_version: str,
-    auto_install: bool = false,
+    install: ToolchainInstallPolicy = .Deny,
 ) -> ToolchainDispatchPlan needs { std.os.Libc } {
     if env_toolchain == "local" || env_active == "1" || toolchain_is_self_verb(args) {
-        return ToolchainDispatchPlan.RunInPlace
+        return .RunInPlace { notice: .None }
     }
     let (target, source) = if env_toolchain != "" {
         if !pkg_toolchain_version_ok(env_toolchain) {
-            return ToolchainDispatchPlan.Fail {
+            return .Fail {
                 message: "invalid BLOOD_TOOLCHAIN '$env_toolchain': expected X.Y.Z (no leading 'v') or 'local'",
             }
         }
         (env_toolchain.clone(), ToolchainPinSource.Env)
     } else {
         match tc_read_manifest_pin(mut disk, start_dir) {
-            Result.Ok(Option.Some(pin)) => {
-                let (v, path) = pin
-                (v, ToolchainPinSource.Manifest { path })
+            .Ok(.Some(pin)) => {
+                let (version, path) = pin
+                (version, ToolchainPinSource.Manifest { path })
             }
-            Result.Ok(Option.None) => return ToolchainDispatchPlan.RunInPlace
-            Result.Err(msg) => return ToolchainDispatchPlan.Fail { message: msg }
+            .Ok(.None) => return .RunInPlace { notice: .None }
+            .Err(message) => return .Fail { message }
         }
     }
     if target == current_version {
-        return ToolchainDispatchPlan.RunInPlace
+        return .RunInPlace { notice: .None }
     }
-    let is_version = tc_is_version_request(args)
-    let is_manifest_version = is_version && source is ToolchainPinSource.Manifest { .. }
-    if source is ToolchainPinSource.Manifest { path } && tc_pin_too_old(target) {
-        if is_manifest_version {
-            return ToolchainDispatchPlan.RunInPlace
+    let request: ToolchainRequestKind = if tc_is_version_request(args) {
+        .Version
+    } else if toolchain_first_verb(args) is .Some(verb) && verb == "lsp" {
+        .Lsp
+    } else {
+        .Other
+    }
+    if source is .Manifest { path } && tc_pin_too_old(target) {
+        let shown = toolchain_display_path(path)
+        if toolchain_manifest_fallback(
+            source,
+            request,
+            "$shown pins Blood $target, which is older than the minimum allowed checkout pin $OLDEST_CHECKOUT_PIN; running $current_version instead",
+        ) is .Some(plan) {
+            return plan
         }
-        return ToolchainDispatchPlan.Fail {
-            message: "$path pins Blood $target, which is older than the minimum allowed checkout pin $OLDEST_CHECKOUT_PIN; raise the pin, or set $TOOLCHAIN_ENV=$target (or $TOOLCHAIN_ENV=local) if you trust this checkout",
+        return .Fail {
+            message: "$shown pins Blood $target, which is older than the minimum allowed checkout pin $OLDEST_CHECKOUT_PIN; raise the pin, or set $TOOLCHAIN_ENV=$target (or $TOOLCHAIN_ENV=local) if you trust this checkout",
         }
+    }
+    if request is .Other
+        && source is .Manifest
+        && toolchain_version_is_older(target, current_version) == .Some(true)
+        && tc_is_rewrite_to(args)
+    {
+        return .RunInPlace { notice: .None }
     }
     if tc_root == "" {
-        if is_manifest_version {
-            return ToolchainDispatchPlan.RunInPlace
-        }
         let var_name = if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" }
-        return ToolchainDispatchPlan.Fail {
-            message: "toolchain $target requested, but $var_name is unset (cannot locate toolchain directory)",
+        if toolchain_manifest_fallback(
+            source,
+            request,
+            "toolchain $target requested, but $var_name is unset or invalid; running $current_version instead",
+        ) is .Some(plan) {
+            return plan
+        }
+        return .Fail {
+            message: "toolchain $target requested, but $var_name is unset or invalid (cannot locate toolchain directory)",
         }
     }
     let unset_std = toolchain_should_unset_std_store(env_std_store)
     if !tc_install_complete(tc_root, target) {
-        if is_manifest_version {
-            return ToolchainDispatchPlan.RunInPlace
+        if toolchain_manifest_fallback(
+            source,
+            request,
+            "toolchain $target is not installed; running $current_version instead (run `blood toolchain install $target` to install it)",
+        ) is .Some(plan) {
+            return plan
         }
-        if auto_install && !is_version {
-            return ToolchainDispatchPlan.Install { version: target, source, unset_std_store: unset_std }
+        if !(request is .Other) {
+            return .Fail { message: toolchain_missing_message(target, .Deny) }
         }
-        return ToolchainDispatchPlan.Fail {
-            message: "toolchain $target is not installed; run `blood toolchain install $target` (or set BLOOD_TOOLCHAIN=local)",
+        return match install {
+            .Auto => .Install { version: target, source, unset_std_store: unset_std }
+            .Prompt => .PromptInstall { version: target, source, unset_std_store: unset_std }
+            .Deny => .Fail { message: toolchain_missing_message(target, .Deny) }
         }
     }
     let bin = toolchain_bin_path(tc_root, target)
-    ToolchainDispatchPlan.Exec {
+    .Exec {
         version: target,
         bin,
         unset_std_store: unset_std,
@@ -308,53 +421,139 @@ priv fn toolchain_run_exec(bin: str, args: Vec<str>, unset_std_store: bool) -> O
     Option<u8>.Some(host_exec_replace(bin, args, child_env))
 }
 
+priv const TOOLCHAIN_PROMPT_MAX_BYTES: u64 = 64
+priv const TOOLCHAIN_PROMPT_DRAIN_MAX_BYTES: u64 = 4096
+
 /// Stderr notice printed before an automatic toolchain download begins, naming what selected
 /// `version` and how to disable automatic installation.
 priv fn toolchain_auto_install_notice(version: str, source: ToolchainPinSource) -> str {
     let why = match source {
-        ToolchainPinSource.Env => "requested by $TOOLCHAIN_ENV"
-        ToolchainPinSource.Manifest { path } => "pinned by $path"
+        .Env => "requested by $TOOLCHAIN_ENV"
+        .Manifest { path } => "pinned by ${toolchain_display_path(path)}"
     }
     "blood: toolchain $version $why; auto-installing (set $TOOLCHAIN_AUTO_ENV=0 or $TOOLCHAIN_ENV=local to skip)\n"
+}
+
+/// Format the stderr prompt asking whether to download and run `version`.
+priv fn toolchain_install_prompt(version: str, source: ToolchainPinSource, current_version: str) -> str {
+    let who = match source {
+        .Env => TOOLCHAIN_ENV.clone()
+        .Manifest { path } => toolchain_display_path(path)
+    }
+    let older = if toolchain_version_is_older(version, current_version) ?? false {
+        ", older than this one ($current_version)"
+    } else {
+        ""
+    }
+    "$who asks for Blood $version$older. Download and run it? [y/N] "
+}
+
+/// Whether a single-line prompt reply accepts the download (`y` or `yes`, any case).
+priv fn toolchain_confirm_accepted(reply: str) -> bool {
+    let answer = std.text.lower(reply.trim())
+    answer == "y" || answer == "yes"
+}
+
+/// Write `prompt_text` to stderr and read one reply line from stdin, one byte at a time so bytes
+/// after the newline stay unread for the dispatched child process.
+priv fn toolchain_confirm_install(prompt_text: str) -> bool needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_err_bytes(prompt_text)) is .Err {
+        return false
+    }
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(1)
+    let overflow = false
+    let read_total: u64 = 0
+    while read_total < TOOLCHAIN_PROMPT_DRAIN_MAX_BYTES {
+        chunk.clear()
+        let count = match (try std.sys.Stdio.read_in_max(mut chunk, 1)) {
+            .Ok(got) => got
+            .Err => return false
+        }
+        if count == 0 { return false }
+        read_total += count
+        let byte = chunk.byte(0)
+        if byte == '\n' { break }
+        if !overflow {
+            if line.len() < TOOLCHAIN_PROMPT_MAX_BYTES {
+                line.push_byte(byte)
+            } else {
+                overflow = true
+            }
+        }
+    }
+    if overflow { return false }
+    let .Ok(text) = (try line.to_str()) else { return false }
+    toolchain_confirm_accepted(text)
+}
+
+priv fn toolchain_fail(message: str) -> Option<u8> {
+    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("blood: $message") }
+    .Some(2)
+}
+
+priv fn toolchain_install_and_exec(
+    tc_root: str,
+    version: str,
+    repo: str,
+    args: Vec<str>,
+    unset_std_store: bool,
+    notice: str,
+) -> Option<u8> needs { std.os.Libc } {
+    let bin = match toolchain_install_inner(tc_root, version, repo, .None, false, notice) {
+        .Ok(installed) => installed
+        .Err(message) => return toolchain_fail(message)
+    }
+    toolchain_run_exec(bin, args, unset_std_store)
 }
 
 /// Inspect `BLOOD_TOOLCHAIN` and the enclosing manifest; return `.None` to keep running this
 /// binary, or `.Some(exit_code)` when dispatching fails (or finishes on Windows). On POSIX, a
 /// successful dispatch replaces the process via `execve` and never returns.
-pub fn toolchain_maybe_dispatch(args: Vec<str>) -> Option<u8> needs { std.os.Libc } {
+pub fn toolchain_maybe_dispatch(args: Vec<str>, install: ToolchainInstallMode = .Deny) -> Option<u8> needs { std.os.Libc } {
     let env_tc = env_text(TOOLCHAIN_ENV)
     let env_active = env_text(TOOLCHAIN_ACTIVE_ENV)
     if env_tc == "local" || env_active == "1" || toolchain_is_self_verb(args) {
-        return Option<u8>.None
+        return .None
     }
     let env_std = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
     let tc_root = toolchain_root_dir()
-    let auto_ok = toolchain_auto_install_allowed(args, env_text(TOOLCHAIN_AUTO_ENV), env_text(TOOLCHAIN_OFFLINE_ENV))
+    let policy = toolchain_install_policy(install, env_text(TOOLCHAIN_AUTO_ENV), env_text(TOOLCHAIN_OFFLINE_ENV))
     let disk = system_disk()
-    match toolchain_plan_dispatch(mut disk, ".", args, env_tc, env_active, env_std, tc_root, blood.BLOOD_VERSION, auto_ok) {
-        ToolchainDispatchPlan.RunInPlace => Option<u8>.None
-        ToolchainDispatchPlan.Fail { message } => {
-            let _ = try std.os.eprint("blood: $message\n")
-            Option<u8>.Some(2u8)
+    match toolchain_plan_dispatch(mut disk, ".", args, env_tc, env_active, env_std, tc_root, blood.BLOOD_VERSION, policy) {
+        .RunInPlace { notice } => {
+            if notice is .Some(message) {
+                provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("blood: $message") }
+            }
+            .None
         }
-        ToolchainDispatchPlan.Install { version, source, unset_std_store } => {
+        .Fail { message } => toolchain_fail(message)
+        .Install { version, source, unset_std_store } => {
             let repo = match toolchain_release_repo() {
-                Result.Ok(r) => r
-                Result.Err(msg) => {
-                    let _ = try std.os.eprint("blood: $msg\n")
-                    return Option<u8>.Some(2u8)
-                }
+                .Ok(slug) => slug
+                .Err(message) => return toolchain_fail(message)
             }
-            let bin = match toolchain_install_inner(tc_root, version, repo, Option<str>.None, false, toolchain_auto_install_notice(version, source)) {
-                Result.Ok(b) => b
-                Result.Err(msg) => {
-                    let _ = try std.os.eprint("blood: $msg\n")
-                    return Option<u8>.Some(2u8)
-                }
-            }
-            toolchain_run_exec(bin, args, unset_std_store)
+            toolchain_install_and_exec(tc_root, version, repo, args, unset_std_store, toolchain_auto_install_notice(version, source))
         }
-        ToolchainDispatchPlan.Exec { bin, unset_std_store, .. } => {
+        .PromptInstall { version, source, unset_std_store } => {
+            if !(install is .Interactive) {
+                return toolchain_fail(toolchain_missing_message(version, .Prompt))
+            }
+            if toolchain_host_platform() is .Err(message) {
+                return toolchain_fail(message)
+            }
+            let repo = match toolchain_release_repo() {
+                .Ok(slug) => slug
+                .Err(message) => return toolchain_fail(message)
+            }
+            let prompt_text = toolchain_install_prompt(version, source, blood.BLOOD_VERSION)
+            let accepted = provide { std.sys.SystemStdio } { toolchain_confirm_install(prompt_text) }
+            if !accepted {
+                return toolchain_fail(toolchain_missing_message(version, .Deny))
+            }
+            toolchain_install_and_exec(tc_root, version, repo, args, unset_std_store, "")
+        }
+        .Exec { bin, unset_std_store, .. } => {
             toolchain_run_exec(bin, args, unset_std_store)
         }
     }

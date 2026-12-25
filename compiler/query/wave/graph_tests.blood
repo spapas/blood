@@ -1478,3 +1478,464 @@ test "obs_unindexed: compact_memo matches serial through fresh reads, seen rever
         }
     }
 }
+
+test "store_ticket skips provider leaf faults on Selection waves and reads prior operands by slot" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let pin = cutoff_start(cutoff_request())?.evaluated
+        let count: u64 = 128
+        let link = member_product(blood_core.DefId { hi: 314, lo: 900 }, .Link)
+        let req = cutoff_request()
+        req.cache_dir = "/gt-sel-ticket"
+        req.index = .Selection
+        req.scope = .Roots([link])
+        std.sys.Fs.make_dir_all(req.cache_dir)?
+
+        let cold = open_cache(pin, req)?
+        let cold_wave = Wave {
+            selection: true, domains: req.domains, parameters: Map.new(), reconcile: true,
+        }
+        let seed_in = gt_in_read(314, 0, .Binding, .Present(blood_core.input_digest(b"seed")))
+        let providers = Vec.with_capacity<blood_core.Product>(count)
+        let call_outputs = Vec.with_capacity<blood_core.Output>(count)
+        let link_reads = Vec.with_capacity<blood_core.Read>(count + 1)
+        let provider_pages = Set.new<u32>()
+        for i in 0..count {
+            let provider = member_product(blood_core.DefId { hi: 314, lo: i + 1 }, .Instance)
+            let payload = Vec.filled(64, (i & 0xff).to_u8())
+            let out = blood_core.Output { facet: .Calls, answer: .Ready(move payload) }
+            let digest = blood_core.projection(out).digest
+            gt_store_one(mut cold, mut cold_wave, provider, [seed_in], [out.clone()], false)?
+            let ord = cold.ordinals.find(task_subject(provider.subject, provider.specialization))?
+            let _ = provider_pages.insert(pg_page_of(ord))
+            link_reads.push(blood_core.Read {
+                selector: .Output(output_key(provider, .Calls)),
+                seen: .Present(digest),
+            })
+            providers.push(provider)
+            call_outputs.push(move out)
+        }
+        assert provider_pages.len() >= 4
+
+        // Store a rank-2 provider for the `seed_clean` check below.
+        let deep = member_product(blood_core.DefId { hi: 314, lo: 600 }, .Check)
+        let deep_out = blood_core.Output { facet: .Verdict, answer: .Ready([9]) }
+        let deep_digest = blood_core.projection(deep_out).digest
+        gt_store_one(mut cold, mut cold_wave, deep, [link_reads[0]], [deep_out], false)?
+
+        // Keep one provider only in `cold_wave.computed` (no stored memo) so a warm
+        // `retain_operands` miss must fall back to `prior_operand_bytes`.
+        let evicted = member_product(blood_core.DefId { hi: 314, lo: 500 }, .Instance)
+        let evicted_payload = Vec.filled(64, 0xabu8)
+        let evicted_out = blood_core.Output {
+            facet: .Calls, answer: .Ready(evicted_payload.clone()),
+        }
+        let evicted_key = output_key(evicted, .Calls)
+        let evicted_digest = blood_core.projection(evicted_out).digest
+        cold_wave.computed.insert(evicted, [evicted_out.clone()])
+        link_reads.push(blood_core.Read {
+            selector: .Output(evicted_key),
+            seen: .Present(evicted_digest),
+        })
+
+        let link_v1 = blood_core.Output { facet: .LinkInputs, answer: .Ready([1, 2, 3]) }
+        let link_v2 = blood_core.Output { facet: .LinkInputs, answer: .Ready([4, 5, 6]) }
+        let link_v2_digest = blood_core.projection(link_v2).digest
+        gt_store_one(mut cold, mut cold_wave, link, link_reads.clone(), [link_v1.clone()], false)?
+        let link_probe = blood_core.Probe { product: link, domain: req.domains.at(.Link) }
+        let (cold_row, cold_slot) = read_memo_slot(mut cold, link_probe)? ?? fail NotFound {}
+        assert cold.rows[cold_row].memos[cold_slot].operands.len() == count + 1
+        let prior_rank = cold.rows[cold_row].memos[cold_slot].rank
+        assert prior_rank != 0
+        cold.rows[cold_row].memos[cold_slot].ceiling = 7
+        engine_install(mut cold, req, pin.fence, mut cold_wave)
+        assert cold.stats.install_failures == 0
+
+        // Warm `.Selection` reopen with retained operands resident in `cache.objects`.
+        let warm = open_cache(pin, req)?
+        assert warm.parent is .Some
+        for i in 0..count {
+            cache_object_insert(mut warm, output_key(providers[i], .Calls), call_outputs[i].clone())
+        }
+        cache_object_insert(mut warm, evicted_key, move evicted_out)
+        let warm_wave = Wave { selection: true, domains: req.domains, parameters: Map.new() }
+        let pages_before = warm.stats.pages
+
+        // Unchanged `.Link` memo loads only its own leaf page and does not dirty the cache.
+        gt_store_one(mut warm, mut warm_wave, link, link_reads.clone(), [link_v1.clone()], false)?
+        assert warm.stats.pages == pages_before + 1
+        assert warm.dirty.len() == 0
+
+        // Changed `.Link` memo still skips provider leaf faults and preserves rank and ceiling.
+        gt_store_one(mut warm, mut warm_wave, link, link_reads.clone(), [link_v2], false)?
+        assert warm.stats.pages == pages_before + 1
+        assert warm.dirty.len() == 1
+        let updated = read_memo(mut warm, link_probe)? ?? fail NotFound {}
+        assert updated.rank == prior_rank && updated.ceiling == 7
+        assert updated.outputs.len() == 1 && updated.outputs[0].blob.digest == link_v2_digest
+
+        // Fresh `.Selection` memos also skip `known_rank`, keeping 0 or a pre-seeded wave rank.
+        let fresh = member_product(blood_core.DefId { hi: 314, lo: 901 }, .Check)
+        let ok_out = blood_core.Output { facet: .Verdict, answer: .Ready([0]) }
+        gt_store_one(mut warm, mut warm_wave, fresh, link_reads.clone(), [ok_out.clone()], false)?
+        assert warm.stats.pages == pages_before + 1
+        let fresh_probe = blood_core.Probe { product: fresh, domain: req.domains.at(.Check) }
+        let fresh_memo = read_memo(mut warm, fresh_probe)? ?? fail NotFound {}
+        assert fresh_memo.rank == 0 && fresh_memo.ceiling == 0
+
+        let seeded_fresh = member_product(blood_core.DefId { hi: 314, lo: 902 }, .Check)
+        warm_wave.ranks.insert(seeded_fresh, 4)
+        gt_store_one(
+            mut warm, mut warm_wave, seeded_fresh, link_reads.clone(), [ok_out.clone()], false,
+        )?
+        assert warm.stats.pages == pages_before + 1
+        let seeded_probe = blood_core.Probe {
+            product: seeded_fresh, domain: req.domains.at(.Check),
+        }
+        let seeded_memo = read_memo(mut warm, seeded_probe)? ?? fail NotFound {}
+        assert seeded_memo.rank == 4 && seeded_memo.ceiling == 0
+
+        // `clean_prefix` returns 0 on `.Selection` waves even when `ranked` is set.
+        let cut_wave = Wave {
+            selection: true, ranked: true, domains: req.domains, parameters: Map.new(),
+        }
+        assert clean_prefix(mut warm, mut cut_wave)? == 0
+        cut_wave.selection = false
+        assert clean_prefix(mut warm, mut cut_wave)? == std.u32.MAX
+
+        // `prior_operand_bytes` reads through `(row, slot)` even after `cache.rows` grows when
+        // reloading an earlier evicted provider's leaf page inside `retain_operands`.
+        let fallback = open_cache(pin, req)?
+        assert fallback.parent is .Some
+        for i in 1..count {
+            cache_object_insert(
+                mut fallback, output_key(providers[i], .Calls), call_outputs[i].clone(),
+            )
+        }
+        let fallback_slot = read_memo_slot(mut fallback, link_probe)? ?? fail NotFound {}
+        let rows_before = fallback.rows.len()
+        let fallback_wave = Wave { selection: true, domains: req.domains, parameters: Map.new() }
+        gt_store_one(mut fallback, mut fallback_wave, link, move link_reads, [link_v1], false)?
+        assert fallback.rows.len() > rows_before
+        assert fallback.dirty.len() == 0
+        assert prior_operand_bytes(mut fallback, fallback_slot, evicted_key, evicted_digest)? ==
+            .Some(evicted_payload)
+        let bad_digest = blood_core.ContentDigest { a: evicted_digest.a ^ 1, ..evicted_digest }
+        assert (try prior_operand_bytes(mut fallback, fallback_slot, evicted_key, bad_digest)) is
+            .Err(.Damaged)
+        let missing_key = output_key(
+            member_product(blood_core.DefId { hi: 314, lo: 999 }, .Instance), .Calls,
+        )
+        assert prior_operand_bytes(mut fallback, fallback_slot, missing_key, evicted_digest)? is
+            .None
+
+        // `seed_clean` still runs `known_rank` so a borrowed parent never receives unranked memos.
+        let seed_cache = open_cache(pin, req)?
+        seed_cache.seed_parent = true
+        seed_cache.foreign = true
+        seed_cache.read_only = true
+        let seed_wave = Wave {
+            selection: true, publication: .ReadOnly, domains: req.domains, parameters: Map.new(),
+        }
+        let unknown = member_product(blood_core.DefId { hi: 314, lo: 998 }, .Check)
+        let _ = seed_wave.verified_clean.insert(deep)
+        let _ = seed_wave.verified_clean.insert(unknown)
+        let seed_target = member_product(blood_core.DefId { hi: 314, lo: 903 }, .Check)
+        let seed_reads: Vec<blood_core.Read> = [
+            blood_core.Read {
+                selector: .Output(output_key(deep, .Verdict)), seen: .Present(deep_digest),
+            },
+            blood_core.Read {
+                selector: .Output(output_key(unknown, .Verdict)), seen: .Absent,
+            },
+        ]
+        gt_store_one(mut seed_cache, mut seed_wave, seed_target, move seed_reads, [ok_out], false)?
+        assert seed_cache.read_only
+        let seed_probe = blood_core.Probe { product: seed_target, domain: req.domains.at(.Check) }
+        let seed_memo = read_memo(mut seed_cache, seed_probe)? ?? fail NotFound {}
+        assert seed_memo.rank == 2 && seed_memo.ceiling == std.u32.MAX
+    }
+}
+
+test "scan_link_prior seeds wave.obs.outs and checks operands with ready_digest" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let req = cutoff_request()
+        let cache = engine_fresh(gc_pin()?, req)
+        defer cache.close()
+        let lib_node = Node.Library(blood_core.digest("test.scan.obs", b"lib"))
+        let lib_ord = cache.ordinals.intern(.Observation { node: lib_node, foreign: false })?
+        assert lib_ord != 0
+        cache.library = lib_ord
+
+        let link_id = blood_core.DefId { hi: 315, lo: 1 }
+        let link = member_product(link_id, .Link)
+        let own_contract = member_product(link_id, .Contract)
+        let live_inst = member_product(blood_core.DefId { hi: 315, lo: 2 }, .Instance)
+        let cert_inst = member_product(blood_core.DefId { hi: 315, lo: 3 }, .Instance)
+        let removed_id = blood_core.DefId { hi: 315, lo: 4 }
+        let removed_inst = member_product(removed_id, .Instance)
+        let sentinel_inst = member_product(blood_core.DefId { hi: 315, lo: 5 }, .Instance)
+        let newer_inst = member_product(blood_core.DefId { hi: 315, lo: 6 }, .Instance)
+        let _ = cache.certified.insert(cert_inst)
+
+        let payload: Vec<u8> = [10, 20, 30, 40, 50]
+        let live_digest = blood_core.ready_digest(.Calls, payload.view_of())
+        let bad_digest = blood_core.ready_digest(.Calls, b"wrong")
+        let sig_digest = blood_core.ready_digest(.Signature, b"sig")
+        let newer_digest = blood_core.ready_digest(.Signature, b"sig-v2")
+
+        let k_own = output_key(own_contract, .Signature)
+        let k_live = output_key(live_inst, .Calls)
+        let k_absent = output_key(live_inst, .Verdict)
+        let k_cert = output_key(cert_inst, .Signature)
+        let k_removed = output_key(removed_inst, .Signature)
+        let k_sentinel = output_key(sentinel_inst, .Signature)
+        let k_newer = output_key(newer_inst, .Signature)
+
+        let t_link = cache.ordinals.task(link)?
+        let t_own = cache.ordinals.task(own_contract)?.to_u32()
+        let t_live = cache.ordinals.task(live_inst)?.to_u32()
+        let t_cert = cache.ordinals.task(cert_inst)?.to_u32()
+        let t_removed = cache.ordinals.task(removed_inst)?.to_u32()
+        let t_sentinel = cache.ordinals.task(sentinel_inst)?.to_u32()
+        let t_newer = cache.ordinals.task(newer_inst)?.to_u32()
+
+        let r_own = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_own, facet: .Signature, seen: .Present(sig_digest) },
+            foreign: false,
+        })?
+        let r_live = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_live, facet: .Calls, seen: .Present(live_digest) },
+            foreign: true,
+        })?
+        let r_absent = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_live, facet: .Verdict, seen: .Absent },
+            foreign: true,
+        })?
+        let r_cert = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_cert, facet: .Signature, seen: .Present(sig_digest) },
+            foreign: true,
+        })?
+        let r_removed = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_removed, facet: .Signature, seen: .Present(sig_digest) },
+            foreign: true,
+        })?
+        let r_sentinel = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_sentinel, facet: .Signature, seen: .Present(sig_digest) },
+            foreign: true,
+        })?
+        let r_newer = cache.ordinals.intern(.Observation {
+            node: .Output { task: t_newer, facet: .Signature, seen: .Present(sig_digest) },
+            foreign: true,
+        })?
+
+        let link_probe = blood_core.Probe { product: link, domain: req.domains.at(.Link) }
+        replace_memo(mut cache, t_link, .Some(Memo {
+            probe: link_probe,
+            reads: [r_own, r_live, r_absent, r_cert, r_removed, r_sentinel, r_newer],
+            peers: [],
+            outputs: [],
+            operands: [payload.clone()],
+        }))?
+        let (row, slot) = read_memo_slot(mut cache, link_probe)? ?? fail NotFound {}
+
+        // 1. `prior_operand_bytes` and `restore_output_operand` authenticate via `ready_digest`.
+        assert prior_operand_bytes(mut cache, (row, slot), k_live, live_digest)?
+            == .Some(payload.clone())
+        let prior_bad = try {
+            let _ = prior_operand_bytes(mut cache, (row, slot), k_live, bad_digest)?
+            false
+        } catch {
+            CacheFault.Damaged => true
+            _ => ?
+        }
+        assert prior_bad
+
+        let bad_wave = Wave { domains: req.domains, parameters: Map.new() }
+        let bad_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+        let restore_bad = try {
+            restore_output_operand(
+                mut cache, mut bad_wave, mut bad_saved, k_live, bad_digest, payload.clone(),
+            )?
+            false
+        } catch {
+            CacheFault.Damaged => true
+            _ => ?
+        }
+        assert restore_bad
+        assert !bad_saved.contains(k_live) && !cache.objects.contains(k_live)
+        assert !bad_wave.memo.digests.contains(k_live)
+
+        // 2. Publishing wave seeds live uncertified `.Present` outputs (both `foreign` values)
+        //    without overwriting existing high-read sentinels or newer `seen` entries.
+        let wave = Wave { selection: true, domains: req.domains, parameters: Map.new() }
+        wave.obs.track_delta = true
+        let _ = wave.removed.insert(removed_id)
+        let sentinel_key = OutObs { key: k_sentinel, foreign: true }
+        let sentinel_hit = ObsHit { seen: .Absent, id: 0 }
+        let newer_key = OutObs { key: k_newer, foreign: true }
+        let newer_hit = ObsHit { seen: .Present(newer_digest), id: 9999 }
+        wave.obs.outs.insert(sentinel_key, sentinel_hit)
+        wave.obs.outs.insert(newer_key, newer_hit)
+
+        let saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+        let missed_in: Vec<blood_core.InputKey> = []
+        let missed_out: Vec<blood_core.OutputKey> = []
+        scan_link_prior(
+            mut cache, mut wave, mut saved, row, slot, true, mut missed_in, mut missed_out,
+        )?
+        assert saved.get_cloned(k_live) == .Some(.Some(.Ready(payload)))
+        assert wave.obs.outs.len() == 4 && wave.obs.delta_outs.len() == 2
+        let own_key = OutObs { key: k_own, foreign: false }
+        let live_key = OutObs { key: k_live, foreign: true }
+        assert wave.obs.outs.get_cloned(own_key)
+            == .Some(ObsHit { seen: .Present(sig_digest), id: r_own })
+        assert wave.obs.outs.get_cloned(live_key)
+            == .Some(ObsHit { seen: .Present(live_digest), id: r_live })
+        assert wave.obs.outs.get_cloned(sentinel_key) == .Some(sentinel_hit)
+        assert wave.obs.outs.get_cloned(newer_key) == .Some(newer_hit)
+        assert !wave.obs.outs.contains(OutObs { key: k_absent, foreign: true })
+        assert !wave.obs.outs.contains(OutObs { key: k_cert, foreign: true })
+        assert !wave.obs.outs.contains(OutObs { key: k_removed, foreign: true })
+
+        // 3. `cache.library == 0` disables lifting, so `certified` is seeded; `track_delta: false`
+        //    leaves `delta_outs` empty.
+        cache.library = 0
+        let nolib_wave = Wave { domains: req.domains, parameters: Map.new() }
+        let _ = nolib_wave.removed.insert(removed_id)
+        let nolib_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+        let mi: Vec<blood_core.InputKey> = []
+        let mo: Vec<blood_core.OutputKey> = []
+        scan_link_prior(
+            mut cache, mut nolib_wave, mut nolib_saved, row, slot, false, mut mi, mut mo,
+        )?
+        assert nolib_wave.obs.outs.get_cloned(OutObs { key: k_cert, foreign: true })
+            == .Some(ObsHit { seen: .Present(sig_digest), id: r_cert })
+        assert nolib_wave.obs.delta_outs.len() == 0
+        cache.library = lib_ord
+
+        // 4. `.Cold` and non-foreign/non-seed `.ReadOnly` waves skip seeding; foreign `seed_parent`
+        //    `.ReadOnly` waves seed because `store_ticket` can compact clean memos there.
+        let ro_cases: Vec<(bool, bool, bool, bool)> = [
+            (true, false, false, false),
+            (false, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, true, true, true),
+        ]
+        for (is_cold, is_seed, is_foreign, expect_seeded) in ro_cases {
+            cache.mode = if is_cold { .Cold } else { .Incremental }
+            cache.seed_parent = is_seed
+            cache.foreign = is_foreign
+            let pub_mode: Publication = if is_cold { .WhenClean } else { .ReadOnly }
+            let gate_wave = Wave {
+                domains: req.domains, parameters: Map.new(), publication: pub_mode,
+            }
+            let gate_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+            let g_in: Vec<blood_core.InputKey> = []
+            let g_out: Vec<blood_core.OutputKey> = []
+            scan_link_prior(
+                mut cache, mut gate_wave, mut gate_saved, row, slot, false, mut g_in, mut g_out,
+            )?
+            assert (gate_wave.obs.outs.len() != 0) == expect_seeded
+        }
+        cache.mode = .Incremental
+        cache.seed_parent = false
+        cache.foreign = false
+
+        // 5. Zero and non-observation ordinals still fail `CacheFault.Damaged`.
+        let dur_ord = cache.ordinals.intern(.Durable(link_id))?
+        let bad_refs: Vec<u32> = [0, dur_ord]
+        for bad_ref in bad_refs {
+            cache.rows[row].memos[slot].reads = [bad_ref]
+            let dmg_wave = Wave { domains: req.domains, parameters: Map.new() }
+            let dmg_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+            let d_in: Vec<blood_core.InputKey> = []
+            let d_out: Vec<blood_core.OutputKey> = []
+            let failed = try {
+                scan_link_prior(
+                    mut cache, mut dmg_wave, mut dmg_saved, row, slot, false, mut d_in, mut d_out,
+                )?
+                false
+            } catch {
+                CacheFault.Damaged => true
+                _ => ?
+            }
+            assert failed
+        }
+
+        // 6. On a reopened `.Selection` cache, `compact_memo` hits seeded `wave.obs.outs` entries
+        //    with zero new interner hint-page loads or `to_ord` inserts, while a changed digest
+        //    still interns a fresh ordinal.
+        let pin = cutoff_start(cutoff_request())?.evaluated
+        let sel_link_id = blood_core.DefId { hi: 316, lo: 900 }
+        let sel_link = member_product(sel_link_id, .Link)
+        let sel_req = cutoff_request()
+        sel_req.cache_dir = "/gt-scan-obs"
+        sel_req.index = .Selection
+        sel_req.scope = .Roots([sel_link])
+        std.sys.Fs.make_dir_all(sel_req.cache_dir)?
+
+        let cold = open_cache(pin, sel_req)?
+        defer cold.close()
+        let cold_wave = Wave {
+            selection: true, domains: sel_req.domains, parameters: Map.new(), reconcile: true,
+        }
+        let count: u64 = 64
+        let sel_reads = Vec.with_capacity<blood_core.Read>(count + 1)
+        let sel_own = member_product(sel_link_id, .Contract)
+        let sel_own_out = blood_core.Output { facet: .Signature, answer: .Ready([9, 9]) }
+        let sel_own_dig = blood_core.projection(sel_own_out).digest
+        cold_wave.computed.insert(sel_own, [sel_own_out])
+        sel_reads.push(blood_core.Read {
+            selector: .Output(output_key(sel_own, .Signature)), seen: .Present(sel_own_dig),
+        })
+        for i in 0..count {
+            let provider = member_product(blood_core.DefId { hi: 316, lo: i + 1 }, .Instance)
+            let out = blood_core.Output {
+                facet: .Calls, answer: .Ready(Vec.filled(32, (i & 0xff).to_u8())),
+            }
+            let dig = blood_core.projection(out).digest
+            cold_wave.computed.insert(provider, [out])
+            sel_reads.push(blood_core.Read {
+                selector: .Output(output_key(provider, .Calls)), seen: .Present(dig),
+            })
+        }
+        let link_out = blood_core.Output { facet: .LinkInputs, answer: .Ready([1]) }
+        gt_store_one(mut cold, mut cold_wave, sel_link, sel_reads.clone(), [link_out], false)?
+        engine_install(mut cold, sel_req, pin.fence, mut cold_wave)
+        assert cold.stats.install_failures == 0
+
+        let warm = open_cache(pin, sel_req)?
+        defer warm.close()
+        assert warm.parent is .Some
+        let sel_probe = blood_core.Probe { product: sel_link, domain: sel_req.domains.at(.Link) }
+        let (wrow, wslot) = read_memo_slot(mut warm, sel_probe)? ?? fail NotFound {}
+        let warm_wave = Wave { selection: true, domains: sel_req.domains, parameters: Map.new() }
+        warm_wave.obs.on = true
+        warm_wave.obs.selection = true
+        let warm_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+        let w_in: Vec<blood_core.InputKey> = []
+        let w_out: Vec<blood_core.OutputKey> = []
+        scan_link_prior(
+            mut warm, mut warm_wave, mut warm_saved, wrow, wslot, true, mut w_in, mut w_out,
+        )?
+        assert warm_saved.len() == count
+        assert warm_wave.obs.outs.len() == count + 1
+        let hints_before = warm.ordinals.hints.len()
+        let to_ord_before = warm.ordinals.to_ord.len()
+        let same_entry = gt_entry(sel_req.domains, sel_link, sel_reads.clone())?
+        let (same_memo, _) = compact_memo(mut warm, mut warm_wave.obs, same_entry, [], ObsPre {})?
+        assert warm.ordinals.hints.len() == hints_before
+        assert warm.ordinals.to_ord.len() == to_ord_before
+        assert warm.ordinals.from_ord.len() == 0
+        assert same_memo.reads == warm.rows[wrow].memos[wslot].reads
+
+        sel_reads[1].seen = .Present(blood_core.ready_digest(.Calls, b"changed"))
+        let changed_entry = gt_entry(sel_req.domains, sel_link, move sel_reads)?
+        let (changed_memo, _) = compact_memo(
+            mut warm, mut warm_wave.obs, changed_entry, [], ObsPre {},
+        )?
+        assert warm.ordinals.from_ord.len() == 1
+        assert changed_memo.reads != same_memo.reads
+    }
+}

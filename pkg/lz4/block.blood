@@ -1,325 +1,424 @@
+// Kernel: decompress_fast decodes raw LZ4 blocks using SIMD copies and overlap swizzle tables.
+// Reference: pkg/lz4/lz4_tests.blood#ref_decode_block
+// Test: pkg/lz4/lz4_tests.blood#block decoder matches ref_decode_block on slack and error edges
 /// LZ4 block compressor and decompressor (pure Blood, zero `unsafe`).
 ///
-/// Uses a 16 KiB L1D-resident Hash5 table (4,096 `u32` entries matching `liblz4 1.10.0`
-/// `LZ4_hash5`, with monotonic `origin` epoch spaced by `n + 65_536` so repeated calls skip table
-/// clearing until rebase and validate distance + epoch in one addition and comparison) and call-free leaf
-/// decode loops (24-byte `3 × u64` sequential match copy for `off >= 8`, branched `u8x32`
-/// wildcopies for single-byte extended runs, and `pshufb` overlap expansion for `1 <= off <= 7`
-/// on short matches or `1 <= off <= 15` on extended matches)
-/// with a strict bounds-checked tail enforcing `MINMATCH = 4`, `MFLIMIT = 12`, `LASTLITERALS = 5`,
-/// and `MAX_DISTANCE = 65_535`.
+/// Compressor:
+/// - 16 KiB L1D-resident Hash5 table (4,096 `u32` slots matching `liblz4 1.10.0` `LZ4_hash5`) with
+///   a monotonic `origin` epoch spaced by `span + 65_536`, skipping table clears until rebase and
+///   validating both distance and epoch in one addition and comparison.
+/// - Call-free `@inline(never)` leaf loop (`compress_fast`) with `EMIT_SLACK = 96`, 16-byte short
+///   literal wildcopy, up to two `u8x32` stores for literals `15..=64` (keeping the leaf free of
+///   `memcpy` calls), and one shared post-match re-index and immediate-chain step.
+/// - Zero-copy dictionary prefix encoder indexing up to the trailing `MAX_DISTANCE` (65,535) bytes
+///   and handing off to `compress_from_leaf` once `in_pos >= MAX_DISTANCE` and
+///   `dst.len() >= DICT_HANDOFF_MIN_DST`.
+/// - `MFLIMIT` and `LASTLITERALS` are encoder invariants; the decoder does not enforce them.
+///
+/// Decompressor:
+/// - One unified, call-free `@inline(never)` SIMD loop (`decompress_fast`) with
+///   `DECODE_SLACK = 96`, covering both prefix and steady-state offsets: inline literals `0..=64`,
+///   24-byte `3 x u64` sequential copy for short matches (`offset >= 8`), proved `u8x32`/`u8x16`
+///   wildcopy loops for extended matches (`19..=273`), and `u8x16.swizzle` overlap expansion for
+///   `1 <= offset < 16` (only the `u8x16.swizzle` shuffle tables are built at compile time).
+/// - One shared strict sequence parser (`parse_sequence`) backing both the exact slice tail and
+///   bounded incremental `SpareWriter` growth (`decompress_block_grow`).
 namespace lz4
 
-priv const MINMATCH: u64 = 4u64
-priv const MFLIMIT: u64 = 12u64
-priv const LASTLITERALS: u64 = 5u64
-priv const MAX_DISTANCE: u64 = 65_535u64
-priv const HASH_LOG: u32 = 12u32
-priv const HASH_LEN: u64 = 4_096u64
-priv const HASH5_PRIME: u64 = 889_523_592_379u64
-priv const SKIP_TRIGGER: u32 = 6u32
-priv const ORIGIN_INIT: u64 = 65_536u64
-priv const EMIT_SLACK: u64 = 320u64
-priv const DEC_SLACK: u64 = 576u64
+priv const MINMATCH: u64 = 4
+priv const MFLIMIT: u64 = 12
+priv const LASTLITERALS: u64 = 5
+priv const MAX_DISTANCE: u64 = 65_535
+priv const HASH_LOG: u64 = 12
+priv const HASH_LEN: u64 = 4_096
+priv const HASH_SHIFT: u64 = 64 - HASH_LOG
+priv const HASH5_PRIME: u64 = 889_523_592_379
+priv const SKIP_TRIGGER: u32 = 6
+priv const MAX_ACCELERATION: u32 = 65_537
+priv const MIN_COMPRESS_LEN: u64 = 32
+priv const ORIGIN_INIT: u64 = 65_536
+priv const REBASE_LIMIT: u64 = 0xfffe_0000
+priv const MAX_SAFE_LEN: u64 = 1 << 60
+priv const MAX_RUN_LEN: u64 = 0x7fff_ffff
+priv const RUN_MASK: u64 = 15
+priv const SINGLE_EXT_LIMIT: u64 = 270
+/// Maximum literal run copied inline inside the fast leaves (at most two `u8x32` stores, so LLVM
+/// never lowers a literal loop to `memcpy` and both leaves stay strictly call-free).
+priv const FAST_LITERAL_MAX: u64 = 64
+/// Output headroom for `compress_fast`: an inline sequence writes at most 69 bytes (1 token,
+/// 1 literal extension, 64 literal bytes, 2-byte offset, 1 match extension), rounded to 96 to
+/// match the `[0u8; 96]` staging buffer in `compress_block_small_dst` (array repeat counts must
+/// be literals).
+priv const EMIT_SLACK: u64 = 96
+/// Minimum `dst.len()` for handing off from `compress_dict_prefix` to `compress_fast`.
+/// `compress_dict_prefix` probes `in_pos == match_limit`, whereas `compress_fast` stops once the
+/// next probe exceeds `match_limit`, so keeping 320 preserves exact compressed bytes and
+/// tight-destination success for `96..=319`-byte output buffers.
+priv const DICT_HANDOFF_MIN_DST: u64 = 320
+/// Exact output headroom for `decompress_fast`: up to `FAST_LITERAL_MAX` (64) inline literal bytes
+/// plus two 16-byte swizzle stores (32 bytes) for a short overlapping match (`match_len` 17..=18,
+/// `offset < 8`) = 96 bytes. Input reads at most 70 bytes (1 token, 1 literal extension,
+/// 64 literals, 4-byte masked offset load). Extended matches (`19..=273`) additionally require
+/// `match_len <= dst.len() - 32 - match_out` before entering their wildcopy or swizzle loop.
+/// Written as literal `96` (`FAST_LITERAL_MAX + 32`) because `profile --prove` does not fold
+/// computed `const` expressions (#4019).
+priv const DECODE_SLACK: u64 = 96
 priv const OVERFLOW_SENTINEL: u64 = std.u64.MAX
 /// Maximum single-block input length matching `LZ4_MAX_INPUT_SIZE` (`0x7e00_0000`).
-pub const MAX_BLOCK_INPUT: u64 = 0x7e00_0000u64
+pub const MAX_BLOCK_INPUT: u64 = 0x7e00_0000
 
-priv const OVERLAP_IDX0: [u8; 256] = [
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
-    0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8,
-    0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 1u8, 2u8, 3u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 1u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 0u8, 1u8, 2u8, 3u8, 4u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 0u8, 1u8, 2u8, 3u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0u8, 1u8, 2u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 0u8, 1u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 0u8,
-]
-
-priv const OVERLAP_STEP16: [u8; 256] = [
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
-    1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8,
-    0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8,
-    1u8, 2u8, 3u8, 4u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 1u8,
-    4u8, 5u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0u8, 1u8,
-    2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 1u8, 2u8, 3u8,
-    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
-    7u8, 8u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 1u8, 2u8, 3u8, 4u8,
-    6u8, 7u8, 8u8, 9u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 0u8, 1u8,
-    5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
-    4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
-    3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8,
-    2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 0u8, 1u8, 2u8, 3u8,
-    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 0u8, 1u8,
-]
-
-/// 5-byte multiplicative hash matching `liblz4 1.10.0` `LZ4_hash5` (little-endian `seq`).
-/// Caller must ensure at least 5 valid bytes occupy the low 40 bits of `seq`.
-@inline(always)
-@overflow(wrap)
-priv fn lz4_hash5(seq: u64) -> u64 {
-    ((seq << 24u64) * HASH5_PRIME) >> (64u64 - HASH_LOG.to_u64())
+/// Compile-time `u8x16.swizzle` index tables for overlapping copies with `1 <= offset < 16`.
+/// Row `offset` (16 bytes at `offset * 16`) repeats the first `offset` bytes: `initial` produces
+/// bytes `0..16` (`lane % offset`), and `step` advances an expanded vector by 16 bytes
+/// (`(lane + 16) % offset`). Row 0 is unused and stays zeroed.
+priv struct OverlapTables {
+    priv initial: [u8; 256]
+    priv step: [u8; 256]
 }
 
-@cold
-@overflow(wrap)
-priv fn write_len_ext(mut dst: [u8], op_in: u64, rem: u64, dlen: u64) -> u64 {
-    let op: u64 = op_in
-    let full: u64 = rem / 255u64
-    let tail: u64 = rem % 255u64
-    if op > dlen || full + 1u64 > dlen - op { return OVERFLOW_SENTINEL }
-    let end_ff: u64 = op + full
-    if full >= 8u64 && end_ff <= dlen {
-        let ff: u64 = 0xffff_ffff_ffff_ffffu64
-        while op + 8u64 <= end_ff {
-            std.bytes.store_u64_le_slice(mut dst, op, ff)
-            op += 8u64
+priv fn OverlapTables.build() -> OverlapTables {
+    let initial = [0u8; 256]
+    let step = [0u8; 256]
+    for offset in 1..16 {
+        let row = offset << 4
+        for lane in 0..16 {
+            initial[row + lane] = (lane % offset).to_u8()
+            step[row + lane] = ((lane + 16) % offset).to_u8()
         }
     }
-    while op < end_ff {
-        dst[op] = 255u8
-        op += 1u64
-    }
-    dst[op] = tail.to_u8()
-    op + 1u64
+    OverlapTables { initial, step }
 }
 
+priv const OVERLAP: OverlapTables = OverlapTables.build()
+
+/// Cursor state exchanged between `compress_from_leaf` and `compress_fast`.
+@derive(Copy)
+priv struct CompressCursor {
+    priv in_pos: u64
+    priv anchor: u64
+    priv out_pos: u64
+}
+
+/// Loop phase for `compress_fast`; callers pass `.Search` or `.AfterMatch`, while `.AtMatch` is
+/// internal to the leaf loop.
+@derive(Copy)
+priv enum CompressMode { Search, AtMatch, AfterMatch }
+
+@derive(Copy)
+priv enum CompressStep {
+    Done,
+    NeedExactEmit { match_pos: u64, match_len: u64 },
+}
+
+/// Cursor state exchanged between the fast decode leaf, exact tail, and `SpareWriter` loop.
+@derive(Copy)
+priv struct DecodeCursor {
+    priv in_pos: u64
+    priv out_pos: u64
+}
+
+@derive(Copy)
+priv enum DecodeStep { Paused, Corrupt }
+
+@derive(Copy)
+priv enum Sequence {
+    Tail { literal_pos: u64, literal_len: u64 },
+    Match {
+        literal_pos: u64,
+        literal_len: u64,
+        offset: u64,
+        match_len: u64,
+        next_in_pos: u64,
+    },
+}
+
+@derive(Copy)
+priv enum SpareStep { Done, NeedMore(u64) }
+
+/// 5-byte multiplicative hash matching `liblz4 1.10.0` `LZ4_hash5` (little-endian `bytes`).
+/// Caller ensures at least 5 valid bytes occupy the low 40 bits of `bytes`.
 @inline(always)
 @overflow(wrap)
-priv fn wildcopy16(mut dst: [u8], op_in: u64, src: [u8], ip_in: u64, len: u64) {
-    let dlen: u64 = dst.len()
-    let slen: u64 = src.len()
-    if dlen < 16u64 || slen < 16u64 { return }
-    let op: u64 = op_in
-    let ip: u64 = ip_in
-    let end: u64 = op + len
-    let dlim: u64 = dlen - 16u64
-    let slim: u64 = slen - 16u64
-    while op < end {
-        if op > dlim || ip > slim {
-            copy_bytes_exact(mut dst, op, src, ip, end - op)
-            return
+priv fn hash5(bytes: u64) -> u64 {
+    ((bytes << 24) * HASH5_PRIME) >> HASH_SHIFT
+}
+
+/// Exact, call-free non-overlapping byte copy using a proved `u8x32` loop and overlapping tails.
+/// Returns `true` immediately when `len == 0`; otherwise returns `false` if either slice range is
+/// out of bounds.
+@inline(never)
+@overflow(wrap)
+priv fn copy_bytes_exact(
+    mut dst: [u8], out_start: u64, src: [u8], in_start: u64, len: u64,
+) -> bool {
+    if len == 0 { return true }
+    let dst_len = dst.len()
+    let src_len = src.len()
+    if out_start > dst_len || len > dst_len - out_start
+        || in_start > src_len || len > src_len - in_start
+    {
+        return false
+    }
+    if len >= 32 {
+        let limit32 = len - 32
+        let i = 0
+        while i <= limit32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, in_start + i), mut dst, out_start + i)
+            i += 32
         }
-        std.simd.u8x16.store(std.simd.u8x16.load(src, ip), mut dst, op)
-        op += 16u64
-        ip += 16u64
+        std.simd.u8x32.store(
+            std.simd.u8x32.load(src, in_start + limit32), mut dst, out_start + limit32,
+        )
+    } else if len >= 16 {
+        let tail = len - 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_start), mut dst, out_start)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_start + tail), mut dst, out_start + tail)
+    } else if len >= 8 {
+        let tail = len - 8
+        std.bytes.store_u64_le_slice(mut dst, out_start, std.bytes.load_u64_le(src, in_start))
+        std.bytes.store_u64_le_slice(
+            mut dst, out_start + tail, std.bytes.load_u64_le(src, in_start + tail),
+        )
+    } else if len >= 4 {
+        let tail = len - 4
+        std.bytes.store_u32_le_slice(mut dst, out_start, std.bytes.load_u32_le(src, in_start))
+        std.bytes.store_u32_le_slice(
+            mut dst, out_start + tail, std.bytes.load_u32_le(src, in_start + tail),
+        )
+    } else {
+        dst[out_start] = src[in_start]
+        if len >= 2 {
+            dst[out_start + 1] = src[in_start + 1]
+            if len == 3 { dst[out_start + 2] = src[in_start + 2] }
+        }
     }
+    true
 }
 
-@cold
+/// Writes an LZ4 `0xff`-run length extension for `remaining` at `dst[out_start..]`.
+@inline(never)
 @overflow(wrap)
-priv fn copy_bytes_exact(mut dst: [u8], op: u64, src: [u8], ip: u64, len: u64) {
-    let i: u64 = 0u64
-    while i + 16u64 <= len {
-        std.simd.u8x16.store(std.simd.u8x16.load(src, ip + i), mut dst, op + i)
-        i += 16u64
+priv fn write_len_ext(mut dst: [u8], out_start: u64, remaining: u64) -> Option<u64> {
+    let dst_len = dst.len()
+    if remaining < 255 {
+        if out_start >= dst_len { return .None }
+        dst[out_start] = remaining.to_u8()
+        return .Some(out_start + 1)
     }
-    while i + 8u64 <= len {
-        std.bytes.store_u64_le_slice(mut dst, op + i, std.bytes.load_u64_le(src, ip + i))
-        i += 8u64
+    let full = remaining / 255
+    let tail = remaining % 255
+    if out_start > dst_len || full >= dst_len - out_start { return .None }
+    let full_end = out_start + full
+    if full >= 8 {
+        let out_pos = out_start
+        let limit8 = full_end - 8
+        while out_pos <= limit8 {
+            std.bytes.store_u64_le_slice(mut dst, out_pos, std.u64.MAX)
+            out_pos += 8
+        }
+        std.bytes.store_u64_le_slice(mut dst, limit8, std.u64.MAX)
+    } else if full >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, out_start, std.u32.MAX)
+        std.bytes.store_u32_le_slice(mut dst, full_end - 4, std.u32.MAX)
+    } else {
+        dst[out_start] = 255
+        if full >= 2 {
+            dst[out_start + 1] = 255
+            if full == 3 { dst[out_start + 2] = 255 }
+        }
     }
-    while i < len {
-        dst[op + i] = src[ip + i]
-        i += 1u64
-    }
+    dst[full_end] = tail.to_u8()
+    .Some(full_end + 1)
 }
 
+/// Extends a known 4-byte match between `src[in_pos..]` and `src[match_pos..]` up to
+/// `src.len() - LASTLITERALS`. Returns `MINMATCH` when entry preconditions do not hold.
 @inline(always)
 @overflow(wrap)
-priv fn extend_match_lz4(src: [u8], ip: u64, ref_p: u64) -> u64 {
-    let n: u64 = src.len()
-    if n < 32u64 || n > (1u64 << 60) || ip > n - MFLIMIT || ref_p >= ip {
+priv fn extend_match_lz4(src: [u8], in_pos: u64, match_pos: u64) -> u64 {
+    let src_len = src.len()
+    if src_len < MIN_COMPRESS_LEN || src_len > MAX_SAFE_LEN
+        || in_pos > src_len - MFLIMIT || match_pos >= in_pos
+    {
         return MINMATCH
     }
-    let mlimit: u64 = n - LASTLITERALS
-    let lim16: u64 = n - (LASTLITERALS + 16u64)
-    let lim8: u64 = n - (LASTLITERALS + 8u64)
-    let l: u64 = MINMATCH
-    if ip <= lim16 {
-        let cap16: u64 = lim16 - ip
-        while l <= cap16 {
-            let a: simd<u8, 16> = std.simd.u8x16.load(src, ip + l)
-            let b: simd<u8, 16> = std.simd.u8x16.load(src, ref_p + l)
-            let diff: u32 = (a != b).bitmask()
-            if diff != 0u32 { return l + diff.trailing_zeros().to_u64() }
-            l += 16u64
+    let remaining = src_len - LASTLITERALS - in_pos
+    let len = MINMATCH
+    if remaining >= MINMATCH + 32 {
+        let limit32 = remaining - 32
+        while len <= limit32 {
+            let left = std.simd.u8x32.load(src, in_pos + len)
+            let right = std.simd.u8x32.load(src, match_pos + len)
+            let diff = (left != right).bitmask()
+            if diff != 0 { return len + diff.trailing_zeros().to_u64() }
+            len += 32
         }
     }
-    if ip <= lim8 {
-        let cap8: u64 = lim8 - ip
-        while l <= cap8 {
-            let d: u64 = std.bytes.load_u64_le(src, ref_p + l) ^ std.bytes.load_u64_le(src, ip + l)
-            if d != 0u64 { return l + (d.trailing_zeros() >> 3u64) }
-            l += 8u64
+    if remaining >= 8 {
+        let limit8 = remaining - 8
+        while len <= limit8 {
+            let diff = std.bytes.load_u64_le(src, match_pos + len)
+                ^ std.bytes.load_u64_le(src, in_pos + len)
+            if diff != 0 { return len + (diff.trailing_zeros() >> 3) }
+            len += 8
         }
     }
-    let cap1: u64 = mlimit - ip
-    while l < cap1 && src[ref_p + l] == src[ip + l] {
-        l += 1u64
+    while len < remaining && src[match_pos + len] == src[in_pos + len] {
+        len += 1
     }
-    l
+    len
 }
 
 @cold
-priv fn reset_hash(mut sc: CompressScratch) -> u32 {
-    if sc.table.len() < HASH_LEN {
-        sc.table = std.buf.filled<u32>(HASH_LEN, 0u32)
+priv fn reset_hash(mut scratch: CompressScratch) -> u32 {
+    if scratch.table.len() < HASH_LEN {
+        scratch.table = std.buf.filled(HASH_LEN, 0)
     } else {
-        let tbl: [u32] = sc.table.slice_mut(0u64, HASH_LEN)
-        for slot in mut tbl { slot = 0u32 }
+        let table = scratch.table.slice_mut(0, HASH_LEN)
+        for slot in mut table { slot = 0 }
     }
-    sc.origin = ORIGIN_INIT
+    scratch.origin = ORIGIN_INIT
     ORIGIN_INIT.to_u32()
 }
 
-/// Ensures `sc.table` has 4,096 slots with every prior-block tag strictly `< org - 65_535` and
-/// `org + span < 0xfffe_0000` so `cand + MAX_DISTANCE.to_u32()` cannot wrap `u32`.
+/// Ensures `scratch.table` has `HASH_LEN` slots with every prior-block tag strictly below
+/// `origin - MAX_DISTANCE` and `origin + span < REBASE_LIMIT` so `stored + MAX_DISTANCE` cannot
+/// wrap `u32`, then advances `scratch.origin` past this epoch.
+///
+/// Requires `span < REBASE_LIMIT - ORIGIN_INIT` (callers cap `src.len() <= MAX_BLOCK_INPUT` and
+/// `dict_window.len() <= MAX_DISTANCE`).
 @inline(always)
-@overflow(wrap)
-priv fn prepare_hash(mut sc: CompressScratch, span: u64) -> u32 {
-    if sc.table.len() < HASH_LEN || sc.origin + span >= 0xfffe_0000u64 {
-        return reset_hash(mut sc)
+priv fn reserve_hash_epoch(mut scratch: CompressScratch, span: u64) -> u32 {
+    let origin = if scratch.table.len() < HASH_LEN || scratch.origin < ORIGIN_INIT
+        || span >= REBASE_LIMIT || scratch.origin >= REBASE_LIMIT - span
+    {
+        reset_hash(mut scratch)
+    } else {
+        scratch.origin.to_u32()
     }
-    sc.origin.to_u32()
+    scratch.origin = if span < REBASE_LIMIT - ORIGIN_INIT {
+        origin.to_u64() + span + ORIGIN_INIT
+    } else {
+        REBASE_LIMIT
+    }
+    origin
 }
 
-/// Emits the mandatory trailing-literal-only LZ4 sequence (`src[anchor..n]`).
-/// Returns `OVERFLOW_SENTINEL` if `dst` cannot hold the trailing sequence.
+/// Emits the mandatory trailing literal-only LZ4 sequence (`src[anchor..]`).
 @cold
 @overflow(wrap)
-priv fn emit_last_literals_raw(mut dst: [u8], op_in: u64, dlen: u64, src: [u8], anchor: u64, n: u64) -> u64 {
-    let last_run: u64 = n - anchor
-    let extra: u64 = if last_run >= 15u64 { (last_run - 15u64) / 255u64 + 1u64 } else { 0u64 }
-    let need: u64 = 1u64 + extra + last_run
-    if op_in > dlen || need > dlen - op_in { return OVERFLOW_SENTINEL }
-    let op: u64 = op_in
-    if last_run >= 15u64 {
-        dst[op] = 0xf0u8
-        op = write_len_ext(mut dst, op + 1u64, last_run - 15u64, dlen)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
+priv fn emit_last_literals(mut dst: [u8], out_start: u64, src: [u8], anchor: u64) -> Option<u64> {
+    let dst_len = dst.len()
+    let src_len = src.len()
+    if anchor > src_len || out_start >= dst_len { return .None }
+    let last_run = src_len - anchor
+    let extra = if last_run >= RUN_MASK { (last_run - RUN_MASK) / 255 + 1 } else { 0 }
+    let room = dst_len - out_start - 1
+    if extra > room || last_run > room - extra { return .None }
+    let out_pos = if last_run >= RUN_MASK {
+        dst[out_start] = 0xf0
+        write_len_ext(mut dst, out_start + 1, last_run - RUN_MASK)?
     } else {
-        dst[op] = (last_run << 4u64).to_u8()
-        op += 1u64
+        dst[out_start] = (last_run << 4).to_u8()
+        out_start + 1
     }
-    copy_bytes_exact(mut dst, op, src, anchor, last_run)
-    op + last_run
+    if !copy_bytes_exact(mut dst, out_pos, src, anchor, last_run) { return .None }
+    .Some(out_pos + last_run)
 }
 
-/// Out-of-line general sequence emitter (handles `lit_len >= 15`, `ml_code >= 15`, or tight tail).
-@cold
+/// Out-of-line general sequence emitter for multi-byte extended lengths and tight output tails.
+@inline(never)
 @overflow(wrap)
-priv fn emit_seq_slow(
-    mut dst: [u8], op_in: u64, dlen: u64, src: [u8], anchor: u64, lit_len: u64, offset: u64, ml_code: u64,
-) -> u64 {
-    let op: u64 = op_in
-    if op >= dlen { return OVERFLOW_SENTINEL }
-    let tok_at: u64 = op
-    op += 1u64
-    let hi_n: u64 = if lit_len >= 15u64 {
-        op = write_len_ext(mut dst, op, lit_len - 15u64, dlen)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-        15u64
-    } else {
-        lit_len
+priv fn emit_sequence_exact(
+    mut dst: [u8], out_start: u64, src: [u8], anchor: u64,
+    literal_len: u64, offset: u64, match_code: u64,
+) -> Option<u64> {
+    if out_start >= dst.len() { return .None }
+    let literal_nibble = std.num.min(literal_len, RUN_MASK)
+    let match_nibble = std.num.min(match_code, RUN_MASK)
+    dst[out_start] = ((literal_nibble << 4) | match_nibble).to_u8()
+    let out_pos = out_start + 1
+    if literal_len >= RUN_MASK {
+        out_pos = write_len_ext(mut dst, out_pos, literal_len - RUN_MASK)?
     }
-    if lit_len > dlen - op { return OVERFLOW_SENTINEL }
-    if dlen - op >= 16u64 && lit_len <= dlen - op - 16u64 && src.len() >= 16u64 && anchor <= src.len() - 16u64 && lit_len <= src.len() - 16u64 - anchor {
-        wildcopy16(mut dst, op, src, anchor, lit_len)
-    } else {
-        copy_bytes_exact(mut dst, op, src, anchor, lit_len)
+    if !copy_bytes_exact(mut dst, out_pos, src, anchor, literal_len) { return .None }
+    out_pos += literal_len
+    if out_pos > dst.len() || dst.len() - out_pos < 2 { return .None }
+    std.bytes.store_u16_le_slice(mut dst, out_pos, offset.to_u16())
+    out_pos += 2
+    if match_code >= RUN_MASK {
+        out_pos = write_len_ext(mut dst, out_pos, match_code - RUN_MASK)?
     }
-    op += lit_len
-    if 2u64 > dlen - op { return OVERFLOW_SENTINEL }
-    dst[op] = offset.to_u8()
-    dst[op + 1u64] = (offset >> 8u64).to_u8()
-    op += 2u64
-    let lo_n: u64 = if ml_code >= 15u64 {
-        op = write_len_ext(mut dst, op, ml_code - 15u64, dlen)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-        15u64
-    } else {
-        ml_code
-    }
-    dst[tok_at] = ((hi_n << 4u64) | lo_n).to_u8()
-    op
+    .Some(out_pos)
 }
 
-/// Call-free leaf encoder loop so `prove` retains `dst.len() == dlen` across every iteration
-/// (zero bounds traps, no `mut dst` call clobbering, no mid-loop `vzeroupper`).
-/// Returns `0` when the block reaches `mflimit` (ready for `emit_last_literals_raw`), or `1`
-/// when a sequence at `(ip_ref, anchor_ref, ref_p_ref)` needs `emit_seq_slow` (`mlen_ref` set).
-/// Marked `@cold` solely to keep this single-caller leaf out of `compress_block_core` (preserving
-/// `%rbp` and avoiding probe-loop register moves); Blood has no `@noinline`.
-/// Requires `org` from `prepare_hash` and `tbl` entries strictly below `0xfffe_0000` (with
-/// `org + n < 0xfffe_0000` and `ORIGIN_INIT = 65_536`) so `cand + MAX_DISTANCE.to_u32()` cannot wrap `u32`.
-/// Also requires the monotonic write-frontier invariant: every prior-block slot in `tbl` is
-/// `< org - MAX_DISTANCE` (with `org >= ORIGIN_INIT = 65_536` so that never underflows), and every
-/// current-block slot is `< org + ip_ref` when `!start_at_match`, or `<= org + ip_ref` with
-/// `ref_p_ref < ip_ref` when `start_at_match` (in which case the in-flight match advances `ip` by
-/// `mlen >= MINMATCH` before the next table read). Because of this frontier, any candidate passing
-/// `cand + MAX_DISTANCE >= org + ip` belongs to the current block with `rp < ip`, so `rp < ip` is
-/// omitted below and `ip - ref_p` cannot wrap under `@overflow(wrap)`.
-@cold
+/// Call-free leaf encoder loop kept out of line so it keeps its own register frame and `prove`
+/// retains `dst.len()` and `table.len()` across every iteration.
+///
+/// Requires `origin` from `reserve_hash_epoch` (`origin >= ORIGIN_INIT`,
+/// `origin + src.len() < REBASE_LIMIT`) and the monotonic write-frontier invariant at each table
+/// read: every prior-epoch slot in `table` is `< origin - MAX_DISTANCE` (or `<= origin - 1` when
+/// entering from dictionary handoff with `in_pos >= MAX_DISTANCE`), and every current-block slot is
+/// `< origin + in_pos`. Backward extension temporarily steps `in_pos` behind the newly stored tag
+/// at the probed position without reading `table`; advancing by `match_len` (`>= MINMATCH`) then
+/// moves `in_pos` strictly past that probed position and restores the frontier before the next
+/// read. Thus any `stored` passing `stored + MAX_DISTANCE >= origin + in_pos` lies in the current
+/// block with `probe < in_pos`, and `stored + MAX_DISTANCE` cannot wrap `u32`.
+@inline(never)
 @overflow(wrap)
-priv fn compress_block_fast_leaf(
-    src: [u8], mut dst: [u8], accel: u32, org: u32, mut tbl: [u32],
-    mut ip_ref: u64, mut anchor_ref: u64, mut op_ref: u64, mut ref_p_ref: u64, mut mlen_ref: u64,
-    start_at_match: bool,
-) -> u8 {
-    let n: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if n < 32u64 || n > (1u64 << 60) || dlen < EMIT_SLACK || dlen > (1u64 << 60) || tbl.len() < HASH_LEN {
-        return 0u8
+priv fn compress_fast(
+    src: [u8], mut dst: [u8], accel: u32, origin: u32, mut table: [u32],
+    mut cursor: CompressCursor, entry: CompressMode,
+) -> CompressStep {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if src_len < MIN_COMPRESS_LEN || src_len > MAX_SAFE_LEN
+        || dst_len < EMIT_SLACK || dst_len > MAX_SAFE_LEN || table.len() < HASH_LEN
+    {
+        return .Done
     }
-    let mflimit: u64 = n - MFLIMIT
-    let dlim_safe: u64 = dlen - EMIT_SLACK
-    let slim16: u64 = n - 16u64
+    let match_limit = src_len - MFLIMIT
+    let out_limit = dst_len - EMIT_SLACK
+    let src_limit16 = src_len - 16
+    let max_distance = MAX_DISTANCE.to_u32()
 
-    let ip: u64 = ip_ref
-    let anchor: u64 = anchor_ref
-    let op: u64 = op_ref
-    let ref_p: u64 = ref_p_ref
-    let in_match: bool = start_at_match
-    let forward_seq: u64 = if ip <= mflimit { std.bytes.load_u64_le(src, ip) } else { 0u64 }
-    let max_d32: u32 = MAX_DISTANCE.to_u32()
+    let in_pos = cursor.in_pos
+    let anchor = cursor.anchor
+    let out_pos = cursor.out_pos
+    let match_pos = 0
+    let mode = entry
+    let forward_seq = if mode is .Search && in_pos <= match_limit {
+        std.bytes.load_u64_le(src, in_pos)
+    } else {
+        0
+    }
 
-    while true {
-        if !in_match {
-            if ip > mflimit { break }
-            let forward_ip: u64 = ip
-            let step: u64 = 1u64
-            let search_nb: u32 = accel << SKIP_TRIGGER
-            let cur_seq: u64 = forward_seq
-            let found: bool = false
+    loop {
+        if mode is .Search {
+            if in_pos > match_limit { break }
+            let forward_pos = in_pos
+            let step = 1
+            let search_count = accel << SKIP_TRIGGER
+            let seq = forward_seq
+            let found = false
 
-            while true {
-                // Redundant mask exposes h < HASH_LEN to the prover; 12-bit hash is unchanged.
-                let h: u64 = lz4_hash5(cur_seq) & (HASH_LEN - 1u64)
-                let cur_w: u32 = cur_seq.to_u32()
-                ip = forward_ip
-                forward_ip = ip + step
-                step = (search_nb >> SKIP_TRIGGER).to_u64()
-                search_nb += 1u32
-                if forward_ip > mflimit { break }
-                let cand: u32 = tbl[h]
-                cur_seq = std.bytes.load_u64_le(src, forward_ip)
-                let org_ip: u32 = org + ip.to_u32()
-                tbl[h] = org_ip
-                if cand + max_d32 >= org_ip {
-                    let rp: u64 = (cand - org).to_u64()
-                    // Write frontier guarantees rp < ip; rp <= mflimit guards load_u32_le.
-                    if rp <= mflimit && std.bytes.load_u32_le(src, rp) == cur_w {
-                        ref_p = rp
+            loop {
+                // Mask exposes `slot < HASH_LEN` to the prover; the 12-bit hash is unchanged.
+                let slot = hash5(seq) & (HASH_LEN - 1)
+                let word = seq.to_u32()
+                in_pos = forward_pos
+                forward_pos = in_pos + step
+                step = (search_count >> SKIP_TRIGGER).to_u64()
+                search_count += 1
+                if forward_pos > match_limit { break }
+                let stored = table[slot]
+                seq = std.bytes.load_u64_le(src, forward_pos)
+                let tag = origin + in_pos.to_u32()
+                table[slot] = tag
+                if stored + max_distance >= tag {
+                    let probe = (stored - origin).to_u64()
+                    if probe <= match_limit && std.bytes.load_u32_le(src, probe) == word {
+                        match_pos = probe
                         found = true
                         break
                     }
@@ -327,345 +426,356 @@ priv fn compress_block_fast_leaf(
             }
             if !found { break }
 
-            while ip > anchor && ref_p > 0u64 && ip <= mflimit && ref_p <= mflimit && src[ip - 1u64] == src[ref_p - 1u64] {
-                ip -= 1u64
-                ref_p -= 1u64
+            while in_pos > anchor && match_pos > 0
+                && in_pos <= match_limit && match_pos <= match_limit
+                && src[in_pos - 1] == src[match_pos - 1]
+            {
+                in_pos -= 1
+                match_pos -= 1
             }
+            mode = .AtMatch
         }
-        in_match = false
 
-        let lit_len: u64 = ip - anchor
-        let offset: u64 = ip - ref_p
-        let mlen: u64 = extend_match_lz4(src, ip, ref_p)
-        let ml_code: u64 = mlen - MINMATCH
-
-        if op <= dlim_safe && ml_code < 270u64 && lit_len < 15u64 && anchor <= slim16 {
-            std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut dst, op + 1u64)
-            let off_at: u64 = op + 1u64 + lit_len
-            std.bytes.store_u16_le_slice(mut dst, off_at, offset.to_u16())
-            if ml_code < 15u64 {
-                dst[op] = ((lit_len << 4u64) | ml_code).to_u8()
-                op = off_at + 2u64
-            } else {
-                dst[op] = ((lit_len << 4u64) | 15u64).to_u8()
-                dst[off_at + 2u64] = (ml_code - 15u64).to_u8()
-                op = off_at + 3u64
+        if mode is .AtMatch {
+            let match_len = extend_match_lz4(src, in_pos, match_pos)
+            let match_code = match_len - MINMATCH
+            if out_pos > out_limit || match_code >= SINGLE_EXT_LIMIT {
+                cursor = CompressCursor { in_pos, anchor, out_pos }
+                return .NeedExactEmit { match_pos, match_len }
             }
-        } else if op <= dlim_safe && ml_code < 270u64 && lit_len >= 15u64 && lit_len < 270u64 && n >= EMIT_SLACK && anchor <= n - EMIT_SLACK {
-            let lb: u64 = lit_len - 15u64
-            dst[op + 1u64] = lb.to_u8()
-            let lit_op: u64 = op + 2u64
-            std.simd.u8x32.store(std.simd.u8x32.load(src, anchor), mut dst, lit_op)
-            if lb >= 18u64 {
-                std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 32u64), mut dst, lit_op + 32u64)
-                if lb >= 50u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 64u64), mut dst, lit_op + 64u64)
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 96u64), mut dst, lit_op + 96u64)
-                    if lb >= 114u64 {
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 128u64), mut dst, lit_op + 128u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 160u64), mut dst, lit_op + 160u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 192u64), mut dst, lit_op + 192u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, anchor + 224u64), mut dst, lit_op + 224u64)
-                        if lb >= 242u64 {
-                            std.simd.u8x16.store(std.simd.u8x16.load(src, anchor + 256u64), mut dst, lit_op + 256u64)
-                        }
-                    }
+            let literal_len = in_pos - anchor
+            let literal_nibble = literal_len
+            let offset_at = if literal_len < RUN_MASK && anchor <= src_limit16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut dst, out_pos + 1)
+                out_pos + 1 + literal_len
+            } else if literal_len >= RUN_MASK && literal_len <= FAST_LITERAL_MAX
+                && src_len >= FAST_LITERAL_MAX && anchor <= src_len - FAST_LITERAL_MAX
+            {
+                dst[out_pos + 1] = (literal_len - RUN_MASK).to_u8()
+                std.simd.u8x32.store(std.simd.u8x32.load(src, anchor), mut dst, out_pos + 2)
+                if literal_len > 32 {
+                    std.simd.u8x32.store(
+                        std.simd.u8x32.load(src, anchor + 32), mut dst, out_pos + 34,
+                    )
                 }
-            }
-            let off_at: u64 = lit_op + lit_len
-            std.bytes.store_u16_le_slice(mut dst, off_at, offset.to_u16())
-            if ml_code < 15u64 {
-                dst[op] = (0xf0u64 | ml_code).to_u8()
-                op = off_at + 2u64
+                literal_nibble = RUN_MASK
+                out_pos + 2 + literal_len
             } else {
-                dst[op] = 0xffu8
-                dst[off_at + 2u64] = (ml_code - 15u64).to_u8()
-                op = off_at + 3u64
+                cursor = CompressCursor { in_pos, anchor, out_pos }
+                return .NeedExactEmit { match_pos, match_len }
             }
-        } else {
-            ip_ref = ip
-            anchor_ref = anchor
-            op_ref = op
-            ref_p_ref = ref_p
-            mlen_ref = mlen
-            return 1u8
+            std.bytes.store_u16_le_slice(mut dst, offset_at, (in_pos - match_pos).to_u16())
+            if match_code < RUN_MASK {
+                dst[out_pos] = ((literal_nibble << 4) | match_code).to_u8()
+                out_pos = offset_at + 2
+            } else {
+                dst[out_pos] = ((literal_nibble << 4) | RUN_MASK).to_u8()
+                dst[offset_at + 2] = (match_code - RUN_MASK).to_u8()
+                out_pos = offset_at + 3
+            }
+            in_pos += match_len
+            anchor = in_pos
         }
 
-        ip += mlen
-        anchor = ip
-        if ip < 2u64 || ip > mflimit { break }
-        let ip_m2: u64 = ip - 2u64
-        let seq_m2: u64 = std.bytes.load_u64_le(src, ip_m2)
-        tbl[lz4_hash5(seq_m2) & (HASH_LEN - 1u64)] = org + ip_m2.to_u32()
-        let cur_seq2: u64 = seq_m2 >> 16u64
-        let cur_w2: u32 = cur_seq2.to_u32()
-        let h_now: u64 = lz4_hash5(cur_seq2) & (HASH_LEN - 1u64)
-        let cand2: u32 = tbl[h_now]
-        let org_ip2: u32 = org + ip.to_u32()
-        tbl[h_now] = org_ip2
-        if cand2 + max_d32 >= org_ip2 {
-            let rp2: u64 = (cand2 - org).to_u64()
-            // Write frontier guarantees rp2 < ip; rp2 <= mflimit guards load_u32_le.
-            if rp2 <= mflimit && std.bytes.load_u32_le(src, rp2) == cur_w2 {
-                ref_p = rp2
-                in_match = true
+        // Re-index `in_pos - 2` and immediately probe `in_pos` (shared by fast emit and
+        // `.AfterMatch` re-entry after `emit_sequence_exact`).
+        if in_pos < 2 || in_pos > match_limit { break }
+        let prior_pos = in_pos - 2
+        let prior_seq = std.bytes.load_u64_le(src, prior_pos)
+        table[hash5(prior_seq) & (HASH_LEN - 1)] = origin + prior_pos.to_u32()
+        let next_seq = prior_seq >> 16
+        let next_word = next_seq.to_u32()
+        let next_slot = hash5(next_seq) & (HASH_LEN - 1)
+        let stored = table[next_slot]
+        let tag = origin + in_pos.to_u32()
+        table[next_slot] = tag
+        if stored + max_distance >= tag {
+            let probe = (stored - origin).to_u64()
+            if probe <= match_limit && std.bytes.load_u32_le(src, probe) == next_word {
+                match_pos = probe
+                mode = .AtMatch
                 continue
             }
         }
-        ip += 1u64
-        forward_seq = seq_m2 >> 24u64
+        in_pos += 1
+        // `prior_seq` holds `src[old_in - 2 .. old_in + 6]`, so shifting by 24 leaves the 5 bytes
+        // starting at the new `in_pos` in the low 40 bits.
+        forward_seq = prior_seq >> 24
+        mode = .Search
     }
 
-    ip_ref = ip
-    anchor_ref = anchor
-    op_ref = op
-    0u8
+    cursor = CompressCursor { in_pos, anchor, out_pos }
+    .Done
 }
 
-/// Hot raw-block encoder core (requires `dst.len() >= EMIT_SLACK`; callers with shorter `dst`
-/// route through `compress_block_small_dst` so `dlen - EMIT_SLACK` stays exact for `prove`).
-/// Requires `org` from `prepare_hash` and `tbl` entries strictly below `0xfffe_0000` so
-/// `cand2 + MAX_DISTANCE.to_u32()` cannot wrap `u32`.
-/// Every prior-block `tbl` entry must also be `< org - MAX_DISTANCE` (as returned by `prepare_hash`).
-/// Returns bytes written, or `OVERFLOW_SENTINEL` if `dst` is too small.
-@overflow(wrap)
-priv fn compress_block_core(src: [u8], mut dst: [u8], accel: u32, org: u32, mut tbl: [u32]) -> u64 {
-    let n: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if n < 32u64 || n > (1u64 << 60) || dlen < EMIT_SLACK || dlen > (1u64 << 60) || tbl.len() < HASH_LEN {
-        return OVERFLOW_SENTINEL
-    }
-    let anchor: u64 = 0u64
-    let ip: u64 = 1u64
-    let op: u64 = 0u64
-    tbl[lz4_hash5(std.bytes.load_u64_le(src, 0u64))] = org
-    op = compress_block_from_leaf(src, mut dst, accel, org, mut tbl, mut ip, mut anchor, op)
-    if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-    emit_last_literals_raw(mut dst, op, dlen, src, anchor, n)
-}
-
-/// Runs `compress_block_fast_leaf` + slow-emit continuation from `(ip, anchor, op)` until `mflimit`.
-/// Caller must satisfy `compress_block_fast_leaf`'s invariants (`n >= 32`, `dlen >= EMIT_SLACK`,
-/// all active `tbl` entries tagged relative to `org` with no entry reachable from prior epochs).
+/// Drives `compress_fast` with exact-emit fallback until `src.len() - MFLIMIT`.
 @inline(always)
 @overflow(wrap)
-priv fn compress_block_from_leaf(
-    src: [u8], mut dst: [u8], accel: u32, org: u32, mut tbl: [u32],
-    mut ip: u64, mut anchor: u64, op_in: u64,
-) -> u64 {
-    let n: u64 = src.len()
-    let dlen: u64 = dst.len()
-    let mflimit: u64 = n - MFLIMIT
-    let op: u64 = op_in
-    let ref_p: u64 = 0u64
-    let mlen: u64 = 0u64
-    let start_at_match: bool = false
-    while true {
-        let rc: u8 = compress_block_fast_leaf(
-            src, mut dst, accel, org, mut tbl,
-            mut ip, mut anchor, mut op, mut ref_p, mut mlen, start_at_match,
-        )
-        if rc == 0u8 { break }
-        op = emit_seq_slow(mut dst, op, dlen, src, anchor, ip - anchor, ip - ref_p, mlen - MINMATCH)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-        ip += mlen
-        anchor = ip
-        if ip < 2u64 || ip > mflimit { break }
-        let ip_m2: u64 = ip - 2u64
-        let seq_m2: u64 = std.bytes.load_u64_le(src, ip_m2)
-        tbl[lz4_hash5(seq_m2)] = org + ip_m2.to_u32()
-        let cur_seq2: u64 = seq_m2 >> 16u64
-        let cur_w2: u32 = cur_seq2.to_u32()
-        let h_now: u64 = lz4_hash5(cur_seq2)
-        let cand2: u32 = tbl[h_now]
-        let org_ip2: u32 = org + ip.to_u32()
-        tbl[h_now] = org_ip2
-        start_at_match = false
-        if cand2 + MAX_DISTANCE.to_u32() >= org_ip2 {
-            let rp2: u64 = (cand2 - org).to_u64()
-            // Write frontier guarantees rp2 < ip; rp2 <= mflimit guards load_u32_le.
-            if rp2 <= mflimit && std.bytes.load_u32_le(src, rp2) == cur_w2 {
-                ref_p = rp2
-                start_at_match = true
-                continue
+priv fn compress_from_leaf(
+    src: [u8], mut dst: [u8], accel: u32, origin: u32, mut table: [u32],
+    mut cursor: CompressCursor,
+) -> Option<u64> {
+    let mode = CompressMode.Search
+    loop {
+        match compress_fast(src, mut dst, accel, origin, mut table, mut cursor, mode) {
+            .Done => break
+            .NeedExactEmit { match_pos, match_len } => {
+                let next_out = emit_sequence_exact(
+                    mut dst, cursor.out_pos, src, cursor.anchor,
+                    cursor.in_pos - cursor.anchor,
+                    cursor.in_pos - match_pos,
+                    match_len - MINMATCH,
+                )?
+                let next_in = cursor.in_pos + match_len
+                cursor = CompressCursor { in_pos: next_in, anchor: next_in, out_pos: next_out }
+                mode = .AfterMatch
             }
         }
-        ip += 1u64
     }
-    op
+    .Some(cursor.out_pos)
 }
 
-@inline(always)
-priv fn dict_byte(d_tail: [u8], src: [u8], pos: u64) -> u8 {
-    if pos < d_tail.len() { d_tail[pos] } else { src[pos - d_tail.len()] }
+/// Raw-block encoder core for `dst.len() >= EMIT_SLACK`.
+@overflow(wrap)
+priv fn compress_block_core(
+    src: [u8], mut dst: [u8], accel: u32, origin: u32, mut table: [u32],
+) -> Option<u64> {
+    if src.len() < MIN_COMPRESS_LEN || src.len() > MAX_SAFE_LEN
+        || dst.len() < EMIT_SLACK || dst.len() > MAX_SAFE_LEN
+    {
+        return .None
+    }
+    let first_slot = hash5(std.bytes.load_u64_le(src, 0)) & (HASH_LEN - 1)
+    // Kept after hash5 so profile --prove retains table.len() >= HASH_LEN for the store below.
+    if table.len() < HASH_LEN { return .None }
+    table[first_slot] = origin
+    let cursor = CompressCursor { in_pos: 1, anchor: 0, out_pos: 0 }
+    let out_pos = compress_from_leaf(src, mut dst, accel, origin, mut table, mut cursor)?
+    emit_last_literals(mut dst, out_pos, src, cursor.anchor)
 }
 
+/// Cold path for tight caller buffers (`dst.len() < EMIT_SLACK`): encodes into a 96-byte stack
+/// buffer and copies back only when the encoded block fits in `dst`.
+@cold
+priv fn compress_block_small_dst(
+    src: [u8], mut dst: [u8], accel: u32, origin: u32, mut table: [u32],
+) -> Option<u64> {
+    let staging = [0u8; 96]
+    let wrote = compress_block_core(src, mut staging, accel, origin, mut table)?
+    if wrote > dst.len() { return .None }
+    if !copy_bytes_exact(mut dst, 0, staging, 0, wrote) { return .None }
+    .Some(wrote)
+}
+
+/// Reads one byte from the virtual `dict ++ src` window. Caller ensures
+/// `pos < dict.len() + src.len()`; the out-of-range branch only satisfies local bounds proof.
 @inline(always)
 @overflow(wrap)
-priv fn dict_load_u32_le(d_tail: [u8], src: [u8], pos: u64) -> u32 {
-    let dl: u64 = d_tail.len()
-    if pos + 4u64 <= dl { return std.bytes.load_u32_le(d_tail, pos) }
-    if pos >= dl { return std.bytes.load_u32_le(src, pos - dl) }
-    let b0: u32 = dict_byte(d_tail, src, pos).to_u32()
-    let b1: u32 = dict_byte(d_tail, src, pos + 1u64).to_u32()
-    let b2: u32 = dict_byte(d_tail, src, pos + 2u64).to_u32()
-    let b3: u32 = dict_byte(d_tail, src, pos + 3u64).to_u32()
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+priv fn dict_byte(dict: [u8], src: [u8], pos: u64) -> u8 {
+    let dict_len = dict.len()
+    if pos < dict_len { return dict[pos] }
+    let src_pos = pos - dict_len
+    if src_pos < src.len() { src[src_pos] } else { 0 }
 }
 
+/// Loads a little-endian `u32` from the virtual `dict ++ src` window. Caller ensures
+/// `pos + 4 <= dict.len() + src.len()`.
 @inline(always)
 @overflow(wrap)
-priv fn dict_load_u64_le(d_tail: [u8], src: [u8], pos: u64) -> u64 {
-    let dl: u64 = d_tail.len()
-    if pos + 8u64 <= dl { return std.bytes.load_u64_le(d_tail, pos) }
-    if pos >= dl { return std.bytes.load_u64_le(src, pos - dl) }
-    let out: u64 = 0u64
-    let i: u64 = 0u64
-    while i < 8u64 {
-        out |= dict_byte(d_tail, src, pos + i).to_u64() << (i * 8u64)
-        i += 1u64
-    }
-    out
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn dict_extend_match(d_tail: [u8], src: [u8], ip_src: u64, rp_v: u64, mlimit_src: u64) -> u64 {
-    let dl: u64 = d_tail.len()
-    if rp_v >= dl && src.len() >= 32u64 {
-        return extend_match_lz4(src, ip_src, rp_v - dl)
-    }
-    let l: u64 = MINMATCH
-    let cap: u64 = mlimit_src - ip_src
-    while l + 8u64 <= cap && rp_v + l + 8u64 <= dl {
-        let d: u64 = std.bytes.load_u64_le(d_tail, rp_v + l) ^ std.bytes.load_u64_le(src, ip_src + l)
-        if d != 0u64 { return l + (d.trailing_zeros() >> 3u64) }
-        l += 8u64
-    }
-    while l < cap && rp_v + l < dl && d_tail[rp_v + l] == src[ip_src + l] {
-        l += 1u64
-    }
-    if l < cap && rp_v + l >= dl {
-        let rs: u64 = rp_v - dl
-        while l + 8u64 <= cap {
-            let d: u64 = std.bytes.load_u64_le(src, rs + l) ^ std.bytes.load_u64_le(src, ip_src + l)
-            if d != 0u64 { return l + (d.trailing_zeros() >> 3u64) }
-            l += 8u64
-        }
-        while l < cap && src[rs + l] == src[ip_src + l] {
-            l += 1u64
+priv fn dict_load_u32_le(dict: [u8], src: [u8], pos: u64) -> u32 {
+    let dict_len = dict.len()
+    if dict_len >= 4 && pos <= dict_len - 4 { return std.bytes.load_u32_le(dict, pos) }
+    if pos >= dict_len {
+        let src_pos = pos - dict_len
+        if src.len() >= 4 && src_pos <= src.len() - 4 {
+            return std.bytes.load_u32_le(src, src_pos)
         }
     }
-    l
+    let b0 = dict_byte(dict, src, pos).to_u32()
+    let b1 = dict_byte(dict, src, pos + 1).to_u32()
+    let b2 = dict_byte(dict, src, pos + 2).to_u32()
+    let b3 = dict_byte(dict, src, pos + 3).to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
-/// Internal sentinel-returning dictionary-aware block compressor.
-/// Indexes at most the trailing `MAX_DISTANCE` (65,535) bytes of `dict` in the shared Hash5
-/// table without copying `src`; once `ip` advances past `MAX_DISTANCE` (where no dictionary
-/// byte can remain within the 16-bit offset window), hands off to `compress_block_from_leaf`.
+/// Returns the shared prefix length of `a[a_pos..]` and `b[b_pos..]`, capped at `max_len`.
 @overflow(wrap)
-priv fn compress_block_dict_try(
-    src: [u8], dict: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
-) -> u64 {
-    let n: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if n > MAX_BLOCK_INPUT { return OVERFLOW_SENTINEL }
-    if n == 0u64 || dict.len() < MINMATCH {
-        return compress_block_try(src, mut dst, acceleration, mut scratch)
+priv fn common_prefix_len(a: [u8], a_pos: u64, b: [u8], b_pos: u64, max_len: u64) -> u64 {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_pos > a_len || b_pos > b_len { return 0 }
+    let limit = std.num.min(max_len, std.num.min(a_len - a_pos, b_len - b_pos))
+    let len = 0
+    if limit >= 8 {
+        let limit8 = limit - 8
+        while len <= limit8 {
+            let diff = std.bytes.load_u64_le(a, a_pos + len)
+                ^ std.bytes.load_u64_le(b, b_pos + len)
+            if diff != 0 { return len + (diff.trailing_zeros() >> 3) }
+            len += 8
+        }
     }
-    if n <= MFLIMIT {
-        return emit_last_literals_raw(mut dst, 0u64, dlen, src, 0u64, n)
+    while len < limit && a[a_pos + len] == b[b_pos + len] {
+        len += 1
     }
-    let d_start: u64 = if dict.len() > MAX_DISTANCE { dict.len() - MAX_DISTANCE } else { 0u64 }
-    let d_tail: [u8] = dict[d_start..dict.len()]
-    let dict_len: u64 = d_tail.len()
-    let accel: u32 = if acceleration < 1u32 { 1u32 } else if acceleration > 65_537u32 { 65_537u32 } else { acceleration }
-    let org_dict: u32 = prepare_hash(mut scratch, dict_len + n)
-    scratch.origin += dict_len + n + ORIGIN_INIT
-    if scratch.table.len() < HASH_LEN { return OVERFLOW_SENTINEL }
-    let tbl: [u32] = scratch.table.slice_mut(0u64, HASH_LEN)
-    let mask: u64 = HASH_LEN - 1u64
-    let org_src: u32 = org_dict + dict_len.to_u32()
+    len
+}
 
-    let p: u64 = 0u64
-    while p + 8u64 <= dict_len {
-        tbl[lz4_hash5(std.bytes.load_u64_le(d_tail, p)) & mask] = org_dict + p.to_u32()
-        p += 1u64
+/// Extends a known 4-byte match across the virtual `dict ++ src` buffer without wrapping offsets.
+@inline(never)
+@overflow(wrap)
+priv fn dict_extend_match(dict: [u8], src: [u8], in_pos: u64, match_pos: u64) -> u64 {
+    let dict_len = dict.len()
+    let src_len = src.len()
+    if src_len <= LASTLITERALS || in_pos > src_len - LASTLITERALS { return MINMATCH }
+    if match_pos >= dict_len && src_len >= MIN_COMPRESS_LEN {
+        return extend_match_lz4(src, in_pos, match_pos - dict_len)
     }
-    while p < dict_len {
-        tbl[lz4_hash5(dict_load_u64_le(d_tail, src, p)) & mask] = org_dict + p.to_u32()
-        p += 1u64
+    let max_len = src_len - LASTLITERALS - in_pos
+    if max_len <= MINMATCH { return MINMATCH }
+    let len = MINMATCH
+    if match_pos < dict_len {
+        let dict_rem = dict_len - match_pos
+        if len < dict_rem {
+            len += common_prefix_len(dict, match_pos + len, src, in_pos + len, max_len - len)
+            if len < dict_rem || len >= max_len { return len }
+        }
+        return len + common_prefix_len(src, len - dict_rem, src, in_pos + len, max_len - len)
+    }
+    len + common_prefix_len(src, match_pos - dict_len + len, src, in_pos + len, max_len - len)
+}
+
+/// Indexes `dict_window` into `table` and encodes the prefix of `src` where dictionary bytes
+/// remain reachable, stopping once `in_pos >= stop_limit` or `in_pos > src.len() - MFLIMIT`.
+@overflow(wrap)
+priv fn compress_dict_prefix(
+    src: [u8], dict_window: [u8], mut dst: [u8], accel: u32,
+    dict_origin: u32, mut table: [u32], stop_limit: u64,
+) -> Option<CompressCursor> {
+    let src_len = src.len()
+    let dict_len = dict_window.len()
+    if src_len <= MFLIMIT || table.len() < HASH_LEN { return .None }
+    let src_origin = dict_origin + dict_len.to_u32()
+
+    let pos = 0
+    if dict_len >= 8 {
+        let dict_limit8 = dict_len - 8
+        while pos <= dict_limit8 {
+            let slot = hash5(std.bytes.load_u64_le(dict_window, pos)) & (HASH_LEN - 1)
+            table[slot] = dict_origin + pos.to_u32()
+            pos += 1
+        }
+    }
+    while pos < dict_len {
+        let seam = 0
+        for i in 0..8 {
+            seam |= dict_byte(dict_window, src, pos + i).to_u64() << (i * 8)
+        }
+        table[hash5(seam) & (HASH_LEN - 1)] = dict_origin + pos.to_u32()
+        pos += 1
     }
 
-    let mflimit: u64 = n - MFLIMIT
-    let mlimit: u64 = n - LASTLITERALS
-    let max_d32: u32 = MAX_DISTANCE.to_u32()
-    let can_fast: bool = n >= 32u64 && dlen >= EMIT_SLACK
-    let anchor: u64 = 0u64
-    let ip: u64 = 0u64
-    let op: u64 = 0u64
+    let match_limit = src_len - MFLIMIT
+    let max_distance = MAX_DISTANCE.to_u32()
+    let anchor = 0
+    let in_pos = 0
+    let out_pos = 0
 
-    while ip <= mflimit {
-        if can_fast && ip >= MAX_DISTANCE { break }
-        let forward_ip: u64 = ip
-        let step: u64 = 1u64
-        let search_nb: u32 = accel << SKIP_TRIGGER
-        let ref_v: u64 = 0u64
-        let found: bool = false
-        while true {
-            ip = forward_ip
-            forward_ip = ip + step
-            step = (search_nb >> SKIP_TRIGGER).to_u64()
-            search_nb += 1u32
-            if ip > mflimit || (can_fast && ip >= MAX_DISTANCE) { break }
-            let cur_seq: u64 = std.bytes.load_u64_le(src, ip)
-            let cur_w: u32 = cur_seq.to_u32()
-            let h: u64 = lz4_hash5(cur_seq) & mask
-            let cand: u32 = tbl[h]
-            let org_ip: u32 = org_src + ip.to_u32()
-            tbl[h] = org_ip
-            if cand + max_d32 >= org_ip {
-                let rp_v: u64 = (cand - org_dict).to_u64()
-                if dict_load_u32_le(d_tail, src, rp_v) == cur_w {
-                    ref_v = rp_v
+    while in_pos <= match_limit && in_pos < stop_limit {
+        let forward_pos = in_pos
+        let step = 1
+        let search_count = accel << SKIP_TRIGGER
+        let match_pos = 0
+        let found = false
+        loop {
+            in_pos = forward_pos
+            forward_pos = in_pos + step
+            step = (search_count >> SKIP_TRIGGER).to_u64()
+            search_count += 1
+            if in_pos > match_limit || in_pos >= stop_limit { break }
+            let seq = std.bytes.load_u64_le(src, in_pos)
+            let word = seq.to_u32()
+            let slot = hash5(seq) & (HASH_LEN - 1)
+            let stored = table[slot]
+            let tag = src_origin + in_pos.to_u32()
+            table[slot] = tag
+            if stored + max_distance >= tag {
+                let probe = (stored - dict_origin).to_u64()
+                if probe < dict_len + in_pos
+                    && dict_load_u32_le(dict_window, src, probe) == word
+                {
+                    match_pos = probe
                     found = true
                     break
                 }
             }
         }
         if !found { break }
-        while ip > anchor && ref_v > 0u64 && dict_byte(d_tail, src, ref_v - 1u64) == src[ip - 1u64] {
-            ip -= 1u64
-            ref_v -= 1u64
+        while in_pos > anchor && match_pos > 0 && in_pos <= match_limit
+            && dict_byte(dict_window, src, match_pos - 1) == src[in_pos - 1]
+        {
+            in_pos -= 1
+            match_pos -= 1
         }
-        let mlen: u64 = dict_extend_match(d_tail, src, ip, ref_v, mlimit)
-        let offset: u64 = dict_len + ip - ref_v
-        op = emit_seq_slow(mut dst, op, dlen, src, anchor, ip - anchor, offset, mlen - MINMATCH)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-        ip += mlen
-        anchor = ip
-        if ip <= mflimit && ip >= 2u64 {
-            tbl[lz4_hash5(std.bytes.load_u64_le(src, ip - 2u64)) & mask] = org_src + (ip - 2u64).to_u32()
+        let match_len = dict_extend_match(dict_window, src, in_pos, match_pos)
+        let offset = dict_len + in_pos - match_pos
+        out_pos = emit_sequence_exact(
+            mut dst, out_pos, src, anchor, in_pos - anchor, offset, match_len - MINMATCH,
+        )?
+        in_pos += match_len
+        anchor = in_pos
+        if in_pos <= match_limit && in_pos >= 2 {
+            let prior_pos = in_pos - 2
+            let slot = hash5(std.bytes.load_u64_le(src, prior_pos)) & (HASH_LEN - 1)
+            table[slot] = src_origin + prior_pos.to_u32()
         }
     }
-
-    if can_fast && ip <= mflimit && ip >= MAX_DISTANCE {
-        op = compress_block_from_leaf(src, mut dst, accel, org_src, mut tbl, mut ip, mut anchor, op)
-        if op == OVERFLOW_SENTINEL { return OVERFLOW_SENTINEL }
-    }
-    emit_last_literals_raw(mut dst, op, dlen, src, anchor, n)
+    .Some(CompressCursor { in_pos, anchor, out_pos })
 }
 
-/// Cold path for tight caller buffers (`dst.len() < EMIT_SLACK`): compresses into a 320-byte
-/// stack scratch buffer and copies back only when the encoded block fits within `dst`.
-@cold
-priv fn compress_block_small_dst(src: [u8], mut dst: [u8], accel: u32, org: u32, mut tbl: [u32]) -> u64 {
-    let dlen: u64 = dst.len()
-    let tmp = [0u8; 320]
-    let wrote: u64 = compress_block_core(src, mut tmp, accel, org, mut tbl)
-    if wrote == OVERFLOW_SENTINEL || wrote > dlen { return OVERFLOW_SENTINEL }
-    copy_bytes_exact(mut dst, 0u64, tmp, 0u64, wrote)
-    wrote
+/// Internal sentinel-returning dictionary-aware block compressor.
+/// Indexes at most the trailing `MAX_DISTANCE` (65,535) bytes of `dict` in the shared Hash5
+/// table without copying `src`; once `in_pos >= MAX_DISTANCE` (no dictionary byte remains within
+/// the 16-bit offset window) and `dst.len() >= DICT_HANDOFF_MIN_DST`, hands off to
+/// `compress_from_leaf`.
+@overflow(wrap)
+priv fn compress_block_dict_try(
+    src: [u8], dict: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
+) -> u64 {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if src_len > MAX_BLOCK_INPUT { return OVERFLOW_SENTINEL }
+    if src_len == 0 || dict.len() < MINMATCH {
+        return compress_block_try(src, mut dst, acceleration, mut scratch)
+    }
+    if src_len <= MFLIMIT {
+        return emit_last_literals(mut dst, 0, src, 0) ?? OVERFLOW_SENTINEL
+    }
+    let dict_start = if dict.len() > MAX_DISTANCE { dict.len() - MAX_DISTANCE } else { 0 }
+    let dict_window = dict[dict_start..dict.len()]
+    let dict_len = dict_window.len()
+    let accel = std.num.clamp(acceleration, 1, MAX_ACCELERATION)
+    let dict_origin = reserve_hash_epoch(mut scratch, dict_len + src_len)
+    if scratch.table.len() < HASH_LEN { return OVERFLOW_SENTINEL }
+    let table = scratch.table.slice_mut(0, HASH_LEN)
+    let can_fast = src_len >= MIN_COMPRESS_LEN && dst_len >= DICT_HANDOFF_MIN_DST
+    let stop_limit = if can_fast { MAX_DISTANCE } else { src_len }
+    let .Some(cursor) = compress_dict_prefix(
+        src, dict_window, mut dst, accel, dict_origin, mut table, stop_limit,
+    ) else {
+        return OVERFLOW_SENTINEL
+    }
+    let out_pos = cursor.out_pos
+    if can_fast && cursor.in_pos <= src_len - MFLIMIT && cursor.in_pos >= MAX_DISTANCE {
+        let src_origin = dict_origin + dict_len.to_u32()
+        let .Some(next_out) = compress_from_leaf(
+            src, mut dst, accel, src_origin, mut table, mut cursor,
+        ) else {
+            return OVERFLOW_SENTINEL
+        }
+        out_pos = next_out
+    }
+    emit_last_literals(mut dst, out_pos, src, cursor.anchor) ?? OVERFLOW_SENTINEL
 }
 
 /// Internal sentinel-returning block compressor (`OVERFLOW_SENTINEL` when `dst` is too small).
@@ -673,23 +783,22 @@ priv fn compress_block_small_dst(src: [u8], mut dst: [u8], accel: u32, org: u32,
 priv fn compress_block_try(
     src: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
 ) -> u64 {
-    let n: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if n > MAX_BLOCK_INPUT { return OVERFLOW_SENTINEL }
-    if n < 32u64 {
-        // Also handles `n == 0`: per the LZ4 block format spec, empty input is encoded as the
-        // single `0x00` final token byte (and requires `dlen >= 1`).
-        return emit_last_literals_raw(mut dst, 0u64, dlen, src, 0u64, n)
+    let src_len = src.len()
+    if src_len > MAX_BLOCK_INPUT { return OVERFLOW_SENTINEL }
+    if src_len < MIN_COMPRESS_LEN {
+        // Empty input encodes as the canonical single `0x00` final token byte.
+        return emit_last_literals(mut dst, 0, src, 0) ?? OVERFLOW_SENTINEL
     }
-    let accel: u32 = if acceleration < 1u32 { 1u32 } else if acceleration > 65_537u32 { 65_537u32 } else { acceleration }
-    let org: u32 = prepare_hash(mut scratch, n)
-    scratch.origin += n + ORIGIN_INIT
+    let accel = std.num.clamp(acceleration, 1, MAX_ACCELERATION)
+    let origin = reserve_hash_epoch(mut scratch, src_len)
     if scratch.table.len() < HASH_LEN { return OVERFLOW_SENTINEL }
-    let tbl: [u32] = scratch.table.slice_mut(0u64, HASH_LEN)
-    if dlen < EMIT_SLACK {
-        return compress_block_small_dst(src, mut dst, accel, org, mut tbl)
+    let table = scratch.table.slice_mut(0, HASH_LEN)
+    let wrote = if dst.len() < EMIT_SLACK {
+        compress_block_small_dst(src, mut dst, accel, origin, mut table)
+    } else {
+        compress_block_core(src, mut dst, accel, origin, mut table)
     }
-    compress_block_core(src, mut dst, accel, org, mut tbl)
+    wrote ?? OVERFLOW_SENTINEL
 }
 
 /// Compresses `src` into `dst[0..]` in the raw LZ4 block format, returning bytes written.
@@ -699,380 +808,299 @@ priv fn compress_block_try(
 pub fn compress_block_slice_accel(
     src: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
 ) -> u64 fails { Error } {
-    let wrote: u64 = compress_block_try(src, mut dst, acceleration, mut scratch)
+    let wrote = compress_block_try(src, mut dst, acceleration, mut scratch)
     if wrote == OVERFLOW_SENTINEL { fail Error.OutputTooLarge }
     wrote
 }
 
-/// Reads an LZ4 extended-length byte run, returning `(total_len, new_ip)` by value.
-@cold
+/// Reads an LZ4 `0xff`-run extended length, returning `(total_len, next_in_pos)`.
+@inline(always)
 @overflow(wrap)
-priv fn read_len_ext(src: [u8], ip_in: u64, slen: u64, base: u64) -> (u64, u64) fails { Error } {
-    let ip: u64 = ip_in
-    let total: u64 = base
-    while true {
-        if ip >= slen { fail Error.Truncated }
-        let b: u64 = src[ip].to_u64()
-        ip += 1u64
-        total += b
-        if b < 255u64 { return (total, ip) }
-        if total > 0x7fff_ffffu64 { fail Error.Corrupt }
+priv fn read_len_ext(src: [u8], in_start: u64, base: u64) -> (u64, u64) fails { Error } {
+    let src_len = src.len()
+    let in_pos = in_start
+    let total = base
+    while in_pos < src_len {
+        let byte = src[in_pos].to_u64()
+        in_pos += 1
+        total += byte
+        if total > MAX_RUN_LEN { fail Error.Corrupt }
+        if byte < 255 { return (total, in_pos) }
     }
-    (total, ip)
+    fail Error.Truncated
 }
 
-@cold
+/// Parses and validates one LZ4 sequence at `src[in_start..]` against `out_pos` and `max_out`.
+@inline(always)
 @overflow(wrap)
-priv fn copy_match_overlap(mut dst: [u8], op_in: u64, offset: u64, mlen: u64) {
-    let op: u64 = op_in
-    let end: u64 = op + mlen
-    if offset == 1u64 {
-        let bv: u8 = dst[op - 1u64]
-        let v16: simd<u8, 16> = std.simd.u8x16.splat(bv)
-        while op + 16u64 <= end {
-            std.simd.u8x16.store(v16, mut dst, op)
-            op += 16u64
-        }
-        while op < end {
-            dst[op] = bv
-            op += 1u64
-        }
-        return
-    }
-    let stride: u64 = offset
-    while stride < 16u64 && op < end {
-        let rem: u64 = end - op
-        let step: u64 = if rem < stride { rem } else { stride }
-        let stop: u64 = op + step
-        while op < stop {
-            dst[op] = dst[op - offset]
-            op += 1u64
-        }
-        stride <<= 1u64
-    }
-    while op + 16u64 <= end {
-        std.simd.u8x16.store(std.simd.u8x16.load(dst, op - stride), mut dst, op)
-        op += 16u64
-    }
-    while op < end {
-        dst[op] = dst[op - offset]
-        op += 1u64
-    }
-}
-
-/// Call-free, `fails`-free leaf steady-state LZ4 decode loop once `op >= 65_536`.
-/// Leaves `DEC_SLACK` (576) bytes of input and output slack and 60-bit length bounds so `prove`
-/// discharges every slice and SIMD bounds check inside the loop (zero runtime traps, zero calls).
-/// Handles single-byte extended literals (`0..=269`) and matches (`4..=273`), using a 24-byte
-/// `3 × u64` sequential copy for `ml_raw < 15 && off >= 8`, branched `u8x32` copies for
-/// long matches with `off >= 32`, `u8x16` for `16 <= off <= 31`, and `pshufb` overlap expansion
-/// for `1 <= off <= 15`.
-/// Returns `0` on slack/multi-byte-length exit or `1` on corrupt zero offset.
-/// Marked `@cold` solely to prevent LLVM from inlining this single-caller leaf into
-/// `decompress_block_slice_at` (which has calls and a `fails` frame); Blood has no `@noinline`.
-@cold
-@overflow(wrap)
-priv fn decompress_fast_steady(src: [u8], mut dst: [u8], mut ip_ref: u64, mut op_ref: u64) -> u8 {
-    let slen: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if slen < DEC_SLACK || slen > (1u64 << 60) || dlen < DEC_SLACK || dlen > (1u64 << 60) {
-        return 0u8
-    }
-    let ip_safe: u64 = slen - DEC_SLACK
-    let op_safe: u64 = dlen - DEC_SLACK
-    let ip: u64 = ip_ref
-    let op: u64 = op_ref
-    if ip > ip_safe || op > op_safe || op < 65_536u64 {
-        return 0u8
-    }
-
-    while ip <= ip_safe && op <= op_safe && op >= 65_536u64 {
-        let tok: u64 = src[ip].to_u64()
-        let ll: u64 = tok >> 4u64
-        let ml_raw: u64 = tok & 15u64
-        let ip_next: u64 = ip + 1u64
-        let lit_len: u64 = ll
-        if ll == 15u64 {
-            let b: u64 = src[ip_next].to_u64()
-            if b == 255u64 { break }
-            ip_next += 1u64
-            lit_len = 15u64 + b
-            std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next), mut dst, op)
-            if b >= 18u64 {
-                std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 32u64), mut dst, op + 32u64)
-                if b >= 50u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 64u64), mut dst, op + 64u64)
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 96u64), mut dst, op + 96u64)
-                    if b >= 114u64 {
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 128u64), mut dst, op + 128u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 160u64), mut dst, op + 160u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 192u64), mut dst, op + 192u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 224u64), mut dst, op + 224u64)
-                        if b >= 242u64 {
-                            std.simd.u8x16.store(std.simd.u8x16.load(src, ip_next + 256u64), mut dst, op + 256u64)
-                        }
-                    }
-                }
-            }
-        } else {
-            std.simd.u8x16.store(std.simd.u8x16.load(src, ip_next), mut dst, op)
-        }
-        let ip_off: u64 = ip_next + lit_len
-        let op1: u64 = op + lit_len
-        let off: u64 = (std.bytes.load_u32_le(src, ip_off) & 0xffffu32).to_u64()
-        let ip_ml: u64 = ip_off + 2u64
-        let s0: u64 = op1 - off
-        if ml_raw < 15u64 && off >= 8u64 {
-            // 24-byte sequential copy (3 x u64, within DEC_SLACK = 576): for off >= 8 the third load
-            // reads up to s0 + 23 <= op1 + 15 (already written by the first two stores) and covers the
-            // full mlen <= 18 without a partial-word write or 16-byte STLF stall on offsets 18..=31.
-            std.bytes.store_u64_le_slice(mut dst, op1, std.bytes.load_u64_le(dst, s0))
-            std.bytes.store_u64_le_slice(mut dst, op1 + 8u64, std.bytes.load_u64_le(dst, s0 + 8u64))
-            std.bytes.store_u64_le_slice(mut dst, op1 + 16u64, std.bytes.load_u64_le(dst, s0 + 16u64))
-            ip = ip_ml
-            op = op1 + ml_raw + MINMATCH
-            continue
-        }
-        let mlen: u64 = ml_raw + MINMATCH
-        if ml_raw == 15u64 {
-            let mb: u64 = src[ip_ml].to_u64()
-            if mb == 255u64 { break }
-            ip_ml += 1u64
-            mlen = 19u64 + mb
-            if off >= 32u64 {
-                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, op1)
-                if mb >= 14u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 32u64), mut dst, op1 + 32u64)
-                    if mb >= 46u64 {
-                        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 64u64), mut dst, op1 + 64u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 96u64), mut dst, op1 + 96u64)
-                        if mb >= 110u64 {
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 128u64), mut dst, op1 + 128u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 160u64), mut dst, op1 + 160u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 192u64), mut dst, op1 + 192u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 224u64), mut dst, op1 + 224u64)
-                            if mb >= 238u64 {
-                                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 256u64), mut dst, op1 + 256u64)
-                            }
-                        }
-                    }
-                }
-                ip = ip_ml
-                op = op1 + mlen
-                continue
-            }
-            if off >= 16u64 {
-                let k: u64 = 0u64
-                while k < mlen {
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + k), mut dst, op1 + k)
-                    k += 16u64
-                }
-                ip = ip_ml
-                op = op1 + mlen
-                continue
-            }
-        }
-        if off == 0u64 {
-            ip_ref = ip
-            op_ref = op
-            return 1u8
-        }
-        let row: u64 = (off & 15u64) << 4u64
-        let v: simd<u8, 16> = std.simd.u8x16.swizzle(
-            std.simd.u8x16.load(dst, s0),
-            std.simd.u8x16.load(OVERLAP_IDX0, row),
-        )
-        std.simd.u8x16.store(v, mut dst, op1)
-        if mlen > 16u64 {
-            let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
-            let k: u64 = 16u64
-            while k < mlen {
-                v = std.simd.u8x16.swizzle(v, step)
-                std.simd.u8x16.store(v, mut dst, op1 + k)
-                k += 16u64
-            }
-        }
-        ip = ip_ml
-        op = op1 + mlen
-    }
-    ip_ref = ip
-    op_ref = op
-    0u8
-}
-
-/// Fast leaf LZ4 decode loop for the initial `op < 65_536` prefix of a block, where `off <= op1`
-/// must still be verified before subtracting. Marked `@cold` as Blood's noinline attribute so it
-/// stays out of line from its `fails` wrapper `decompress_block_slice_at` without frame-pointer
-/// reloads. Returns `0` on exit or `1` on corrupt offset.
-@cold
-@overflow(wrap)
-priv fn decompress_fast_prefix(src: [u8], mut dst: [u8], mut ip_ref: u64, mut op_ref: u64) -> u8 {
-    let slen: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if slen < DEC_SLACK || slen > (1u64 << 60) || dlen < DEC_SLACK || dlen > (1u64 << 60) {
-        return 0u8
-    }
-    let ip_safe: u64 = slen - DEC_SLACK
-    let op_safe: u64 = dlen - DEC_SLACK
-    let ip: u64 = ip_ref
-    let op: u64 = op_ref
-    if ip > ip_safe || op > op_safe || op >= 65_536u64 {
-        return 0u8
-    }
-
-    while ip <= ip_safe && op <= op_safe && op < 65_536u64 {
-        let tok: u64 = src[ip].to_u64()
-        let ll: u64 = tok >> 4u64
-        let ml_raw: u64 = tok & 15u64
-        let ip_next: u64 = ip + 1u64
-        let lit_len: u64 = ll
-        if ll == 15u64 {
-            let b: u64 = src[ip_next].to_u64()
-            if b == 255u64 { break }
-            ip_next += 1u64
-            lit_len = 15u64 + b
-            std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next), mut dst, op)
-            if b >= 18u64 {
-                std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 32u64), mut dst, op + 32u64)
-                if b >= 50u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 64u64), mut dst, op + 64u64)
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 96u64), mut dst, op + 96u64)
-                    if b >= 114u64 {
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 128u64), mut dst, op + 128u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 160u64), mut dst, op + 160u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 192u64), mut dst, op + 192u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(src, ip_next + 224u64), mut dst, op + 224u64)
-                        if b >= 242u64 {
-                            std.simd.u8x16.store(std.simd.u8x16.load(src, ip_next + 256u64), mut dst, op + 256u64)
-                        }
-                    }
-                }
-            }
-        } else {
-            std.simd.u8x16.store(std.simd.u8x16.load(src, ip_next), mut dst, op)
-        }
-        let ip_off: u64 = ip_next + lit_len
-        let op1: u64 = op + lit_len
-        let off: u64 = (std.bytes.load_u32_le(src, ip_off) & 0xffffu32).to_u64()
-        if off == 0u64 || off > op1 {
-            ip_ref = ip
-            op_ref = op
-            return 1u8
-        }
-        let ip_ml: u64 = ip_off + 2u64
-        let s0: u64 = op1 - off
-        if ml_raw < 15u64 && off >= 8u64 {
-            std.bytes.store_u64_le_slice(mut dst, op1, std.bytes.load_u64_le(dst, s0))
-            std.bytes.store_u64_le_slice(mut dst, op1 + 8u64, std.bytes.load_u64_le(dst, s0 + 8u64))
-            std.bytes.store_u64_le_slice(mut dst, op1 + 16u64, std.bytes.load_u64_le(dst, s0 + 16u64))
-            ip = ip_ml
-            op = op1 + ml_raw + MINMATCH
-            continue
-        }
-        let mlen: u64 = ml_raw + MINMATCH
-        if ml_raw == 15u64 {
-            let mb: u64 = src[ip_ml].to_u64()
-            if mb == 255u64 { break }
-            ip_ml += 1u64
-            mlen = 19u64 + mb
-            if off >= 32u64 {
-                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, op1)
-                if mb >= 14u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 32u64), mut dst, op1 + 32u64)
-                    if mb >= 46u64 {
-                        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 64u64), mut dst, op1 + 64u64)
-                        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 96u64), mut dst, op1 + 96u64)
-                        if mb >= 110u64 {
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 128u64), mut dst, op1 + 128u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 160u64), mut dst, op1 + 160u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 192u64), mut dst, op1 + 192u64)
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 224u64), mut dst, op1 + 224u64)
-                            if mb >= 238u64 {
-                                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 256u64), mut dst, op1 + 256u64)
-                            }
-                        }
-                    }
-                }
-                ip = ip_ml
-                op = op1 + mlen
-                continue
-            }
-        }
-        if off >= 16u64 {
-            let k: u64 = 0u64
-            while k < mlen {
-                std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + k), mut dst, op1 + k)
-                k += 16u64
-            }
-        } else {
-            let row: u64 = (off & 15u64) << 4u64
-            let v: simd<u8, 16> = std.simd.u8x16.swizzle(
-                std.simd.u8x16.load(dst, s0),
-                std.simd.u8x16.load(OVERLAP_IDX0, row),
-            )
-            std.simd.u8x16.store(v, mut dst, op1)
-            if mlen > 16u64 {
-                let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
-                let k: u64 = 16u64
-                while k < mlen {
-                    v = std.simd.u8x16.swizzle(v, step)
-                    std.simd.u8x16.store(v, mut dst, op1 + k)
-                    k += 16u64
-                }
-            }
-        }
-        ip = ip_ml
-        op = op1 + mlen
-    }
-    ip_ref = ip
-    op_ref = op
-    0u8
-}
-
-/// Strict single-token fallback for `decompress_block_slice_at` (block tail and multi-byte
-/// extended lengths). Returns `true` when the block ends cleanly after the trailing literals.
-@cold
-@overflow(wrap)
-priv fn decompress_one_slow(src: [u8], mut dst: [u8], mut ip_ref: u64, mut op_ref: u64) -> bool fails { Error } {
-    let slen: u64 = src.len()
-    let dlen: u64 = dst.len()
-    let ip: u64 = ip_ref
-    let op: u64 = op_ref
-    let tok: u64 = src[ip].to_u64()
-    ip += 1u64
-    let ll_raw: u64 = tok >> 4u64
-    let (lit_len, ip1): (u64, u64) = if ll_raw == 15u64 {
-        read_len_ext(src, ip, slen, 15u64)?
+priv fn parse_sequence(
+    src: [u8], in_start: u64, out_pos: u64, max_out: u64,
+) -> Sequence fails { Error } {
+    let src_len = src.len()
+    if in_start >= src_len { fail Error.Truncated }
+    if out_pos > max_out { fail Error.OutputTooLarge }
+    let token = src[in_start].to_u64()
+    let literal_nibble = token >> 4
+    let (literal_len, literal_pos) = if literal_nibble == RUN_MASK {
+        read_len_ext(src, in_start + 1, RUN_MASK)?
     } else {
-        (ll_raw, ip)
+        (literal_nibble, in_start + 1)
     }
-    ip = ip1
-    if lit_len > slen - ip { fail Error.Truncated }
-    if lit_len > dlen - op { fail Error.OutputTooLarge }
-    copy_bytes_exact(mut dst, op, src, ip, lit_len)
-    ip += lit_len
-    op += lit_len
-    if ip == slen {
-        ip_ref = ip
-        op_ref = op
+    if literal_pos > src_len || literal_len > src_len - literal_pos { fail Error.Truncated }
+    let out_remaining = max_out - out_pos
+    if literal_len > out_remaining { fail Error.OutputTooLarge }
+    let offset_pos = literal_pos + literal_len
+    if offset_pos == src_len {
+        return .Tail { literal_pos, literal_len }
+    }
+    if src_len - offset_pos < 2 { fail Error.Truncated }
+    let offset = std.bytes.load_u16_le(src, offset_pos).to_u64()
+    if offset == 0 || offset > out_pos + literal_len { fail Error.Corrupt }
+    let match_nibble = token & RUN_MASK
+    let (match_len, next_in_pos) = if match_nibble == RUN_MASK {
+        read_len_ext(src, offset_pos + 2, RUN_MASK + MINMATCH)?
+    } else {
+        (match_nibble + MINMATCH, offset_pos + 2)
+    }
+    if match_len > out_remaining - literal_len { fail Error.OutputTooLarge }
+    .Match { literal_pos, literal_len, offset, match_len, next_in_pos }
+}
+
+/// Exact overlapping match copy: splats `u8x32` for `offset == 1`, and otherwise doubles the
+/// copied period until `stride >= 32` so the bulk loop copies non-overlapping `u8x32` chunks.
+/// Returns `true` immediately when `match_len == 0`; otherwise returns `false` if `offset` or the
+/// output range is out of bounds.
+@inline(never)
+@overflow(wrap)
+priv fn copy_match_overlap(mut dst: [u8], out_start: u64, offset: u64, match_len: u64) -> bool {
+    if match_len == 0 { return true }
+    let dst_len = dst.len()
+    if offset == 0 || offset > out_start
+        || out_start > dst_len || match_len > dst_len - out_start
+    {
+        return false
+    }
+    let out_pos = out_start
+    let end = out_start + match_len
+    if offset == 1 && match_len >= 32 {
+        let fill = std.simd.u8x32.splat(dst[out_pos - 1])
+        let limit32 = end - 32
+        while out_pos <= limit32 {
+            std.simd.u8x32.store(fill, mut dst, out_pos)
+            out_pos += 32
+        }
+        std.simd.u8x32.store(fill, mut dst, limit32)
         return true
     }
-    if 2u64 > slen - ip { fail Error.Truncated }
-    let off: u64 = std.bytes.load_u16_le(src, ip).to_u64()
-    ip += 2u64
-    if off == 0u64 || off > op { fail Error.Corrupt }
-    let ml_raw: u64 = tok & 15u64
-    let (mlen, ip2): (u64, u64) = if ml_raw == 15u64 {
-        read_len_ext(src, ip, slen, 19u64)?
-    } else {
-        (ml_raw + MINMATCH, ip)
+    let stride = offset
+    while stride < 32 && out_pos < end {
+        let chunk = std.num.min(end - out_pos, stride)
+        let stop = out_pos + chunk
+        if stride >= 16 && chunk >= 16 && out_pos >= stride {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, out_pos - stride), mut dst, out_pos)
+            out_pos += 16
+        } else if stride >= 8 && chunk >= 8 && out_pos >= stride {
+            std.bytes.store_u64_le_slice(
+                mut dst, out_pos, std.bytes.load_u64_le(dst, out_pos - stride),
+            )
+            out_pos += 8
+        }
+        while out_pos < stop && out_pos >= offset {
+            dst[out_pos] = dst[out_pos - offset]
+            out_pos += 1
+        }
+        stride <<= 1
     }
-    ip = ip2
-    if mlen > dlen - op { fail Error.OutputTooLarge }
-    copy_match_overlap(mut dst, op, off, mlen)
-    ip_ref = ip
-    op_ref = op + mlen
-    false
+    if end >= 32 && out_pos <= end - 32 && out_pos >= stride {
+        let limit32 = end - 32
+        while out_pos <= limit32 && out_pos >= stride {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, out_pos - stride), mut dst, out_pos)
+            out_pos += 32
+        }
+    }
+    if end >= 16 && out_pos <= end - 16 && out_pos >= stride {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, out_pos - stride), mut dst, out_pos)
+        out_pos += 16
+    }
+    if end >= 8 && out_pos <= end - 8 && out_pos >= stride {
+        std.bytes.store_u64_le_slice(
+            mut dst, out_pos, std.bytes.load_u64_le(dst, out_pos - stride),
+        )
+        out_pos += 8
+    }
+    while out_pos < end && out_pos >= offset {
+        dst[out_pos] = dst[out_pos - offset]
+        out_pos += 1
+    }
+    true
+}
+
+/// Unified, call-free, `fails`-free SIMD decode leaf covering both prefix and steady-state
+/// offsets while at least `DECODE_SLACK` (96) bytes remain in `src` and `dst`.
+///
+/// Handles literals `0..=64` and matches `4..=273`; longer literals, matches over 273 bytes, and
+/// extended matches exceeding `dst.len() - 32 - match_out` pause cleanly for
+/// `decompress_one_exact`. Every wildcopy write stays strictly inside
+/// `dst[cursor.out_pos..dst.len()]`.
+@inline(never)
+@overflow(wrap)
+priv fn decompress_fast(src: [u8], mut dst: [u8], mut cursor: DecodeCursor) -> DecodeStep {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if src_len < DECODE_SLACK || src_len > MAX_SAFE_LEN
+        || dst_len < DECODE_SLACK || dst_len > MAX_SAFE_LEN
+    {
+        return .Paused
+    }
+    let in_limit = src_len - DECODE_SLACK
+    let out_limit = dst_len - DECODE_SLACK
+    let out_copy_limit = dst_len - 32
+    let overlap_initial: [u8] = OVERLAP.initial
+    let overlap_step: [u8] = OVERLAP.step
+    let in_pos = cursor.in_pos
+    let out_pos = cursor.out_pos
+
+    while in_pos <= in_limit && out_pos <= out_limit {
+        let token = src[in_pos].to_u64()
+        let literal_nibble = token >> 4
+        let match_nibble = token & RUN_MASK
+        let in_next = in_pos + 1
+        let literal_len = literal_nibble
+        if literal_nibble < RUN_MASK {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, in_next), mut dst, out_pos)
+        } else {
+            let extra = src[in_next].to_u64()
+            if extra > FAST_LITERAL_MAX - RUN_MASK { break }
+            in_next += 1
+            literal_len = RUN_MASK + extra
+            std.simd.u8x32.store(std.simd.u8x32.load(src, in_next), mut dst, out_pos)
+            if literal_len > 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, in_next + 32), mut dst, out_pos + 32)
+            }
+        }
+        let offset_pos = in_next + literal_len
+        let match_out = out_pos + literal_len
+        // Masked `load_u32_le` uses the proved intrinsic; `DECODE_SLACK` covers all 4 bytes.
+        let offset = (std.bytes.load_u32_le(src, offset_pos) & 0xffff).to_u64()
+        if offset > match_out {
+            cursor = DecodeCursor { in_pos, out_pos }
+            return .Corrupt
+        }
+        let match_in = offset_pos + 2
+        let from = match_out - offset
+
+        if match_nibble < RUN_MASK && offset >= 8 {
+            // Three sequential `u64` copies cover `match_len <= 18` in 24 bytes: for `offset >= 8`
+            // each load reads only bytes already present or written by the preceding store.
+            std.bytes.store_u64_le_slice(mut dst, match_out, std.bytes.load_u64_le(dst, from))
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 8, std.bytes.load_u64_le(dst, from + 8),
+            )
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 16, std.bytes.load_u64_le(dst, from + 16),
+            )
+            in_pos = match_in
+            out_pos = match_out + match_nibble + MINMATCH
+            continue
+        }
+
+        let match_len = match_nibble + MINMATCH
+        if match_nibble == RUN_MASK {
+            let extra = src[match_in].to_u64()
+            if extra == 255 { break }
+            match_in += 1
+            match_len = RUN_MASK + MINMATCH + extra
+            if match_len > out_copy_limit - match_out { break }
+            if offset >= 32 {
+                let copied = 0
+                while copied < match_len {
+                    std.simd.u8x32.store(
+                        std.simd.u8x32.load(dst, from + copied), mut dst, match_out + copied,
+                    )
+                    copied += 32
+                }
+                in_pos = match_in
+                out_pos = match_out + match_len
+                continue
+            }
+            if offset >= 16 {
+                let copied = 0
+                while copied < match_len {
+                    std.simd.u8x16.store(
+                        std.simd.u8x16.load(dst, from + copied), mut dst, match_out + copied,
+                    )
+                    copied += 16
+                }
+                in_pos = match_in
+                out_pos = match_out + match_len
+                continue
+            }
+        }
+
+        // Deferred zero-offset check keeps the common `offset >= 8` path branch-free for zero.
+        if offset == 0 {
+            cursor = DecodeCursor { in_pos, out_pos }
+            return .Corrupt
+        }
+        let row = (offset & 15) << 4
+        let expanded = std.simd.u8x16.swizzle(
+            std.simd.u8x16.load(dst, from),
+            std.simd.u8x16.load(overlap_initial, row),
+        )
+        std.simd.u8x16.store(expanded, mut dst, match_out)
+        if match_len > 16 {
+            // `match_out <= dst_len - 32` is guaranteed by `DECODE_SLACK`, so the second 16-byte
+            // store covers `match_len` 17..=32 and lets short 17..=18 matches finish at exact slack
+            // without pausing (extended 19..=32 matches are already gated by `out_copy_limit`).
+            let step = std.simd.u8x16.load(overlap_step, row)
+            expanded = std.simd.u8x16.swizzle(expanded, step)
+            std.simd.u8x16.store(expanded, mut dst, match_out + 16)
+            if match_len > 32 {
+                // Restated after match_nibble join for profile --prove; out_copy_limit implies it.
+                if match_len > dst_len - 16 - match_out { break }
+                let copied = 32
+                while copied < match_len {
+                    expanded = std.simd.u8x16.swizzle(expanded, step)
+                    std.simd.u8x16.store(expanded, mut dst, match_out + copied)
+                    copied += 16
+                }
+            }
+        }
+        in_pos = match_in
+        out_pos = match_out + match_len
+    }
+
+    cursor = DecodeCursor { in_pos, out_pos }
+    .Paused
+}
+
+/// Strict single-sequence fallback for `decompress_block_slice_at` (tail and multi-byte extended
+/// lengths). Returns `true` when the block ends cleanly after its trailing literals.
+@inline(never)
+@overflow(wrap)
+priv fn decompress_one_exact(
+    src: [u8], mut dst: [u8], mut cursor: DecodeCursor,
+) -> bool fails { Error } {
+    match parse_sequence(src, cursor.in_pos, cursor.out_pos, dst.len())? {
+        .Tail { literal_pos, literal_len } => {
+            if !copy_bytes_exact(mut dst, cursor.out_pos, src, literal_pos, literal_len) {
+                fail Error.OutputTooLarge
+            }
+            cursor = DecodeCursor { in_pos: src.len(), out_pos: cursor.out_pos + literal_len }
+            true
+        }
+        .Match { literal_pos, literal_len, offset, match_len, next_in_pos } => {
+            if !copy_bytes_exact(mut dst, cursor.out_pos, src, literal_pos, literal_len) {
+                fail Error.OutputTooLarge
+            }
+            let match_out = cursor.out_pos + literal_len
+            if !copy_match_overlap(mut dst, match_out, offset, match_len) {
+                fail Error.Corrupt
+            }
+            cursor = DecodeCursor { in_pos: next_in_pos, out_pos: match_out + match_len }
+            false
+        }
+    }
 }
 
 /// Decompresses a raw LZ4 block `src` into `dst[base..]`, allowing back-references to reach
@@ -1083,88 +1111,66 @@ priv fn decompress_one_slow(src: [u8], mut dst: [u8], mut ip_ref: u64, mut op_re
 /// bytes past `base + returned_len` (always strictly inside `dst[base..dst.len()]`).
 @overflow(wrap)
 pub fn decompress_block_slice_at(src: [u8], mut dst: [u8], base: u64) -> u64 fails { Error } {
-    let slen: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if base > dlen { fail Error.OutputTooLarge }
-    if slen == 0u64 { return 0u64 }
-    let ip: u64 = 0u64
-    let op: u64 = base
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if base > dst_len { fail Error.OutputTooLarge }
+    if src_len == 0 { return 0 }
+    let cursor = DecodeCursor { in_pos: 0, out_pos: base }
 
-    while ip < slen {
-        if slen >= DEC_SLACK && dlen >= DEC_SLACK && ip <= slen - DEC_SLACK && op <= dlen - DEC_SLACK {
-            if op < 65_536u64 {
-                if decompress_fast_prefix(src, mut dst, mut ip, mut op) != 0u8 { fail Error.Corrupt }
-            }
-            if op >= 65_536u64 && ip <= slen - DEC_SLACK && op <= dlen - DEC_SLACK {
-                if decompress_fast_steady(src, mut dst, mut ip, mut op) != 0u8 { fail Error.Corrupt }
-            }
-            if ip >= slen { break }
+    while cursor.in_pos < src_len {
+        if src_len >= DECODE_SLACK && dst_len >= DECODE_SLACK
+            && cursor.in_pos <= src_len - DECODE_SLACK
+            && cursor.out_pos <= dst_len - DECODE_SLACK
+        {
+            if decompress_fast(src, mut dst, mut cursor) is .Corrupt { fail Error.Corrupt }
+            if cursor.in_pos >= src_len { break }
         }
-        if decompress_one_slow(src, mut dst, mut ip, mut op)? {
-            return op - base
+        if decompress_one_exact(src, mut dst, mut cursor)? {
+            return cursor.out_pos - base
         }
     }
     fail Error.Truncated
 }
 
-/// Appends one chunk of a raw LZ4 block into `w` while staying within `w.remaining()`, updating
-/// `ip_ref` and `written_ref`. Sets `done_ref = true` on clean end-of-block, or returns early with
-/// `done_ref = false` when `w` needs more spare capacity to continue. Never traps on `max_out`
-/// overflow or pre-allocates past decoded output.
+/// Appends validated LZ4 sequences into `writer` while they fit in `writer.remaining()`.
+/// Returns `.Done` at clean end-of-block, or `.NeedMore(bytes)` with the exact byte count needed
+/// for the next already-validated sequence.
 @overflow(wrap)
 priv fn write_block_spare_step(
-    src: [u8], max_out: u64, mut w: std.bytes.SpareWriter,
-    mut ip_ref: u64, mut written_ref: u64, mut done_ref: bool,
-) fails { Error } {
-    let slen: u64 = src.len()
-    let ip: u64 = ip_ref
-    let written: u64 = written_ref
-    while ip < slen {
-        let tok_ip: u64 = ip
-        let tok: u64 = src[ip].to_u64()
-        ip += 1u64
-        let ll_raw: u64 = tok >> 4u64
-        let (lit_len, ip1): (u64, u64) = if ll_raw == 15u64 {
-            read_len_ext(src, ip, slen, 15u64)?
-        } else {
-            (ll_raw, ip)
+    src: [u8], max_out: u64, mut writer: std.bytes.SpareWriter, mut cursor: DecodeCursor,
+) -> SpareStep fails { Error } {
+    let src_len = src.len()
+    let in_pos = cursor.in_pos
+    let written = cursor.out_pos
+    while in_pos < src_len {
+        let sequence = parse_sequence(src, in_pos, written, max_out)?
+        let (literal_pos, literal_len, need) = match sequence {
+            .Tail { literal_pos, literal_len } => (literal_pos, literal_len, literal_len)
+            .Match { literal_pos, literal_len, match_len, .. } => {
+                (literal_pos, literal_len, literal_len + match_len)
+            }
         }
-        ip = ip1
-        if lit_len > slen - ip { fail Error.Truncated }
-        if lit_len > max_out - written { fail Error.OutputTooLarge }
-        if lit_len > w.remaining() {
-            ip_ref = tok_ip
-            written_ref = written
-            return
+        if need > writer.remaining() {
+            cursor = DecodeCursor { in_pos, out_pos: written }
+            return .NeedMore(need)
         }
-        if ip + lit_len == slen {
-            if lit_len > 0u64 { w.push_bytes(src[ip..ip + lit_len]) }
-            ip_ref = slen
-            written_ref = written + lit_len
-            done_ref = true
-            return
+        if literal_len > 0 {
+            if literal_pos > src_len || literal_len > src_len - literal_pos {
+                fail Error.Truncated
+            }
+            writer.push_bytes(src[literal_pos..literal_pos + literal_len])
         }
-        let ip_off: u64 = ip + lit_len
-        if 2u64 > slen - ip_off { fail Error.Truncated }
-        let off: u64 = std.bytes.load_u16_le(src, ip_off).to_u64()
-        let ip_ml: u64 = ip_off + 2u64
-        if off == 0u64 || off > written + lit_len { fail Error.Corrupt }
-        let ml_raw: u64 = tok & 15u64
-        let (mlen, ip2): (u64, u64) = if ml_raw == 15u64 {
-            read_len_ext(src, ip_ml, slen, 19u64)?
-        } else {
-            (ml_raw + MINMATCH, ip_ml)
+        match sequence {
+            .Tail => {
+                cursor = DecodeCursor { in_pos: src_len, out_pos: written + literal_len }
+                return .Done
+            }
+            .Match { offset, match_len, next_in_pos, .. } => {
+                writer.copy_within(offset, match_len)
+                in_pos = next_in_pos
+                written += need
+            }
         }
-        if mlen > max_out - written - lit_len { fail Error.OutputTooLarge }
-        if lit_len + mlen > w.remaining() {
-            ip_ref = tok_ip
-            written_ref = written
-            return
-        }
-        if lit_len > 0u64 { w.push_bytes(src[ip..ip + lit_len]) }
-        w.copy_within(off, mlen)
-        ip = ip2
-        written += lit_len + mlen
     }
     fail Error.Truncated
 }
@@ -1173,35 +1179,50 @@ priv fn write_block_spare_step(
 /// proportional to decoded output (never pre-allocating untrusted `max_out` or trapping on
 /// `max_out = std.u64.MAX`). Rolls back `out` to its initial length on error.
 priv fn decompress_block_grow(src: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
-    let slen: u64 = src.len()
-    if slen == 0u64 { return 0u64 }
-    let base: u64 = out.len()
+    let src_len = src.len()
+    if src_len == 0 { return 0 }
+    let base = out.len()
     errdefer out.truncate(base)
-    let ip: u64 = 0u64
-    let written: u64 = 0u64
-    let done: bool = false
-    let seed: u64 = std.num.min<u64>(slen, 16_384u64) * 4u64
-    let step: u64 = if seed < 256u64 { 256u64 } else { seed }
-    while !done {
-        let rem: u64 = max_out - written
-        // Also cap each step by the theoretical remaining block expansion `rem_in * 255 + 64`.
-        let rem_in: u64 = slen - ip
-        let exp_cap: u64 = if rem_in > 16_777_216u64 { 4_294_967_296u64 } else { rem_in * 255u64 + 64u64 }
-        let want: u64 = std.num.min<u64>(rem, std.num.min<u64>(step, exp_cap))
-        let prev_ip: u64 = ip
-        let _ = out.write_spare_u8(want, |mut w: std.bytes.SpareWriter| -> () {
-            write_block_spare_step(src, max_out, mut w, mut ip, mut written, mut done)?
-        })
-        if !done {
-            if ip == prev_ip {
-                // Single token exceeds current step (and already passed `max_out` check): grow step.
-                let next_step: u64 = if step >= 1_073_741_824u64 { exp_cap } else { step * 4u64 }
-                if next_step <= want { fail Error.OutputTooLarge }
-                step = next_step
-            } else if step < 4_194_304u64 {
-                step = step * 2u64
+    let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+    let seed = std.num.min(src_len, 16_384) * 4
+    let step = std.num.max(seed, 256)
+    // Holds only the single next token's exact demand, overwritten on each `.NeedMore(need)` so
+    // `step` stays capped at 4 MiB.
+    let pending = 0
+    loop {
+        if cursor.out_pos > max_out { fail Error.OutputTooLarge }
+        if cursor.in_pos > src_len { fail Error.Truncated }
+        let remaining_out = max_out - cursor.out_pos
+        let remaining_in = src_len - cursor.in_pos
+        // Cap each growth step by the remaining block's theoretical expansion bound. A validated
+        // token has `need <= min(remaining_out, expansion_cap)` because
+        // `2 * MAX_RUN_LEN = 4_294_967_294 < 4_294_967_296`.
+        let expansion_cap = if remaining_in > 16_777_216 {
+            4_294_967_296
+        } else {
+            remaining_in * 255 + 64
+        }
+        let target = std.num.min(std.num.max(pending, step), expansion_cap)
+        let want = std.num.min(remaining_out, target)
+        let prior_in = cursor.in_pos
+        let status: Option<SpareStep> = .None
+        let _ = out.write_spare_u8(want) { mut writer =>
+            status = .Some(write_block_spare_step(src, max_out, mut writer, mut cursor)?)
+        }
+        match status {
+            .Some(.Done) => return cursor.out_pos
+            .Some(.NeedMore(need)) => {
+                if cursor.out_pos > max_out || need > max_out - cursor.out_pos
+                    || (cursor.in_pos == prior_in && need <= want)
+                {
+                    fail Error.OutputTooLarge
+                }
+                pending = need
+                if step < 4_194_304 {
+                    step = std.num.min(step * 2, 4_194_304)
+                }
             }
+            .None => fail Error.Corrupt
         }
     }
-    written
 }

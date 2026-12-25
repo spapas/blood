@@ -1329,6 +1329,26 @@ test "max_depth enforces limit on empty definite array and map containers" {
                 depth_stream_drain_ok(ok_data, opts_canon)?
             }
         }
+        let indef_opts = Options { max_depth: max_d, allow_indefinite: true }
+        let want_err = Error { at: max_d, fault: .DepthLimit { max: max_d } }
+        for start in [0x9fu8, 0xbfu8] {
+            let bad = depth_wrap_empty(start, max_d)
+            bad.push(0xffu8)
+            let bad_data: [u8] = bad.view_of()
+            assert (try validate(bad_data, indef_opts)).err() == .Some(want_err)
+            assert (try Doc.parse_with(bad_data, indef_opts)).err() == .Some(want_err)
+            assert (try depth_stream_next_ok(bad_data, indef_opts)).err() == .Some(want_err)
+            assert (try depth_stream_drain_ok(bad_data, indef_opts)).err() == .Some(want_err)
+            if max_d > 0 {
+                let ok = depth_wrap_empty(start, max_d - 1)
+                ok.push(0xffu8)
+                let ok_data: [u8] = ok.view_of()
+                validate(ok_data, indef_opts)?
+                let _ = Doc.parse_with(ok_data, indef_opts)?
+                depth_stream_next_ok(ok_data, indef_opts)?
+                depth_stream_drain_ok(ok_data, indef_opts)?
+            }
+        }
     }
 
     let zero_opts: Options = Options { max_depth: 0u64 }
@@ -1402,4 +1422,871 @@ test "Doc.encode and encode_deterministic preallocate consumed bytes on sequence
     assert def_opts.max_depth == DEFAULT_MAX_DEPTH
     assert def_opts.max_items == DEFAULT_MAX_ITEMS
     assert def_opts.max_string_bytes == DEFAULT_MAX_STRING_BYTES
+}
+
+priv fn new_wrapped_body(wrapper: u8, count: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count + body.len())
+    out.resize(count, wrapper)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn assert_bytes_eq(label: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
+    std.test.assert_msg(
+        std.bytes.eq(got, want),
+        "${label}: bytes differ (got len ${got.len()}, want len ${want.len()})",
+    )
+}
+
+priv fn assert_fault(label: str, got: Option<Error>, want: Fault) needs { std.test.Asserts } {
+    match got {
+        .Some(error) => std.test.assert_msg(
+            error.fault == want,
+            "${label}: got ${std.text.show(error)}, want fault ${std.text.show(want)}",
+        ),
+        .None => std.test.fail_msg("${label}: succeeded, want fault ${std.text.show(want)}"),
+    }
+}
+
+priv fn assert_error_eq(label: str, got: Option<Error>, want: Error) needs { std.test.Asserts } {
+    std.test.assert_msg(
+        got == .Some(want),
+        "${label}: got ${std.text.show(got)}, want ${std.text.show(want)}",
+    )
+}
+
+priv fn assert_scratch_empty(scratch: KeyCanonScratch) needs { std.test.Asserts } {
+    assert scratch.det.key_bufs.len() == 0
+    assert scratch.det.frames.len() == 0
+    assert scratch.det.entries.len() == 0
+    assert scratch.det.key_enc.len() == 0
+}
+
+test "Doc fast-path handoff preserves map parity, ancestor bounds, and consumed bytes" {
+    let val_body = hex_bytes("a2019f02ff0304")
+    let key_body = hex_bytes("a29f01ff020304")
+    let fast_opts = Options { allow_trailing: true }
+    let gen_opts = Options {
+        require_canonical: true, allow_indefinite: true, allow_trailing: true,
+    }
+    let wrappers: [u8; 2] = [0x81, 0xc1]
+    let depths: [u64; 3] = [0, 15, 16]
+    for case_idx in 0..2 {
+        let body = if case_idx == 0 { val_body.view_of() } else { key_body.view_of() }
+        for wrapper in wrappers {
+            for depth in depths {
+                let wrapped = new_wrapped_body(wrapper, depth, body)
+                let want_consumed = wrapped.len()
+                let buf = std.bytes.Bytes.with_capacity(want_consumed + 2)
+                buf.push_bytes(wrapped.view_of())
+                buf.push_byte(0xde)
+                buf.push_byte(0xad)
+                let wire = buf.view_of()
+
+                let fast = Doc.parse_with(wire, fast_opts)?
+                let gen = Doc.parse_with(wire, gen_opts)?
+                assert fast.consumed_bytes() == want_consumed
+                assert gen.consumed_bytes() == want_consumed
+                assert fast.node_count() == gen.node_count()
+                for i in 0..fast.node_count() {
+                    let id = NodeId { raw: i.to_u32() }
+                    assert fast.next_sibling(id) == gen.next_sibling(id)
+                    assert fast.kind(id) == gen.kind(id)
+                }
+
+                let map_id = NodeId { raw: depth.to_u32() }
+                let fit = fast.map_iter(map_id)
+                let git = gen.map_iter(map_id)
+                let pairs: u64 = 0
+                while fit.next(fast) is .Some(fp) {
+                    let .Some(gp) = git.next(gen) else {
+                        std.test.fail_msg("general map_iter ended early")
+                        return
+                    }
+                    assert fp.0 == gp.0
+                    assert fp.1 == gp.1
+                    pairs += 1
+                }
+                assert git.next(gen) is .None
+                assert pairs == 2
+
+                let .Some(v3) = fast.get_u64(map_id, 3) else {
+                    std.test.fail_msg("missing key 3 after handoff")
+                    return
+                }
+                let .Some(v3_num) = fast.as_u64(v3) else {
+                    std.test.fail_msg("key 3 value is not u64")
+                    return
+                }
+                assert v3_num == 4
+                if case_idx == 0 {
+                    let .Some(v1) = fast.get_u64(map_id, 1) else {
+                        std.test.fail_msg("missing key 1 after handoff")
+                        return
+                    }
+                    assert fast.kind(v1) == .Array
+                    assert fast.len(v1) == 1
+                } else {
+                    assert fast.get_u64(map_id, 1) is .None
+                }
+
+                let fast_enc = fast.encode(wire)
+                let gen_enc = gen.encode(wire)
+                assert_bytes_eq("handoff encode", fast_enc.view_of(), gen_enc.view_of())
+            }
+        }
+    }
+}
+
+test "Doc preserves fast-path and general-path error precedence and exact offsets" {
+    let brk = hex_bytes("ff")
+    let fast_zero = Options { max_items: 0 }
+    let gen_zero = Options { max_items: 0, require_canonical: true }
+    assert_error_eq(
+        "ff fast",
+        (try Doc.parse_with(brk.view_of(), fast_zero)).err(),
+        Error { at: 0, fault: .ItemLimit { max: 0 } },
+    )
+    assert_error_eq(
+        "ff gen",
+        (try Doc.parse_with(brk.view_of(), gen_zero)).err(),
+        Error { at: 0, fault: .UnexpectedBreak },
+    )
+
+    let tag0 = hex_bytes("d8")
+    let fast_d0 = Options { max_depth: 0 }
+    let gen_d0 = Options { max_depth: 0, require_canonical: true }
+    assert_error_eq(
+        "d8 fast",
+        (try Doc.parse_with(tag0.view_of(), fast_d0)).err(),
+        Error { at: 0, fault: .UnexpectedEof },
+    )
+    assert_error_eq(
+        "d8 gen",
+        (try Doc.parse_with(tag0.view_of(), gen_d0)).err(),
+        Error { at: 0, fault: .DepthLimit { max: 0 } },
+    )
+
+    let tag1 = hex_bytes("81d8")
+    let fast_d1 = Options { max_depth: 1 }
+    let gen_d1 = Options { max_depth: 1, require_canonical: true }
+    assert_error_eq(
+        "81d8 fast",
+        (try Doc.parse_with(tag1.view_of(), fast_d1)).err(),
+        Error { at: 1, fault: .UnexpectedEof },
+    )
+    assert_error_eq(
+        "81d8 gen",
+        (try Doc.parse_with(tag1.view_of(), gen_d1)).err(),
+        Error { at: 1, fault: .DepthLimit { max: 1 } },
+    )
+
+    let indef_tag = hex_bytes("df")
+    let want_tag = Error { at: 0, fault: .InvalidIndefinite { major: 6 } }
+    let gen_std = Options { require_canonical: true }
+    assert_error_eq("df fast", (try Doc.parse(indef_tag.view_of())).err(), want_tag)
+    assert_error_eq(
+        "df gen", (try Doc.parse_with(indef_tag.view_of(), gen_std)).err(), want_tag,
+    )
+
+    let odd_map = hex_bytes("bf01ff")
+    let want_odd = Error { at: 2, fault: .OddMapLength }
+    assert_error_eq("bf01ff fast", (try Doc.parse(odd_map.view_of())).err(), want_odd)
+    assert_error_eq(
+        "bf01ff gen", (try Doc.parse_with(odd_map.view_of(), gen_std)).err(), want_odd,
+    )
+}
+
+test "Doc indefinite strings count chunks, validate UTF-8 per chunk, and clear on error" {
+    let doc = Doc.new()
+    let ab = hex_bytes("7f61616162ff")
+    doc.parse_into(ab.view_of(), Options { max_items: 3 })?
+    assert doc.node_count() == 1
+    assert doc.len(doc.root()) == 2
+    assert doc.consumed_bytes() == ab.len()
+    let .Some(ab_str) = doc.as_str(doc.root(), ab.view_of()) else {
+        std.test.fail_msg("expected chunked text ab")
+        return
+    }
+    assert ab_str == "ab"
+
+    let one_chunk = hex_bytes("5f4100ff")
+    doc.parse_into(one_chunk.view_of(), Options { max_items: 2 })?
+    assert doc.len(doc.root()) == 1
+
+    let empty_chunks = hex_bytes("7f6060ff")
+    doc.parse_into(empty_chunks.view_of(), Options.standard())?
+    assert doc.len(doc.root()) == 0
+    let .Some(empty_str) = doc.as_str(doc.root(), empty_chunks.view_of()) else {
+        std.test.fail_msg("expected empty chunked text")
+        return
+    }
+    assert empty_str == ""
+
+    let two_chunks = hex_bytes("5f41004100ff")
+    let err1 = (try doc.parse_into(two_chunks.view_of(), Options { max_items: 2 })).err()
+    assert_error_eq("chunk item limit", err1, Error { at: 3, fault: .ItemLimit { max: 2 } })
+    assert doc.is_empty()
+    assert doc.consumed_bytes() == 0
+
+    let too_big = hex_bytes("5f420000420000ff")
+    let err2 = (try doc.parse_into(too_big.view_of(), Options { max_string_bytes: 3 })).err()
+    assert_error_eq(
+        "chunk string limit",
+        err2,
+        Error { at: 4, fault: .StringTooLarge { size: 4, max: 3 } },
+    )
+    assert doc.is_empty()
+    assert doc.consumed_bytes() == 0
+
+    let split_utf8 = hex_bytes("7f61c261a2ff")
+    let err3 = (try doc.parse_into(split_utf8.view_of(), Options.standard())).err()
+    assert_error_eq("split utf8 chunk", err3, Error { at: 3, fault: .InvalidUtf8 })
+    assert doc.is_empty()
+    assert doc.consumed_bytes() == 0
+
+    let trunc_big = hex_bytes("5f4500")
+    let err4 = (try doc.parse_into(trunc_big.view_of(), Options { max_string_bytes: 1 })).err()
+    assert_error_eq("eof before string limit", err4, Error { at: 1, fault: .UnexpectedEof })
+    assert doc.is_empty()
+    assert doc.consumed_bytes() == 0
+
+    let wrong_major = hex_bytes("7f4100ff")
+    let err5 = (try doc.parse_into(wrong_major.view_of(), Options.standard())).err()
+    assert_error_eq(
+        "wrong chunk major",
+        err5,
+        Error { at: 1, fault: .InvalidChunk { expected_major: 3, got_major: 2 } },
+    )
+    assert doc.is_empty()
+    assert doc.consumed_bytes() == 0
+
+    doc.parse_into(ab.view_of(), Options.standard())?
+    let .Some(reused) = doc.as_str(doc.root(), ab.view_of()) else {
+        std.test.fail_msg("expected reused doc text ab")
+        return
+    }
+    assert reused == "ab"
+    assert doc.consumed_bytes() == ab.len()
+}
+
+test "Doc semantic duplicate-key tracking isolates nested scopes and normalizes float widths" {
+    let opts = Options { reject_duplicate_keys: true }
+    let dup_cases: [(str, u64); 6] = [
+        ("a21801000100", 4),
+        ("a2f93c0000fa3f80000000", 5),
+        ("a2f97e0000f97e0100", 5),
+        ("a2626162007f61616162ff00", 5),
+        ("a2a20102030400a20304010200", 7),
+        ("a201a2010002000100", 7),
+    ]
+    for (hex, want_at) in dup_cases {
+        let wire = hex_bytes(hex)
+        let want = Error { at: want_at, fault: .DuplicateMapKey }
+        assert_error_eq("doc ${hex}", (try Doc.parse_with(wire.view_of(), opts)).err(), want)
+        assert_error_eq("val ${hex}", (try validate(wire.view_of(), opts)).err(), want)
+    }
+
+    let ok_cases: [str; 2] = [
+        "a201a20100020002a201000200",
+        "a2a2010002000001a201000200",
+    ]
+    for hex in ok_cases {
+        let wire = hex_bytes(hex)
+        let doc = Doc.parse_with(wire.view_of(), opts)?
+        assert doc.len(doc.root()) == 2
+        validate(wire.view_of(), opts)?
+    }
+
+    let det = Options.deterministic()
+    let nested_ok = hex_bytes("a201a201a201000200020002a201000200")
+    let det_doc = Doc.parse_with(nested_ok.view_of(), det)?
+    assert det_doc.len(det_doc.root()) == 2
+    let nested_key_ok = hex_bytes("a20100a201a201000200020000")
+    let key_doc = Doc.parse_with(nested_key_ok.view_of(), det)?
+    assert key_doc.len(key_doc.root()) == 2
+    let nested_bad = hex_bytes("a202a101a2010002000100")
+    assert_error_eq(
+        "nested det unsorted outer",
+        (try Doc.parse_with(nested_bad.view_of(), det)).err(),
+        Error { at: 9, fault: .UnsortedMapKeys },
+    )
+}
+
+test "Doc deterministic encoding restores scratch after a duplicate in a prefixed compound key" {
+    let dup_wire = hex_bytes("a283c100a2010018010009000200")
+    let dup_doc = Doc.parse(dup_wire.view_of())?
+    let scratch = key_canon_scratch_empty()
+    let dup_enc = Encoder.new()
+    let dup_err = (try doc_encode_det_with_scratch(
+        dup_doc, dup_doc.root(), dup_wire.view_of(), mut dup_enc, mut scratch.det,
+    )).err()
+    assert_fault("prefixed compound dup", dup_err, .DuplicateMapKey)
+    assert_scratch_empty(scratch)
+
+    let valid_wire = hex_bytes("a2a1a20304010200000101")
+    let valid_want = hex_bytes("a20101a1a2010203040000")
+    let valid_doc = Doc.parse(valid_wire.view_of())?
+    let valid_enc = Encoder.new()
+    doc_encode_det_with_scratch(
+        valid_doc, valid_doc.root(), valid_wire.view_of(), mut valid_enc, mut scratch.det,
+    )?
+    assert_bytes_eq("compound key reuse", valid_enc.view_of(), valid_want.view_of())
+    assert_scratch_empty(scratch)
+
+    // Two 9-byte text keys sharing `68 61626364656667` and two array keys (10 B vs 9 B) sharing
+    // `82 66 616263646566`.
+    let pfx_wire = hex_bytes(
+        "a48266616263646566181804686162636465666762028266616263646566000368616263646566676101",
+    )
+    let pfx_want = hex_bytes(
+        "a46861626364656667610168616263646566676202826661626364656600038266616263646566181804",
+    )
+    let pfx_doc = Doc.parse(pfx_wire.view_of())?
+    let pfx_enc = Encoder.new()
+    doc_encode_det_with_scratch(
+        pfx_doc, pfx_doc.root(), pfx_wire.view_of(), mut pfx_enc, mut scratch.det,
+    )?
+    assert_bytes_eq("shared 8-byte prefix", pfx_enc.view_of(), pfx_want.view_of())
+    assert_scratch_empty(scratch)
+}
+
+test "Doc lookups and out-of-range node IDs stay bounded across definite and chunked keys" {
+    // { "": 1, "a": 2, "ab": 3, "abc": 4, "abcde": 5, [1, 2]: {10: 20}, "a": 9, 7: 11, 7: 12 }
+    let def_wire = hex_bytes(
+        "a9600161610262616203636162630465616263646505820102a10a14616109070b070c",
+    )
+    let def_data = def_wire.view_of()
+    let def_doc = Doc.parse(def_data)?
+    let keys: [(str, u64); 5] = [("", 1), ("a", 2), ("ab", 3), ("abc", 4), ("abcde", 5)]
+    for (k, want) in keys {
+        let .Some(vid) = def_doc.get_text(def_doc.root(), def_data, k) else {
+            std.test.fail_msg("missing definite key ${k}")
+            return
+        }
+        let .Some(got) = def_doc.as_u64(vid) else {
+            std.test.fail_msg("definite key ${k} value not u64")
+            return
+        }
+        assert got == want
+    }
+    assert def_doc.get_text(def_doc.root(), def_data, "abcd") is .None
+    let .Some(u7) = def_doc.get_u64(def_doc.root(), 7) else {
+        std.test.fail_msg("missing u64 key 7")
+        return
+    }
+    let .Some(u7_val) = def_doc.as_u64(u7) else {
+        std.test.fail_msg("u64 key 7 value not u64")
+        return
+    }
+    assert u7_val == 11
+    assert def_doc.get_u64(def_doc.root(), 10) is .None
+
+    // Same 5 text keys encoded as indefinite-length chunked strings.
+    let chunk_wire = hex_bytes(
+        "a57fff017f6161ff027f61616162ff037f6261626163ff047f62616263636465ff05",
+    )
+    let chunk_data = chunk_wire.view_of()
+    let chunk_doc = Doc.parse(chunk_data)?
+    for (k, want) in keys {
+        let .Some(vid) = chunk_doc.get_text(chunk_doc.root(), chunk_data, k) else {
+            std.test.fail_msg("missing chunked key ${k}")
+            return
+        }
+        let .Some(got) = chunk_doc.as_u64(vid) else {
+            std.test.fail_msg("chunked key ${k} value not u64")
+            return
+        }
+        assert got == want
+    }
+
+    // Shortened caller data slice fails closed for definite spans while scratch spans stay valid.
+    let short = def_data[0..1]
+    assert def_doc.get_text(def_doc.root(), short, "a") is .None
+    assert def_doc.get_text(def_doc.root(), short, "abcde") is .None
+    assert def_doc.as_str_bytes(NodeId { raw: 3 }, short) is .None
+    assert def_doc.as_str(NodeId { raw: 3 }, short) is .None
+    let bstr_wire = hex_bytes("43010203")
+    let bstr_doc = Doc.parse(bstr_wire.view_of())?
+    assert bstr_doc.as_bytes(bstr_doc.root(), bstr_wire.view_of()[0..2]) is .None
+    assert chunk_doc.get_text(chunk_doc.root(), chunk_data[0..0], "abcde") is .Some(_)
+
+    let bad_ids: [NodeId; 2] = [NodeId { raw: 999 }, NodeId { raw: 0xffff_ffff }]
+    for bad in bad_ids {
+        assert def_doc.kind(bad) == .Null
+        assert def_doc.len(bad) == 0
+        assert def_doc.subtree_end(bad) == def_doc.node_count()
+        assert def_doc.as_u64(bad) is .None
+        assert def_doc.as_neg(bad) is .None
+        assert def_doc.as_i64(bad) is .None
+        assert def_doc.as_bool(bad) is .None
+        assert !def_doc.is_null(bad)
+        assert !def_doc.is_undefined(bad)
+        assert def_doc.as_simple(bad) is .None
+        assert def_doc.as_f16_bits(bad) is .None
+        assert def_doc.as_f32(bad) is .None
+        assert def_doc.as_f64(bad) is .None
+        assert def_doc.as_bytes(bad, def_data) is .None
+        assert def_doc.as_str_bytes(bad, def_data) is .None
+        assert def_doc.as_str(bad, def_data) is .None
+        assert def_doc.tag_number(bad) is .None
+        assert def_doc.tag_child(bad) is .None
+        assert def_doc.get_text(bad, def_data, "a") is .None
+        assert def_doc.get_u64(bad, 7) is .None
+        let ait = def_doc.array_iter(bad)
+        assert ait.next(def_doc) is .None
+        let mit = def_doc.map_iter(bad)
+        assert mit.next(def_doc) is .None
+    }
+}
+
+test "Doc iterators stop at the current tape length after reuse or clear" {
+    let arr_wire = hex_bytes("820102")
+    let map_wire = hex_bytes("a201020304")
+    let scalar_wire = hex_bytes("00")
+    let two_node_wire = hex_bytes("8101")
+    let trunc_wire = hex_bytes("82")
+    let opts = Options.standard()
+
+    let doc = Doc.parse(arr_wire.view_of())?
+    let ait1 = doc.array_iter(doc.root())
+    doc.parse_into(scalar_wire.view_of(), opts)?
+    assert ait1.next(doc) is .None
+    assert ait1.next(doc) is .None
+
+    doc.parse_into(map_wire.view_of(), opts)?
+    let mit1 = doc.map_iter(doc.root())
+    doc.parse_into(scalar_wire.view_of(), opts)?
+    assert mit1.next(doc) is .None
+    assert mit1.next(doc) is .None
+
+    doc.parse_into(arr_wire.view_of(), opts)?
+    let ait2 = doc.array_iter(doc.root())
+    assert (try doc.parse_into(trunc_wire.view_of(), opts)).is_err()
+    assert ait2.next(doc) is .None
+    assert ait2.next(doc) is .None
+
+    doc.parse_into(map_wire.view_of(), opts)?
+    let mit2 = doc.map_iter(doc.root())
+    assert (try doc.parse_into(trunc_wire.view_of(), opts)).is_err()
+    assert mit2.next(doc) is .None
+    assert mit2.next(doc) is .None
+
+    doc.parse_into(map_wire.view_of(), opts)?
+    let mit3 = doc.map_iter(doc.root())
+    doc.parse_into(two_node_wire.view_of(), opts)?
+    assert doc.node_count() == 2
+    assert mit3.next(doc) is .None
+    assert mit3.next(doc) is .None
+}
+
+@derive(Copy, Eq)
+priv enum NestedMapFraming {
+    Definite
+    Indefinite
+}
+
+priv fn new_nested_sorted_maps(
+    depth: u64, framing: NestedMapFraming, bad: Option<(u64, u8)>,
+) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.with_capacity(depth * 5)
+    let outer_head: u8 = if framing is .Definite { 0xa2 } else { 0xbf }
+    let outer_count = depth - 1
+    for _ in 0..outer_count {
+        out.push_byte(outer_head)
+        out.push_byte(0x02)
+    }
+    out.push_byte(if framing is .Definite { 0xa1 } else { 0xbf })
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    if framing is .Indefinite { out.push_byte(0xff) }
+    let bad_off: u64 = 0
+    for i in 0..outer_count {
+        let level = outer_count - i
+        let k2: u8 = 0x03
+        if bad is .Some(override_key) && override_key.0 == level {
+            bad_off = out.len()
+            k2 = override_key.1
+        }
+        out.push_byte(k2)
+        out.push_byte(0x00)
+        if framing is .Indefinite { out.push_byte(0xff) }
+    }
+    (out, bad_off)
+}
+
+test "Doc sorted-key tracking spills and restores outer maps past 65 nested maps" {
+    let det_opts = Options { max_depth: 80, ..Options.deterministic() }
+    let valid_depths: [u64; 3] = [65, 66, 70]
+    for depth in valid_depths {
+        let (buf, _) = new_nested_sorted_maps(depth, .Definite, .None)
+        let wire = buf.view_of()
+        let doc = Doc.parse_with(wire, det_opts)?
+        assert doc.consumed_bytes() == wire.len()
+    }
+
+    let unsorted_cases: [(u64, u64); 5] = [(65, 64), (66, 65), (70, 67), (70, 64), (70, 1)]
+    for (depth, bad_level) in unsorted_cases {
+        let (buf, bad_off) = new_nested_sorted_maps(depth, .Definite, .Some((bad_level, 0x01)))
+        let got = (try Doc.parse_with(buf.view_of(), det_opts)).err()
+        let want = Error { at: bad_off, fault: .UnsortedMapKeys }
+        assert_error_eq("unsorted depth ${depth} level ${bad_level}", got, want)
+    }
+
+    let (dup_buf, dup_off) = new_nested_sorted_maps(66, .Definite, .Some((65, 0x02)))
+    assert_error_eq(
+        "duplicate depth 66 level 65",
+        (try Doc.parse_with(dup_buf.view_of(), det_opts)).err(),
+        Error { at: dup_off, fault: .DuplicateMapKey },
+    )
+
+    let indef_opts = Options { max_depth: 80, require_sorted_keys: true, allow_indefinite: true }
+    let (indef_ok, _) = new_nested_sorted_maps(66, .Indefinite, .None)
+    let indef_wire = indef_ok.view_of()
+    let indef_doc = Doc.parse_with(indef_wire, indef_opts)?
+    assert indef_doc.consumed_bytes() == indef_wire.len()
+
+    let (indef_bad, indef_off) = new_nested_sorted_maps(66, .Indefinite, .Some((65, 0x01)))
+    assert_error_eq(
+        "indefinite unsorted depth 66 level 65",
+        (try Doc.parse_with(indef_bad.view_of(), indef_opts)).err(),
+        Error { at: indef_off, fault: .UnsortedMapKeys },
+    )
+}
+
+test "Decoder.skip and validate spill and restore sorted-key tracking past 65 nested maps" {
+    let det = Options { max_depth: 80, ..Options.deterministic() }
+    let indef = Options { max_depth: 80, require_sorted_keys: true, allow_indefinite: true }
+    let ok_cases: [(u64, NestedMapFraming, Options); 4] = [
+        (65, .Definite, det), (66, .Definite, det), (70, .Definite, det), (66, .Indefinite, indef),
+    ]
+    for (depth, framing, opts) in ok_cases {
+        let (buf, _) = new_nested_sorted_maps(depth, framing, .None)
+        validate(buf.view_of(), opts)?
+        let d = Decoder.new(buf.view_of(), opts)?
+        d.skip(buf.view_of())?
+        assert d.at() == buf.len()
+    }
+    let bad_cases: [(u64, NestedMapFraming, u64, u8, Options, Fault); 5] = [
+        (66, .Definite, 65, 0x01, det, .UnsortedMapKeys),
+        (70, .Definite, 67, 0x01, det, .UnsortedMapKeys),
+        (70, .Definite, 1, 0x01, det, .UnsortedMapKeys),
+        (66, .Definite, 65, 0x02, det, .DuplicateMapKey),
+        (66, .Indefinite, 65, 0x01, indef, .UnsortedMapKeys),
+    ]
+    for (depth, framing, level, key, opts, fault) in bad_cases {
+        let (buf, off) = new_nested_sorted_maps(depth, framing, .Some((level, key)))
+        let want = Error { at: off, fault }
+        assert_error_eq("val ${depth}/${level}", (try validate(buf.view_of(), opts)).err(), want)
+        let d = Decoder.new(buf.view_of(), opts)?
+        assert_error_eq("skip ${depth}/${level}", (try d.skip(buf.view_of())).err(), want)
+        assert d.at() == 0
+        assert d.items_read() == 0
+    }
+}
+
+test "Decoder.skip hands off from the fast path and restores a non-zero cursor on error" {
+    let no_indef = Options { allow_indefinite: false }
+    let deep = new_wrapped_body(0x01, 1, new_wrapped_body(0x81, 17, [0xff]).view_of())
+    let cases = [
+        (hex_bytes("0183015f4161ff"), Options.standard(), Error { at: 7, fault: .UnexpectedEof }),
+        (hex_bytes("0182019fff"), no_indef, Error { at: 3, fault: .IndefiniteNotAllowed }),
+        (hex_bytes("018201df"), no_indef, Error { at: 3, fault: .InvalidIndefinite { major: 6 } }),
+        (deep, Options.standard(), Error { at: 18, fault: .UnexpectedBreak }),
+    ]
+    for (buf, opts, want) in cases {
+        let d = Decoder.new(buf.view_of(), opts)?
+        assert d.u64(buf.view_of())? == 1
+        assert_error_eq("handoff ${want.at}", (try d.skip(buf.view_of())).err(), want)
+        assert d.at() == 1
+        assert d.items_read() == 1
+    }
+    let ok = hex_bytes("a2019fff020307")
+    let d_ok = Decoder.new(ok.view_of(), Options.sequence())?
+    d_ok.skip(ok.view_of())?
+    assert d_ok.at() == 6
+    assert d_ok.items_read() == 5
+    let brk = hex_bytes("a2019fffff")
+    let d_brk = Decoder.new(brk.view_of(), Options.standard())?
+    let got = (try d_brk.skip(brk.view_of())).err()
+    assert_error_eq("map break", got, Error { at: 4, fault: .UnexpectedBreak })
+}
+
+test "Decoder.skip truncates canonical keys across nested two-entry definite maps" {
+    let buf = std.bytes.Bytes.with_capacity(4163)
+    for _ in 0..16 { buf.push_bytes([0xa2, 0x01, 0x00]) }
+    buf.push_bytes([0x59, 0x10, 0x00])
+    buf.resize(buf.len() + 4096, 0x78)
+    buf.resize(buf.len() + 16, 0x00)
+    let dup_opts = Options { reject_duplicate_keys: true }
+    let d = Decoder.new(buf.view_of(), dup_opts)?
+    let (peak, final_len) = skip_track_canon(mut d, buf.view_of())?
+    assert peak > 4096
+    assert peak <= 4300
+    assert final_len == 0
+    assert d.at() == buf.len()
+    let both = Options { require_sorted_keys: true, reject_duplicate_keys: true }
+    let cases = [
+        ("a1a20100010100", dup_opts, Error { at: 4, fault: .DuplicateMapKey }),
+        ("a2a1010000a118010000", both, Error { at: 5, fault: .DuplicateMapKey }),
+        ("a21801000100", both, Error { at: 4, fault: .UnsortedMapKeys }),
+    ]
+    for (hex, opts, want) in cases {
+        let wire = hex_bytes(hex)
+        assert_error_eq(hex, (try validate(wire.view_of(), opts)).err(), want)
+    }
+}
+
+test "validate and Decoder.skip preserve break-at-limit precedence and for_each error cursor" {
+    let cases = [
+        ("ff", Options { max_items: 0 }, Error { at: 0, fault: .ItemLimit { max: 0 } }),
+        ("ff", Options { max_items: 0, require_canonical: true },
+            Error { at: 0, fault: .UnexpectedBreak }),
+        ("829f00ffff", Options { max_items: 3 }, Error { at: 4, fault: .UnexpectedBreak }),
+    ]
+    for (hex, opts, want) in cases {
+        let wire = hex_bytes(hex)
+        assert_error_eq(hex, (try validate(wire.view_of(), opts)).err(), want)
+    }
+    let d = Decoder.new([0xff], Options { max_items: 0 })?
+    assert_error_eq("skip break", (try d.skip([0xff])).err(),
+        Error { at: 0, fault: .UnexpectedBreak })
+    assert d.at() == 0
+    let fe = hex_bytes("82011801")
+    let df = Decoder.new(fe.view_of(), Options { require_canonical: true })?
+    let fe_err = (try df.for_each(fe.view_of()) { _ => {} }).err()
+    assert_error_eq("for_each", fe_err, Error { at: 2, fault: .NonCanonicalInteger })
+    assert df.at() == 2
+    assert df.items_read() == 2
+}
+
+test "short ASCII text of 9 to 16 bytes validates at EOF and single-entry maps stay untracked" {
+    for len in 9..=16 {
+        let buf = std.bytes.Bytes.with_capacity(1 + len)
+        buf.push_byte((0x60 + len).to_u8())
+        buf.resize(1 + len, 0x61)
+        let wire = buf.into_vec()
+        assert is_short_ascii(wire.view_of(), 1, len)
+        validate(wire.view_of(), Options.standard())?
+        let positions: [u64; 4] = [0, 7, 8, len - 1]
+        for pos in positions {
+            wire[1 + pos] = 0x80
+            assert !is_short_ascii(wire.view_of(), 1, len)
+            let got = (try validate(wire.view_of(), Options.standard())).err()
+            assert_error_eq("utf8 ${len}/${pos}", got, Error { at: 1 + pos, fault: .InvalidUtf8 })
+            wire[1 + pos] = 0x61
+        }
+    }
+    let one: [u8; 3] = [0xa1, 0x01, 0x00]
+    let d = Decoder.new(one, Options { reject_duplicate_keys: true })?
+    let (peak, final_len) = skip_track_canon(mut d, one)?
+    assert peak == 0
+    assert final_len == 0
+    let (deep, _) = new_nested_sorted_maps(65, .Definite, .None)
+    let before = std.perf.heap_allocs()
+    validate(deep.view_of(), Options { max_depth: 80, ..Options.deterministic() })?
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn stream_pull_all(mut s: StreamDecoder) -> (u64, Option<Error>) {
+    let seen: u64 = 0
+    loop {
+        match try s.next() {
+            .Ok(.Event) => { seen += 1 },
+            .Ok(.NeedMore) | .Ok(.Eof) => return (seen, .None),
+            .Err(err) => return (seen, .Some(err)),
+        }
+    }
+}
+
+priv fn assert_stream_err_both(
+    label: str, wire: [u8], opts: Options, want_seen: u64, want: Error,
+) needs { std.test.Asserts } fails { Error } {
+    let sn = StreamDecoder.with_options(opts)
+    sn.push(wire)?
+    let (seen_n, err_n) = stream_pull_all(mut sn)
+    assert seen_n == want_seen
+    assert_error_eq("next ${label}", err_n, want)
+    let sd = StreamDecoder.with_options(opts)
+    sd.push(wire)?
+    let seen_d: u64 = 0
+    let err_d = (try sd.drain { _, _ => { seen_d += 1 } }).err()
+    assert seen_d == want_seen
+    assert_error_eq("drain ${label}", err_d, want)
+}
+
+test "StreamDecoder.drain commits cursor and latches WrongState on post-compaction UTF-8 error" {
+    let s = StreamDecoder.with_options(Options.sequence())
+    s.push([0x00])?
+    assert (s.drain { _, _ => {} }?) is .NeedMore
+    s.push([0x82, 0x01, 0x62, 0xc0, 0xaf])?
+    let emitted: u64 = 0
+    assert_error_eq("utf8", (try s.drain { _, _ => { emitted += 1 } }).err(),
+        Error { at: 4, fault: .InvalidUtf8 })
+    assert emitted == 2
+    assert s.offset() == 3
+    assert s.buffered_bytes() == 3
+    assert s.depth() == 1
+    let wrong = Error { at: 3, fault: .WrongState }
+    assert_error_eq("next", (try s.next()).err(), wrong)
+    assert_error_eq("drain", (try s.drain { _, _ => {} }).err(), wrong)
+    assert_error_eq("push", (try s.push([0x00])).err(), wrong)
+    assert_error_eq("try_push", (try s.try_push([0x00])).err(), wrong)
+
+    let fin = StreamDecoder.with_buffer_limit(Options.standard(), 1)
+    assert !fin.is_finished()
+    fin.finish()
+    assert fin.is_finished()
+    let fin_wrong = Error { at: 0, fault: .WrongState }
+    assert_error_eq("push after finish", (try fin.push([0x00, 0x00])).err(), fin_wrong)
+    assert_error_eq("try_push after finish", (try fin.try_push([0x00, 0x00])).err(), fin_wrong)
+}
+
+test "StreamDecoder preserves error precedence and post-error state across next and drain" {
+    let canon0 = Options { max_depth: 0, require_canonical: true }
+    let cases: [(str, Options, u64, Error); 8] = [
+        ("0000", Options { max_bytes: 1 }, 1, Error { at: 1, fault: .TrailingBytes }),
+        ("d800", canon0, 0, Error { at: 0, fault: .DepthLimit { max: 0 } }),
+        ("9800", canon0, 0, Error { at: 0, fault: .NonCanonicalInteger }),
+        ("df", Options { max_depth: 0, allow_indefinite: false }, 0,
+            Error { at: 0, fault: .InvalidIndefinite { major: 6 } }),
+        ("5f1c", Options.standard(), 1,
+            Error { at: 1, fault: .InvalidChunk { expected_major: 2, got_major: 0 } }),
+        ("5f1c", Options { max_items: 1 }, 1, Error { at: 1, fault: .ItemLimit { max: 1 } }),
+        ("5f5c", Options.standard(), 1,
+            Error { at: 1, fault: .ReservedAdditionalInfo { ai: 28 } }),
+        ("5f410042", Options { max_string_bytes: 2, max_bytes: 4 }, 2,
+            Error { at: 3, fault: .StringTooLarge { size: 3, max: 2 } }),
+    ]
+    for (hex, opts, want_seen, want) in cases {
+        let wire = hex_bytes(hex)
+        assert_stream_err_both(hex, wire.view_of(), opts, want_seen, want)?
+    }
+    let odd: [u8; 3] = [0xbf, 0x01, 0xff]
+    let want_odd = Error { at: 2, fault: .OddMapLength }
+    for use_drain in [false, true] {
+        let s = StreamDecoder.new()
+        s.push(odd)?
+        let got = if use_drain { (try s.drain { _, _ => {} }).err() }
+            else { stream_pull_all(mut s).1 }
+        assert_error_eq("odd", got, want_odd)
+        assert s.offset() == 2
+        assert s.buffered_bytes() == 1
+        assert s.depth() == 1
+    }
+}
+
+test "StreamDecoder spills across depth 16 and mid-map and skips tracking single-entry maps" {
+    let deep = new_wrapped_body(0x81, 17, [0x00])
+    let sp = StreamDecoder.new()
+    sp.push(deep.view_of())?
+    sp.finish()
+    for _ in 0..16 { assert (sp.next()?) is .Event }
+    assert sp.depth() == 16
+    assert !sp.slow_mode
+    assert (sp.next()?) is .Event
+    assert sp.depth() == 17
+    assert sp.slow_mode
+    assert (sp.next()?) is .Event
+    assert sp.depth() == 0
+    assert (sp.next()?) is .Eof
+
+    let ok_map: [u8; 6] = [0xa2, 0x01, 0x9f, 0xff, 0x02, 0x03]
+    let ok_n = StreamDecoder.new()
+    ok_n.push(ok_map)?
+    ok_n.finish()
+    let (ok_seen, ok_err) = stream_pull_all(mut ok_n)
+    assert ok_err is .None
+    assert ok_seen == 6
+    let ok_d = StreamDecoder.new()
+    ok_d.push(ok_map)?
+    ok_d.finish()
+    assert (ok_d.drain { _, _ => {} }?) is .Eof
+    assert_stream_err_both("mid-map break", [0xa2, 0x01, 0x9f, 0xff, 0xff],
+        Options.standard(), 4, Error { at: 4, fault: .UnexpectedBreak })?
+
+    let dup = Options { reject_duplicate_keys: true }
+    let both = Options { require_sorted_keys: true, reject_duplicate_keys: true }
+    let key_cases: [(str, Options, Error); 4] = [
+        ("a1a20100010100", dup, Error { at: 4, fault: .DuplicateMapKey }),
+        ("a2a1010000a118010000", both, Error { at: 5, fault: .DuplicateMapKey }),
+        ("a201000100", Options { require_sorted_keys: true },
+            Error { at: 3, fault: .DuplicateMapKey }),
+        ("a21801000100", both, Error { at: 4, fault: .UnsortedMapKeys }),
+    ]
+    for (hex, opts, want) in key_cases {
+        let wire = hex_bytes(hex)
+        let sk = StreamDecoder.with_options(opts)
+        sk.push(wire.view_of())?
+        assert_error_eq(hex, stream_pull_all(mut sk).1, want)
+    }
+    let indef_dup = StreamDecoder.with_options(dup)
+    indef_dup.push([0xa2, 0x9f, 0xff, 0x00, 0x9f, 0xff, 0x00])?
+    assert_error_eq("indef key dup", stream_pull_all(mut indef_dup).1,
+        Error { at: 4, fault: .DuplicateMapKey })
+    assert indef_dup.offset() == 6
+    assert indef_dup.buffered_bytes() == 1
+    assert indef_dup.depth() == 1
+
+    let one = StreamDecoder.with_options(both)
+    one.push([0xa1, 0x01, 0x00])?
+    assert (one.next()?) is .Event
+    assert (one.next()?) is .Event
+    assert one.key_buf.len() == 0
+    assert one.canon_buf.len() == 0
+}
+
+test "StreamDecoder compaction respects half-buffer and 4096-byte thresholds" {
+    let ten: [u8; 10] = [0; 10]
+    let six: [u8; 6] = [0; 6]
+    let small = StreamDecoder.with_buffer_limit(Options.sequence(), 10)
+    small.push(ten)?
+    for _ in 0..4 { assert (small.next()?) is .Event }
+    small.push([])?
+    assert small.buffer().len() == 10
+    assert (small.next()?) is .Event
+    assert_error_eq("try_push", (try small.try_push(six)).err(),
+        Error { at: 5, fault: .BufferTooLarge { size: 11, max: 10 } })
+    assert small.buffer().len() == 10
+    small.push([])?
+    assert small.buffer().len() == 5
+    assert small.offset() == 5
+
+    let big_buf = std.bytes.Bytes.with_capacity(9000)
+    big_buf.push_bytes([0x59, 0x0f, 0xfc])
+    big_buf.resize(9000, 0x00)
+    let big = StreamDecoder.with_options(Options.sequence())
+    big.push(big_buf.view_of())?
+    assert (big.next()?) is .Event
+    assert big.offset() == 4095
+    big.push([])?
+    assert big.buffer().len() == 9000
+    assert (big.next()?) is .Event
+    assert big.offset() == 4096
+    big.push([])?
+    assert big.buffer().len() == 4904
+    assert big.offset() == 4096
+}
+
+test "definite container header budget enforces u32 tape-node cap" {
+    let cap = DET_KEY_SPAN_MAX
+    let high_max = cap + 10
+    let rem_nodes = cap - 1
+    let rem_items = high_max - 1
+    // Tighter u32 tape-node cap wins (including at the final remaining node).
+    let (root_rem, root_max) = definite_container_budget(rem_items, high_max, rem_nodes)
+    assert root_rem == cap - 1
+    assert root_max == cap
+    assert (root_rem >> 1) == 0x7fff_ffff
+    assert definite_container_budget(rem_items, high_max, 0) == (0, cap)
+    // Tighter item budget and exact ties report max_items, matching parse_general check order.
+    assert definite_container_budget(9, 10, rem_nodes) == (9, 10)
+    assert definite_container_budget(rem_nodes, high_max, rem_nodes) == (rem_nodes, high_max)
+    // parse_general checks the definite container header budget at offset 0 before max_depth.
+    let strict_opts = Options { max_items: 4, max_depth: 0, require_canonical: true }
+    assert_error_eq(
+        "parse_general definite array header item limit before depth",
+        (try Doc.parse_with([0x84, 0, 0, 0, 0], strict_opts)).err(),
+        Error { at: 0, fault: .ItemLimit { max: 4 } },
+    )
 }

@@ -112,7 +112,9 @@ test "server_call_finish_move transfers trailing metadata without cloning and ig
 priv struct FailDataSink {
     trailers: Vec<http.H2Field> = [],
     cancels: u64 = 0,
+    priv protocol_cancels: u64 = 0,
     headers_sent: u64 = 0,
+    priv conn_failed: bool = false,
 }
 
 impl ServerResponseSink for FailDataSink {
@@ -133,9 +135,12 @@ impl ServerResponseSink for FailDataSink {
     }
     fn reset_stream(mut _sink: Self, _stream: u32, _code: http.H2Code) {}
     fn queued_out(_sink: Self, _stream: u32) -> u64 { 0 }
-    fn notify_call_cancel(mut sink: Self, mut _call: ServerCall, _cause: CancelCause) {
+    fn notify_call_cancel(mut sink: Self, mut _call: ServerCall, cause: CancelCause) {
         sink.cancels += 1
+        if cause is .ProtocolError { sink.protocol_cancels += 1 }
     }
+    fn mark_conn_failed(mut sink: Self) { sink.conn_failed = true }
+    fn is_conn_failed(sink: Self) -> bool { sink.conn_failed }
 }
 
 priv fn fail_sink_field(fields: Vec<http.H2Field>, name: str) -> str {
@@ -315,6 +320,18 @@ test "ServerCall bounds coalesced request messages and gzip receive bytes" {
     } catch { st => .Some(st) }
     assert gzip_err is .Some(Status { code: .ResourceExhausted, .. })
     assert gzip_out.len() == 4u64
+}
+
+test "server_recv_max_bytes enforces floor, scales 4x above it, and saturates" {
+    let threshold = SERVER_RECV_MIN_BYTES / SERVER_RECV_MULTIPLIER
+    let max_fit = std.u64.MAX / SERVER_RECV_MULTIPLIER
+    assert server_recv_max_bytes(0) == SERVER_RECV_MIN_BYTES
+    assert server_recv_max_bytes(threshold - 1) == SERVER_RECV_MIN_BYTES
+    assert server_recv_max_bytes(threshold) == SERVER_RECV_MIN_BYTES
+    assert server_recv_max_bytes(threshold + 1) == (threshold + 1) * SERVER_RECV_MULTIPLIER
+    assert server_recv_max_bytes(max_fit) == max_fit * SERVER_RECV_MULTIPLIER
+    assert server_recv_max_bytes(max_fit + 1) == std.u64.MAX
+    assert server_recv_max_bytes(std.u64.MAX) == std.u64.MAX
 }
 
 struct LoopbackService {}
@@ -917,5 +934,544 @@ test "reactor slot on_data_slice handles coalesced, split, malformed, early-fini
         assert std.bytes.eq(s4.handler.seen[0].view_of(), b"one")
         assert s4.handler.half_closed == 0 && s4.handler.cancels == 0
         assert s4.calls.len() == 0
+    }
+}
+
+@derive(Copy)
+priv struct ExpectContinueSvc {
+    priv cancels_closed: u64 = 0,
+    priv cancels_proto: u64 = 0,
+    priv cancels_deadline: u64 = 0,
+    priv messages: u64 = 0,
+}
+
+impl ServerHandler for ExpectContinueSvc {
+    fn start(mut _h: Self, mut call: ServerCall) fails { Status } {
+        if call.path() == "/svc/Wait" {
+            return
+        }
+        if call.path() == "/svc/Reject" {
+            fail Status.permission_denied("no")
+        }
+        if call.path() == "/svc/EarlyOk" {
+            let body: Vec<u8> = [111u8, 107u8]
+            call.send_message(move body)?
+            call.finish(Status.ok())
+            return
+        }
+        let md = Metadata.new()
+        md.append("x-stage", "started")?
+        call.send_initial_metadata(move md)?
+    }
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        h.messages += 1
+        call.send_message(payload.clone())?
+        call.finish(Status.ok())
+    }
+    fn half_close(mut _h: Self, mut call: ServerCall) fails { Status } {
+        call.finish(Status.ok())
+    }
+    fn cancel(mut h: Self, mut _call: ServerCall, cause: CancelCause) {
+        match cause {
+            .ConnectionClosed => h.cancels_closed += 1,
+            .ProtocolError => h.cancels_proto += 1,
+            .DeadlineExceeded => h.cancels_deadline += 1,
+            _ => (),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum EcExpect { Absent, Continue }
+
+priv fn ec_grpc_headers(path: str, expect: EcExpect) -> Vec<http.H2Field> {
+    let hdrs: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if expect is .Continue {
+        hdrs.push(http.H2Field.new("expect", "100-continue"))
+    }
+    hdrs
+}
+
+priv fn ec_has_goaway_calm(wire: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 9 <= wire.len() {
+        let len: u64 = (wire[at].to_u64() << 16)
+            | (wire[at + 1].to_u64() << 8)
+            | wire[at + 2].to_u64()
+        let kind: u8 = wire[at + 3]
+        if at + 9 + len > wire.len() { return false }
+        if kind == 7u8 && len >= 8 {
+            let code: u32 = (wire[at + 13].to_u32() << 24)
+                | (wire[at + 14].to_u32() << 16)
+                | (wire[at + 15].to_u32() << 8)
+                | wire[at + 16].to_u32()
+            if code == http.H2Code.EnhanceYourCalm.to_u32() { return true }
+        }
+        at += 9 + len
+    }
+    false
+}
+
+test "ReactorSlot sends 100 Continue before initial metadata and skips it on early rejection" {
+    provide { std.sys.Clock.Live } {
+        let slot = reactor_slot_new<ExpectContinueSvc>(1, -1, ExpectContinueSvc {})
+        let cw = std.bytes.Bytes.new()
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+        let at: u64 = 0
+        let _ = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+        cw.clear()
+        at = 0
+        let _ = client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+        slot.output.clear()
+        at = 0
+        let _ = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+        slot.output.clear()
+        cw.clear()
+
+        // 1. Accepted stream with withheld body receives 100 before 200 + x-stage.
+        let s1 = client.open_stream(ec_grpc_headers("/svc/Echo", .Continue), false, mut cw)?
+        at = 0
+        let .Some(ev1) = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+            else { assert false; return }
+        rc_t_reactor_handle_event<ExpectContinueSvc>(mut slot, move ev1)
+        cw.clear()
+        at = 0
+        let .Some(.Informational { stream: i1, headers: ih1 }) =
+            client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+            else { assert false; return }
+        assert i1 == s1 && fail_sink_field(ih1, ":status") == "100"
+        let .Some(.Headers { stream: h1, headers: hh1, end_stream: he1 }) =
+            client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+            else { assert false; return }
+        assert h1 == s1 && !he1 && fail_sink_field(hh1, "x-stage") == "started"
+        slot.output.clear()
+
+        let env = std.bytes.Bytes.new()
+        rp_push_env(mut env, 0u8, b"hi")
+        client.send_data(s1, env.view_of(), true, mut cw)?
+        at = 0
+        let .Some(dev1) = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+            else { assert false; return }
+        rc_t_reactor_handle_event<ExpectContinueSvc>(mut slot, move dev1)
+        assert slot.handler.messages == 1 && slot.calls.len() == 0
+        cw.clear()
+        let rep1 = rt_client_drain(mut client, slot.output.view_of(), mut cw)
+        assert rep1.status == "0"
+        slot.output.clear()
+        cw.clear()
+
+        // 2. Early rejection in start skips 100 Continue and closes the stream.
+        let s3 = client.open_stream(ec_grpc_headers("/svc/Reject", .Continue), false, mut cw)?
+        at = 0
+        let .Some(ev3) = slot.conn.receive_stream(cw.view_of(), mut at, mut slot.output)?
+            else { assert false; return }
+        rc_t_reactor_handle_event<ExpectContinueSvc>(mut slot, move ev3)
+        cw.clear()
+        at = 0
+        let .Some(.Headers { stream: h3, headers: hh3, end_stream: he3 }) =
+            client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+            else { assert false; return }
+        assert h3 == s3 && he3 && fail_sink_field(hh3, "grpc-status") == "7"
+        assert client.receive_stream(slot.output.view_of(), mut at, mut cw)?
+            is .Some(.Reset { stream: 3, code: 0 })
+    }
+}
+
+priv fn ec_loopback_pair() -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let peer_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.accept(listener)?)
+    } catch { e => .Err(e) }
+    match move peer_res {
+        .Ok(server_fd) => {
+            std.sys.Net.set_nonblocking(client_fd, true) ?? ()
+            (client_fd, server_fd)
+        },
+        .Err(e) => {
+            std.sys.Net.close(move client_fd) ?? ()
+            fail e
+        },
+    }
+}
+
+priv fn ec_recv_avail(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net } {
+    loop {
+        let got: u64 = match (try std.sys.Net.recv_upto(fd, mut out, 4096)) {
+            .Ok(n) => n,
+            .Err(_) => 0,
+        }
+        if got == 0 { break }
+    }
+}
+
+test "ServerConnection sends 100 Continue before initial metadata and skips it on early rejection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = ec_loopback_pair()?
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let sock = http.H2Socket.accept(move server_fd, http.H2Config.streaming())?
+        let conn = ServerConnection.new(move sock, ExpectContinueSvc {})
+        defer ServerConnection.close(move conn)
+
+        let cw = std.bytes.Bytes.new()
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+        let s1 = client.open_stream(ec_grpc_headers("/svc/Echo", .Continue), false, mut cw)?
+        std.sys.Net.send(client_fd, cw.view_of())?
+        cw.clear()
+
+        let dl = std.sys.Clock.now() + 2_000_000_000
+        let tx = std.bytes.Bytes.new()
+        let tx_at: u64 = 0
+        let saw_100: bool = false
+        let saw_200: bool = false
+        let order_ok: bool = false
+        while (!saw_100 || !saw_200) && std.sys.Clock.now() < dl {
+            conn.poll(std.sys.Clock.now() + 20_000_000)
+            conn.socket.flush(dl)?
+            ec_recv_avail(client_fd, mut tx)
+            while tx_at < tx.len() {
+                match client.receive_stream(tx.view_of(), mut tx_at, mut cw)? {
+                    .Some(.Informational { stream, headers }) => {
+                        if stream == s1 && fail_sink_field(headers, ":status") == "100" {
+                            saw_100 = true
+                        }
+                    },
+                    .Some(.Headers { stream, headers, end_stream }) => {
+                        if stream == s1 && !end_stream
+                            && fail_sink_field(headers, "x-stage") == "started" {
+                            order_ok = saw_100
+                            saw_200 = true
+                        }
+                    },
+                    .Some(_) => (),
+                    .None => break,
+                }
+            }
+        }
+        assert saw_100 && saw_200 && order_ok
+
+        // Send body for s1 and an early-rejected stream s3.
+        let env = std.bytes.Bytes.new()
+        rp_push_env(mut env, 0u8, b"hi")
+        client.send_data(s1, env.view_of(), true, mut cw)?
+        let s3 = client.open_stream(ec_grpc_headers("/svc/Reject", .Continue), false, mut cw)?
+        std.sys.Net.send(client_fd, cw.view_of())?
+        cw.clear()
+
+        let saw_s3_100: bool = false
+        let saw_s3_reject: bool = false
+        let saw_s1_ok: bool = false
+        while (!saw_s1_ok || !saw_s3_reject) && std.sys.Clock.now() < dl {
+            conn.poll(std.sys.Clock.now() + 20_000_000)
+            conn.socket.flush(dl)?
+            ec_recv_avail(client_fd, mut tx)
+            while tx_at < tx.len() {
+                match client.receive_stream(tx.view_of(), mut tx_at, mut cw)? {
+                    .Some(.Informational { stream, .. }) => {
+                        if stream == s3 { saw_s3_100 = true }
+                    },
+                    .Some(.Headers { stream, headers, end_stream }) => {
+                        if stream == s3 && end_stream
+                            && fail_sink_field(headers, "grpc-status") == "7" {
+                            saw_s3_reject = true
+                        }
+                    },
+                    .Some(.Trailers { stream, trailers }) => {
+                        if stream == s1 && fail_sink_field(trailers, "grpc-status") == "0" {
+                            saw_s1_ok = true
+                        }
+                    },
+                    .Some(_) => (),
+                    .None => break,
+                }
+            }
+        }
+        assert conn.handler.messages == 1 && !conn.is_closed()
+        assert saw_s1_ok && saw_s3_reject && !saw_s3_100
+    }
+}
+
+test "ServerConnection propagates stream-0 send errors and flushes GOAWAY immediately" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = ec_loopback_pair()?
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let cfg = http.H2Config.streaming()
+        cfg.max_resets = 0
+        let sock = http.H2Socket.accept(move server_fd, cfg)?
+        let conn = ServerConnection.new(move sock, ExpectContinueSvc {})
+        defer ServerConnection.close(move conn)
+
+        let cw = std.bytes.Bytes.new()
+        let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+        let _ = client.open_stream(ec_grpc_headers("/svc/Echo", .Absent), false, mut cw)?
+        let _ = client.open_stream(ec_grpc_headers("/svc/EarlyOk", .Continue), false, mut cw)?
+        std.sys.Net.send(client_fd, cw.view_of())?
+
+        let dl = std.sys.Clock.now() + 2_000_000_000
+        while conn.calls.len() == 0 && !conn.is_closed() && std.sys.Clock.now() < dl {
+            conn.poll(std.sys.Clock.now() + 20_000_000)
+        }
+        assert !conn.is_closed() && conn.calls.len() == 1
+        // Single poll dispatches /svc/EarlyOk, exhausts max_resets in send_grpc_ok_direct,
+        // flushes GOAWAY, and marks the connection closed without a follow-up poll.
+        conn.poll(dl)
+        assert conn.is_closed()
+        assert conn.handler.cancels_closed == 1 && conn.handler.cancels_proto == 0
+
+        let tx = std.bytes.Bytes.new()
+        while !ec_has_goaway_calm(tx.view_of()) && std.sys.Clock.now() < dl {
+            ec_recv_avail(client_fd, mut tx)
+        }
+        assert ec_has_goaway_calm(tx.view_of())
+    }
+}
+
+test "ReactorWorker propagates stream-0 send errors in handle_readable and expire_slot" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            RtCtrl.set_now(1_000)
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<ExpectContinueSvc> {
+                poll, events: [], slots: [], listener: -1, worker_id: 0, gen_next: 1,
+            }
+            assert rc_t_reactor_add_conn<ExpectContinueSvc>(mut w, 62, ExpectContinueSvc {})
+            match rc_take<ReactorSlot<ExpectContinueSvc>>(mut w.slots[0]) {
+                .Some(s0) => {
+                    let cfg = http.H2Config.streaming()
+                    cfg.max_resets = 0
+                    s0.output.clear()
+                    s0.conn = http.H2Conn.open(.Server, cfg, mut s0.output)
+                    w.slots[0] = .Some(move s0)
+                },
+                .None => assert false,
+            }
+            let cw = std.bytes.Bytes.new()
+            let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+            let _ = client.open_stream(ec_grpc_headers("/svc/Echo", .Absent), false, mut cw)?
+            let _ = client.open_stream(ec_grpc_headers("/svc/EarlyOk", .Continue), false, mut cw)?
+            RtCtrl.push_rx(cw.view_of())
+            RtCtrl.set_send_mode(1) // EAGAIN so GOAWAY stays queued to verify closing/drain.
+            rc_t_reactor_readable<ExpectContinueSvc>(mut w, 0, 1)
+            match w.slots[0] {
+                .Some(s) => {
+                    assert s.closing && s.conn_failed && s.calls.len() == 0
+                    assert s.handler.cancels_closed == 1 && s.handler.cancels_proto == 0
+                },
+                .None => assert false,
+            }
+            RtCtrl.set_send_mode(0)
+            rc_t_reactor_writable<ExpectContinueSvc>(mut w, 0, 1)
+            assert w.slots[0] is .None && RtCtrl.closed_count() == 1
+            let tx = RtCtrl.tx_copy()
+            assert ec_has_goaway_calm(tx.view_of())
+
+            // expire_slot: expiring an unapproved 100-continue stream when max_resets = 0
+            // flushes GOAWAY, disconnects live siblings, and closes the slot.
+            assert rc_t_reactor_add_conn<ExpectContinueSvc>(mut w, 63, ExpectContinueSvc {})
+            let cw3 = std.bytes.Bytes.new()
+            let client3 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw3)
+            let s_due = client3.open_stream(
+                ec_grpc_headers("/svc/Echo", .Continue), false, mut cw3,
+            )?
+            let s_sib = client3.open_stream(ec_grpc_headers("/svc/Echo", .Absent), false, mut cw3)?
+            match rc_take<ReactorSlot<ExpectContinueSvc>>(mut w.slots[0]) {
+                .Some(s1) => {
+                    let cfg = http.H2Config.streaming()
+                    cfg.max_resets = 0
+                    s1.output.clear()
+                    s1.conn = http.H2Conn.open(.Server, cfg, mut s1.output)
+                    let at: u64 = 0
+                    let _ = s1.conn.receive_stream(cw3.view_of(), mut at, mut s1.output)?
+                    let _ = s1.conn.receive_stream(cw3.view_of(), mut at, mut s1.output)?
+                    s1.output.clear()
+                    let c_due = ServerCall.new(
+                        s_due, "/svc/Echo", Metadata.new(), .Identity, .Some(50),
+                        EnvelopeLimits.default(), .Open,
+                    )
+                    let c_sib = ServerCall.new(
+                        s_sib, "/svc/Echo", Metadata.new(), .Identity, .None,
+                        EnvelopeLimits.default(), .Open,
+                    )
+                    rc_t_reactor_retire_call<ExpectContinueSvc>(mut s1, move c_due)
+                    rc_t_reactor_retire_call<ExpectContinueSvc>(mut s1, move c_sib)
+                    w.slots[0] = .Some(move s1)
+                },
+                .None => assert false,
+            }
+            let bytes_before = RtCtrl.tx_copy().len()
+            match rc_t_reactor_expire_slot<ExpectContinueSvc>(mut w, 0, 100, true) {
+                .Some(h) => {
+                    assert h.cancels_deadline == 1 && h.cancels_closed == 1 && h.cancels_proto == 0
+                },
+                .None => assert false,
+            }
+            assert w.slots[0] is .None && RtCtrl.closed_count() == 2
+            let bytes_after = RtCtrl.tx_copy()
+            assert bytes_after.len() > bytes_before
+            assert ec_has_goaway_calm(bytes_after.view_of()[bytes_before..])
+            reactor_worker_shutdown<ExpectContinueSvc>(move w)
+        }
+    }
+}
+
+test "server_handle_continue_error clears actions on stream error and stops on stream zero" {
+    let stream_call = ServerCall.new(
+        17,
+        "/svc/Continue",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .Open,
+    )
+    let initial = Metadata.new()
+    initial.append("x-stage", "started")?
+    stream_call.send_initial_metadata(move initial)?
+    stream_call.send_message([1, 2])?
+    let stream_sink = FailDataSink {}
+    server_handle_continue_error(
+        mut stream_sink,
+        mut stream_call,
+        http.H2Error { stream: 17, code: .EnhanceYourCalm },
+    )
+    assert !stream_sink.is_conn_failed()
+    assert stream_sink.cancels == 1 && stream_sink.protocol_cancels == 1
+    assert stream_call.is_closed()
+    let actions = stream_call.take_actions()
+    assert actions.len() == 1
+    match actions[0] {
+        .Trailers { status, .. } => assert status.code is .ResourceExhausted,
+        _ => assert false,
+    }
+
+    let connection_call = ServerCall.new(
+        19,
+        "/svc/Continue",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .Open,
+    )
+    connection_call.send_initial_metadata(Metadata.new())?
+    let connection_sink = FailDataSink {}
+    server_handle_continue_error(
+        mut connection_sink,
+        mut connection_call,
+        http.H2Error { stream: 0, code: .EnhanceYourCalm },
+    )
+    assert connection_sink.is_conn_failed()
+    assert connection_sink.cancels == 0 && connection_sink.protocol_cancels == 0
+    assert !connection_call.is_closed()
+    let remaining = connection_call.take_actions()
+    assert remaining.len() == 1 && remaining[0] is .InitialMetadata
+}
+
+test "send_continue failure cancels with ProtocolError and resets stream under tight header cap" {
+    let internal_code = http.H2Code.Internal.to_u32()
+
+    provide { std.sys.Clock.Live } {
+        let slot = reactor_slot_new(1, -1, ExpectContinueSvc {})
+        let client_config = http.H2Config.streaming()
+        client_config.max_header_list = 32
+        client_config.max_send_header_list = 4096
+        let client_wire = std.bytes.Bytes.new()
+        let client = http.H2Conn.open(.Client, client_config, mut client_wire)
+        let cursor = 0
+        let _ = slot.conn.receive_stream(client_wire.view_of(), mut cursor, mut slot.output)?
+        client_wire.clear()
+        cursor = 0
+        let _ = client.receive_stream(slot.output.view_of(), mut cursor, mut client_wire)?
+        slot.output.clear()
+        cursor = 0
+        let _ = slot.conn.receive_stream(client_wire.view_of(), mut cursor, mut slot.output)?
+        slot.output.clear()
+        client_wire.clear()
+
+        let stream = client.open_stream(ec_grpc_headers("/svc/Wait", .Continue), false, mut client_wire)?
+        cursor = 0
+        let .Some(event) = slot.conn.receive_stream(client_wire.view_of(), mut cursor, mut slot.output)?
+            else {
+                assert false
+                return
+            }
+        rc_t_reactor_handle_event(mut slot, move event)
+        assert !slot.conn_failed
+        assert slot.calls.len() == 0
+        assert slot.handler.cancels_proto == 1 && slot.handler.cancels_closed == 0
+
+        client_wire.clear()
+        cursor = 0
+        let .Some(.Reset { stream: reset_stream, code }) =
+            client.receive_stream(slot.output.view_of(), mut cursor, mut client_wire)?
+            else {
+                assert false
+                return
+            }
+        assert reset_stream == stream && code == internal_code
+        assert client.receive_stream(slot.output.view_of(), mut cursor, mut client_wire)? is .None
+    }
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = ec_loopback_pair()?
+        defer { std.sys.Net.close(move client_fd) ?? () }
+        let socket = http.H2Socket.accept(move server_fd, http.H2Config.streaming())?
+        let connection = ServerConnection.new(move socket, ExpectContinueSvc {})
+        defer ServerConnection.close(move connection)
+
+        let client_config = http.H2Config.streaming()
+        client_config.max_header_list = 32
+        client_config.max_send_header_list = 4096
+        let client_wire = std.bytes.Bytes.new()
+        let client = http.H2Conn.open(.Client, client_config, mut client_wire)
+        let stream = client.open_stream(ec_grpc_headers("/svc/Wait", .Continue), false, mut client_wire)?
+        std.sys.Net.send(client_fd, client_wire.view_of())?
+        client_wire.clear()
+
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        let received = std.bytes.Bytes.new()
+        let cursor = 0
+        let saw_reset = false
+        let saw_headers = false
+        while !saw_reset && std.sys.Clock.now() < deadline {
+            connection.poll(std.sys.Clock.now() + 20_000_000)
+            connection.socket.flush(deadline)?
+            ec_recv_avail(client_fd, mut received)
+            while cursor < received.len() {
+                match client.receive_stream(received.view_of(), mut cursor, mut client_wire)? {
+                    .Some(.Informational { stream: event_stream, .. }) => {
+                        if event_stream == stream { saw_headers = true }
+                    },
+                    .Some(.Headers { stream: event_stream, .. }) => {
+                        if event_stream == stream { saw_headers = true }
+                    },
+                    .Some(.Reset { stream: event_stream, code }) => {
+                        if event_stream == stream && code == internal_code {
+                            saw_reset = true
+                        }
+                    },
+                    .Some => (),
+                    .None => break,
+                }
+            }
+        }
+        assert saw_reset
+        assert !saw_headers
+        assert !connection.is_closed()
+        assert connection.calls.len() == 0
+        assert connection.handler.cancels_proto == 1 && connection.handler.cancels_closed == 0
     }
 }

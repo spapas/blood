@@ -1,7 +1,8 @@
 namespace blood;
-/// Whether a numeric literal immediately follows `-`, admitting the extra signed-minimum magnitude.
+/// Preceding non-trivia token affecting numeric lexing: `-` admits the extra signed-minimum
+/// magnitude, and `.` starts a tuple index that never absorbs a fractional part.
 @derive(Copy)
-priv enum SignContext { Unsigned, AfterMinus }
+priv enum NumberContext { Plain, AfterMinus, AfterDot }
 /// Whether a leading `#!` at byte 0 starts a script shebang (forbidden inside string holes).
 @derive(Copy)
 priv enum ShebangMode { Allow, Forbid }
@@ -54,11 +55,58 @@ priv fn lex_skip(bytes: [u8], prev: u64) -> (u64, bool) {
     (i, newline)
 }
 
+/// Whether only lexer trivia (ASCII whitespace and `//` line comments; stops at `///` doc
+/// comments and does not skip `/*`) follows byte offset `at` before the next line break or EOF.
+pub fn lex_trivia_ends_line(bytes: [u8], at: u64) -> bool {
+    let (next, newline) = lex_skip(bytes, at)
+    newline || next >= bytes.len()
+}
+
 /// Whether a `//` line comment starts at `i`: two slashes not followed by a third.
 @inline
 @overflow(wrap)
 pub fn lex_line_comment_at(bytes: [u8], i: u64, end: u64) -> bool {
     end <= bytes.len && i < end && end - i >= 2u64 && bytes[i] == '/' && bytes[i + 1u64] == '/' && !(end - i >= 3u64 && bytes[i + 2u64] == '/')
+}
+
+/// Skip whitespace and `//` or `///` comment lines starting at `from`.
+@inline
+@overflow(wrap)
+priv fn lex_skip_manifest_trivia(bytes: [u8], from: u64) -> u64 {
+    let end = bytes.len()
+    let i = from
+    while i < end {
+        let (next, _) = lex_skip(bytes, i)
+        i = next
+        if i + 1 < end && bytes[i] == '/' && bytes[i + 1] == '/' {
+            i = std.bytes.find_byte2(bytes, i + 2, end, 10, 13)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Whether `src` is NUL-free and opens with a `Workspace {` or `.Workspace {` manifest
+/// constructor (after optional UTF-8 BOM, `#!` shebang, ASCII whitespace including VT/FF, and
+/// `//` or `///` comment lines). Shared as the single canonical classifier across upward root
+/// discovery, downward package walks, and whole-repo parser tests so valid and malformed
+/// `Workspace { ... }` manifests are always distinguished from Blood source modules (including
+/// empty, comment-only, or syntactically incomplete source files named `workspace.blood`).
+pub fn is_workspace_manifest_text(src: str) -> bool {
+    let bytes: [u8] = src
+    let end = bytes.len()
+    if std.bytes.find_byte2(bytes, 0, end, 0, 0) < end { return false }
+    let start = lex_script_start(bytes)
+    let i = lex_skip_manifest_trivia(bytes, start)
+    if i < end && bytes[i] == '.' {
+        i = lex_skip_manifest_trivia(bytes, i + 1)
+    }
+    if end - i < 9 || !std.bytes.eq(bytes[i..i + 9], b"Workspace") { return false }
+    let after = i + 9
+    if after < end && is_ascii_word(bytes[after]) { return false }
+    let brace = lex_skip_manifest_trivia(bytes, after)
+    brace < end && bytes[brace] == '{'
 }
 
 /// Skip an optional leading UTF-8 byte order mark (`0xEF 0xBB 0xBF` at byte 0) and an optional
@@ -99,7 +147,7 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
     let need: u64 = n / 3u64 + 16u64
     if out.cap() < need { out.reserve(need) }
     let prev: u64 = match shebang { ShebangMode.Allow => lex_script_start(bytes), ShebangMode.Forbid => 0u64 }
-    let after_minus: bool = false
+    let num_ctx: NumberContext = .Plain
     let first_tok: bool = true
     let has_pending: bool = false
     let pending_start: u64 = docs.len()
@@ -110,15 +158,14 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
             out.push(LexToken { text: "", kind: Tok.End, newline, span: TextSpan { lo: n.to_u32(), hi: n.to_u32() } })
             break
         }
-        let sign = if after_minus { SignContext.AfterMinus } else { SignContext.Unsigned }
-        let (kind, hi): (Tok, u64) = lex_one(src, bytes, lo, sign)?
+        let (kind, hi): (Tok, u64) = lex_one(src, bytes, lo, num_ctx)?
         let sp = TextSpan { lo: lo.to_u32(), hi: hi.to_u32() }
         let text: str = match kind {
             Tok.Word | Tok.Number | Tok.Quoted | Tok.Bytes | Tok.CStr | Tok.Char | Tok.Pin => src[lo..hi].clone(),
             Tok.Doc => if route_docs {
                 lex_doc_push(src, lo, hi, sp, newline, first_tok, keep_doc_text, mut docs)?
                 has_pending = true
-                after_minus = false
+                num_ctx = .Plain
                 first_tok = false
                 prev = hi
                 continue
@@ -130,7 +177,11 @@ priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_t
             has_pending = false
         }
         out.push(LexToken { text, kind, newline, span: sp })
-        after_minus = kind is Tok.Punct { p: Punct.Minus }
+        num_ctx = match kind {
+            .Punct { p: .Minus } => .AfterMinus
+            .Punct { p: .Dot } => .AfterDot
+            _ => .Plain
+        }
         first_tok = false
         prev = hi
     }
@@ -212,7 +263,7 @@ priv fn lex_fraction(bytes: [u8], lo: u64, point_end: u64) -> u64 fails { Reject
 
 /// Keep the exact lexical spelling; values and IEEE rounding belong to resolve.
 @overflow(wrap)
-priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: SignContext) -> u64 fails { Rejected } {
+priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: NumberContext) -> u64 fails { Rejected } {
     if lo + 1u64 < bytes.len && bytes[lo] == '0' {
         let radix = blood.codec.integer_radix(bytes[lo + 1u64])
         if radix != 0u8 {
@@ -233,7 +284,9 @@ pub fn integer_magnitude_limit(suffix: str, negative: bool) -> Option<u64> {
 /// A minus token can be unary or binary. Admit the extra signed-minimum magnitude here;
 /// expr_primary rechecks a binary RHS without that allowance. Unsuffixed and unsigned maxima
 /// are not reduced by a preceding subtraction.
-priv fn lex_suffix_limit(src: str, bytes: [u8], lo: u64, split: u64, hi: u64, sign: SignContext) -> u64 fails { Rejected } {
+priv fn lex_suffix_limit(
+    src: str, bytes: [u8], lo: u64, split: u64, hi: u64, sign: NumberContext,
+) -> u64 fails { Rejected } {
     if split == hi { return std.u64.MAX }
     if !std.text.is_char_boundary(src, split) || !std.text.is_char_boundary(src, hi) { fail parse_gap(split.to_u32(), "invalid UTF-8 byte sequence") }
     let suffix = src[split..hi]
@@ -245,8 +298,8 @@ priv fn lex_suffix_limit(src: str, bytes: [u8], lo: u64, split: u64, hi: u64, si
         }
     }
     let negative = match sign {
-        SignContext.AfterMinus => integer_magnitude_limit(suffix, true) ?? positive
-        SignContext.Unsigned => positive
+        .AfterMinus => integer_magnitude_limit(suffix, true) ?? positive
+        .Plain | .AfterDot => positive
     }
     if negative > positive { negative } else { positive }
 }
@@ -261,7 +314,9 @@ priv fn lex_magnitude_step(n: u64, d: u64, radix: u64, at: u32, msg: str) -> u64
 /// `0x`/`0o`/`0b` (or uppercase prefix) then radix digits, an optional integer suffix, and a
 /// value its type holds. `radix` is `2`, `8`, or `16` from `blood.codec.integer_radix`.
 @overflow(wrap)
-priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: SignContext) fails { Rejected } {
+priv fn lex_radix(
+    src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: NumberContext,
+) fails { Rejected } {
     let start = lo + 2u64
     let split: u64 = start
     while split < hi {
@@ -303,20 +358,17 @@ priv fn lex_radix(src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: Sign
     if n > limit { fail parse_gap(lo.to_u32(), "integer magnitude exceeds suffix range") }
 }
 
-/// A number right after a member dot is a tuple index (`pair.0`, and `pair.1.0` is two of them),
-/// so it never takes a fraction; the dot of a `..` range belongs to the range.
-@inline
 @overflow(wrap)
-priv fn after_member_dot(bytes: [u8], lo: u64) -> bool {
-    lo > 0u64 && bytes[lo - 1u64] == '.' && !(lo > 1u64 && bytes[lo - 2u64] == '.')
-}
-
-@overflow(wrap)
-priv fn lex_decimal(src: str, bytes: [u8], lo: u64, sign: SignContext) -> u64 fails { Rejected } {
+priv fn lex_decimal(
+    src: str, bytes: [u8], lo: u64, sign: NumberContext,
+) -> u64 fails { Rejected } {
     let n = bytes.len
     if lo >= n || bytes[lo] < '0' || bytes[lo] > '9' { fail parse_gap(lo.to_u32(), "expected decimal integer") }
     let integral = lex_decimal_end(bytes, lo)
-    let point_end = if integral + 1u64 < n && bytes[integral] == '.' && bytes[integral + 1u64] >= '0' && bytes[integral + 1u64] <= '9' && !after_member_dot(bytes, lo) {
+    let has_frac = integral + 1 < n && bytes[integral] == '.'
+        && bytes[integral + 1] >= '0' && bytes[integral + 1] <= '9'
+        && !(sign is .AfterDot)
+    let point_end = if has_frac {
         lex_decimal_end(bytes, integral + 1u64)
     } else { integral }
     if point_end > integral && bytes[integral - 1u64] == '_' { fail parse_gap((integral - 1u64).to_u32(), "expected a digit after `_`") }
@@ -401,7 +453,10 @@ pub fn lex_integer(text: str, at: u32) -> (u64, str) fails { Rejected } {
 /// Recheck a numeric literal without signed-minimum allowance (binary subtraction RHS).
 pub fn lex_number_unsigned_ok(s: str) -> bool {
     let bytes: [u8] = s
-    try { let hi = lex_number(s, bytes, 0u64, SignContext.Unsigned)?; hi == bytes.len } catch { Rejected { .. } => false }
+    try {
+        let hi = lex_number(s, bytes, 0, .Plain)?
+        hi == bytes.len()
+    } catch { Rejected {} => false }
 }
 
 /// The replacement a Rust `#[attr]` deserves in the fix hint: the attribute's own text behind an
@@ -522,7 +577,9 @@ priv fn lex_ascii_word_end(bytes: [u8], start: u64) -> u64 fails { Rejected } {
 }
 
 @overflow(wrap)
-priv fn lex_one_special(src: str, bytes: [u8], lo: u64, b: u8, sign: SignContext) -> (Tok, u64) fails { Rejected } {
+priv fn lex_one_special(
+    src: str, bytes: [u8], lo: u64, b: u8, sign: NumberContext,
+) -> (Tok, u64) fails { Rejected } {
     let n = bytes.len
     if b >= '0' && b <= '9' {
         (Tok.Number, lex_number(src, bytes, lo, sign)?)
@@ -540,7 +597,9 @@ priv fn lex_one_special(src: str, bytes: [u8], lo: u64, b: u8, sign: SignContext
 }
 
 @inline @overflow(wrap)
-priv fn lex_one(src: str, bytes: [u8], lo: u64, sign: SignContext) -> (Tok, u64) fails { Rejected } {
+priv fn lex_one(
+    src: str, bytes: [u8], lo: u64, sign: NumberContext,
+) -> (Tok, u64) fails { Rejected } {
     let n = bytes.len
     let b = bytes[lo]
     if b >= 'a' && b <= 'z' {

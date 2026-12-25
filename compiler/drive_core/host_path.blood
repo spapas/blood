@@ -142,6 +142,57 @@ pub fn ensure_parent_dir(path: str) needs { std.os.Libc } fails { std.os.Errno }
     if ensure_parent_dir_path(path) is Option.Some(dir) { std.os.mkdir_all(dir)? }
 }
 
+/// Whether `path` resolves (following symlinks) to a directory.
+priv fn host_path_is_dir(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let .Some(st) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    } else { return false }
+    st.kind is .Dir
+}
+
+/// File identity of `path` following symlinks, or `None` when absent or unsupported.
+priv fn host_path_file_id_follow(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let .Some(st) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    } else { return .None }
+    st.file_id()
+}
+
+/// Canonicalize `path` by expanding symlinks and folding `.` and `..`, returning `None` when
+/// `path` is empty, resolution fails, or resolution yields an empty string.
+priv fn host_path_try_canonicalize(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return .None }
+    let .Some(resolved) = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(path)).ok() } else {
+        return .None
+    }
+    if resolved == "" { .None } else { .Some(resolved) }
+}
+
+/// Parent directory of `path` under `style`: [[path_parent_dir]] on Windows, [[std.path.parent_in]]
+/// on POSIX (`/` only, preserving `\` as a literal byte). Returns `""` when empty or bare, and
+/// `"/"` for POSIX roots.
+priv fn host_path_parent_dir(path: str, style: PathStyle) -> str {
+    if style is .Windows { return path_parent_dir(path) }
+    std.path.parent_in(.Posix, path) ?? (if path.starts_with("/") { "/" } else { "" })
+}
+
+/// Join `dir` and non-empty relative `leaf` under `style`, dropping redundant trailing separators
+/// from `dir` (keeping `\` literal on POSIX).
+priv fn host_path_join(dir: str, leaf: str, style: PathStyle) -> str {
+    let base = trim_trailing_seps_for(dir, style)
+    if style is .Windows { path_join_sep_win(base, leaf) } else { std.path.join(base, leaf) }
+}
+
+/// Whether `path` resolves (following symlinks) to a regular file.
+priv fn host_path_is_file(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let .Some(st) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    } else { return false }
+    st.kind is .File
+}
+
 /// Strip all trailing `/` bytes down to a single leading `/`. Backslashes are untouched.
 priv fn trim_trailing_slash(path: str) -> str {
     let end = path.len()
@@ -245,24 +296,6 @@ priv fn host_temp_dir_for(env: HostTempEnv, style: PathStyle) -> str {
     }
     let t = env.tmpdir.trim()
     if t != "" { t } else { "/tmp" }
-}
-
-/// User cache directory root: `LOCALAPPDATA/blood` then `USERPROFILE/.cache/blood` on Windows;
-/// `XDG_CACHE_HOME/blood` then `HOME/.cache/blood` (or `./.cache/blood`) on POSIX. The same
-/// absolute-`XDG_CACHE_HOME` rule as `std.sys.cache_dir_for` keeps this exactly
-/// `<std.sys.cache_dir()>/blood`, so one shared pack root never splits in two.
-pub fn host_user_cache_dir() -> str needs { std.os.Libc } {
-    if std.os.target() is .Windows {
-        let la = env_text("LOCALAPPDATA")
-        if la != "" { return "$la/blood" }
-        let up = env_text("USERPROFILE")
-        if up != "" { return "$up/.cache/blood" }
-    }
-    let xdg = env_text("XDG_CACHE_HOME")
-    if xdg != "" && std.path.is_abs_in(std.path.PathFlavor.Posix, xdg) { return "$xdg/blood" }
-    let home = env_text("HOME")
-    let base = if home != "" { home } else { "." }
-    "$base/.cache/blood"
 }
 
 /// Host temporary directory honoring OS env precedence (`TEMP`/`TMP` before `TMPDIR` on Windows).
@@ -374,4 +407,46 @@ priv fn trim_trailing_win_seps(path: str) -> str {
 /// as a flag or response file.
 pub fn safe_arg_path(path: str) -> str {
     if path.starts_with("-") || path.starts_with("@") { "./$path" } else { path.clone() }
+}
+
+/// Whether the tail of a `\\?\`-prefixed Windows verbatim path (starting at byte 4, without
+/// skipping prefix components) contains a literal `/` or a `.` or `..` segment that Win32
+/// verbatim paths do not normalize. Callers must pass a `\\?\`-prefixed path; `path.len() < 4`
+/// returns `true` (fail closed).
+pub fn win_verbatim_has_dots_or_slash(path: str) -> bool {
+    let n = path.len()
+    if n < 4 { return true }
+    let i: u64 = 4
+    let seg_start: u64 = 4
+    while i <= n {
+        if i < n && path.byte(i) == '/' { return true }
+        if i == n || path.byte(i) == '\\' {
+            let seg_len = i - seg_start
+            if seg_len == 1 && path.byte(seg_start) == '.' { return true }
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Strips a clean, complete Win32 verbatim drive (`\\?\C:\...` -> `C:\...`) or UNC
+/// (`\\?\UNC\srv\sh...` -> `\\srv\sh...`, ASCII case-insensitive `UNC`) prefix. Returns `.None`
+/// for non-verbatim paths, device paths (`\\.\...`), other verbatim namespaces such as
+/// `\\?\Volume{...}`, incomplete prefixes (bare `\\?\`, `\\?\C:`, `\\?\UNC\srv`), and verbatim
+/// paths containing literal `/`, `.`, or `..` segments.
+pub fn strip_win_verbatim(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if !(pp.kind is .VerbatimDrive | .VerbatimUnc) { return .None }
+    if !std.path.win_prefix_is_complete(path, pp) || win_verbatim_has_dots_or_slash(path) {
+        return .None
+    }
+    if pp.kind is .VerbatimDrive {
+        .Some(path[4..path.len()].clone())
+    } else {
+        .Some("\\\\${path[8..path.len()]}")
+    }
 }

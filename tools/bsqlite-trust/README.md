@@ -153,7 +153,7 @@ sampled crashed disk dumps via `--dump-dir`):
 
 - **DST-2 (`dst_model.blood`)**: randomized multi-epoch crash and fault
   state-machine driven by `std.Tape`, `verify.SwarmMask`, `verify.ReachTracker`
-  (22 `sometimes` sites), and `verify.ShrinkCursor`. Covers `INSERT`,
+  (22 `sometimes` sites), and `std.tape.ShrinkCursor`. Covers `INSERT`,
   `INSERT OR REPLACE`, `UPDATE`, `DELETE` (including 4.5 KiB overflow payloads),
   `BEGIN`/`COMMIT`/`ROLLBACK`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`,
   `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`FULL`, plus

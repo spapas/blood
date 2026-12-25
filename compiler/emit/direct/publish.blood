@@ -74,30 +74,29 @@ priv fn emit_direct_fn_spec_units_clone(
     out
 }
 
-/// Whether `cc` compiles emitted LLVM IR with optimization enabled.
-/// Matches `emit_llvm_options` for `CcBackend.LibLlvm` (which only inspects `-O0`..`-O3` and
-/// defaults to `0` when omitted) and Clang's last-flag-wins `-O*` rule for `CcBackend.Clang`
-/// (which also defaults to `-O0` when omitted). Neither backend reads `EmitPurpose` when
-/// compiling IR; real builds always place `-O0`..`-O3` in `cc.flags` through
-/// `emit_cc_flags_for_resolved` and `emit_cc_flags_with_opt`.
+/// Effective optimization tier carried into direct shard lowering: `Size` (`-Os`/`-Oz`)
+/// preserves DWARF `isOptimized` while suppressing code-duplicating `PCLMULQDQ` twin cloning.
+@derive(Copy)
+priv enum DirectOptimizationMode { Unoptimized, Size, Speed }
+
+/// Effective numeric optimization level for `cc`, reusing
+/// [[emit_llvm_options]] / [[emit_flags_opt_level]].
+priv fn direct_emit_opt_level(cc: CcIdentity) -> i32 {
+    if cc.backend is .LibLlvm { emit_llvm_options(cc).level }
+    else { emit_flags_opt_level(cc.flags.view_of()) }
+}
+
+/// Classifies `cc` into unoptimized (`-O0`), size (`-Os`/`-Oz`), or speed (`-O1`..`-O3`).
+priv fn direct_emit_opt_mode(cc: CcIdentity) -> DirectOptimizationMode {
+    let level = direct_emit_opt_level(cc)
+    if level <= 0 { .Unoptimized }
+    else if libllvm_level_is_size(level) { .Size }
+    else { .Speed }
+}
+
+/// Whether `cc` compiles emitted LLVM IR with optimization enabled (including `-Os`/`-Oz`).
 priv fn direct_emit_is_optimized(cc: CcIdentity) -> bool {
-    if cc.backend is CcBackend.LibLlvm {
-        return emit_llvm_options(cc).level > 0
-    }
-    let flags = cc.flags.view_of()
-    let opt = false
-    let i: u64 = 0u64
-    while i < flags.len() {
-        match compiler.step_cc_flag(flags, i) {
-            compiler.CcFlagStep.Driver { flag, next } => {
-                if flag == "-O0" { opt = false }
-                else if flag == "-O1" || flag == "-O2" || flag == "-O3" || flag == "-Os" || flag == "-Oz" { opt = true }
-                i = next
-            }
-            compiler.CcFlagStep.FeatureList { next, .. } | compiler.CcFlagStep.Skip { next } => { i = next }
-        }
-    }
-    opt
+    direct_emit_opt_level(cc) > 0
 }
 
 /// Lower missed `FnShard`s in one shared-context wave while keeping `fn_units`, `release_leaves`
@@ -111,14 +110,16 @@ priv fn emit_direct_run_fn_specs_borrowed(
     release_leaves: Option<ReleaseLeafPlan>,
     locate: compiler.LocateMode,
     sanitizer: compiler.Sanitizer,
-    optimized: bool,
+    opt_mode: DirectOptimizationMode,
     workers: u64,
 ) -> Vec<DirectBuiltShard> fails { EmitFault } {
-    if fn_idxs.len() == 0u64 { return [] }
+    if fn_idxs.len() == 0 { return [] }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
     let ctx = emit_direct_specs_ctx(table, specs, fn_idxs, fn_units, release_leaves)?
     let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
-    let common = DirectWaveSpecs { leaves, specs, fn_idxs, release_leaves, locate, sanitizer, optimized }
+    let common = DirectWaveSpecs {
+        leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
+    }
     emit_direct_run_wave(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers)?
 }
 
@@ -138,10 +139,10 @@ priv fn emit_direct_run_fn_specs_take(
     mut release_leaves: Option<ReleaseLeafPlan>,
     locate: compiler.LocateMode,
     sanitizer: compiler.Sanitizer,
-    optimized: bool,
+    opt_mode: DirectOptimizationMode,
     workers: u64,
 ) -> Vec<DirectBuiltShard> fails { EmitFault } {
-    if fn_idxs.len() == 0u64 { return [] }
+    if fn_idxs.len() == 0 { return [] }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
     let empty = emit_empty_frozen_table(table)
     let owned = std.mem.replace<EmitFrozenTable>(mut table, move empty)
@@ -149,7 +150,9 @@ priv fn emit_direct_run_fn_specs_take(
     let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
     let (takes, decs_pool) = emit_direct_fn_spec_takes(specs, fn_idxs, mut fn_units, mut release_leaves, workers)?
     fn_units = Map.new()
-    let common = DirectWaveSpecs { leaves, specs, fn_idxs, release_leaves, locate, sanitizer, optimized }
+    let common = DirectWaveSpecs {
+        leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
+    }
     let built = emit_direct_run_wave(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers)?
     release_leaves = Option.None
     built
@@ -749,18 +752,19 @@ priv fn emit_receipt_ensure_real_dir_ok(path: str) -> bool needs { std.os.Libc }
 
 /// Copy `src` to `$dst_dir/${receipt.obj_name}` only when `src` reads as a regular non-symlink
 /// object of exactly `receipt.obj_len` and `receipt.obj_cas`, replacing any destination entry
-/// with one fresh-inode `replace_file` (never hardlinking), and answering whether a verified
-/// copy stands at the destination.
-priv fn emit_receipt_copy_obj_verified(src: str, dst_dir: str, receipt: ObjReceipt) -> bool needs { std.os.Libc } {
+/// with one fresh-inode `emit_replace_file_mode` at `mode` (never hardlinking), and answering
+/// whether a verified copy stands at the destination.
+priv fn emit_receipt_copy_obj_verified(
+    src: str,
+    dst_dir: str,
+    receipt: ObjReceipt,
+    mode: u32 = EMIT_LOCAL_BLOB_MODE,
+) -> bool needs { std.os.Libc } {
     let bytes: Vec<u8> = emit_read_regular_obj(src) ?? return false
     if bytes.len() != receipt.obj_len || !emit_obj_cas_digest(bytes.view_of()).eq(receipt.obj_cas) { return false }
     let dst = "$dst_dir/${receipt.obj_name}"
-    try {
-        std.os.replace_file(dst, bytes.view_of(), std.os.Durability.RenameOnly)?
-        true
-    } catch {
-        std.os.Errno { .. } => obj_receipt_object(dst_dir, receipt) is Option.Some { .. }
-    }
+    if emit_replace_file_mode(dst, bytes.view_of(), mode) == 0 { return true }
+    obj_receipt_object(dst_dir, receipt) is Option.Some { .. }
 }
 
 /// Copy the `.k2g` bundle `gk` from `src_rcpts` to `dst_rcpts` only after reading it back through
@@ -785,10 +789,12 @@ priv fn emit_host_receipts_open(host_cache: Option<str>, objs_dir: str, bypass: 
     }
 }
 
-/// The host object cache and its receipt directory, creating missing real directories, or
-/// `Option.None` when disabled, aliasing `objs_dir` by real directory identity, or a symlink/file
-/// obstructs either level. Used for host-tier receipt publish only.
+/// The host object cache and its receipt directory, creating missing directories with mode `0700`
+/// via [[blood.drive_core.ensure_cache_dir]], or `Option.None` when disabled, aliasing `objs_dir`
+/// by real directory identity, owned by another user, group- or other-writable, or obstructed by
+/// a symlink or file at either level. Used for host-tier receipt publish only.
 priv fn emit_host_receipts_ensure(host_dir: str, objs_dir: str) -> Option<ObjectReceipts> needs { std.os.Libc } {
+    (try blood.drive_core.ensure_cache_dir(host_dir)).ok() ?? return .None
     let host_fd: std.os.DirFd = (try emit_ensure_real_dir(host_dir)).ok() ?? return Option<ObjectReceipts>.None
     if emit_same_real_dir(host_fd, objs_dir) {
         std.os.DirFd.close_quiet(move host_fd)
@@ -796,6 +802,7 @@ priv fn emit_host_receipts_ensure(host_dir: str, objs_dir: str) -> Option<Object
     }
     std.os.DirFd.close_quiet(move host_fd)
     let hr = ObjectReceipts.at(host_dir)
+    (try blood.drive_core.ensure_cache_dir(hr.dir)).ok() ?? return .None
     let rcpt_fd: std.os.DirFd = (try emit_ensure_real_dir(hr.dir)).ok() ?? return Option<ObjectReceipts>.None
     std.os.DirFd.close_quiet(move rcpt_fd)
     Option.Some { value: hr }
@@ -841,10 +848,16 @@ priv fn emit_receipt_publish_host(
                 if pgo_use {
                     let Option.Some { value: pk } = emit_pgo_obj_key(r.obj_name) else { continue }
                     let pgo_name = blob_name(BlobKind.Pgo, pk)
-                    if emit_pgo_note_copy_verified("$objs_dir/$pgo_name", "$eff_host/$pgo_name", pk) is Option.None { continue }
+                    let copied_pgo = emit_pgo_note_copy_verified(
+                        "$objs_dir/$pgo_name", "$eff_host/$pgo_name", pk, EMIT_HOST_BLOB_MODE,
+                    )
+                    if copied_pgo is Option.None { continue }
                 }
                 if obj_receipt_object(eff_host, r) is Option.None {
-                    if !emit_receipt_copy_obj_verified("$objs_dir/${r.obj_name}", eff_host, r) { continue }
+                    let src_obj = "$objs_dir/${r.obj_name}"
+                    if !emit_receipt_copy_obj_verified(src_obj, eff_host, r, EMIT_HOST_BLOB_MODE) {
+                        continue
+                    }
                 }
                 pub_objs.insert_str_view(r.obj_name, (r.obj_len, r.obj_cas))
             }

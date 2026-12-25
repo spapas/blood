@@ -43,14 +43,30 @@ pub struct NativeBuildProof {
     epoch: Option<std.bytes.Bytes> = .None
     env_inc: Vec<(str, std.bytes.Bytes)> = []
     c_driver_id: str = ""
+    priv target_flag: str = ""
+    priv cwd: Option<str> = .None
+    priv sys_sdk_exempt: Vec<str> = []
+    /// Constructor/destructor section classification across compiled `jobs` and `native_objs`,
+    /// scanned from the exact bytes authenticated and hashed into `input_digest`.
+    pub init_sections: NativeBuildProof.InitSections
+}
+
+/// Constructor/destructor section scan result for a [[NativeBuildProof]]. `.Present` takes
+/// precedence over `.Unknown`, and `.Unknown` over `.Absent`, carrying the first offending path.
+@derive(Eq)
+pub enum NativeBuildProof.InitSections {
+    Absent
+    Present { path: str }
+    Unknown { path: str }
 }
 
 priv const OUTPUT_FILE_DOMAIN: str = "b2.output.file.v1"
-priv const NATIVE_INPUTS_DOMAIN: str = "b2.native.inputs.v2"
+priv const NATIVE_INPUTS_DOMAIN: str = "blood.native.inputs.v7"
 priv const NATIVE_SPEC_DOMAIN: str = "b2.native.spec.v2"
 priv const OUTPUT_READ_CHUNK: u64 = 262_144
 
-const NATIVE_LINK_RAW_ENV: [str; 27] = [
+/// Host environment variables hashed with presence and raw bytes into native link proofs.
+pub const NATIVE_LINK_RAW_ENV: [str; 36] = [
     "LIBRARY_PATH",
     "LD_LIBRARY_PATH",
     "LD_RUN_PATH",
@@ -78,6 +94,15 @@ const NATIVE_LINK_RAW_ENV: [str; 27] = [
     "COMPILER_PATH",
     "GCC_EXEC_PREFIX",
     "BLOOD_CC",
+    "TOOLCHAINS",
+    "INCLUDE",
+    "ZERO_AR_DATE",
+    "ANDROID_NDK_HOME",
+    "ANDROID_NDK_ROOT",
+    "NDK_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "CLANG_NO_DEFAULT_CONFIG",
 ]
 
 priv const WINDOWS_IMPLICIT_CRT_STEMS: [str; 20] = [
@@ -193,30 +218,6 @@ priv fn lp_spec_digest(spec: NativeLinkSpec, cc_path: str, objs_dir: str) -> blo
     native_field(mut m, cc_path)
     if spec.c_sources.len() > 0 { native_field(mut m, objs_dir) }
     blood.digest(NATIVE_SPEC_DOMAIN, m.view_of())
-}
-
-priv fn lp_make_private_stage_dir_in(flavor: std.path.PathFlavor, parent: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    if parent != "" {
-        std.os.mkdir_all(parent)?
-    }
-    let pid = std.os.current_pid().to_i32()
-    let seed = std.rt.temp_nonce(pid, "lprf")
-    for attempt in 0..64u64 {
-        let leaf = ".b2-link-${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}"
-        let cand = std.path.join_in(flavor, parent, leaf)
-        let created = try {
-            std.os.mkdir(cand, 448u32)?
-            true
-        } catch {
-            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
-        }
-        if created { return cand }
-    }
-    fail std.os.Errno { code: std.os.EEXIST }
-}
-
-priv fn lp_make_private_stage_dir(parent: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    lp_make_private_stage_dir_in(std.path.host_flavor(), parent)?
 }
 
 priv fn lp_unlink_if_exists(path: str) needs { std.os.Libc } fails { std.os.Errno } {
@@ -357,18 +358,37 @@ priv fn lp_proof_inputs_hold(
     if !(p.cc == cc) || p.target != target || lp_purpose_tag(p.purpose) != lp_purpose_tag(purpose) || lp_kind_tag(p.kind) != lp_kind_tag(kind) {
         return false
     }
+    if p.target_flag != nplan.target_flag { return false }
+    let .Some(want_cwd) = p.cwd else { return false }
+    match blood.drive_core.call_cwd() {
+        .Some(now_cwd) => if now_cwd != want_cwd { return false }
+        .None => return false
+    }
     if p.jobs.len() != nplan.sources.len() || p.file_digests.len() == 0 || p.obj_digests.len() != p.jobs.len() {
         return false
     }
     let .Some(want_dirs_dig) = p.dirs_digest else { return false }
-    for j in p.jobs {
-        if j.force || j.uncertain { return false }
+    for i in 0..p.jobs.len() {
+        let j = p.jobs[i]
+        let s = nplan.sources[i]
+        if j.force || j.uncertain || j.external != s.external || j.pkg != s.pkg || j.confine_root != s.confine_root {
+            return false
+        }
+        if native_source_path_hazard(s.path) || native_flags_hazard(s.flags) is .Some { return false }
+        let want_src = if !np_path_has_dotdot_seg(s.path) { np_lexical_abs_preserve_case(s.path) } else { s.path.clone() }
+        if j.src != want_src { return false }
+        let own = native_normalize_search_flags(s.flags)
+        if native_flags_hazard(own) is .Some { return false }
+        let want_flags = native_flags(nplan.c_flags, own)
+        if s.external { want_flags = native_with_external_no_asm(want_flags, true) }
+        if j.flags != want_flags { return false }
     }
-    if p.c_driver_id != np_c_driver_id(nplan, disk) { return false }
+    let drv = c_driver_id_status(nplan, disk)
+    if cc.trust is .Unverified || drv.trust is .Unverified || p.c_driver_id != drv.id { return false }
     if !proof_env_holds(p) { return false }
     let stat_fids: Map<str, std.sys.FileId> = Map.new()
     if p.has_active_timestamp {
-        if p.timestamp_mtimes.len() == 0 { return false }
+        if p.timestamp_mtimes.len() != p.file_digests.len() { return false }
         for (tpath, want_sec) in p.timestamp_mtimes {
             let .Some((got_sec, fid_opt)) = np_stat_mtime_and_id_follow(tpath) else { return false }
             if got_sec != want_sec { return false }
@@ -376,6 +396,9 @@ priv fn lp_proof_inputs_hold(
         }
     }
     for (raw_dd, want_res) in p.dotdot_deps {
+        // Windows `np_resolve_dep_dotdot_path` returns lexical paths and does not detect
+        // retargeted NTFS junctions for quoted `#embed` CWD or embedding-file pins.
+        if std.os.windows() && raw_dd == "." { return false }
         match np_resolve_dep_dotdot_path(raw_dd) {
             .Some(got_res) => if got_res != want_res { return false }
             .None => return false
@@ -388,6 +411,13 @@ priv fn lp_proof_inputs_hold(
             .None => np_file_id_follow(ipath) ?? return false
         }
         if !(got_fid == want_fid) { return false }
+    }
+    if p.sys_sdk_exempt.len() > 0 {
+        let sys_memo = NativeProbeMemo.new()
+        let (sys_roots, _) = np_system_header_roots(nplan, mut sys_memo)
+        for sp in p.sys_sdk_exempt {
+            if !np_in_system_sdk(sys_roots, sp, mut sys_memo) { return false }
+        }
     }
     np_verify_watched_dirs_digest(p.watched_dirs, want_dirs_dig)
 }
@@ -532,11 +562,9 @@ priv fn lp_compile_native_sources(
     mut inputs: blood.drive_core.LinkInputs,
     mut disk: blood.drive_core.Disk,
 ) -> (u64, Vec<str>) needs { std.os.Libc } fails { NativeFault, NotFound, blood.drive_core.IoFailed } {
-    native_spec_gate(eff_spec)?
     let target = plan.target
-    let target_flag = cc_target_flag_for_identity(cc, target)
-    let eff_cc = blood.drive_core.cc_resolve_for_target(cc_path, target)
-    let nplan = NativePlan.for_spec(eff_spec, objs_dir, eff_cc, cc_identity_for_target(cc, target), target_flag, plan.purpose)
+    let eff_cc = native_prepare_cc(eff_spec, cc_path, target)?
+    let nplan = native_plan_for_target(eff_spec, objs_dir, eff_cc, cc, target, plan.purpose)?
     let want_spec = lp_spec_digest(spec, cc_path, objs_dir)
     let verified_objs = Map.new<str, blood.Hash>()
     let reuse_jobs: Option<Vec<NativeJob>> = match proof {
@@ -567,11 +595,11 @@ priv fn lp_stage_and_publish_output(
     mut disk: blood.drive_core.Disk,
 ) -> (blood.drive_core.LinkReceipt, Option<OutputReceipt>) needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.LinkFault, NativeFault, NotFound, blood.drive_core.IoFailed } {
     let parent = blood.drive_core.path_parent_dir(plan.out_path)
-    let stage_dir = lp_make_private_stage_dir(parent)?
-    let staged_out = blood.drive_core.path_join_sep(stage_dir, base)
+    let stage = blood.drive_core.link_open_stage_dir(parent, .Proof)?
+    let staged_out = stage.payload_path(base)
     defer {
         blood.drive_core.link_unlink_publish_lock(staged_out)
-        let _ = (try std.os.remove_all(stage_dir)).ok()
+        blood.drive_core.LinkStageDir.cleanup(move stage)
     }
 
     // List every `LinkPlan` field (including defaulted fields) explicitly here because there is no `..plan.clone()` spread.
@@ -591,15 +619,12 @@ priv fn lp_stage_and_publish_output(
         lto_features: plan.lto_features.clone(),
         knobs: plan.knobs.clone(),
         rt_prefix: plan.rt_prefix.clone(),
+        output_mode: plan.output_mode,
     }
     let (staged_link, _) = link_package(staged_plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
 
     let primary_opt = lp_stamp_regular_file_at(staged_out, plan.out_path, false, mut disk)
-    let pdb_mode: blood.drive_core.WinPdbMode = if plan.target.is_windows() && blood.drive_core.win_ld_flags_has_pdb(precompiled_spec.inputs.ld_flags) {
-        .External
-    } else {
-        .Managed
-    }
+    let pdb_mode = blood.drive_core.WinPdbMode.for_profile(plan.target.profile(), precompiled_spec.inputs.ld_flags)
     let companions: Vec<OutputFileStamp> = []
     let absent: Vec<str> = []
     let planned = lp_plan_output_companions(
@@ -667,6 +692,151 @@ pub fn link_package_with_proof(
 
     let (final_link, out_receipt) = lp_stage_and_publish_output(plan, eff_plan.knobs, base, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
     (final_link, spawned, out_receipt, compiled)
+}
+
+@derive(Copy, Eq)
+priv enum TestLinkProofMode { Skip, Prove }
+
+/// Accept `after` only when both pre- and post-link proof snapshots exist, share the same
+/// `input_digest`, and `after.jobs` lists the exact `compiled` object paths in link order. This
+/// compares the two snapshots rather than staging external inputs, so a change reverted before the
+/// post-link snapshot is not detected.
+priv fn native_link_proof_agrees(
+    move before: Option<NativeBuildProof>,
+    move after: Option<NativeBuildProof>,
+    compiled: [str],
+) -> Option<NativeBuildProof> {
+    let .Some(pre) = move before else { return .None }
+    let .Some(post) = move after else { return .None }
+    if !post.input_digest.eq(pre.input_digest) { return .None }
+    if post.jobs.len() != compiled.len() { return .None }
+    for i in 0..compiled.len() {
+        if post.jobs[i].obj != compiled[i] { return .None }
+    }
+    .Some(move post)
+}
+
+/// Shared link-and-fault-mapping body for [[link_native_test_package]] and
+/// [[link_and_prove_test_package]].
+priv fn link_test_package_with_mode(
+    plan: blood.drive_core.LinkPlan,
+    spec: NativeLinkSpec,
+    objs_dir: str,
+    cc_path: str,
+    cc: CcIdentity,
+    mut disk: blood.drive_core.Disk,
+    test_name: str,
+    mode: TestLinkProofMode,
+) -> (blood.drive_core.LinkReceipt, u64, Option<NativeBuildProof>) needs { std.os.Libc } fails { blood.drive_core.Fault } {
+    try {
+        match mode {
+            .Skip => {
+                let (receipt, spawned) = link_package(plan, spec, objs_dir, cc_path, cc, mut disk)?
+                (receipt, spawned, .None)
+            }
+            .Prove => {
+                let target_triple = plan.target.triple()
+                let eff_spec = link_spec_for_identity(spec, plan.kind, target_triple, cc)
+                let inputs = eff_spec.inputs.clone()
+                let (compiled_spawned, compiled): (u64, Vec<str>) = if eff_spec.c_sources.len() > 0 {
+                    lp_compile_native_sources(spec, eff_spec, .None, plan, objs_dir, cc_path, cc, mut inputs, mut disk)?
+                } else {
+                    (0u64, [])
+                }
+                let before = prove_native_inputs(spec, plan.purpose, plan.kind, target_triple, objs_dir, cc_path, cc, mut disk)
+                let precompiled_spec = NativeLinkSpec { inputs }
+                let (receipt, link_spawned) = link_package(plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
+                let after: Option<NativeBuildProof> = if before is .Some {
+                    prove_native_inputs(spec, plan.purpose, plan.kind, target_triple, objs_dir, cc_path, cc, mut disk)
+                } else {
+                    .None
+                }
+                let proved = native_link_proof_agrees(move before, move after, compiled.view_of())
+                (receipt, compiled_spawned + link_spawned, proved)
+            }
+        }
+    } catch {
+        blood.drive_core.LinkFault.Spawn { at, path } => fail link_fault_to_fault(.Spawn { at, path })
+        blood.drive_core.LinkFault.Cc { at, exit, stderr } => fail link_fault_to_fault(.Cc { at, exit, stderr })
+        NativeFault.Spawn { at, path } => fail native_fault_to_fault(.Spawn { at, path })
+        NativeFault.Cc { at, exit, stderr } => fail native_fault_to_fault(.Cc { at, exit, stderr })
+        NativeFault.Io { op, code, path } => fail native_fault_to_fault(.Io { op, code, path })
+        std.os.Errno { code } => fail blood.drive_core.build_fault_word(.Lower, test_name, "native link ${io_errno_text(code)}", .Emit)
+        NotFound {} => fail blood.drive_core.build_fault_word(.Lower, test_name, "native link input is missing", .Emit)
+        blood.drive_core.IoFailed { path, code } => fail blood.drive_core.build_fault_word(.Lower, test_name, "native link $path: ${io_errno_text(code)}", .Emit)
+    }
+}
+
+/// Compile `spec.c_sources`, prove `spec` immediately before linking, link `plan` against those
+/// exact compiled objects, and re-prove immediately after. Returns `.Some(proof)` only when both
+/// snapshots agree on `input_digest` and `jobs` matches the compiled objects in link order; returns
+/// `.None` if inputs could not be proved or the snapshots disagree, while completing the link. Like
+/// [[link_package_with_proof]], external inputs are passed by path rather than staged, so a change
+/// reverted before the post-link snapshot is not detected.
+pub fn link_and_prove_test_package(
+    plan: blood.drive_core.LinkPlan,
+    spec: NativeLinkSpec,
+    objs_dir: str,
+    cc_path: str,
+    cc: CcIdentity,
+    mut disk: blood.drive_core.Disk,
+    test_name: str,
+) -> Option<NativeBuildProof> needs { std.os.Libc } fails { blood.drive_core.Fault } {
+    let (_, _, proved) = link_test_package_with_mode(plan, spec, objs_dir, cc_path, cc, mut disk, test_name, .Prove)?
+    proved
+}
+
+/// Pre-link native-input proof bound to the exact `DevNativePin` (compiler identity and ordered
+/// compiled `c_sources` objects) produced by [[dev_package]]. Non-linear so declined or aborted
+/// direct-image builds may drop it without finishing.
+pub struct NativeBuildProof.DevGuard {
+    priv spec: NativeLinkSpec
+    priv pin: DevNativePin
+    priv compiled: Vec<str>
+    priv before: NativeBuildProof
+}
+
+/// Capture a pre-link `.Test` proof for `package` using `package`'s pinned compiler identity and
+/// ordered compiled `c_sources` objects. Returns `.None` when `package` was not pinned on a system
+/// disk, when `opts.dev_backend` is `.X64`, when the pinned `native_objs` do not start with
+/// `opts.link.inputs.native_objs`, or when the source spec cannot be proved.
+pub fn NativeBuildProof.begin_dev(
+    opts: ConductBuildOptions,
+    package: DevPackage,
+    mut disk: blood.drive_core.Disk,
+) -> Option<NativeBuildProof.DevGuard> needs { std.os.Libc } {
+    if !disk.is_system() || opts.dev_backend is .Some(.X64) || !package.proved { return .None }
+    let .Some(pin) = package.native_pin else { return .None }
+    if !pin.disk_is_system { return .None }
+    let declared = opts.link.inputs.native_objs
+    let pinned = pin.spec.inputs.native_objs
+    if pinned.len() < declared.len() { return .None }
+    for i in 0..declared.len() {
+        if pinned[i] != declared[i] { return .None }
+    }
+    let compiled: Vec<str> = Vec.with_capacity(pinned.len() - declared.len())
+    for i in declared.len()..pinned.len() {
+        compiled.push(pinned[i].clone())
+    }
+    let .Some(before) = prove_native_inputs(opts.link, .Test, .Executable, pin.target, pin.objs_dir, pin.cc_path, pin.cc, mut disk) else {
+        return .None
+    }
+    .Some(NativeBuildProof.DevGuard { spec: opts.link.clone(), pin: pin.clone(), compiled, before })
+}
+
+/// Re-verify `guard`'s `DevNativePin` and re-prove the source spec after direct-image selection,
+/// requiring both snapshots to agree on `input_digest` and match the pinned compiled objects in
+/// link order. Returns `.None` if inputs could not be proved, the pin no longer holds, or the
+/// snapshots disagree; a change reverted before the post-link snapshot is not detected.
+pub fn NativeBuildProof.DevGuard.finish(
+    move guard: NativeBuildProof.DevGuard,
+    mut disk: blood.drive_core.Disk,
+) -> Option<NativeBuildProof> needs { std.os.Libc } {
+    if !disk.is_system() { return .None }
+    let NativeBuildProof.DevGuard { spec, pin, compiled, before } = move guard
+    if !dev_native_pin_holds(pin) { return .None }
+    let after = prove_native_inputs(spec, .Test, .Executable, pin.target, pin.objs_dir, pin.cc_path, pin.cc, mut disk)
+    native_link_proof_agrees(.Some(move before), move after, compiled.view_of())
 }
 
 /// Retire any stale `${out_path}.state-abi.json` companion under

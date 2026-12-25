@@ -106,14 +106,19 @@ pub fn std.bytes.Bytes.resize(mut b: std.bytes.Bytes, new_len: u64, fill: u8) {
     }
 }
 
-/// Writes the first `n` bytes of `dst` as `fill`, ignoring calls where `n > dst.len`.
-/// Kept as a plain byte loop so LLVM `LoopIdiomRecognize` lowers it to `llvm.memset`
-/// (inline stores for small constant sizes, ERMS/AVX2 `memset` for bulk fills) instead of
-/// emitting a fixed-width loop.
+/// Writes the first `n` bytes of `dst` as `fill`, ignoring calls where `n > dst.len()`.
+/// Written as a guarded bottom-tested countdown loop because `--opt z` (`minsize`) skips
+/// LLVM's `LoopRotate`, leaving a top-tested `for` loop unrotated so `LoopIdiomRecognize`
+/// cannot fold it to `llvm.memset`. Counting down from `n - 1` keeps `dst[i]` and both
+/// subtractions proved trap-free before optimization, so it folds across `--opt z/s/2/3`.
 @inline
 priv fn fill_bytes_upto(mut dst: [u8], fill: u8, n: u64) {
-    if n > dst.len { return }
-    for i in 0..n { dst[i] = fill; }
+    if n == 0 || n > dst.len() { return }
+    loop (i: u64 = n - 1) {
+        dst[i] = fill
+        if i == 0 { break }
+        continue(i - 1)
+    }
 }
 
 /// Wipes the full backing block via volatile memset and resets `len` to `0`, keeping `cap`.
@@ -292,20 +297,20 @@ pub fn std.bytes.SpareWriter.push_with(mut w: std.bytes.SpareWriter, count: u64,
 }
 
 /// Cold fallback for [[std.bytes.SpareWriter.push_bytes]]: handles `src.len > 32` via bulk copy
-/// and traps `bounds_check` when `src.len > w.remaining()`.
+/// and traps `bounds_check` when `src.len > cap - pos`. Precondition: `pos <= cap <= data.len()`.
+/// Takes and returns `data` by value so `&w` never escapes into the out-of-line call.
 @cold
 @overflow(wrap)
-priv fn std.bytes.SpareWriter.push_bytes_slow(mut w: std.bytes.SpareWriter, src: [u8]) {
+priv fn spare_push_bytes_slow(move data: buf<u8>, pos: u64, cap: u64, src: [u8]) -> buf<u8> {
     let n: u64 = src.len;
-    let pos: u64 = w.pos;
-    if n > w.cap - pos {
-        let _ = w.data.get(w.data.len());
-        return
+    if n > cap - pos {
+        let _ = data.get(data.len());
+        return data
     };
     if n > 0u64 {
-        w.data.copy_from_slice(pos, src, 0u64, n);
-        w.pos = pos + n;
+        data.copy_from_slice(pos, src, 0u64, n);
     };
+    data
 }
 
 /// Copies `1 <= n <= 32` bytes from `src[0..n]` into `dst[0..n]` using overlapping 16/8/4-byte
@@ -348,14 +353,24 @@ priv fn spare_copy_short(mut dst: [u8], src: [u8], n: u64) {
 pub fn std.bytes.SpareWriter.push_bytes(mut w: std.bytes.SpareWriter, src: [u8]) {
     let n: u64 = src.len;
     let pos: u64 = w.pos;
-    if n <= 32u64 && n <= w.cap - pos {
+    let cap: u64 = w.cap;
+    if n <= 32u64 && n <= cap - pos {
         if n > 0u64 {
             let dst: [u8] = w.data.slice_u8_mut(pos, pos + n);
             spare_copy_short(mut dst, src, n);
             w.pos = pos + n;
         };
     } else {
-        w.push_bytes_slow(src);
+        let start: u64 = w.start;
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut w.data, std.buf.new<u8>());
+        // Keep `0 <= start <= pos <= cap <= data.len()` across any trap inside `spare_push_bytes_slow`.
+        w.start = 0u64;
+        w.pos = 0u64;
+        w.cap = 0u64;
+        w.data = spare_push_bytes_slow(move d, pos, cap, src);
+        w.start = start;
+        w.pos = pos + n;
+        w.cap = cap;
     };
 }
 
@@ -449,26 +464,25 @@ namespace std;
 
 /// Cold fallback for [[std.bytes.SpareWriter.copy_within]]: traps `bounds_check` on invalid
 /// `dist`/`count`, handles overlapping distances (`dist < 16`), long copies (`count > 32`),
-/// and copies too close to `cap` for an overlapping 16/32-byte wild copy.
+/// and copies too close to `cap` for an overlapping 16/32-byte wild copy. Precondition:
+/// `pos <= cap <= data.len()`. Takes and returns `data` by value so `&w` never escapes into the
+/// out-of-line call.
 @cold
 @overflow(wrap)
-priv fn std.bytes.SpareWriter.copy_within_slow(mut w: std.bytes.SpareWriter, dist: u64, count: u64) {
-    let pos: u64 = w.pos;
-    let cap: u64 = w.cap;
+priv fn spare_copy_within_slow(move data: buf<u8>, pos: u64, cap: u64, dist: u64, count: u64) -> buf<u8> {
     if dist == 0u64 || dist > pos || count > cap - pos {
-        let _ = w.data.get(w.data.len());
-        return
+        let _ = data.get(data.len());
+        return data
     };
-    if count == 0u64 { return };
+    if count == 0u64 { return data };
     let end: u64 = pos + count;
     if dist == 1u64 {
-        let b: u8 = w.data.get(pos - 1u64);
-        let tail: [u8] = w.data.slice_u8_mut(pos, end);
+        let b: u8 = data.get(pos - 1u64);
+        let tail: [u8] = data.slice_u8_mut(pos, end);
         fill_bytes_upto(mut tail, b, count);
-        w.pos = end;
-        return
+        return data
     };
-    let dst: [u8] = w.data.slice_u8_mut(0u64, cap);
+    let dst: [u8] = data.slice_u8_mut(0u64, cap);
     let at: u64 = pos;
     if dist >= 16u64 {
         if dist >= 32u64 && cap >= 32u64 {
@@ -528,7 +542,7 @@ priv fn std.bytes.SpareWriter.copy_within_slow(mut w: std.bytes.SpareWriter, dis
         dst[at] = dst[at - dist];
         at += 1u64;
     };
-    w.pos = end;
+    data
 }
 
 /// Copies `count` bytes starting `dist` bytes behind `total_len()` (LZ77 overlap-safe when
@@ -564,7 +578,16 @@ pub fn std.bytes.SpareWriter.copy_within(mut w: std.bytes.SpareWriter, dist: u64
         w.pos = pos + count;
         return
     };
-    w.copy_within_slow(dist, count);
+    let start: u64 = w.start;
+    let d: buf<u8> = std.mem.replace<buf<u8>>(mut w.data, std.buf.new<u8>());
+    // Keep `0 <= start <= pos <= cap <= data.len()` across any trap inside `spare_copy_within_slow`.
+    w.start = 0u64;
+    w.pos = 0u64;
+    w.cap = 0u64;
+    w.data = spare_copy_within_slow(move d, pos, cap, dist, count);
+    w.start = start;
+    w.pos = pos + count;
+    w.cap = cap;
 }
 
 /// Reads the initialized byte at `index` (`0..total_len()`). Traps `bounds_check` at or past
@@ -1113,12 +1136,14 @@ pub fn std.bytes.Bytes.copy_within(mut b: std.bytes.Bytes, dst: u64, src: u64, c
     }
 }
 
+/// Cold fallback for [[std.bytes.Bytes.push_str_range]]: grows `data` by value and copies `count`
+/// bytes of `s` starting at `from` to `base`. Precondition: `base <= data.len()`, `from <= s.len()`,
+/// and `count <= s.len() - from`. Traps `integer_overflow` if `base + count` wraps.
 @cold
-priv fn std.bytes.Bytes.push_str_range_slow(mut b: std.bytes.Bytes, s: str, from: u64, count: u64) {
-    b.reserve(count);
-    let base: u64 = b.len;
-    b.data.copy_from_str(base, s, from, count);
-    b.len = base + count;
+priv fn push_str_range_slow(move data: buf<u8>, base: u64, s: str, from: u64, count: u64) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, base, count);
+    d.copy_from_str(base, s, from, count);
+    d
 }
 
 /// Appends `s[from..from + count]` directly into `b` without allocating an intermediate slice.
@@ -1132,7 +1157,11 @@ pub fn std.bytes.Bytes.push_str_range(mut b: std.bytes.Bytes, s: str, from: u64,
             b.data.copy_from_str(base, s, from, count);
             b.len = base + count;
         } else {
-            b.push_str_range_slow(s, from, count);
+            let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+            // Keep `b.len <= b.data.len()` across any trap inside `push_str_range_slow`.
+            b.len = 0u64;
+            b.data = push_str_range_slow(move d, base, s, from, count);
+            b.len = base + count;
         }
     }
 }
@@ -2379,65 +2408,88 @@ pub fn std.bytes.load_i64_be(bytes: [u8], at: u64) -> i64 {
     std.bytes.load_u64_be(bytes, at).to_i64()
 }
 
+/// Out-of-line equality fallback for [[std.bytes.eq]] on slices longer than 64 bytes. Marked
+/// `@inline(never)` so callers and short-slice helpers stay frameless and tail-call it instead of
+/// inlining a non-tail `common_prefix_len_long` call.
+@inline(never)
 priv fn eq_long(a: [u8], b: [u8]) -> bool {
-    common_prefix_len_long(a, b) == a.len()
+    a.len() == b.len() && common_prefix_len_long(a, b) == a.len()
 }
 
-/// Out-of-line fallback for [[std.bytes.eq]] on lengths outside `0` and `4..=16` bytes (`1..=3`,
-/// `17..=64`, and longer pairs via `eq_long`). Total for all inputs: the leading length guards
-/// let the prover discharge every bounds check inside this helper and keep it safe for any
-/// package-internal caller in `namespace std`. Outlining keeps `std.bytes.eq` within the
-/// cross-shard `@inline` leaf ceiling; `@inline(never)` keeps `eq_other` out of cross-shard
-/// leaf pools and un-inlined under ThinLTO without marking callers cold on `1..=3`-,
-/// `17..=64`-, or longer slices.
-@inline(never)
+/// Branchless equality for `0..=3`-byte slices; returns `false` on length mismatch or `>= 4` bytes.
+/// Kept as a separate small `@inline` helper so it stays within the cross-shard Tier-1 leaf ceiling
+/// while keeping [[std.bytes.eq]] within the Tier-2 single-site ceiling.
+@inline
 @overflow(wrap)
-priv fn eq_other(a: [u8], b: [u8]) -> bool {
-    let n: u64 = a.len();
-    if n != b.len() {
-        false
-    } else if n == 0u64 {
-        true
-    } else if n == 1u64 {
-        a[0u64] == b[0u64]
-    } else if n < 4u64 {
-        a[0u64] == b[0u64] && a[1u64] == b[1u64] && (n == 2u64 || a[2u64] == b[2u64])
-    } else if n < 16u64 {
-        eq_long(a, b)
-    } else if n <= 32u64 {
+priv fn eq_lt4(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    let mlen: u64 = b.len()
+    if n == mlen && n > 0u64 && n < 4u64 {
+        let mid = n >> 1u64
+        let last = n - 1u64
+        ((a[0u64] ^ b[0u64]) | (a[mid] ^ b[mid]) | (a[last] ^ b[last])) == 0u8
+    } else {
+        (n | mlen) == 0u64
+    }
+}
+
+/// Overlapping 16-byte SIMD equality for `16..=32`-byte slices; total for all inputs, forwarding
+/// other lengths to `eq_long`. Kept within the cross-shard Tier-1 leaf ceiling.
+@inline
+@overflow(wrap)
+priv fn eq_16_32(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n == b.len() && n >= 16u64 && n <= 32u64 {
+        let t = n - 16u64
         let d: simd<u8, 16> = (std.simd.u8x16.load(a, 0u64) ^ std.simd.u8x16.load(b, 0u64))
-            | (std.simd.u8x16.load(a, n - 16u64) ^ std.simd.u8x16.load(b, n - 16u64));
-        (d != 0u8).bitmask() == 0u32
-    } else if n <= 64u64 {
-        let d: simd<u8, 32> = (std.simd.u8x32.load(a, 0u64) ^ std.simd.u8x32.load(b, 0u64))
-            | (std.simd.u8x32.load(a, n - 32u64) ^ std.simd.u8x32.load(b, n - 32u64));
+            | (std.simd.u8x16.load(a, t) ^ std.simd.u8x16.load(b, t))
         (d != 0u8).bitmask() == 0u32
     } else {
         eq_long(a, b)
     }
 }
 
-/// Whether `a` and `b` hold the same bytes: checks lengths first, returns `true` for empty slices,
-/// compares `4..=16` bytes inline with overlapping scalar loads, and delegates all other lengths
-/// to `eq_other` (which handles `1..=3` and `17..=64` bytes, forwarding longer pairs to `eq_long`).
+/// Overlapping 32-byte SIMD equality for `32..=64`-byte slices; total for all inputs, forwarding
+/// other lengths to `eq_long`. Kept within the cross-shard Tier-1 leaf ceiling so constant-length
+/// `33..=64`-byte calls fold to inline vector loads without a call.
+@inline
+@overflow(wrap)
+priv fn eq_gt32(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n == b.len() && n >= 32u64 && n <= 64u64 {
+        let t = n - 32u64
+        let d: simd<u8, 32> = (std.simd.u8x32.load(a, 0u64) ^ std.simd.u8x32.load(b, 0u64))
+            | (std.simd.u8x32.load(a, t) ^ std.simd.u8x32.load(b, t))
+        (d != 0u8).bitmask() == 0u32
+    } else {
+        eq_long(a, b)
+    }
+}
+
+/// Whether `a` and `b` hold the same bytes: checks lengths first, compares `0..=64` bytes with
+/// overlapping scalar and SIMD loads, and forwards longer pairs out of line to `eq_long`.
 @inline
 @overflow(wrap)
 pub fn std.bytes.eq(a: [u8], b: [u8]) -> bool {
-    let n: u64 = a.len();
+    let n: u64 = a.len()
     if n != b.len() {
         false
-    } else if n == 0u64 {
-        true
-    } else if n >= 8u64 && n <= 16u64 {
-        let t = n - 8u64;
-        ((std.bytes.load_u64_le(a, 0u64) ^ std.bytes.load_u64_le(b, 0u64))
-            | (std.bytes.load_u64_le(a, t) ^ std.bytes.load_u64_le(b, t))) == 0u64
-    } else if n >= 4u64 && n < 8u64 {
-        let t = n - 4u64;
-        ((std.bytes.load_u32_le(a, 0u64) ^ std.bytes.load_u32_le(b, 0u64))
-            | (std.bytes.load_u32_le(a, t) ^ std.bytes.load_u32_le(b, t))) == 0u32
+    } else if n <= 16u64 {
+        if n >= 8u64 {
+            let t = n - 8u64
+            ((std.bytes.load_u64_le(a, 0u64) ^ std.bytes.load_u64_le(b, 0u64))
+                | (std.bytes.load_u64_le(a, t) ^ std.bytes.load_u64_le(b, t))) == 0u64
+        } else if n >= 4u64 {
+            let t = n - 4u64
+            ((std.bytes.load_u32_le(a, 0u64) ^ std.bytes.load_u32_le(b, 0u64))
+                | (std.bytes.load_u32_le(a, t) ^ std.bytes.load_u32_le(b, t))) == 0u32
+        } else {
+            eq_lt4(a, b)
+        }
+    } else if n <= 32u64 {
+        eq_16_32(a, b)
     } else {
-        eq_other(a, b)
+        eq_gt32(a, b)
     }
 }
 

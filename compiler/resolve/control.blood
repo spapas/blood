@@ -1,17 +1,18 @@
 /// Control forms and the binders they open. Owned by the control child, with `pat.blood`.
 /// `expr` (the expressions child's dispatcher) sends these surface kinds here: `Match`, `Try`,
-/// `Is`, `LetPat`, `For`, `TailLoop`, `Recur`, `Break`, `Closure`, `Provide`, `List`,
-/// `Repeat`. Canonical shapes and scope rules are the codec's (`codec_expr_arms.blood`,
+/// `Is`, `For`, `TailLoop`, `Recur`, `Break`, `Closure`, `Provide`, `List`, `Repeat`
+/// (`LetPat` routes through `expr_control`'s iterative `let` loop and is still accepted here).
+/// Canonical shapes and scope rules are the codec's (`codec_expr_arms.blood`,
 /// `codec_expr_loops.blood`, `codec_expr_list.blood`, `codec_pattern_scope.blood`, and
 /// `expr_outlives` for an `is` binding over `&&` and an `if` branch). Spec: `control_spec.blood`.
 namespace blood.resolve;
 
-/// A `break` or `recur` with no loop in reach, refused while the source span still exists.
-/// The same code and message check's `loop_lifted` raises (loops.blood), which these shapes
-/// never reach: the seal codec's `Breaks`/`Continues` rules refuse their bytes first, as
-/// `internal_error: seal encode: malformed` (b3719).
-pub fn control_jump_lifted(at: blood.TextSpan, jump: str) -> blood.Rejected {
-    word_reject(blood.Code.RegionEscapeLoopControl, at, "`$jump` leaves a block its callee runs later as a function value (`fn(..)`); a `(..) -> ..` parameter expands the block where it is called")
+/// A `break` or `continue` outside every loop and closure (`.NoLoop`), refused while the source
+/// span still exists so the seal codec does not reject its bytes first as malformed. No closure
+/// body starts at `.NoLoop` (`control_closure_reach`); trailing blocks keep an enclosing loop in
+/// reach, and `blood.check`'s `loop_lifted` refuses a jump that would leave a closure.
+priv fn control_jump_outside_loop(at: blood.TextSpan, jump: str) -> blood.Rejected {
+    word_reject(.RegionEscapeLoopControl, at, "`$jump` can only be used inside a loop")
 }
 
 /// `c.s.exprs[e]`, one of the kinds above, as a node of `c.d.exprs`, its id reserved before its
@@ -21,7 +22,7 @@ pub fn control_jump_lifted(at: blood.TextSpan, jump: str) -> blood.Rejected {
 /// body takes `control_closure_reach`'s reading of it — a pipe literal's jumps resolve as written
 /// (check refuses a lifted one, b1654), a trailing block keeps the loop whose arity the codec keeps
 /// for it — and a `recur` outside every loop or with the wrong count is refused here, before the
-/// seal (b3719).
+/// seal (b3719). Callers must already hold one `enter_depth` step for `e`, as `expr` does.
 pub fn control(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
     let idx = e.index()
     let span = c.s.exprs[idx].span
@@ -35,16 +36,8 @@ pub fn control(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -> std.meta.Exp
             id
         }
         blood.SurfaceExprKind.LetPat { pat: p, ty: written, value, otherwise, body } => {
-            let id = reserve_expr(mut c)
-            let t = control_ty(mut c, written, blood.Open.LetType { expr: id.id.to_u32() })?
-            let v = expr(mut c, scope, value)?
-            let fallback = destructure_else(mut c, scope, otherwise)?
-            let inner = scope
-            let pattern = pat(mut c, mut inner, p, blood.PatRole.Test)?
-            if written is Option.None { destructure_open_ty(mut c, pattern, v, t) }
-            let bd = expr(mut c, inner, body)?
-            fill_expr(mut c, id, std.meta.ExprNode.Destructure { ty: t, value: v, else_body: fallback, pattern, body: bd })
-            id
+            let head = LetPatHead { pat: p, ty: written, value, otherwise }
+            expr_let_pat(mut c, scope, e, span, head, body)?
         }
         blood.SurfaceExprKind.Match { scrutinee, arms } => {
             let n = arms.len()
@@ -91,7 +84,7 @@ pub fn control(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -> std.meta.Exp
         blood.SurfaceExprKind.Recur { args } => {
             let n = args.len()
             match scope.reach {
-                LoopReach.NoLoop => fail control_jump_lifted(span, "continue")
+                .NoLoop => fail control_jump_outside_loop(span, "continue")
                 LoopReach.InClosure => ()
                 LoopReach.InLoop { arity } => if n != arity { fail blood.Rejected { diags: [blood.Diag { code: blood.Code.LoopArityMismatch, site: span_site(span), args: [blood.DiagArg.Num { n: arity }, blood.DiagArg.Num { n }] }] } }
             }
@@ -101,7 +94,7 @@ pub fn control(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -> std.meta.Exp
             id
         }
         blood.SurfaceExprKind.Break { value } => {
-            if scope.reach is LoopReach.NoLoop { fail control_jump_lifted(span, "break") }
+            if scope.reach is .NoLoop { fail control_jump_outside_loop(span, "break") }
             let id = reserve_expr(mut c)
             let bv = match value { Option.Some(v) => expr(mut c, scope, v)?, _ => unit_expr(mut c) }
             fill_expr(mut c, id, std.meta.ExprNode.Break { value: bv })
@@ -319,9 +312,69 @@ pub fn control_while(mut c: Ctx, scope: Scope, cond: blood.SurfaceExprId, body: 
 
 priv fn control_while_recur(mut c: Ctx) -> std.meta.Expr { let r = reserve_expr(mut c); fill_expr(mut c, r, std.meta.ExprNode.Recur { args: [] }); r }
 
-/// One body step still to unwind: a `let`, or a statement block whose tail is the next step.
+/// Surface fields of `SurfaceExprKind.LetPat` preceding its body expression.
+@derive(Copy)
+priv struct LetPatHead {
+    priv pat: blood.SurfacePatId
+    priv ty: Option<blood.SurfaceTyId>
+    priv value: blood.SurfaceExprId
+    priv otherwise: Option<blood.SurfaceExprId>
+}
+
+/// Resolved `LetPat` header awaiting its innermost body expression.
+@derive(Copy)
+priv struct LetPatFrame {
+    priv id: std.meta.Expr
+    priv ty: std.meta.Ty
+    priv value: std.meta.Expr
+    priv else_body: Option<std.meta.Expr>
+    priv pattern: std.meta.Pat
+}
+
+/// Resolve one `LetPat` header in wire preorder before its body, advancing `scope` with the
+/// pattern's bindings only after `value` and `otherwise` finish. `c.wire_extra` is raised to
+/// `child_wire_extra` only around expression children so types and patterns are not charged the
+/// chain's open frames (matching `Let`).
+priv fn control_let_pat_frame(
+    mut c: Ctx,
+    mut scope: Scope,
+    head: LetPatHead,
+    child_wire_extra: u64,
+) -> LetPatFrame fails { blood.Rejected, blood.Unsupported } {
+    let id = reserve_expr(mut c)
+    let t = control_ty(mut c, head.ty, blood.Open.LetType { expr: id.id.to_u32() })?
+    let prev_wire_extra = c.wire_extra
+    c.wire_extra = child_wire_extra
+    defer { c.wire_extra = prev_wire_extra }
+    let v = expr(mut c, scope, head.value)?
+    let fallback = destructure_else(mut c, scope, head.otherwise)?
+    c.wire_extra = prev_wire_extra
+    let pattern = pat(mut c, mut scope, head.pat, blood.PatRole.Test)?
+    if head.ty is .None { destructure_open_ty(mut c, pattern, v, t) }
+    LetPatFrame { id, ty: t, value: v, else_body: fallback, pattern }
+}
+
+/// Write the resolved `Destructure` node for `frame` once its `body` is built and return its id.
+priv fn control_let_pat_fill(mut c: Ctx, frame: LetPatFrame, body: std.meta.Expr) -> std.meta.Expr {
+    fill_expr(
+        mut c,
+        frame.id,
+        std.meta.ExprNode.Destructure {
+            ty: frame.ty,
+            value: frame.value,
+            else_body: frame.else_body,
+            pattern: frame.pattern,
+            body,
+        },
+    )
+    frame.id
+}
+
+/// One body step still to unwind: a `let`, a pattern `let`, or a statement block whose tail is
+/// the next step.
 priv enum WhileBodyFrame {
     Let { id: std.meta.Expr, ty: std.meta.Ty, value: std.meta.Expr, name: str }
+    LetPat { frame: LetPatFrame }
     Block { id: std.meta.Expr, stmts: Vec<std.meta.Expr> }
 }
 
@@ -355,6 +408,15 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
                 cur_scope = inner
                 continue
             }
+            blood.SurfaceExprKind.LetPat { pat: p, ty: written, value, otherwise, body: rest } => {
+                let head = LetPatHead { pat: p, ty: written, value, otherwise }
+                let frame = control_let_pat_frame(
+                    mut c, mut cur_scope, head, base_wire_extra + frames.len(),
+                )?
+                frames.push(.LetPat { frame })
+                cur = rest
+                continue
+            }
             blood.SurfaceExprKind.Block { stmts, tail } => {
                 let stmts_len = stmts.len()
                 if stmts_len == 0 {
@@ -364,21 +426,24 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
                     }
                     if tail is Option.Some(value) {
                         if value.index() >= c.s.exprs.len() { fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
-                        if c.s.exprs[value.index()].kind is blood.SurfaceExprKind.Let {
+                        if expr_is_let_head(c, value.index()) {
                             cur = value
                             continue
                         }
                     }
                 }
                 let id = reserve_expr(mut c)
-                let extra: u64 = if tail is Option.Some(value) && value.index() < c.s.exprs.len() && !(c.s.exprs[value.index()].kind is blood.SurfaceExprKind.Let) { 1 } else { 0 }
+                let extra: u64 = if tail is Option.Some(value)
+                    && value.index() < c.s.exprs.len()
+                    && !expr_is_let_head(c, value.index())
+                { 1 } else { 0 }
                 let out: Vec<std.meta.Expr> = if stmts_len + extra == 0 { [] } else { Vec.with_capacity<std.meta.Expr>(stmts_len + extra) }
                 c.wire_extra = base_wire_extra + frames.len()
                 for si in 0..stmts_len { out.push(expr(mut c, cur_scope, control_expr_at(c.s, ci, si, span)?)?) }
                 match tail {
                     Option.Some(value) => {
                         if value.index() >= c.s.exprs.len() { fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
-                        if c.s.exprs[value.index()].kind is blood.SurfaceExprKind.Let {
+                        if expr_is_let_head(c, value.index()) {
                             frames.push(WhileBodyFrame.Block { id, stmts: out })
                             c.wire_extra = base_wire_extra
                             cur = value
@@ -423,6 +488,7 @@ priv fn body_frames_unwind(mut c: Ctx, move frames: Vec<WhileBodyFrame>, tail: s
                 fill_expr(mut c, id, std.meta.ExprNode.Let { ty, value, name, body: out })
                 out = id
             }
+            WhileBodyFrame.LetPat { frame } => { out = control_let_pat_fill(mut c, frame, out) }
             WhileBodyFrame.Block { id, stmts } => {
                 fill_expr(mut c, id, std.meta.ExprNode.Block { stmts, has_tail: true, tail: out })
                 out = id
@@ -532,7 +598,11 @@ priv fn destructure_else(mut c: Ctx, scope: Scope, otherwise: Option<blood.Surfa
         }
     }
     if cur.index() < limit && (c.s.exprs[cur.index()].kind is blood.SurfaceExprKind.Assert { .. }) {
+        let prev_wire_extra = c.wire_extra
+        if c.depth + prev_wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(outer_span) }
         let id = reserve_expr_at(mut c, outer_span.lo, outer_span.hi)
+        c.wire_extra = prev_wire_extra + 1
+        defer { c.wire_extra = prev_wire_extra }
         let resolved = expr(mut c, scope, cur)?
         fill_expr(mut c, id, std.meta.ExprNode.Block { stmts: [], has_tail: true, tail: resolved })
         return Option.Some(id)
@@ -680,7 +750,20 @@ pub fn control_is_arena(c: Ctx, scope: Scope, item: blood.SurfaceArg, at: blood.
 /// can supply a layer. Keep the owner's full name so ingest can distinguish a
 /// file-private companion from a typo without making it visible to lookup.
 priv fn control_provider_expr(mut c: Ctx, scope: Scope, value: blood.SurfaceExprId) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
-    let e = expr(mut c, scope, value)?
+    let e = try { expr(mut c, scope, value)? } catch {
+        blood.Rejected { diags } => {
+            // No local can be a provider, nor own one as in `provide { Owner.Layer(1) }`: name neither.
+            let head = match c.s.exprs[value.index()].kind { .DotCall { recv, .. } => recv, _ => value }
+            if segments(c.s, head) is .Some(parts) {
+                let at = c.s.exprs[head.index()].span
+                if diags.any({ d => unbound_means_local(d) && d.site == span_site(at) }) {
+                    fail fail_unbound_mut(mut c, std.text.join(parts, "."), at, .Suggest)
+                }
+            }
+            fail blood.Rejected { diags }
+        }
+        _ => ?
+    }
     let (owner, leaf) = match c.d.exprs[e.id] {
         std.meta.ExprNode.EnumInit { ty, variant, .. } => (ty, variant.clone())
         std.meta.ExprNode.Call { callee, has_member, member, args, type_args } => {
@@ -708,7 +791,7 @@ priv fn control_provider_expr(mut c: Ctx, scope: Scope, value: blood.SurfaceExpr
         .None => item_private_target_label(c, target) ?? return e
     }
     let name = blood.declared_join(prefix, leaf)
-    let message = unknown_layer_message(name, near_bound(c, name))
+    let message = unknown_layer_message(name, near_bound_mut(mut c, name))
     fail blood.Rejected { diags: [blood.Diag { code: blood.Code.UnboundName, site: span_site(c.s.exprs[value.index()].span), args: [
         blood.DiagArg.Word { text: name }, blood.DiagArg.Word { text: message }
     ] }] }

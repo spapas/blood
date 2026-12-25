@@ -127,8 +127,8 @@ expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
 new_repo
 add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
+: > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
-: > "$repo/pkg/foo/workspace.blood"
 : > "$repo/pkg/foo/tests.blood"
 : > "$repo/pkg/foo/dup_a_tests.blood"
 : > "$repo/pkg/foo/dup_b_tests.blood"
@@ -830,7 +830,7 @@ printf 'pub fn foo<T: std.Clone>(v: Vec<T>) -> T\n' > "$repo/std/foo.blood"
 git -C "$repo" add std/foo.blood
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #11 rejects unlisted silent-clone pub fn (expected failure, got exit 0)"
-elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/lexicon.md" "$out"; then
+elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/style.md" "$out"; then
     ok "Check #11 rejects unlisted silent-clone pub fn"
 else
     no "Check #11 rejects unlisted silent-clone pub fn (output mismatch)"
@@ -2453,21 +2453,20 @@ let f: str = "call void @_exit_helper(i32 1)\ncall void @__blood_arena_foreign_e
    /* nested */ call void @_exit(i32 1) */
 BLOOD
 printf 'let a: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_crash_unwind.blood"
-printf 'let a: str = "refuse:~r  call void @_exit(i32 2)~r"\n' > "$repo/compiler/llvm/llvm_entry.blood"
 _i=1
 while [ "$_i" -le 5 ]; do
     printf 'let p%s: str = "call void @_exit(i32 101)\\n"\n' "$_i"
     _i=$((_i + 1))
 done > "$repo/compiler/llvm/llvm_rt_prelude.blood"
 printf 'let g: str = "  call void @_exit(i32 101)\\n"\n' > "$repo/compiler/llvm/llvm_type_glue.blood"
-printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
+printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
 printf 'let w: str = "define weak void @_exit(i32 %%c) noreturn #0 {\\n"\n' > "$repo/compiler/llvm/llvm_wasm_rt.blood"
 printf 'let t: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_tests.blood"
 printf 'let s: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_spec.blood"
 printf 'let m: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_bench.blood"
 git -C "$repo" add compiler/llvm
-expect_ok_grep "Check #14 passes at exact 16/16 pinned baseline and ignores non-calls/comments/tests" \
-    "ok   compiler/llvm @_exit calls (16 / cap 16 across 6 pinned file(s))" --strict
+expect_ok_grep "Check #14 passes at exact 14/14 pinned baseline and ignores non-calls/comments/tests" \
+    "ok   compiler/llvm @_exit calls (14 / cap 14 across 5 pinned file(s))" --strict
 if grep -qF "warn stale compiler/llvm @_exit ratchet" "$out"; then
     no "Check #14 should not warn at exact baseline"
 else
@@ -2549,191 +2548,7 @@ else
     no "Check #14 expected exit 2 on git grep failure (got rc=$_kz_rc)"
 fi
 
-# Check #15: base-src.v1 remap struct field-order pin.
-new_repo
-expect_ok_grep "Check #15 skips cleanly when base.blood and both target files are absent" \
-    "ok   base-src.v1 remap struct pins absent (skipped)" --strict
-
-write_el_base_pins() {
-    _r=$1
-    mkdir -p "$_r/compiler/bir" "$_r/compiler/llvm" "$_r/compiler/comptime/emit_lib_cache"
-    printf 'priv fn el_remap_stub() {}\n' > "$_r/compiler/comptime/emit_lib_cache/base.blood"
-    cat > "$_r/compiler/bir/types.blood" <<'BLOOD'
-// pub struct BirFnParam { wrong: u32 }
-/* pub struct BirField { /* nested */ wrong: u32 } */
-let decoy: str = "pub struct BirVariantDef { wrong: u32 }"
-let decoy_raw: str = r#"pub struct BirEnumDef { wrong: u32 }"#
-let decoy_blk: str = """
-pub struct BirFnParam { wrong: u32 }
-"""
-pub struct BirFnParamExtra { extra: u32 }
-priv fn ignored_inner() {
-    pub struct BirFnParam { inner_only: u32 }
-}
-pub struct BirFnParam { @compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention }
-pub struct BirField { name: str, ty: u32, align: u32 = 0, priv private: bool = false }
-pub struct BirVariantDef { name: str, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>> }
-pub struct BirEnumDef {
-    def: u32, // trailing comment with : and ,
-    /// doc comment with fake: u32,
-    variants: Vec<BirVariantDef>,
-    group: Vec<u32>,
-    repr: BirRepr = BirRepr.Default,
-    align: u32 = 0,
-    linear: bool = false,
-    copy: bool = false,
-}
-BLOOD
-    cat > "$_r/compiler/llvm/llvm_unit_input.blood" <<'BLOOD'
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
-pub struct UnitConstRef {
-    def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str> = Option<str>.None,
-    baked_bufs: Vec<UnitBakedBuf> = [],
-    static_scalar: Option<u64> = Option<u64>.None,
-    backing: ConstBacking = ConstBacking.Unknown,
-}
-pub struct UnitStructDef { def: u32, hash: LayoutHash, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, interior_mut: bool = false, copy: bool = false, label: str = "a: b, c } // /*" }
-pub struct UnitEnumDef { def: u32, hash: Option<LayoutHash>, group: Vec<u32>, variants: Vec<BirVariantDef>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false, label: str = r#"x: y, }"# }
-BLOOD
-}
-
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 passes on pinned 8 structs (55 fields) with comments/strings/attrs/decoys" \
-    "ok   base-src.v1 remap struct pins (8 struct(s), 55 field(s) in declaration order)" --strict
-
-# Single target file without base.blood is checked independently.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/comptime/emit_lib_cache/base.blood" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 checks a single present target file when base.blood is absent" \
-    "ok   base-src.v1 remap struct pins (4 struct(s), 16 field(s) in declaration order)" --strict
-
-# Added defaulted field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/copy: bool = false,/copy: bool = false, abi_tag: u8 = 0,/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added defaulted field" \
-    "compiler/bir/types.blood: BirEnumDef: expected [def,variants,group,repr,align,linear,copy], got [def,variants,group,repr,align,linear,copy,abi_tag]" --strict
-
-# Added required field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/caller_site: bool,/caller_site: bool, site_id: u32,/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added required field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitCallee: expected [" --strict
-
-# Removed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/, label: str = r#"x: y, }"#//' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches removed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitEnumDef: expected [def,hash,group,variants,repr,align,linear,copy,label], got [def,hash,group,variants,repr,align,linear,copy]" --strict
-
-# Renamed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/backing: ConstBacking/kind: ConstBacking/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches renamed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitConstRef: expected [def,const_sym,ty,static_text,baked_bufs,static_scalar,backing], got [def,const_sym,ty,static_text,baked_bufs,static_scalar,kind]" --strict
-
-# Reordered fields are caught (bind.Pack packs in declaration order).
-new_repo
-write_el_base_pins "$repo"
-sed 's/@compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention/convention: ParamConvention, ty: u32/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches reordered fields" \
-    "compiler/bir/types.blood: BirFnParam: expected [ty,convention], got [convention,ty]" --strict
-
-# Missing pinned struct in present file (including 0-byte empty file) fails closed.
-new_repo
-write_el_base_pins "$repo"
-grep -v '^pub struct BirField ' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when a present file is missing a pinned struct" \
-    "compiler/bir/types.blood: BirField: missing struct declaration" --strict
-
-new_repo
-mkdir -p "$repo/compiler/bir"
-: > "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on empty 0-byte target file" \
-    "compiler/bir/types.blood: BirFnParam: missing struct declaration" --strict
-
-# Missing target file when base.blood is present fails closed.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when base.blood exists and a target file is missing" \
-    "compiler/llvm/llvm_unit_input.blood: missing (required while compiler/comptime/emit_lib_cache/base.blood exists)" --strict
-
-# Duplicate struct declaration and non-record struct fail closed.
-new_repo
-write_el_base_pins "$repo"
-printf 'pub struct BirFnParam { ty: u32, convention: ParamConvention }\n' >> "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on duplicate pinned struct declaration" \
-    "compiler/bir/types.blood: BirFnParam: duplicate struct declaration (2 found)" --strict
-
-new_repo
-write_el_base_pins "$repo"
-sed 's/^pub struct BirField .*/pub struct BirField(str, u32)/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on non-record pinned struct" \
-    "compiler/bir/types.blood: BirField: expected [name,ty,align,private], got [<non-record>]" --strict
-
-# Symlink target file fails closed.
-new_repo
-write_el_base_pins "$repo"
-mv "$repo/compiler/bir/types.blood" "$repo/compiler/bir/real_types.blood"
-ln -s real_types.blood "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on symlink target file" \
-    "compiler/bir/types.blood: expected regular file" --strict
-
-# awk failure exits 2 even under --warn-only.
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-fake_el_awk=$work/fakeelawk
-mkdir -p "$fake_el_awk"
-cat > "$fake_el_awk/awk" <<'AWKWRAP'
-#!/bin/sh
-for a in "$@"; do
-    case "$a" in
-        *el_base_scan.awk)
-            printf 'fake-awk: simulated error\n' >&2
-            exit 2
-            ;;
-    esac
-done
-exec "$REAL_AWK" "$@"
-AWKWRAP
-chmod 0755 "$fake_el_awk/awk"
-REAL_AWK=$(command -v awk)
-_kz_rc=0
-(cd "$repo" && REAL_AWK="$REAL_AWK" PATH="$fake_el_awk:$PATH" sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
-if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-awk: simulated error" "$out"; then
-    ok "Check #15 fails closed with exit 2 under --warn-only when awk fails"
-else
-    no "Check #15 expected exit 2 on awk failure (got rc=$_kz_rc)"
-fi
-
-# Check #16: inline test declarations in shipped std/.
+# Check #16: inline test declarations in shipped std/ and compiler/.
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no std files" \
     "ok   no inline test declarations in shipped std/ (0 file(s))" --strict
@@ -2807,13 +2622,20 @@ expect_fail_grep "Check #16 scans shipped std/sub/foo_bench.blood" \
 
 new_repo
 mkdir -p "$repo/std/tests" "$repo/std/sub/tests"
-for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/workspace.blood; do
+for p in std/a_tests.blood std/a_test.blood std/a_spec.blood std/tests.blood std/tests/a.blood std/sub/tests/a.blood std/package.blood std/sub/package.blood; do
     printf 'namespace std;\ntest "excluded" {}\n' > "$repo/$p"
 done
 printf 'namespace std;\npub fn ok() -> u64 { 1 }\n' > "$repo/std/keep.blood"
 git -C "$repo" add std
 expect_ok_grep "Check #16 excludes is_test_file_path and manifest_data_file paths" \
     "ok   no inline test declarations in shipped std/ (1 file(s))" --strict
+
+new_repo
+mkdir -p "$repo/std"
+printf 'namespace std;\ntest "ws inline" {}\n' > "$repo/std/workspace.blood"
+git -C "$repo" add std
+expect_fail_grep "Check #16 scans shipped std/workspace.blood" \
+    "std/workspace.blood:2: inline test declaration in shipped std/ (move to *_tests.blood)" --strict
 
 new_repo
 mkdir -p "$repo/std/sys/poll"
@@ -3226,6 +3048,135 @@ if [ "$_kz_rc" -eq 2 ] && [ -f "$_cand_hit" ] && ! grep -qF "ok   no inline test
     ok "Check #16 fails closed with exit 2 on std_inline_cand_z redirection failure alongside NUL files"
 else
     no "Check #16 expected exit 2 on std_inline_cand_z redirection failure alongside NUL files (rc=$_kz_rc)"
+fi
+
+# Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
+# Check #10's two reserved `*_test.blood` runner paths).
+new_repo
+expect_ok_grep "Check #16 passes cleanly with no compiler files" \
+    "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict
+
+new_repo
+mkdir -p "$repo/compiler/tests" "$repo/compiler/codec/tests" "$repo/compiler/syntax" "$repo/compiler/sub"
+for p in compiler/a_tests.blood compiler/a_test.blood compiler/a_spec.blood compiler/tests.blood compiler/syntax/tests.blood compiler/tests/a.blood compiler/codec/tests/a.blood compiler/package.blood compiler/sub/package.blood; do
+    printf 'namespace compiler;\ntest "excluded" {}\n' > "$repo/$p"
+done
+printf 'namespace compiler;\n// \0\n' > "$repo/compiler/nul_tests.blood"
+printf 'namespace compiler;\npub fn ok() -> u64 { 1 }\n' > "$repo/compiler/keep.blood"
+printf 'namespace compiler;\ntest "ignored" {}\n' > "$repo/compiler/ignored.blood"
+printf 'namespace compiler;\ntest "gone" {}\n' > "$repo/compiler/gone.blood"
+printf 'compiler/ignored.blood\n' > "$repo/.gitignore"
+git -C "$repo" add .gitignore compiler
+rm "$repo/compiler/gone.blood"
+expect_ok_grep "Check #16 excludes compiler test, manifest, gitignored, and deleted files" \
+    "ok   no inline test declarations in shipped compiler/ (1 file(s))" --strict
+
+new_repo
+mkdir -p "$repo/compiler/sub" "$repo/compiler/eval" "$repo/compiler/drive"
+printf 'namespace compiler;\ntest "tracked" {}\n' > "$repo/compiler/bad.blood"
+printf 'namespace compiler;\ntest "nested" {}\n' > "$repo/compiler/sub/nested.blood"
+printf 'namespace compiler;\ntest "ws" {}\n' > "$repo/compiler/workspace.blood"
+printf 'namespace blood.eval;\ntest "runner1" {}\n' > "$repo/compiler/eval/interp_test.blood"
+printf 'namespace blood.drive;\ntest "runner2" {}\n' > "$repo/compiler/drive/cli_verdict_test.blood"
+printf 'namespace compiler;\ntest "other test" {}\n' > "$repo/compiler/eval/other_test.blood"
+git -C "$repo" add compiler
+printf 'namespace compiler;\ntest "untracked" {}\n' > "$repo/compiler/untracked.blood"
+_rc=0
+(cd "$repo" && sh "$tool" --strict >"$out" 2>&1) || _rc=$?
+if [ "$_rc" -eq 1 ] \
+    && grep -qF "ok   no inline test declarations in shipped std/ (0 file(s))" "$out" \
+    && grep -qF "FAIL inline test declaration in shipped compiler/ (6 line(s))" "$out" \
+    && grep -qF "compiler/bad.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/sub/nested.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/workspace.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/eval/interp_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/drive/cli_verdict_test.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && grep -qF "compiler/untracked.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && ! grep -qF "compiler/eval/other_test.blood" "$out" \
+    && ! grep -qF "ok   no inline test declarations in shipped compiler/" "$out"; then
+    ok "Check #16 catches tracked, untracked, workspace.blood, and reserved *_test runner inline tests in compiler/"
+else
+    no "Check #16 expected 6 inline test hits in compiler/ (rc=$_rc)"
+fi
+
+new_repo
+mkdir -p "$repo/compiler"
+printf '// \0\ntest "nul" {}\n' > "$repo/compiler/nul_1.blood"
+printf 'namespace compiler;\ntest "glob" {}\n' > "$repo/compiler/clean_[1].blood"
+printf 'namespace compiler;\n// \0\n' > "$repo/compiler/ok_tests.blood"
+GIT_LITERAL_PATHSPECS=1 git -C "$repo" add -- compiler/nul_1.blood 'compiler/clean_[1].blood' compiler/ok_tests.blood
+_rc=0
+(cd "$repo" && GIT_GLOB_PATHSPECS=1 sh "$tool" --strict >"$out" 2>&1) || _rc=$?
+if [ "$_rc" -eq 1 ] \
+    && grep -qF "FAIL NUL byte in shipped compiler/ (1 file(s))" "$out" \
+    && grep -qF "compiler/nul_1.blood: NUL byte in shipped compiler/ (1 byte(s); Check #16 refuses NUL bytes)" "$out" \
+    && ! grep -qF "compiler/nul_1.blood:2:" "$out" \
+    && grep -qF "FAIL inline test declaration in shipped compiler/ (1 line(s))" "$out" \
+    && grep -qF "compiler/clean_[1].blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)" "$out" \
+    && ! grep -qF "ok   no inline test declarations in shipped compiler/" "$out"; then
+    ok "Check #16 flags NUL bytes and glob-named inline tests in compiler/ while skipping *_tests.blood NUL"
+else
+    no "Check #16 expected NUL and glob-named hit in compiler/ (rc=$_rc)"
+fi
+
+new_repo
+mkdir -p "$repo/compiler"
+printf 'namespace compiler;\npub fn ok() -> u64 { 1 }\n' > "$repo/compiler/a.blood"
+git -C "$repo" add compiler/a.blood
+_kz_rc=0
+(cd "$repo" && REAL_GIT="$REAL_GIT" PATH="$fake_std_grep:$PATH" sh "$tool" --strict >"$out" 2>&1) || _kz_rc=$?
+if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-std-grep: simulated error" "$out" \
+    && ! grep -qF "ok   no inline test declarations in shipped compiler/" "$out"; then
+    ok "Check #16 fails closed with exit 2 when candidate git grep fails on compiler/"
+else
+    no "Check #16 expected exit 2 when candidate git grep fails on compiler/ (rc=$_kz_rc)"
+fi
+
+fake_comp_cand=$work/fake_comp_cand_sh
+mkdir -p "$fake_comp_cand"
+cat > "$fake_comp_cand/sh" <<'SHWRAP'
+#!/bin/sh
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "-c" ]; then
+    case "${3:-}" in
+        *compiler_inline_cand_z*)
+            rm -f "$5/compiler_inline_cand_z" && mkdir "$5/compiler_inline_cand_z" && : > "$FAKE_SH_HIT" || exit 99
+            ;;
+    esac
+fi
+exec "$REAL_SH" "$@"
+SHWRAP
+chmod 0755 "$fake_comp_cand/sh"
+_cand_hit=$work/comp_cand_hit; rm -f "$_cand_hit"
+_kz_rc=0
+(cd "$repo" && FAKE_SH_HIT="$_cand_hit" REAL_SH="$REAL_SH" PATH="$fake_comp_cand:$PATH" "$REAL_SH" "$tool" --strict >"$out" 2>&1) || _kz_rc=$?
+if [ "$_kz_rc" -eq 2 ] && [ -f "$_cand_hit" ] && ! grep -qF "ok   no inline test declarations in shipped compiler/" "$out"; then
+    ok "Check #16 fails closed with exit 2 on compiler_inline_cand_z redirection failure"
+else
+    no "Check #16 expected exit 2 on compiler_inline_cand_z redirection failure (rc=$_kz_rc)"
+fi
+
+new_repo
+mkdir -p "$repo/compiler"
+_nl_clean=$(printf 'compiler/ok\nline.blood')
+printf 'namespace compiler;\npub fn ok() -> u64 { 1 }\n' > "$repo/$_nl_clean"
+GIT_LITERAL_PATHSPECS=1 git -C "$repo" add -- "$_nl_clean"
+expect_ok_grep "Check #16 counts a newline-containing filename as 1 file" \
+    "ok   no inline test declarations in shipped compiler/ (1 file(s))" --strict
+_nl_bad=$(printf 'compiler/bad\nline.blood')
+_nl_nul=$(printf 'compiler/nul\nline.blood')
+printf 'namespace compiler;\ntest "nl" {}\n' > "$repo/$_nl_bad"
+printf '// \0\ntest "nl_nul" {}\n' > "$repo/$_nl_nul"
+GIT_LITERAL_PATHSPECS=1 git -C "$repo" add -- "$_nl_bad" "$_nl_nul"
+_rc=0
+(cd "$repo" && sh "$tool" --strict >"$out" 2>&1) || _rc=$?
+if [ "$_rc" -eq 1 ] \
+    && grep -qF "FAIL NUL byte in shipped compiler/ (1 file(s))" "$out" \
+    && grep -qF '  compiler/nul\nline.blood: NUL byte in shipped compiler/ (1 byte(s); Check #16 refuses NUL bytes)' "$out" \
+    && grep -qF "FAIL inline test declaration in shipped compiler/ (1 line(s))" "$out" \
+    && grep -qF '  compiler/bad\nline.blood:2: inline test declaration in shipped compiler/ (move to *_tests.blood)' "$out"; then
+    ok "Check #16 escapes newline-containing filenames and keeps exact counts"
+else
+    no "Check #16 expected escaped newline-containing diagnostics and counts (rc=$_rc)"
 fi
 
 # Check #17: dual-accept shim ratchet.

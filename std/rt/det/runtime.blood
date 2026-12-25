@@ -57,9 +57,6 @@ priv const DET_WORKER_RUN: u64 = 8u64
 priv const DET_WORKER_TASK: u64 = 16u64
 priv const DET_WORKER_TID: u64 = 24u64
 
-/// How many steps `det_worker_exit_step` has.
-priv const DET_EXIT_STEPS: u64 = 3u64
-
 /// How a `DetRuntime.run_workers` call ended.
 @derive(Copy, Eq, Show)
 pub enum DetRuntimeEnd {
@@ -133,17 +130,6 @@ priv const DET_PARTS_STATE_LIVE: u64 = 24u64
 priv const DET_PARTS_STATE_ALIGN: u64 = 32u64
 priv const DET_PARTS_THREADS_LIVE: u64 = 40u64
 
-/// Stack-pinned node on `TLS_UNWIND_CLEANUP_HEAD` (`[prev, code, env, depth]`, matching
-/// `CNODE_*`), so a trap that unwinds an `@export` frame runs `det_run_cleanup` while
-/// `det_run`'s frame is still live.
-@repr(C) @interior_mut
-priv struct DetCleanupNode {
-    prev: u64 = 0u64,
-    code: u64 = 0u64,
-    env: u64 = 0u64,
-    depth: u64 = 0u64,
-}
-
 /// The two `@c_fn` symbols below. Like `blood_rt_pool_entry` and `blood_rt_pool_hook`, both are
 /// internal runtime hooks emitted bare, with no trap boundary of their own, so each only forwards to
 /// a step-uncounted function that catches what it runs.
@@ -156,11 +142,10 @@ priv shareable extern service DetRuntimeSys {
 priv fn det_tls_slot_addr(slot: DetTlsSlot) -> u64 = @intrinsic("atomic_addr");
 priv fn det_answer_addr(out: DetAnswer) -> u64 = @intrinsic("atomic_addr");
 priv fn det_run_parts_addr(parts: DetRunParts) -> u64 = @intrinsic("atomic_addr");
-priv fn det_cleanup_node_addr(node: DetCleanupNode) -> u64 = @intrinsic("atomic_addr");
 
-/// Whether this thread can start a run: native code on Linux or macOS with a 512-byte `RtTls`.
+/// Whether this thread can start a run: native code on Linux or macOS, outside the BIR VM.
 pub fn det_runtime_supported() -> bool {
-    std.os.target_os() < 2u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512()
+    std.os.target_os() < 2 && std.perf.steps() == 0
 }
 
 /// Runs `entry(worker, ctx)` for every `worker` in `0..count` on its own OS thread, one at a time in
@@ -204,7 +189,7 @@ priv fn det_run_report(st: DetRunState) -> DetRunReport {
 /// Runs `job` on `count` workers from the calling (root) thread, then joins them and frees the run.
 ///
 /// Raising a trap skips every drop still due in this frame. Under an `@export` frame (`tracked`)
-/// a stack-pinned `DetCleanupNode` registers `det_run_cleanup` on `TLS_UNWIND_CLEANUP_HEAD`
+/// a stack-pinned [[CleanupNode]] registers `det_run_cleanup` on `TLS_UNWIND_CLEANUP_HEAD`
 /// before any cell is allocated, so a trap anywhere after that frees the run block, the
 /// `DetRunState` cell and a live state; when untracked the trap path runs `det_run_cleanup`
 /// itself before raising.
@@ -221,8 +206,8 @@ priv fn det_run(move init: DetRunState, count: u64, job: (u64, u64, u64)) -> Det
     let state_align = std.mem.align_of<DetRunState>()
     let parts = DetRunParts { state_align }
     let parts_a = det_run_parts_addr(parts)
-    let cnode = DetCleanupNode {}
-    let cnode_a = det_cleanup_node_addr(cnode)
+    let cnode = CleanupNode {}
+    let cnode_a = cleanup_node_addr(cnode)
     let cleanup = rt_job_parts_fn(|| -> () { det_run_cleanup(parts_a) })
     let cleanup_env: u64 = if cleanup.2 == 0u64 { 0u64 } else { cleanup.1 }
     let tracked = tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64
@@ -673,25 +658,13 @@ priv fn det_worker_boot_into(task_raw: u64, slot_a: u64) {
     rt_store_u64(slot_a, DET_TLS_HOOK_FP, det_hook_addr())
 }
 
-/// Step `step` of giving back what a worker thread holds. Each runs in its own trap boundary, so one
-/// that traps does not skip the rest: flush the caches, free an arena that flush left behind, then
-/// release the lockdep slot.
-priv fn det_worker_exit_step(step: u64) {
-    if step == 0u64 {
-        worker_teardown(true)
-    } else if step == 1u64 {
-        if rt_state_get(STATE_ARENA_BASE) != 0u64 { worker_teardown(false) }
-    } else if std.rt.lockdep_active_tls() {
-        std.rt.lockdep_thread_exit()
-    }
-}
-
 /// Runs the worker whose record is at `rec`: waits for its first turn, runs the entry job with a
 /// `DetTlsSlot` installed, passes the token on, and gives back what the thread holds. A trap caught
 /// on the way is recorded for the root thread to raise, unless an earlier one is.
 ///
-/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics, `JobSys.run` and
-/// `det_locked_run`, so no step check can trap while it holds the token or skip the teardown.
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics,
+/// [[rt_job_run_uncounted]], and `det_locked_run`, so no step check can trap while it holds the
+/// token or skip the teardown.
 @cold
 @overflow(wrap)
 pub fn det_worker_run(rec: u64) {
@@ -699,10 +672,6 @@ pub fn det_worker_run(rec: u64) {
     let task_raw = rt_load_u64(rec, DET_WORKER_TASK)
     let turn_a = rec + DET_WORKER_TURN
     let tls: u64 = rt_tls_addr<RtTls>()
-    let prev_box = rt_load_u64(tls, TLS_PENDING_BOX)
-    let prev_drop = rt_load_u64(tls, TLS_PENDING_DROP)
-    // Each job below reads and clears the trap code it leaves, so start from a clear one.
-    rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
 
     let turn = std.rt.atomic_load_at<u32>(turn_a, std.sync.Ordering.Acquire)
     while turn == DET_TURN_PARKED {
@@ -725,27 +694,15 @@ pub fn det_worker_run(rec: u64) {
         let slot_a = det_tls_slot_addr(slot)
         let boot = rt_job_parts_fn(|| -> () { det_worker_boot_into(task_raw, slot_a) })
         let boot_at: u64 = if boot.2 == 0u64 { 0u64 } else { boot.1 }
-        rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-        rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-        provide { JobSys } { JobSys.run(boot.0, boot_at) }
+        let trap = rt_job_run_uncounted(boot.0, boot_at)
         let _ = std.u64.black_box(boot.1)
-        let trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-        rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-        rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-        rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
         if trap == 0u32 && rt_load_u64(slot_a, DET_TLS_HOOK_FP) == 0u64 { trap = TRAP_ARENA_OUT_OF_MEMORY.to_u32() }
 
         if trap == 0u32 {
             let job_env = rt_load_u64(run, DET_RUN_JOB_ENV)
             let job_at: u64 = if rt_load_u64(run, DET_RUN_JOB_PAY) == 0u64 { 0u64 } else { job_env }
             rt_store_u64(tls, TLS_DET_SCHED, slot_a)
-            rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-            rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-            provide { JobSys } { JobSys.run(rt_load_u64(run, DET_RUN_JOB_CODE), job_at) }
-            trap = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-            rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-            rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-            rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
+            trap = rt_job_run_uncounted(rt_load_u64(run, DET_RUN_JOB_CODE), job_at)
             rt_store_u64(tls, TLS_DET_SCHED, 0u64)
         }
         let _ = std.u64.black_box(slot_a)
@@ -762,18 +719,12 @@ pub fn det_worker_run(rec: u64) {
     }
 
     let step: u64 = 0u64
-    while step < DET_EXIT_STEPS {
+    while step < WORKER_RELEASE_STEPS {
         let current = step
-        let leave = rt_job_parts_fn(|| -> () { det_worker_exit_step(current) })
+        let leave = rt_job_parts_fn({ => worker_release_step(current) })
         let leave_at: u64 = if leave.2 == 0u64 { 0u64 } else { leave.1 }
-        rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
-        rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
-        provide { JobSys } { JobSys.run(leave.0, leave_at) }
+        let trap = rt_job_run_uncounted(leave.0, leave_at)
         let _ = std.u64.black_box(leave.1)
-        let trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
-        rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
-        rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
-        rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
         if trap != 0u32 {
             let _ = std.rt.atomic_cas_at<u32>(
                 run + DET_RUN_TRAP, 0u32, trap, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
@@ -808,7 +759,6 @@ priv fn det_hook_addr() -> u64 {
 pub fn det_hook_run(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     if std.os.target_os() == 3u8 || run == 0u64 { return 0u64 }
     let tls: u64 = rt_tls_addr<RtTls>()
-    if (rt_load_u64(tls, TLS_FLAGS) & TLS_FLAG_EXT_512) == 0u64 { return 0u64 }
     let slot_a = rt_load_u64(tls, TLS_DET_SCHED)
     if slot_a == 0u64 { return 0u64 }
     rt_store_u64(tls, TLS_DET_SCHED, 0u64)

@@ -46,6 +46,7 @@ pub const std.sys.WIN_MENU_EVENT: u16 = 0x0008u16;
 pub const std.sys.WIN_FOCUS_EVENT: u16 = 0x0010u16;
 priv const WIN_ERROR_BROKEN_PIPE: u32 = 109u32;
 priv const WIN_ERROR_MORE_DATA: u32 = 234u32;
+priv const WIN_FILE_SHARE_READ_WRITE: u32 = 3
 priv const WIN_COMPUTER_NAME_DNS_HOSTNAME: u32 = 1u32;
 priv const WIN_WRITE_CHUNK_MAX: u64 = 0x7FFF_FFFFu64;
 priv const WIN_STDIN_ALL_CHUNK: u64 = 65536u64;
@@ -123,6 +124,10 @@ priv shareable extern service WinHostSys {
     fn get_console_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode";
     fn set_console_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode";
     fn get_number_of_console_input_events(handle: u64, mut count: u32) -> i32 = "GetNumberOfConsoleInputEvents";
+    fn get_console_screen_buffer_info(
+        handle: u64,
+        mut info: std.sys.WinConsoleScreenBufferInfo,
+    ) -> i32 = "GetConsoleScreenBufferInfo";
     fn get_computer_name_ex_w(name_type: u32, buf_ptr: Option<std.rt.WinPtr>, mut size: u32) -> i32 = "GetComputerNameExW";
     fn bcrypt_gen_random(alg: u64, buf_ptr: Option<std.rt.WinPtr>, len: u32, flags: u32) -> i32 = "BCryptGenRandom";
     fn set_waitable_timer(handle: u64, mut due_time: i64, period: i32, completion: Option<std.rt.WinPtr>, arg: Option<std.rt.WinPtr>, resume: i32) -> i32 = "SetWaitableTimer";
@@ -152,9 +157,13 @@ pub fn std.sys.win32_error_to_errno(err: u32) -> i32 {
         4u32 => std.os.EMFILE,
         5u32 | 16u32 | 19u32 | 32u32 | 33u32 | 82u32 | 1314u32 => std.os.EACCES,
         6u32 => std.os.EBADF,
-        8u32 | 14u32 => std.os.ENOMEM,
+        // Local/server storage, kernel pool, working-set, pagefile, commit, and quota exhaustion.
+        8u32 | 14u32 | 84u32 | 1130u32 | 1450u32 | 1451u32 | 1452u32 | 1453u32
+            | 1454u32 | 1455u32 | 1816u32 => std.os.ENOMEM,
         17u32 => std.os.EXDEV,
         21u32 | 997u32 => std.os.EAGAIN,
+        // ERROR_SHARING_BUFFER_EXCEEDED, ERROR_NO_MORE_SEARCH_HANDLES.
+        36u32 | 113u32 => std.os.ENFILE,
         39u32 | 112u32 | 1295u32 => std.os.ENOSPC,
         50u32 => std.os.ENOTSUP,
         80u32 | 183u32 => std.os.EEXIST,
@@ -165,7 +174,7 @@ pub fn std.sys.win32_error_to_errno(err: u32) -> i32 {
         170u32 => std.os.EBUSY,
         267u32 => std.os.ENOTDIR,
         995u32 => std.os.EINTR,
-        1460u32 => std.os.ETIMEDOUT,
+        258 | 1460 => std.os.ETIMEDOUT,
         1921u32 => std.os.ELOOP,
         _ => std.os.EIO,
     }
@@ -218,15 +227,12 @@ priv fn win_console_chunk_len(units: [u16], at: u64, total: u64, limit: u64) -> 
 
 /// Writes UTF-16 `wide[0..total]` to Windows console handle `h` via `WriteConsoleW`, chunking
 /// below the conhost heap ceiling and keeping surrogate pairs intact.
-priv fn win_write_console_wide(h: u64, wide: Vec<u16>, total: u64) fails { std.os.Errno } {
+priv fn win_write_console_wide(h: u64, wide: Vec<u16>, total: u64, mut at: u64) fails { std.os.Errno } requires at == 0 {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     let units: [u16] = wide.view_of()
-    loop (at: u64 = 0u64) {
-        if at >= total {
-            break ()
-        }
+    while at < total {
         let chunk_len: u64 = win_console_chunk_len(units, at, total, WIN_CONSOLE_CHUNK_WCHARS)
         let slice: [u16] = units[at..at + chunk_len]
         let written: u32 = 0u32
@@ -237,73 +243,46 @@ priv fn win_write_console_wide(h: u64, wide: Vec<u16>, total: u64) fails { std.o
             let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
         }
-        if written == 0u32 {
-            fail std.os.Errno { code: std.os.EPIPE }
-        }
-        continue(at + written.to_u64())
+        write_step(.Done(written.to_u64()), chunk_len, mut at)?
     }
+}
+
+/// Count only complete scalars after a short `WriteConsoleW`. A retry needs all
+/// four UTF-8 bytes to reconstruct a split surrogate pair.
+priv fn win_console_bytes_written(text: str, units: u64) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while count < units && at < text.len() {
+        let size = std.text.scalar_len(text.byte(at))
+        count += if size == 4 { 2 } else { 1 }
+        if count > units { break }
+        at += size
+    }
+    at
 }
 
 /// Writes all of `bytes` directly to raw Win32 handle `h`.
-/// Interactive consoles use surrogate-safe UTF-16 `WriteConsoleW` for valid UTF-8 so non-ASCII
-/// text is never garbled by legacy console code pages; redirected pipes/files (and raw binary
-/// bytes) fall back to chunked `WriteFile`.
+/// Interactive consoles emit valid UTF-8 segments via surrogate-safe UTF-16 `WriteConsoleW` so
+/// legacy console code pages never garble non-ASCII text, buffer `1..=3` trailing bytes of an
+/// incomplete UTF-8 scalar (or 1..=2 orphaned raw bytes after a partial flush failure) until the
+/// next `win_write_handle` console write on the same handle, and write redirected pipes/files (and
+/// invalid or orphaned raw bytes) through chunked `WriteFile`. A pending direct-handle console tail
+/// is preserved across writes to an unrelated redirected handle, and is discarded on a nonempty
+/// console write to a different handle, a nonempty redirected write reusing the same handle value,
+/// or process exit;
+/// `stdout`, `stderr`, and direct `win_write_handle` calls each keep their own tail.
 pub fn std.sys.win_write_handle(h: u64, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
-    if !(std.os.target() is .Windows) {
-        fail std.os.Errno { code: std.os.ENOSYS }
-    }
-    if h == 0u64 || h == WIN_INVALID_HANDLE {
-        fail std.os.Errno { code: std.os.EBADF }
-    }
-    let total: u64 = bytes.len
-    if total == 0u64 {
-        return
-    }
-    if win_handle_is_console(h) {
-        let valid_text: Option<str> = try {
-            Option.Some(std.bytes.to_str(bytes)?)
-        } catch {
-            std.Malformed { .. } => Option.None,
-        }
-        if valid_text is .Some(text) {
-            let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(text)
-            let units_len: u64 = wide.len() - 1u64
-            win_write_console_wide(h, wide, units_len)?
-            return
-        }
-    }
-    loop (at: u64 = 0u64) {
-        if at >= total {
-            break ()
-        }
-        let rem: u64 = total - at
-        let chunk_len: u64 = if rem > WIN_WRITE_CHUNK_MAX { WIN_WRITE_CHUNK_MAX } else { rem }
-        let slice: [u8] = bytes[at..at + chunk_len]
-        let written: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
-        let ok: i32 = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.write_file(
-                std.rt.win_opt_ptr(h),
-                std.rt.win_opt_ptr(win_u8_slice_ptr(slice)),
-                chunk_len.to_u32(),
-                mut written,
-                Option.None,
-            )
-        }
-        if ok == 0i32 {
-            let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
-        }
-        let wrote: u32 = std.rt.win_u32_out_value(written)
-        if wrote == 0u32 {
-            fail std.os.Errno { code: std.os.EPIPE }
-        }
-        continue(at + wrote.to_u64())
-    }
+    let at: u64 = 0
+    win_write_handle_slot(.Handle, h, bytes, mut at)?
 }
 
 /// Writes all of `bytes` to standard output (`fd == 1`) or standard error (`fd == 2`).
-/// Resolves the standard handle via `GetStdHandle` and delegates to `std.sys.win_write_handle`.
 priv fn win_write_std(fd: i32, bytes: [u8]) fails { std.os.Errno } {
+    let written: u64 = 0
+    win_write_std_progress(fd, bytes, mut written)?
+}
+
+priv fn win_write_std_progress(fd: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } requires written == 0 {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -314,8 +293,9 @@ priv fn win_write_std(fd: i32, bytes: [u8]) fails { std.os.Errno } {
     if bytes.len == 0u64 {
         return
     }
+    let slot: WinConsoleWriteSlot = if fd == 1 { .Stdout } else { .Stderr }
     let h: u64 = std.rt.win_opt_ptr_raw(provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_std_handle(std_id) })
-    provide { std.os.Libc } { std.sys.win_write_handle(h, bytes)? }
+    win_write_handle_slot(slot, h, bytes, mut written)?
 }
 
 /// Whether standard descriptor `fd` (`0`, `1`, or `2`) refers to an interactive Windows console.
@@ -332,35 +312,51 @@ priv fn win_is_tty(fd: i32) -> bool {
 }
 
 /// Computes the Win32 raw console input mode from `orig` by clearing processed input, canonical
-/// line buffering, and echo (`ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT`),
-/// keeping all other mode bits intact for clean restoration.
+/// line buffering, and echo (`ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT`)
+/// and setting `ENABLE_VIRTUAL_TERMINAL_INPUT` so Esc, arrow, and function keys arrive as VT
+/// sequences through `ReadConsoleW`. All other bits (including `ENABLE_QUICK_EDIT_MODE`,
+/// `ENABLE_EXTENDED_FLAGS`, and `ENABLE_WINDOW_INPUT`) stay untouched to preserve their behavior
+/// for `ReadConsoleW` callers in raw mode (`restore` always writes back saved `orig`).
 pub fn std.sys.win_tty_raw_input_mode(orig: u32) -> u32 {
     let clear: u32 = std.sys.WIN_ENABLE_PROCESSED_INPUT
         | std.sys.WIN_ENABLE_LINE_INPUT
         | std.sys.WIN_ENABLE_ECHO_INPUT
-    orig & ~clear
+    (orig & ~clear) | std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT
 }
 
-/// Checks that `pin` refers to an interactive Windows console input handle and returns its current
-/// `GetConsoleMode` flags. Fails `EBADF` for invalid handles (including `FILE_TYPE_UNKNOWN` with
-/// `ERROR_INVALID_HANDLE`) and `ENOTTY` for pipes, regular files, directories, sockets, null slots,
-/// console output handles, or non-console character devices such as `NUL`.
-priv fn win_tty_read_console_mode(pin: WinFdPin) -> u32 fails { std.os.Errno } {
+/// Returns `next` without `ENABLE_VIRTUAL_TERMINAL_INPUT` when `SetConsoleMode` rejected the
+/// newly added VT flag with `ERROR_INVALID_PARAMETER` (legacy console mode), or `None`.
+priv fn win_tty_raw_fallback_mode(orig: u32, next: u32, err: u32) -> Option<u32> {
+    if err == WIN_ERR_INVALID_PARAMETER
+        && (orig & std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT) == 0
+        && (next & std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT) != 0
+    {
+        return .Some(next & ~std.sys.WIN_ENABLE_VIRTUAL_TERMINAL_INPUT)
+    }
+    .None
+}
+
+/// Checks that `pin` refers to an interactive Windows console handle (input or output) and returns
+/// its current `GetConsoleMode` flags. Fails `EBADF` for invalid handles (including
+/// `FILE_TYPE_UNKNOWN` with `ERROR_INVALID_HANDLE`), `EACCES` when `GetConsoleMode` fails with
+/// `ERROR_ACCESS_DENIED` (console handle without read access), and `ENOTTY` for pipes, regular
+/// files, directories, sockets, null slots, or non-console character devices such as `NUL`.
+priv fn win_tty_console_mode(pin: WinFdPin) -> u32 fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
-    if !(pin.kind is std.os.WinFdKind.File) {
+    if !(pin.kind is .File) {
         fail std.os.Errno { code: std.os.ENOTTY }
     }
-    let h: u64 = pin.handle
-    if h == 0u64 || h == WIN_INVALID_HANDLE {
+    let h = pin.handle
+    if h == 0 || h == WIN_INVALID_HANDLE {
         fail std.os.Errno { code: std.os.EBADF }
     }
-    provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.set_last_error(0u32) }
-    let ty: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_type(h) }
+    provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.set_last_error(0) }
+    let ty = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_type(h) }
     if ty == WIN_FILE_TYPE_UNKNOWN {
-        let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        if gle == WIN_ERROR_INVALID_HANDLE {
+        let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if gle == WIN_ERR_INVALID_HANDLE {
             fail std.os.Errno { code: std.os.EBADF }
         }
         fail std.os.Errno { code: std.os.ENOTTY }
@@ -368,33 +364,200 @@ priv fn win_tty_read_console_mode(pin: WinFdPin) -> u32 fails { std.os.Errno } {
     if ty != WIN_FILE_TYPE_CHAR {
         fail std.os.Errno { code: std.os.ENOTTY }
     }
-    let mode: u32 = 0u32
-    if provide { WinHostSys } { WinHostSys.get_console_mode(h, mut mode) == 0i32 } {
-        fail std.os.Errno { code: std.os.ENOTTY }
-    }
-    // Reject console output (screen-buffer) handles so raw_mode/restore never clear output flags.
-    let pending_events: u32 = 0u32
-    if provide { WinHostSys } { WinHostSys.get_number_of_console_input_events(h, mut pending_events) == 0i32 } {
+    let mode: u32 = 0
+    if provide { WinHostSys } { WinHostSys.get_console_mode(h, mut mode) == 0 } {
+        let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if gle == WIN_ERR_ACCESS_DENIED {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
         fail std.os.Errno { code: std.os.ENOTTY }
     }
     mode
 }
 
+/// Whether validated Windows console handle `h` is a console input buffer rather than a screen
+/// buffer.
+priv fn win_tty_is_input_handle(h: u64) -> bool {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    let pending_events: u32 = 0
+    provide { WinHostSys } {
+        WinHostSys.get_number_of_console_input_events(h, mut pending_events) != 0
+    }
+}
+
+/// Checks that `pin` refers to an interactive Windows console input handle and returns its current
+/// `GetConsoleMode` flags, rejecting console output (screen-buffer) handles with `ENOTTY` so
+/// `raw_mode` and `restore` never alter output flags.
+priv fn win_tty_read_console_mode(pin: WinFdPin) -> u32 fails { std.os.Errno } {
+    let mode = win_tty_console_mode(pin)?
+    if !win_tty_is_input_handle(pin.handle) {
+        fail std.os.Errno { code: std.os.ENOTTY }
+    }
+    mode
+}
+
+/// Returns a zero-initialized `WinConsoleScreenBufferInfo` for `GetConsoleScreenBufferInfo`.
+priv fn win_tty_screen_buffer_info_zero() -> std.sys.WinConsoleScreenBufferInfo {
+    std.sys.WinConsoleScreenBufferInfo {
+        size_x: 0,
+        size_y: 0,
+        cur_x: 0,
+        cur_y: 0,
+        attrs: 0,
+        win_left: 0,
+        win_top: 0,
+        win_right: 0,
+        win_bottom: 0,
+        max_x: 0,
+        max_y: 0,
+    }
+}
+
+/// Extracts the visible console viewport from `info.srWindow` (`Right - Left + 1` columns,
+/// `Bottom - Top + 1` rows; pixel fields are `0`). Never uses scrollback `dwSize`. Returns
+/// `None` when any corner coordinate is negative or inverted (`Right < Left` or `Bottom < Top`).
+priv fn win_tty_winsize_from_info(
+    info: std.sys.WinConsoleScreenBufferInfo,
+) -> Option<std.sys.Winsize> {
+    if info.win_left < 0
+        || info.win_top < 0
+        || info.win_right < info.win_left
+        || info.win_bottom < info.win_top
+    {
+        return .None
+    }
+    let cols = info.win_right.to_i32() - info.win_left.to_i32() + 1
+    let rows = info.win_bottom.to_i32() - info.win_top.to_i32() + 1
+    .Some(std.sys.Winsize {
+        rows: rows.to_u16(),
+        cols: cols.to_u16(),
+        x_pixels: 0,
+        y_pixels: 0,
+    })
+}
+
+/// Maps a `GetConsoleScreenBufferInfo` or `CONOUT$` `CreateFileW` Win32 error code to `Errno`,
+/// translating invalid or missing console handles to `ENOTTY`.
+priv fn win_tty_winsize_errno(err: u32) -> i32 {
+    if err == WIN_ERR_INVALID_HANDLE
+        || err == WIN_ERR_INVALID_FUNCTION
+        || err == WIN_ERR_FILE_NOT_FOUND
+    {
+        return std.os.ENOTTY
+    }
+    std.sys.win32_error_to_errno(err)
+}
+
+/// Opens the attached console's active screen buffer (`CONOUT$`) read-only without inheritance
+/// and reads its `CONSOLE_SCREEN_BUFFER_INFO`. Fails `ENOTTY` when no active screen buffer
+/// is available.
+priv fn win_tty_query_conout_info() -> std.sys.WinConsoleScreenBufferInfo fails {
+    std.os.Errno,
+} {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let name_stk = std.sys.WinWideScratch { units: [0; 272] }
+    let name_heap: Vec<u16> = Vec.new()
+    let name_enc = std.sys.win_encode_wide_nul_into("CONOUT$", mut name_stk, mut name_heap)
+    let name_ptr = match name_enc.storage {
+        .Stack => win_host_wide_scratch_addr(name_stk),
+        .Heap => win_u16_slice_ptr(name_heap.view_of()),
+    }
+    let conout = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.create_file_w(
+            std.rt.win_opt_ptr(name_ptr),
+            WIN_GENERIC_READ,
+            WIN_FILE_SHARE_READ_WRITE,
+            .None,
+            WIN_OPEN_EXISTING,
+            0,
+            0,
+        )
+    }
+    assert name_enc.storage is .Stack
+    assert name_stk.units[7] == 0
+    if conout == 0 || conout == WIN_INVALID_HANDLE {
+        let err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        fail std.os.Errno { code: win_tty_winsize_errno(err) }
+    }
+    defer {
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(conout) }
+    }
+    let info = win_tty_screen_buffer_info_zero()
+    let ok = provide { WinHostSys } {
+        WinHostSys.get_console_screen_buffer_info(conout, mut info) != 0
+    }
+    if !ok {
+        let err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        fail std.os.Errno { code: win_tty_winsize_errno(err) }
+    }
+    info
+}
+
+/// Returns the visible console viewport size (`srWindow`) for Windows descriptor `raw`. Console
+/// output handles are queried directly; validated console input handles query `CONOUT$`. Fails
+/// `ENOSYS` on non-Windows targets, `EBADF` for invalid descriptors, `EACCES` for console handles
+/// without read access, `ENOTTY` for non-console descriptors, and `EIO` when
+/// `win_tty_winsize_from_info` returns `None` for negative or inverted `srWindow` coordinates.
+pub fn std.rt.win_tty_winsize(raw: i32) -> std.sys.Winsize fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let pin = win_fd_pin(raw)?
+    defer win_fd_unpin(move pin)
+    let _ = win_tty_console_mode(pin)?
+    let info = win_tty_screen_buffer_info_zero()
+    let ok = provide { WinHostSys } {
+        WinHostSys.get_console_screen_buffer_info(pin.handle, mut info) != 0
+    }
+    if !ok {
+        let err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if !win_tty_is_input_handle(pin.handle) {
+            fail std.os.Errno { code: win_tty_winsize_errno(err) }
+        }
+        info = win_tty_query_conout_info()?
+    }
+    let .Some(ws) = win_tty_winsize_from_info(info) else {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    ws
+}
+
 /// Switches Windows console descriptor `raw` into raw mode and returns the prior `u32` console
-/// mode packed in `TtyMode.words[0]` for `win_tty_restore`.
+/// mode packed in `TtyMode.words[0]` for `win_tty_restore`. Retries once without
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` when `SetConsoleMode` rejects the newly added bit with
+/// `ERROR_INVALID_PARAMETER` on a legacy console host. On failure, captures the final Win32 error
+/// and best-effort restores `orig` before propagating the mapped `Errno`.
 priv fn win_tty_raw_mode(raw: i32) -> std.sys.TtyMode fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
-    let pin: WinFdPin = win_fd_pin(raw)?
+    let pin = win_fd_pin(raw)?
     defer win_fd_unpin(move pin)
-    let orig: u32 = win_tty_read_console_mode(pin)?
-    let next: u32 = std.sys.win_tty_raw_input_mode(orig)
-    if provide { WinHostSys } { WinHostSys.set_console_mode(pin.handle, next) == 0i32 } {
-        let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+    let orig = win_tty_read_console_mode(pin)?
+    let next = std.sys.win_tty_raw_input_mode(orig)
+    if provide { WinHostSys } { WinHostSys.set_console_mode(pin.handle, next) == 0 } {
+        let err = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        let final_err: Option<u32> = if win_tty_raw_fallback_mode(orig, next, err) is .Some(fb) {
+            if provide { WinHostSys } { WinHostSys.set_console_mode(pin.handle, fb) != 0 } {
+                .None
+            } else {
+                .Some(provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() })
+            }
+        } else {
+            .Some(err)
+        }
+        if final_err is .Some(code) {
+            // `SetConsoleMode` stores the new mode before validating compatibility on Windows, so
+            // restore `orig` best-effort after saving the error code to propagate.
+            let _ = provide { WinHostSys } { WinHostSys.set_console_mode(pin.handle, orig) }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(code) }
+        }
     }
-    std.sys.TtyMode { words: [orig.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+    std.sys.TtyMode { words: [orig.to_u64(), 0, 0, 0, 0, 0, 0, 0, 0] }
 }
 
 /// Restores a Windows console mode previously returned by `win_tty_raw_mode` on descriptor `raw`.
@@ -611,7 +774,7 @@ priv fn win_hostname() -> str fails { std.sys.IoError } {
 }
 
 /// Appends `n` cryptographic random bytes from `BCryptGenRandom` to `out`, wiping the scratch
-/// arena buffer on every exit path.
+/// stack buffer on every exit path.
 priv fn win_random_into(n: u64, mut out: Vec<u8>) fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -619,27 +782,25 @@ priv fn win_random_into(n: u64, mut out: Vec<u8>) fails { std.os.Errno } {
     if n == 0u64 {
         return
     }
+    let raw = [0u8; 256]
     loop (left: u64 = n) {
         if left == 0u64 {
             break ()
         }
-        let step: u64 = if left > 4096u64 { 4096u64 } else { left }
-        provide { std.mem.Arena } {
-            let part: [u8] = std.slice.new<u8>(step, 0u8)
-            defer std.mem.volatile_zero(mut part)
-            let status: i32 = provide { WinHostSys } {
-                WinHostSys.bcrypt_gen_random(
-                    0u64,
-                    std.rt.win_opt_ptr(win_u8_slice_ptr(part)),
-                    step.to_u32(),
-                    WIN_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                )
-            }
-            if status != 0i32 {
-                fail std.os.Errno { code: std.os.EIO }
-            }
-            out.push_bytes(part)
+        let step: u64 = if left > raw.len() { raw.len() } else { left }
+        defer std.mem.volatile_zero(mut raw[0..step])
+        let status: i32 = provide { WinHostSys } {
+            WinHostSys.bcrypt_gen_random(
+                0u64,
+                std.rt.win_opt_ptr(win_u8_slice_ptr(raw)),
+                step.to_u32(),
+                WIN_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
         }
+        if status != 0i32 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        out.push_bytes(raw[0..step])
         continue(left - step)
     }
 }
@@ -649,26 +810,20 @@ priv fn win_random_u64() -> u64 fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
-    provide { std.mem.Arena } {
-        let raw: [u8] = std.slice.new<u8>(8u64, 0u8)
-        defer std.mem.volatile_zero(mut raw)
-        let status: i32 = provide { WinHostSys } {
-            WinHostSys.bcrypt_gen_random(
-                0u64,
-                std.rt.win_opt_ptr(win_u8_slice_ptr(raw)),
-                8u32,
-                WIN_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        }
-        if status != 0i32 {
-            fail std.os.Errno { code: std.os.EIO }
-        }
-        let v: u64 = 0u64
-        for i in 0u64..8u64 {
-            v = (v << 8u64) | raw[i].to_u64()
-        }
-        v
+    let raw = [0u8; 8]
+    defer std.mem.volatile_zero(mut raw)
+    let status: i32 = provide { WinHostSys } {
+        WinHostSys.bcrypt_gen_random(
+            0u64,
+            std.rt.win_opt_ptr(win_u8_slice_ptr(raw)),
+            8u32,
+            WIN_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
     }
+    if status != 0i32 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    std.bytes.load_u64_be(raw, 0)
 }
 
 /// Converts a nanosecond sleep duration to a negative relative Win32 waitable-timer due time in

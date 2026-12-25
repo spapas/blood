@@ -74,7 +74,8 @@ pub fn stage_constant(s: State, from: StageMark, fallback: blood.Site) fails { b
     }
     for i in from.blocks..s.b.blocks.len() {
         match s.b.blocks[i].term {
-            blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Return | blood.cfg.Term.Unreachable | blood.cfg.Term.Open => ()
+            blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Return | blood.cfg.Term.Unreachable
+            | blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck } | blood.cfg.Term.Open => ()
             _ => fail gap(stage_span_site(stage_nearest_span(s, i, true), fallback), blood.Feature.ConstCall)
         }
     }
@@ -110,7 +111,8 @@ pub fn stage_rule_total(s: State, fallback: blood.Site) fails { blood.Unsupporte
     }
     for i in 0..s.b.blocks.len() {
         let ok = s.b.blocks[i].loop_head is Option.None && match s.b.blocks[i].term {
-            blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Return | blood.cfg.Term.Unreachable => true
+            blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Return | blood.cfg.Term.Unreachable
+            | blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck } => true
             _ => false
         }
         if !ok { fail missing(stage_span_site(stage_nearest_span(s, i, true), fallback), blood.Construct.Totality) }
@@ -210,19 +212,42 @@ pub fn stage_body(env: Env, mut s: State, body: std.meta.Expr) fails { blood.Rej
 }
 
 priv fn stage_is_unit_fn(env: Env, s: State) -> bool {
-    let is_fn = env.subject_kind is (SubjectKind.TopFn | SubjectKind.ImplOp | SubjectKind.LayerOp)
+    let is_unit_subject = env.subject_kind is (.TopFn | .ImplOp | .LayerOp | .Test)
     let ri = blood.Ordinal.index(s.ret)
-    is_fn && ri < s.b.g.types.nodes.len() && s.b.g.types.nodes[ri] is blood.TyNode.Unit
+    is_unit_subject && ri < s.b.g.types.nodes.len() && s.b.g.types.nodes[ri] is .Unit
 }
 
 @derive(Copy)
 priv enum StageSite { Tail, Return }
 
-/// Whether `target_id` is reached from `root`: `Tail` follows only tail positions; `Return`
-/// walks the listed control-flow forms outside closures (skipping `Provide` and non-control-flow
-/// nodes such as `Call` and `Binary`) and counts each `return` node and its value's tail.
-priv fn stage_site_reaches(d: blood.Def, root: std.meta.Expr, target_id: u64, mode: StageSite) -> bool {
-    let tail_only = mode is StageSite.Tail
+@derive(Copy)
+priv enum StageDbg { Skip, Enter }
+
+@derive(Copy)
+priv enum StageReturnSite { Direct, ViaDbg }
+
+priv fn stage_is_std_dbg(env: Env, callee: std.meta.Def) -> bool {
+    if callee.id >= env.d.refs.len() { return false }
+    match env.d.refs[callee.id] {
+        .External { slot } => call_sig_is(env, blood.SlotPath { slots: [slot] }, "std.dbg"),
+        _ => false,
+    }
+}
+
+/// Whether `target_id` is reached from `root`: `Tail` follows only tail positions (and
+/// `std.dbg`'s value argument when `dbg` is `Enter` and `type_args` is empty); `Return` walks the
+/// listed control-flow forms outside closures (skipping `Provide` and non-control-flow nodes such
+/// as `Call` and `Binary`) and counts each `return` node and its value's tail.
+priv fn stage_site_reaches(
+    env: Env,
+    root: std.meta.Expr,
+    target_id: u64,
+    mode: StageSite,
+    dbg: StageDbg,
+) -> bool {
+    let d = env.d
+    let tail_only = mode is .Tail
+    let enter_dbg = dbg is .Enter
     let stack: Vec<u64> = [root.id]
     let seen: Set<u64> = Set.new()
     while stack.len() > 0 {
@@ -230,9 +255,17 @@ priv fn stage_site_reaches(d: blood.Def, root: std.meta.Expr, target_id: u64, mo
         if tail_only && id == target_id { return true }
         if id >= d.exprs.len() || !seen.insert(id) { continue }
         match d.exprs[id] {
+            .Call { callee, type_args, has_member: false, args, .. } if tail_only => {
+                if enter_dbg && type_args.len() == 0 && args.len() > 0
+                    && stage_is_std_dbg(env, callee) {
+                    stack.push(args[0].value.id)
+                }
+            },
             std.meta.ExprNode.Closure { .. } => (),
             std.meta.ExprNode.Return { value } if !tail_only => {
-                if id == target_id || stage_site_reaches(d, value, target_id, StageSite.Tail) { return true }
+                if id == target_id || stage_site_reaches(env, value, target_id, .Tail, dbg) {
+                    return true
+                }
                 stack.push(value.id)
             },
             std.meta.ExprNode.Let { value, body, .. } => {
@@ -316,58 +349,132 @@ priv fn stage_site_reaches(d: blood.Def, root: std.meta.Expr, target_id: u64, mo
     false
 }
 
-priv fn stage_is_return_value_site(d: blood.Def, root: std.meta.Expr, target_id: u64) -> bool {
-    stage_site_reaches(d, root, target_id, StageSite.Tail) || stage_site_reaches(d, root, target_id, StageSite.Return)
+priv fn stage_site_reaches_any(
+    env: Env,
+    root: std.meta.Expr,
+    target_id: u64,
+    dbg: StageDbg,
+) -> bool {
+    stage_site_reaches(env, root, target_id, .Tail, dbg)
+        || stage_site_reaches(env, root, target_id, .Return, dbg)
 }
 
-priv fn stage_spell_simple_node(types: blood.Types, idx: u64, depth: u64) -> Option<str> {
-    if idx >= types.nodes.len() || depth > 16 { return Option.None }
+priv fn stage_return_value_site(
+    env: Env,
+    root: std.meta.Expr,
+    target_id: u64,
+) -> Option<StageReturnSite> {
+    if stage_site_reaches_any(env, root, target_id, .Skip) {
+        if target_id < env.d.exprs.len()
+            && env.d.exprs[target_id] is .Call { callee, has_member: false, .. }
+            && stage_is_std_dbg(env, callee) {
+            return .Some(.ViaDbg)
+        }
+        return .Some(.Direct)
+    }
+    if stage_site_reaches_any(env, root, target_id, .Enter) { return .Some(.ViaDbg) }
+    .None
+}
+
+/// Bounds for the unit-return hint's inline type spelling. `check` loads before `drive-core` in
+/// `compiler/package.blood`, so it cannot call `blood.drive_core.spell_ty`; these depth, step, and
+/// byte limits are sized for a one-line `-> T` suggestion (cycles hit `STAGE_SPELL_MAX_DEPTH`).
+priv const STAGE_SPELL_MAX_DEPTH: u64 = 16
+priv const STAGE_SPELL_MAX_STEPS: u64 = 64
+priv const STAGE_SPELL_MAX_BYTES: u64 = 256
+
+priv struct StageSpell {
+    priv out: str = ""
+    priv steps: u64 = 0
+}
+
+priv fn StageSpell.push(mut st: StageSpell, text: str) -> bool {
+    let n = text.len()
+    if n > STAGE_SPELL_MAX_BYTES || st.out.len() > STAGE_SPELL_MAX_BYTES - n { return false }
+    st.out.push(text)
+    true
+}
+
+priv fn StageSpell.wrapped(mut st: StageSpell, types: blood.Types, open: str, elem: blood.TyId, close: str, depth: u64) -> bool {
+    st.push(open) && st.node(types, blood.Ordinal.index(elem), depth) && st.push(close)
+}
+
+priv fn StageSpell.node(mut st: StageSpell, types: blood.Types, idx: u64, depth: u64) -> bool {
+    if idx >= types.nodes.len() || depth > STAGE_SPELL_MAX_DEPTH || st.steps >= STAGE_SPELL_MAX_STEPS { return false }
+    st.steps += 1
+    let next = depth + 1
     match types.nodes[idx] {
-        blood.TyNode.Unit => Option.Some("()"),
-        blood.TyNode.Never => Option.Some("!"),
-        blood.TyNode.Bool => Option.Some("bool"),
-        blood.TyNode.Str => Option.Some("str"),
-        blood.TyNode.Int { signed, bits } => {
+        .Unit => st.push("()")
+        .Never => st.push("!")
+        .Bool => st.push("bool")
+        .Str => st.push("str")
+        .Int { signed, bits } => {
             let pfx = if signed { "i" } else { "u" }
-            Option.Some("$pfx$bits")
-        },
-        blood.TyNode.Float { bits } => Option.Some("f$bits"),
-        blood.TyNode.Slice { elem } => match stage_spell_simple_node(types, blood.Ordinal.index(elem), depth + 1) {
-            Option.Some(e) => Option.Some("[$e]"),
-            Option.None => Option.None,
-        },
-        blood.TyNode.Array { elem, len } => match stage_spell_simple_node(types, blood.Ordinal.index(elem), depth + 1) {
-            Option.Some(e) => Option.Some("[$e; $len]"),
-            Option.None => Option.None,
-        },
-        blood.TyNode.View { elem } => match stage_spell_simple_node(types, blood.Ordinal.index(elem), depth + 1) {
-            Option.Some(e) => Option.Some("view $e"),
-            Option.None => Option.None,
-        },
-        blood.TyNode.Mut { elem } => match stage_spell_simple_node(types, blood.Ordinal.index(elem), depth + 1) {
-            Option.Some(e) => Option.Some("mut $e"),
-            Option.None => Option.None,
-        },
-        blood.TyNode.Tuple { items } => {
-            let parts: Vec<str> = []
-            for it in items {
-                let Option.Some(sp) = stage_spell_simple_node(types, blood.Ordinal.index(it), depth + 1) else { return Option.None }
-                parts.push(sp)
+            st.push("$pfx$bits")
+        }
+        .Float { bits } => st.push("f$bits")
+        .Slice { elem } => st.wrapped(types, "[", elem, "]", next)
+        .Array { elem, len } => st.wrapped(types, "[", elem, "; $len]", next)
+        .View { elem } => st.wrapped(types, "view ", elem, "", next)
+        .Mut { elem } => st.wrapped(types, "mut ", elem, "", next)
+        .Tuple { items } => {
+            if !st.push("(") { return false }
+            let n = items.len()
+            for i in 0..n {
+                if i > 0 && !st.push(", ") { return false }
+                if !st.node(types, blood.Ordinal.index(items[i]), next) { return false }
             }
-            let joined = std.text.join(parts, ", ")
-            if items.len() == 1 { Option.Some("($joined,)") } else { Option.Some("($joined)") }
-        },
-        _ => Option.None,
+            (n != 1 || st.push(",")) && st.push(")")
+        }
+        _ => false
     }
 }
 
-priv fn stage_enrich_unit_return_diag(d: blood.Def, body: std.meta.Expr, diag: blood.Diag) -> blood.Diag {
+/// Spell a simple built-in type for the unit-return hint, or `None` when it is unsupported, out
+/// of bounds, or exceeds `STAGE_SPELL_MAX_{DEPTH,STEPS,BYTES}` (including cycles, which hit the
+/// depth cap).
+priv fn stage_spell_simple(types: blood.Types, idx: u64) -> Option<str> {
+    let st = StageSpell {}
+    if st.node(types, idx, 0) { .Some(st.out) } else { .None }
+}
+
+priv fn stage_unit_return_msg(
+    kind: SubjectKind,
+    hit: StageReturnSite,
+    spelled: str,
+) -> str {
+    let semi = "(a trailing `;` still returns the last expression)"
+    let head = if kind is .Test {
+        "a test body returns `()`"
+    } else {
+        "this function's return type is `()` (omitting `-> T` defaults to `()`)"
+    }
+    let via = if hit is .ViaDbg { ", and `dbg(x)` returns its argument" } else { "" }
+    match (kind, hit) {
+        (.Test, .ViaDbg) => "$head$via: discard it with `let _ = dbg(...)` $semi"
+        (.Test, .Direct) => "$head: discard this value with `let _ = ...` $semi"
+        (_, .ViaDbg) => {
+            let add = "add `-> $spelled` to the signature to return it"
+            "$head$via: $add, or discard it with `let _ = dbg(...)` $semi"
+        }
+        (_, .Direct) => {
+            let add = "add `-> $spelled` to the signature to return this value"
+            "$head: $add, or discard it with `let _ = ...` $semi"
+        }
+    }
+}
+
+priv fn stage_enrich_unit_return_diag(
+    env: Env,
+    body: std.meta.Expr,
+    diag: blood.Diag,
+) -> blood.Diag {
     if !(diag.code is blood.Code.TypeMismatch) { return diag.clone() }
     for a in diag.args {
         if a is blood.DiagArg.Word { .. } { return diag.clone() }
     }
     let blood.Site.Expr { id } = diag.site else { return diag.clone() }
-    if !stage_is_return_value_site(d, body, id.to_u64()) { return diag.clone() }
+    let .Some(hit) = stage_return_value_site(env, body, id.to_u64()) else { return diag.clone() }
     let tys: Vec<blood.TyTree> = []
     for a in diag.args {
         if a is blood.DiagArg.Ty { ty } { tys.push(ty.clone()) }
@@ -379,26 +486,28 @@ priv fn stage_enrich_unit_return_diag(d: blood.Def, body: std.meta.Expr, diag: b
     let got_i = blood.Ordinal.index(got.root)
     if exp_i >= exp.types.nodes.len() || !(exp.types.nodes[exp_i] is blood.TyNode.Unit) { return diag.clone() }
     if got_i >= got.types.nodes.len() || (got.types.nodes[got_i] is (blood.TyNode.Unit | blood.TyNode.Infer)) { return diag.clone() }
-    let spelled = stage_spell_simple_node(got.types, got_i, 0) ?? "T"
-    let msg = "this function's return type is `()` (omitting `-> T` defaults to `()`): add `-> $spelled` to the signature to return this value, or discard it with `let _ = ...` (a trailing `;` still returns the last expression)"
+    let spelled = stage_spell_simple(got.types, got_i) ?? "T"
+    let msg = stage_unit_return_msg(env.subject_kind, hit, spelled)
     let args: Vec<blood.DiagArg> = [blood.DiagArg.Word { text: msg }]
     for a in diag.args { args.push(a.clone()) }
     blood.Diag { code: diag.code, site: diag.site, args }
 }
 
-priv fn stage_enrich_unit_return_diags(d: blood.Def, body: std.meta.Expr, diags: Vec<blood.Diag>) -> Vec<blood.Diag> {
-    [stage_enrich_unit_return_diag(d, body, diag) for diag in diags]
+priv fn stage_enrich_unit_return_diags(
+    env: Env,
+    body: std.meta.Expr,
+    diags: Vec<blood.Diag>,
+) -> Vec<blood.Diag> {
+    [stage_enrich_unit_return_diag(env, body, diag) for diag in diags]
 }
 
-priv fn stage_scoped_inner(env: Env, mut s: State, body: std.meta.Expr, scope: Vec<Binding>) fails { blood.Rejected, blood.Unsupported } {
-    try { stage_scoped_body(env, mut s, body, scope)? } catch {
-        blood.Rejected { diags } => fail reject_recovered(mut s, diags)
-        _ => ?
-    }
-}
-
-priv fn stage_scoped_body(env: Env, mut s: State, body: std.meta.Expr, scope: Vec<Binding>) fails { blood.Rejected, blood.Unsupported } {
+/// Check `body` against `s.ret` under a managed elaboration frame, applying `refine_read_known`
+/// when the tail is closed, finalizing obligations, draining view and recovered diagnostics, and
+/// checking `stage_result_owned`. Resets `s.elab.managed = false` on every exit (including
+/// `Rejected` and `Unsupported`).
+pub fn stage_check_body_root(env: Env, mut s: State, body: std.meta.Expr, scope: Vec<Binding>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let ret = s.ret
+    let at = site(body)
     // A return type says nothing about where a value's memory came from: a `[T]` may be a caller's
     // slice or a static as well as this body's own. The arena is in reach from an open
     // `provide { Arena }` block (`r#region`) or from this body's own `needs { std.mem.Arena }`
@@ -406,18 +515,32 @@ priv fn stage_scoped_body(env: Env, mut s: State, body: std.meta.Expr, scope: Ve
     // could bump the thread's arena and hand the slice back past the caller's `Op.Leave`.
     let in_region = false
     if body.id < env.d.exprs.len() { v_at(mut s, body.id.to_u32()) }
-    s.elab.managed = true
-    let root = expr(env, mut s, Request { expr: body, scope: scope.clone(), ctx: checking(ret, ExpectOrigin.Return { site: site(body) }), in_region })?
-    if !node_open(mut s, root)? { root = refine_read_known(env, mut s, root, ret, blood.Binder.View, body, scope)? }
-    let _ = elab_expect(env, mut s, root, ret, Rel.Read, ExpectOrigin.Return { site: site(body) }, blood.Code.TypeMismatch)?
-    try { elab_finalize(env, mut s)? } catch {
-        blood.Rejected { diags } => fail stage_diags(mut s, diags)?
+    let root = try {
+        let checked = try {
+            s.elab.managed = true
+            defer { s.elab.managed = false }
+            let out = expr(env, mut s, Request { expr: body, scope: scope.clone(), ctx: checking(ret, .Return { site: at }), in_region })?
+            let refined = if !node_open(mut s, out)? { refine_read_known(env, mut s, out, ret, .View, body, scope)? } else { out }
+            let _ = elab_expect(env, mut s, refined, ret, .Read, .Return { site: at }, .TypeMismatch)?
+            elab_finalize(env, mut s)?
+            refined
+        } catch {
+            blood.Rejected { diags } => fail stage_fail_diags(env, mut s, diags)?
+            _ => ?
+        }
+        check_view_diags(mut s)?
+        stage_check_recovered(mut s)?
+        checked
+    } catch {
+        blood.Rejected { diags } => fail reject_recovered(mut s, diags)
         _ => ?
     }
-    s.elab.managed = false
-    check_view_diags(mut s)?
-    stage_check_recovered(mut s)?
-    stage_result_owned(env, mut s, root, site(body))?
+    stage_result_owned(env, mut s, root, at)?
+    root
+}
+
+priv fn stage_scoped_body(env: Env, mut s: State, body: std.meta.Expr, scope: Vec<Binding>) fails { blood.Rejected, blood.Unsupported } {
+    let root = stage_check_body_root(env, mut s, body, scope)?
     stage_return(env, mut s, root)?
     check_view_diags(mut s)?
 }
@@ -445,14 +568,22 @@ priv fn stage_diag_shares_hole_var(mut s: State, d: blood.Diag) -> bool {
                 if ty.types.nodes[root] is blood.TyNode.Infer { var } {
                     let Option.Some(vty) = elab_var_ty(s.elab.inf, var) else { continue }
                     let Option.Some(droot) = elab_open_head_var(mut s, vty) else { continue }
-                    for h in s.holes {
-                        if InferTable.occurs(mut s.elab.inf, s.b.g.types, droot, h.ty) { return true }
-                    }
+                    if elab_root_in_holes(mut s, droot) { return true }
                 }
             }
         }
     }
     false
+}
+
+/// Refresh open-literal blames against final merged peers and run `stage_diags`.
+priv fn stage_fail_diags(
+    env: Env,
+    mut s: State,
+    diags: Vec<blood.Diag>,
+) -> blood.Rejected fails { blood.Unsupported } {
+    elab_refresh_lit_blames(env, mut s)
+    stage_diags(mut s, diags)?
 }
 
 /// The diagnostics a body's settlement failed with. When holes are present, drop incoming
@@ -475,11 +606,13 @@ pub fn stage_diags(mut s: State, diags: Vec<blood.Diag>) -> blood.Rejected fails
 
 pub fn stage_scoped(env: Env, mut s: State, body: std.meta.Expr, scope: Vec<Binding>) fails { blood.Rejected, blood.Unsupported } {
     if !stage_is_unit_fn(env, s) {
-        stage_scoped_inner(env, mut s, body, scope)?
+        stage_scoped_body(env, mut s, body, scope)?
         return
     }
-    try { stage_scoped_inner(env, mut s, body, scope)? } catch {
-        blood.Rejected { diags } => fail blood.Rejected { diags: stage_enrich_unit_return_diags(env.d, body, diags) },
+    try { stage_scoped_body(env, mut s, body, scope)? } catch {
+        blood.Rejected { diags } => fail blood.Rejected {
+            diags: stage_enrich_unit_return_diags(env, body, diags),
+        },
         _ => ?,
     }
 }

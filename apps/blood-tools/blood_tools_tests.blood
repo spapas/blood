@@ -13,27 +13,15 @@
 /// in both the human table and JSON.
 namespace blood_tools
 
-/// Write content to path and make sure it is executable without exposing an incomplete file or
-/// another binary at path. Stages into an exclusive private sibling (`0o600`), writes all bytes,
-/// sets mode `0o755` via `fchmod` on POSIX (Windows NTFS carries no POSIX execute bit), flushes the
-/// file with `SyncMode.Stable`, and records its descriptor metadata (`file_id`, length, mode,
-/// `modified`, and `changed`). On POSIX, a read-only `O_NONBLOCK | O_NOFOLLOW` descriptor verified
-/// before closing the writable descriptor pins the file open through `lstat` verification, atomic
-/// rename, and failure cleanup; on Windows, the descriptor is closed before rename/cleanup,
-/// verified right after close by stable regular-file `file_id`, length, and mode (refreshing
-/// `modified`/`changed` from that post-close `lstat`), and checked against the refreshed baseline
-/// afterward (with failed-close cleanup using that same stable-identity check). Metadata comparison
-/// cannot attest unchanged contents in place. Non-regular targets (symlinks, directories, FIFOs)
-/// and staging metadata
-/// mismatches observed before the rename are refused. Because the directory (and its parent chain)
-/// is mutated by path, two separate race windows remain if another writer can mutate it: the
-/// target `lstat` precedes the separate staging `lstat` and `rename_os` (multi-syscall), while only
-/// the staging `lstat` immediately precedes `rename_os`. Any failure before publication removes the
-/// staging sibling only when its verified `StagedId` is available and still matches `lstat`, while
-/// leaving path untouched; a failed parent-directory flush leaves the published file in place.
-fn write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Create a new executable file at `path` with `content`, failing with `Exists` if any entry is
+/// already present, without exposing an incomplete file or another binary at `path`. Publishes a
+/// staged sibling through [[write_exec_with]] with [[Publish]] / `Publish.CreateOnly` (hard-link
+/// publication via `link_os`); see [[write_exec_with]] and [[WriteError]] for the staging and
+/// cleanup contract. Post-publication staging-cleanup or parent-directory flush failures leave
+/// the published file in place and are mapped to `std.sys.IoError`.
+priv fn write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
-        write_exec_with(path, content, Publish.ReplaceRegular)?
+        write_exec_with(path, content, .CreateOnly)?
     } catch {
         WriteError.Io { error } => fail error,
         WriteError.Cleanup { tmp, kind } => fail std.sys.io(kind, tmp),
@@ -993,7 +981,7 @@ test "a symlink in the shim dir is refused, not replaced, so its target keeps th
         let st: std.sys.Stat = std.sys.Fs.stat(link.clone())?
         assert st.kind is std.sys.FileKind.Symlink
 
-        // write_exec itself refuses the same path instead of replacing the link with a 0600 file.
+        // write_exec (CreateOnly) refuses the existing symlink before staging.
         let fd: ToolId = tid("fd")?
         let wrote: bool = try {
             write_exec(link.clone(), shim_script(fd, dir.clone(), true))?
@@ -2226,23 +2214,19 @@ test "write_exec and shim_apply stage in a 0600 sibling, sync durably, clean up 
             }
         }
 
-        // Direct write_exec refuses a directory before staging.
+        // Direct write_exec under CreateOnly refuses an existing directory before staging.
         let sub_dir: str = td.join("sub")?
         std.sys.Fs.make_dir_all(sub_dir)?
         BtFaultCtrl.reset(BtFaultPoint.None)
-        let dir_kind: Option<std.sys.IoKind> = provide { BtFaultFs } {
+        let sub_kind: Option<std.sys.IoKind> = provide { BtFaultFs } {
             try {
                 write_exec(sub_dir, orig)?
-                Option.None
+                .None
             } catch {
-                std.sys.IoError { kind, .. } => Option.Some(kind),
+                std.sys.IoError { kind, .. } => .Some(kind),
             }
         }
-        let is_dir_err: bool = match dir_kind {
-            Option.Some(k) => k is std.sys.IoKind.IsDir,
-            Option.None => false,
-        }
-        assert is_dir_err
+        assert sub_kind is .Some(.Exists)
         assert BtFaultCtrl.snapshot().open_new_calls == 0u32
 
         // Unfaulted install flushes the file (Stable) before close/publish and syncs the parent
@@ -2345,7 +2329,8 @@ test "post-publication sync_dir and remove_os failures report error without remo
         assert err_old.contains("could not sync")
         assert err_old.contains(abs_old)
 
-        // 3. Direct write_exec: sync_dir_os failure propagates IoError for parent dir, keeps file.
+        // 3. Direct write_exec (CreateOnly): sync_dir_os failure propagates IoError for parent dir,
+        // keeps the published file, and removes the staging sibling.
         let direct_dir: str = td.join("direct")?
         std.sys.Fs.make_dir_all(direct_dir)?
         let direct_rg: str = "$direct_dir/rg"
@@ -2367,8 +2352,12 @@ test "post-publication sync_dir and remove_os failures report error without remo
         assert std.sys.Fs.read_text(direct_rg)? == body
         assert std.sys.Fs.list(direct_dir)?.len() == 1u64
         let snap_direct: BtFaultState = BtFaultCtrl.snapshot()
-        assert snap_direct.remove_os_calls == 0u32
-        assert snap_direct.sync_dir_calls == 1u32 && snap_direct.sync_dir_after_publish
+        assert snap_direct.publish_calls == 1
+        assert snap_direct.link_os_calls == 1
+        assert snap_direct.rename_os_calls == 0
+        assert snap_direct.remove_os_calls == 1
+        assert snap_direct.sync_dir_calls == 1
+        assert snap_direct.sync_dir_after_publish
 
         // 4. Fresh install: remove_os fails after link_os succeeds; target stays, sibling is named.
         let rm_dir: str = td.join("rm")?
@@ -2709,8 +2698,6 @@ test "shim_apply and write_exec refuse publication when the staging entry change
         let root: str = absolute_dir(td.path())
         let rg_id: ToolId = tid("rg")?
         let rg_ids: Vec<ToolId> = tids(["rg"])?
-        let direct_orig: str = "#!/bin/sh\necho ORIGINAL\n"
-        let direct_new: str = "#!/bin/sh\necho UPDATED\n"
 
         let tampers: [BtStageTamper; 5] = [
             BtStageTamper.ReplaceInode,
@@ -2768,29 +2755,34 @@ test "shim_apply and write_exec refuse publication when the staging entry change
             let old_after: std.sys.Stat = std.sys.Fs.stat(old_rg)?
             assert old_after.file_id() == old_before.file_id() && old_after.mode == old_before.mode
 
-            // 3. Direct write_exec over an existing regular file: refused with expected IoKind, target intact.
+            // 3. Direct write_exec_with (ReplaceShim) over an existing shim: refused with expected
+            // IoKind, target intact and no staging removal attempted.
             let direct_dir: str = "$root/direct-$idx_now"
             std.sys.Fs.make_dir_all(direct_dir)?
             let direct_rg: str = "$direct_dir/rg"
+            let direct_orig = shim_script(rg_id, direct_dir, false)
+            let direct_new = shim_script(rg_id, direct_dir, true)
             std.sys.Fs.write(direct_rg, std.bytes.of_str(direct_orig))?
             let direct_before: std.sys.Stat = std.sys.Fs.stat(direct_rg)?
             BtFaultCtrl.reset(BtFaultPoint.None)
             BtFaultCtrl.arm_stage_tamper(tamper)
             let err_kind: Option<std.sys.IoKind> = provide { BtFaultFs } {
                 try {
-                    write_exec(direct_rg, direct_new)?
-                    Option.None
+                    write_exec_with(direct_rg, direct_new, .ReplaceShim)?
+                    .None
                 } catch {
-                    std.sys.IoError { kind, .. } => Option.Some(kind),
+                    WriteError.Io { error } => .Some(error.kind),
+                    WriteError.Cleanup => .None,
+                    WriteError.SyncDir => .None,
                 }
             }
             let kind_ok: bool = match err_kind {
-                Option.Some(k) => if tamper is BtStageTamper.Unlink {
-                    k is std.sys.IoKind.NotFound
+                .Some(k) => if tamper is .Unlink {
+                    k is .NotFound
                 } else {
-                    k is std.sys.IoKind.Invalid
+                    k is .Invalid
                 },
-                Option.None => false,
+                .None => false,
             }
             assert kind_ok
             let snap_direct: BtFaultState = BtFaultCtrl.snapshot()
@@ -2906,11 +2898,12 @@ test "write_exec and shim_apply guard failure cleanup with staging identity and 
             assert std.sys.Fs.read_text(rg)? == "raced-foreign\n"
         }
 
-        // 3. ReplaceRegular target refusal (directory planted during staging) + changed staging entry.
+        // 3. ReplaceShim target refusal (directory planted during staging) + changed staging entry:
+        // the planted directory and changed staging entry stay untouched.
         let dir_reg: str = "$root/refuse-reg"
         std.sys.Fs.make_dir_all(dir_reg)?
         let rg_reg: str = "$dir_reg/rg"
-        std.sys.Fs.write(rg_reg, std.bytes.of_str("#!/bin/sh\necho OLD\n"))?
+        std.sys.Fs.write(rg_reg, std.bytes.of_str(shim_script(rg_id, dir_reg, false)))?
         BtFaultCtrl.reset(BtFaultPoint.None)
         BtFaultCtrl.arm_plant_dir(BtPlantPoint.Write, rg_reg)
         if is_win {
@@ -2920,17 +2913,15 @@ test "write_exec and shim_apply guard failure cleanup with staging identity and 
         }
         let reg_err: Option<std.sys.IoKind> = provide { BtFaultFs } {
             try {
-                write_exec(rg_reg, "#!/bin/sh\necho NEW\n")?
-                Option.None
+                write_exec_with(rg_reg, "#!/bin/sh\necho NEW\n", .ReplaceShim)?
+                .None
             } catch {
-                std.sys.IoError { kind, .. } => Option.Some(kind),
+                WriteError.Io { error } => .Some(error.kind),
+                WriteError.Cleanup => .None,
+                WriteError.SyncDir => .None,
             }
         }
-        let reg_is_dir: bool = match reg_err {
-            Option.Some(k) => k is std.sys.IoKind.IsDir,
-            Option.None => false,
-        }
-        assert reg_is_dir
+        assert reg_err is .Some(.Exists)
         let snap_reg: BtFaultState = BtFaultCtrl.snapshot()
         assert_tampered_stage(BtFaultCtrl.last_staged_path(), BtStageTamper.ReplaceInode, snap_reg, is_win)?
         assert snap_reg.publish_calls == 0u32 && snap_reg.remove_os_calls == 0u32 && snap_reg.sync_dir_calls == 0u32
@@ -3103,7 +3094,8 @@ test "publish_unpinned refreshes timestamps after writer close while keeping ide
         let mod_shift: i64 = 5000000000i64
         let chg_shift: i64 = 7000000000i64
 
-        // 2. Advancing modified/changed on writer close succeeds for both CreateOnly and ReplaceRegular.
+        // 2. Advancing modified/changed on writer close succeeds for both CreateOnly and
+        // ReplaceShim.
         let create_dir: str = "$root/ok-create"
         std.sys.Fs.make_dir_all(create_dir)?
         let create_rg: str = "$create_dir/rg"
@@ -3122,10 +3114,11 @@ test "publish_unpinned refreshes timestamps after writer close while keeping ide
         let repl_dir: str = "$root/ok-replace"
         std.sys.Fs.make_dir_all(repl_dir)?
         let repl_rg: str = "$repl_dir/rg"
-        std.sys.Fs.write(repl_rg, std.bytes.of_str("#!/bin/sh\necho OLD\n"))?
+        let repl_old = shim_script(tid("rg")?, repl_dir, false)
+        std.sys.Fs.write(repl_rg, std.bytes.of_str(repl_old))?
         BtFaultCtrl.reset(BtFaultPoint.None)
         BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
-        assert stage_and_publish_unpinned(repl_rg, body, Publish.ReplaceRegular)? is Option.None
+        assert stage_and_publish_unpinned(repl_rg, body, .ReplaceShim)? is .None
         let snap_repl: BtFaultState = BtFaultCtrl.snapshot()
         assert snap_repl.close_ts_applied
         assert snap_repl.publish_calls == 1u32 && snap_repl.rename_os_calls == 1u32

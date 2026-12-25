@@ -9,7 +9,7 @@ pub fn parse_closure(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
     if !eat_punct(mut c, Punct.Or) {
         expect_punct(mut c, Punct.Pipe)?;
         while !eat_punct(mut c, Punct.Pipe) {
-            params.push(parse_closure_param(mut c, mut tree, true)?);
+            params.push(parse_closure_param(mut c, mut tree)?)
             parse_sep(mut c, Punct.Pipe, "comma, newline")?;
         };
     };
@@ -63,8 +63,7 @@ pub enum BlockHeader {
 priv enum TypeStop { CommaOrArrow, CommaOrParen, CommaOrPipe, FatArrowOnly }
 
 /// Lazily populated forward-only clone of one brace- or pipe-closure header slice (`base..end`),
-/// so [[parse_type_no_fat_arrow]] (brace headers) or [[parse_type]] (pipe headers via
-/// `TypeStop.CommaOrPipe`) can probe multiple typed binders without mutating or moving
+/// so [[parse_type]] can probe multiple typed binders without mutating or moving
 /// heap-backed `LexToken.text` (> 23 bytes) out of the caller's `ParseCursor`.
 /// When `quote_depth > 0`, non-empty `$(...)` splice bodies are collapsed to `$(t)` so probing
 /// never recursively parses nested splice expressions, and `orig` maps probe indices back to
@@ -97,30 +96,51 @@ priv fn block_skip_from_brace(c: ParseCursor, start: u64, n: u64) -> Option<u64>
     }
 }
 
-/// Skip a balanced parenthesized expression or argument list starting at `(`, returning the index
-/// after `)`; used by `$(...)` quote splices and `if`-condition expression-head lookahead.
+/// Outcome of scanning a balanced parenthesized group starting at `(`.
+@derive(Copy)
+priv enum ExprParenScan {
+    Matched { next: u64 }
+    Stopped { at: u64 }
+}
+
+/// Scan a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning `Matched { next }` (one past `)`) or `Stopped { at }` — an exclusive one-past-scanned
+/// resume boundary (`i + 1` on `Tok.End`, delimiter mismatch, or a 129th nested opener since depth
+/// `128` is accepted; `bound` on reaching `min(n, tokens.len())`; or `open_idx` when `open_idx >= bound`
+/// or not `(`). Shared by [[block_skip_expr_parens]] and attribute lookahead in [[skip_one_attr_at]]
+/// so failed scans stay linear without blinding the remaining tokens.
 @overflow(wrap)
-priv fn block_skip_expr_parens(c: ParseCursor, open_idx: u64, n: u64) -> Option<u64> {
-    let bound = if n < c.tokens.len() { n } else { c.tokens.len() }
-    if open_idx >= bound || !(c.tokens[open_idx].kind is Tok.Punct { p: Punct.LParen }) { return Option.None }
-    let stack: [u8; 128] = [0u8; 128]
-    stack[0u64] = 0u8
-    loop (i: u64 = open_idx + 1u64, sp: u64 = 1u64) {
-        if i >= bound { break Option.None }
-        match c.tokens[i].kind {
-            Tok.End => break Option.None
-            Tok.Punct { p: Punct.LParen } => { if sp >= 128u64 { break Option.None }; stack[sp] = 0u8; continue(i + 1u64, sp + 1u64) }
-            Tok.Punct { p: Punct.LBracket } => { if sp >= 128u64 { break Option.None }; stack[sp] = 1u8; continue(i + 1u64, sp + 1u64) }
-            Tok.Punct { p: Punct.LBrace } => { if sp >= 128u64 { break Option.None }; stack[sp] = 2u8; continue(i + 1u64, sp + 1u64) }
-            Tok.Punct { p: Punct.RParen } => {
-                if stack[sp - 1u64] != 0u8 { break Option.None }
-                if sp == 1u64 { break Option.Some { value: i + 1u64 } }
-                continue(i + 1u64, sp - 1u64)
+priv fn block_scan_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> ExprParenScan {
+    let bound = if n < tokens.len() { n } else { tokens.len() }
+    if open_idx >= bound || !(tokens[open_idx].kind is .Punct { p: .LParen }) {
+        return .Stopped { at: open_idx }
+    }
+    let stack: [u8; 128] = [0; 128]
+    loop (i: u64 = open_idx + 1, sp: u64 = 1) {
+        if i >= bound { break .Stopped { at: bound } }
+        match tokens[i].kind {
+            .End => break .Stopped { at: i + 1 }
+            .Punct { p: .LParen } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 0; continue(i + 1, sp + 1) }
+            .Punct { p: .LBracket } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 1; continue(i + 1, sp + 1) }
+            .Punct { p: .LBrace } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 2; continue(i + 1, sp + 1) }
+            .Punct { p: .RParen } => {
+                if stack[sp - 1] != 0 { break .Stopped { at: i + 1 } }
+                if sp == 1 { break .Matched { next: i + 1 } }
+                continue(i + 1, sp - 1)
             }
-            Tok.Punct { p: Punct.RBracket } => { if stack[sp - 1u64] != 1u8 { break Option.None }; continue(i + 1u64, sp - 1u64) }
-            Tok.Punct { p: Punct.RBrace } => { if stack[sp - 1u64] != 2u8 { break Option.None }; continue(i + 1u64, sp - 1u64) }
-            _ => continue(i + 1u64, sp)
+            .Punct { p: .RBracket } => { if stack[sp - 1] != 1 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
+            .Punct { p: .RBrace } => { if stack[sp - 1] != 2 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
+            _ => continue(i + 1, sp)
         }
+    }
+}
+
+/// Skip a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning the index after `)`; used by `$(...)` quote splices and `if`-condition lookahead.
+priv fn block_skip_expr_parens(c: ParseCursor, open_idx: u64, n: u64) -> Option<u64> {
+    match block_scan_expr_parens_in(c.tokens.view_of(), open_idx, n) {
+        .Matched { next } => .Some(next)
+        .Stopped { .. } => .None
     }
 }
 
@@ -134,8 +154,9 @@ priv fn pipe_is_assign(c: ParseCursor, i: u64, n: u64) -> bool {
 /// Zero-allocation bounded scan from `start` (typically `c.pos + 1`, right after `{` or `|`) returning one past the candidate header's `=>`
 /// (or closing `|` when `want_pipe`), or `None` when neither appears before the first non-`from`
 /// `{`, `}`, statement/item keyword, or separator. Stops immediately on non-`from` `{` so nested
-/// struct literals never trigger quadratic scans, and stops immediately at the first top-level
-/// `=>`/closing `|` outside `()`, `[]`, `<>`, and `|...|`.
+/// struct literals never trigger quadratic scans, and stops at the first `=>` outside `()` and
+/// `[]` (returning `None` when `want_pipe`), or the first closing `|` outside `()`, `[]`, `<>`,
+/// and `|...|` when `want_pipe`.
 @overflow(wrap)
 priv fn block_find_header_end(c: ParseCursor, start: u64, n: u64, want_pipe: bool) -> Option<u64> {
     loop (
@@ -147,110 +168,104 @@ priv fn block_find_header_end(c: ParseCursor, start: u64, n: u64, want_pipe: boo
         after_dot: bool = false,
         after_from: bool = false,
         after_pipe_opener: bool = false,
-        has_arrow: bool = false,
-        last_arrow: u64 = 0u64,
         in_type: bool = false,
     ) {
-        if i >= n { break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None } }
+        if i >= n { break .None }
         let k = c.tokens[i].kind
         let top = parens == 0u64 && brackets == 0u64
         let cur_top = top && angles == 0u64 && pipes == 0u64
         let in_type_here = if want_pipe && in_type && cur_top && c.tokens[i].newline && !after_pipe_opener && !after_dot { false } else { in_type }
         match k {
             Tok.End | Tok.Punct { p: Punct.RBrace } => {
-                break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None }
+                break .None
             }
             Tok.Punct { p: Punct.LBrace } => {
                 if after_from {
                     if block_skip_from_brace(c, i + 1u64, n) is Option.Some { value: next } {
-                        continue(next, parens, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                        continue(next, parens, brackets, angles, pipes, false, false, false, in_type_here)
                     }
                 }
-                break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None }
+                break .None
             }
             Tok.Punct { p: Punct.Dollar } if c.quote_depth > 0u32 && i + 1u64 < n && c.tokens[i + 1u64].kind is Tok.Punct { p: Punct.LParen } => {
                 if block_skip_expr_parens(c, i + 1u64, n) is Option.Some { value: next } {
-                    continue(next, parens, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                    continue(next, parens, brackets, angles, pipes, false, false, false, in_type_here)
                 }
-                break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None }
+                break .None
             }
             Tok.Punct { p: Punct.Dollar } if want_pipe && c.quote_depth > 0u32 && i + 1u64 < n
                 && (c.tokens[i + 1u64].kind is Tok.Keyword { k: Keyword.View } || c.tokens[i + 1u64].kind is Tok.Context { k: ContextWord.From }) => {
-                continue(i + 2u64, parens, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                continue(i + 2, parens, brackets, angles, pipes, false, false, false, in_type_here)
             }
-            Tok.Punct { p: Punct.LParen } => continue(i + 1u64, parens + 1u64, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+            .Punct(.LParen) => continue(i + 1, parens + 1, brackets, angles, pipes, false, false, false, in_type_here)
             Tok.Punct { p: Punct.RParen } => {
-                if parens == 0u64 { break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None } }
-                continue(i + 1u64, parens - 1u64, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                if parens == 0 { break .None }
+                continue(i + 1, parens - 1, brackets, angles, pipes, false, false, false, in_type_here)
             }
-            Tok.Punct { p: Punct.LBracket } => continue(i + 1u64, parens, brackets + 1u64, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+            .Punct(.LBracket) => continue(i + 1, parens, brackets + 1, angles, pipes, false, false, false, in_type_here)
             Tok.Punct { p: Punct.RBracket } => {
-                if brackets == 0u64 { break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None } }
-                continue(i + 1u64, parens, brackets - 1u64, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                if brackets == 0 { break .None }
+                continue(i + 1, parens, brackets - 1, angles, pipes, false, false, false, in_type_here)
             }
-            Tok.Punct { p: Punct.Lt } if top => continue(i + 1u64, parens, brackets, angles + 1u64, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+            .Punct(.Lt) if top => continue(i + 1, parens, brackets, angles + 1, pipes, false, false, false, in_type_here)
             Tok.Punct { p: Punct.Gt } if top => {
-                if angles == 0u64 { break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None } }
-                continue(i + 1u64, parens, brackets, angles - 1u64, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                if angles == 0 { break .None }
+                continue(i + 1, parens, brackets, angles - 1, pipes, false, false, false, in_type_here)
             }
             Tok.Punct { p: Punct.Shr } if top => {
-                if angles < 2u64 { break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None } }
-                continue(i + 1u64, parens, brackets, angles - 2u64, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+                if angles < 2 { break .None }
+                continue(i + 1, parens, brackets, angles - 2, pipes, false, false, false, in_type_here)
             }
             Tok.Punct { p: Punct.Pipe } if top && angles == 0u64 => {
                 if after_pipe_opener {
-                    continue(i + 1u64, parens, brackets, angles, pipes + 1u64, false, false, false, has_arrow, last_arrow, in_type_here)
+                    continue(i + 1, parens, brackets, angles, pipes + 1, false, false, false, in_type_here)
                 } else if pipes > 0u64 {
-                    continue(i + 1u64, parens, brackets, angles, pipes - 1u64, false, false, false, has_arrow, last_arrow, in_type_here)
+                    continue(i + 1, parens, brackets, angles, pipes - 1, false, false, false, in_type_here)
                 } else if want_pipe {
                     if pipe_is_assign(c, i, n) { break Option.None }
                     break Option.Some { value: i + 1u64 }
                 } else {
-                    continue(i + 1u64, parens, brackets, angles, 0u64, false, false, false, has_arrow, last_arrow, in_type_here)
+                    continue(i + 1, parens, brackets, angles, 0, false, false, false, in_type_here)
                 }
             }
-            Tok.Punct { p: Punct.FatArrow } if top => {
-                if want_pipe {
-                    continue(i + 1u64, parens, brackets, angles, pipes, false, false, angles == 0u64, false, 0u64, if cur_top { true } else { in_type_here })
-                }
-                if angles == 0u64 && pipes == 0u64 { break Option.Some { value: i + 1u64 } }
-                continue(i + 1u64, parens, brackets, angles, pipes, false, false, angles == 0u64, true, i, in_type_here)
+            .Punct(.FatArrow) if top => {
+                break if want_pipe { .None } else { .Some(i + 1) }
             }
             Tok.Punct { p: Punct.Comma } if want_pipe && cur_top => {
-                continue(i + 1u64, parens, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, false)
+                continue(i + 1, parens, brackets, angles, pipes, false, false, false, false)
             }
             Tok.Punct { p: Punct.Semi | Punct.Eq | Punct.Assign } if top => {
-                break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None }
+                break .None
             }
             Tok.Keyword { k: kw } if top && !after_dot && (kw is Keyword.Let | Keyword.If | Keyword.Else
                 | Keyword.Match | Keyword.Loop | Keyword.For | Keyword.Recur | Keyword.Continue
                 | Keyword.While | Keyword.Return | Keyword.Break | Keyword.Region | Keyword.Struct
                 | Keyword.Enum | Keyword.Const | Keyword.Test | Keyword.Namespace | Keyword.Priv
                 | Keyword.Requires | Keyword.Ensures | Keyword.SelfValue | Keyword.True | Keyword.False) => {
-                break if has_arrow { Option.Some { value: last_arrow + 1u64 } } else { Option.None }
+                break .None
             }
-            Tok.Punct { p: Punct.Dot } => continue(i + 1u64, parens, brackets, angles, pipes, true, false, false, has_arrow, last_arrow, in_type_here)
-            Tok.Context { k: ContextWord.From } => continue(i + 1u64, parens, brackets, angles, pipes, false, !after_dot, false, has_arrow, last_arrow, in_type_here)
+            .Punct(.Dot) => continue(i + 1, parens, brackets, angles, pipes, true, false, false, in_type_here)
+            .Context(.From) => continue(i + 1, parens, brackets, angles, pipes, false, !after_dot, false, in_type_here)
             Tok.Punct { p: Punct.Colon | Punct.Arrow } => {
                 let next_in_type = if want_pipe && cur_top { true } else { in_type_here }
-                continue(i + 1u64, parens, brackets, angles, pipes, false, false, top && angles == 0u64, has_arrow, last_arrow, next_in_type)
+                continue(i + 1, parens, brackets, angles, pipes, false, false, top && angles == 0, next_in_type)
             }
             Tok.Keyword { k: Keyword.Mut | Keyword.Move } => {
-                continue(i + 1u64, parens, brackets, angles, pipes, false, false, top && angles == 0u64 && !after_dot, has_arrow, last_arrow, in_type_here)
+                continue(i + 1, parens, brackets, angles, pipes, false, false, top && angles == 0 && !after_dot, in_type_here)
             }
             Tok.Keyword { k: Keyword.View } => {
-                let opens_pipe = top && angles == 0u64 && !after_dot && (!want_pipe || in_type_here) && i + 1u64 < n && !c.tokens[i + 1u64].newline
-                continue(i + 1u64, parens, brackets, angles, pipes, false, false, opens_pipe, has_arrow, last_arrow, in_type_here)
+                let after_dyn = i > start && c.tokens[i - 1].kind is Tok.TypeHead { k: .Dyn }
+                let opens_pipe = top && angles == 0 && !after_dot && !after_dyn
+                    && (!want_pipe || in_type_here) && i + 1 < n && !c.tokens[i + 1].newline
+                continue(i + 1, parens, brackets, angles, pipes, false, false, opens_pipe, in_type_here)
             }
-            _ => continue(i + 1u64, parens, brackets, angles, pipes, false, false, false, has_arrow, last_arrow, in_type_here)
+            _ => continue(i + 1, parens, brackets, angles, pipes, false, false, false, in_type_here)
         }
     }
 }
 
-/// Probe a type annotation starting at `start` (after `:` or `->`) using [[parse_type]] when
-/// `stop` is `TypeStop.CommaOrPipe` (pipe headers) or [[parse_type_no_fat_arrow]] otherwise
-/// (brace headers) on a lazily cloned, bounded header slice so lookahead shares the exact type
-/// grammar.
+/// Probe a type annotation starting at `start` (after `:` or `->`) using [[parse_type]] on a
+/// lazily cloned, bounded header slice so lookahead shares the exact type grammar.
 @overflow(wrap)
 priv fn block_skip_type(c: ParseCursor, start: u64, n: u64, stop: TypeStop, mut probe: BlockHeaderProbe) -> Option<u64> {
     if probe.end == 0u64 {
@@ -330,7 +345,7 @@ priv fn block_skip_type(c: ParseCursor, start: u64, n: u64, stop: TypeStop, mut 
     probe.cursor.angle_tail = Option.None
     probe.cursor.last_hi = c.tokens[parse_start].span.lo
     let parsed_ok = try {
-        let _ = if stop is TypeStop.CommaOrPipe { parse_type(mut probe.cursor, mut probe.scratch)? } else { parse_type_no_fat_arrow(mut probe.cursor, mut probe.scratch)? }
+        let _ = parse_type(mut probe.cursor, mut probe.scratch)?
         true
     } catch {
         Rejected { .. } => false
@@ -512,15 +527,14 @@ pub fn pipe_closure_header_follows(c: ParseCursor) -> bool {
     }
 }
 
-priv fn parse_closure_param(mut c: ParseCursor, mut tree: Surface, allow_fat_arrow: bool) -> SurfaceClosureParam fails { Rejected } {
+priv fn parse_closure_param(mut c: ParseCursor, mut tree: Surface) -> SurfaceClosureParam fails { Rejected } {
     let start = peek_lo(c)
     let binder = if eat_mut(mut c) { Binder.Mut }
         else if eat_kw(mut c, Keyword.Move) { Binder.Move }
         else { reject_view_param(c)?; Binder.View }
     let name = parse_closure_param_name(mut c)?
     let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) {
-        let parsed = if allow_fat_arrow { parse_type(mut c, mut tree)? } else { parse_type_no_fat_arrow(mut c, mut tree)? }
-        Option.Some(parsed)
+        .Some(parse_type(mut c, mut tree)?)
     } else { Option.None }
     SurfaceClosureParam { name, binder, ty, span: parsed_span(c, start) }
 }
@@ -552,17 +566,17 @@ pub fn parse_block_closure_with(mut c: ParseCursor, mut tree: Surface, hdr: Bloc
         BlockHeader.ParenReturn => {
             expect_punct(mut c, Punct.LParen)?
             while !eat_punct(mut c, Punct.RParen) {
-                params.push(parse_closure_param(mut c, mut tree, false)?)
+                params.push(parse_closure_param(mut c, mut tree)?)
                 parse_sep(mut c, Punct.RParen, "comma, newline")?
             }
             expect_punct(mut c, Punct.Arrow)?
-            let r = parse_type_no_fat_arrow(mut c, mut tree)?
+            let r = parse_type(mut c, mut tree)?
             expect_punct(mut c, Punct.FatArrow)?
             Option.Some { value: r }
         }
         _ => {
             while !eat_punct(mut c, Punct.FatArrow) {
-                params.push(parse_closure_param(mut c, mut tree, false)?)
+                params.push(parse_closure_param(mut c, mut tree)?)
                 if !eat_punct(mut c, Punct.Comma) && !at_punct(c, Punct.FatArrow) {
                     fail parse_gap(peek_lo(c), "expected comma or =>")
                 }

@@ -1,9 +1,25 @@
 namespace blood.query;
 
-/// Forwards `Fs`, refuses hard links, and insists copies request `.Default`
-/// mode, so `pin_pack` is exercised through its copy fallback.
-priv layer NoLinkFs: std.sys.Fs needs { std.sys.Fs } {
+priv shareable service NoLinkProbe {
+    fn note_link();
+    fn attempts() -> u64;
+}
+
+priv layer NoLinkProbeStore(): NoLinkProbe {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn note_link() {
+        std.sync.Shared.with_mutex<u64, ()>(count) { mut n: u64 => n += 1 }
+    }
+    fn attempts() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(count) { mut n: u64 => n }
+    }
+}
+
+/// Forwards `Fs`, counts and forbids hard links as a regression tripwire, and insists virtual
+/// (`mode == 0`) copies request `.Default` owner-writable mode.
+priv layer NoLinkFs: std.sys.Fs needs { std.sys.Fs, NoLinkProbe } {
     fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        NoLinkProbe.note_link()
         fail std.sys.io(std.sys.IoKind.Invalid, to.display_safe())
     }
     fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
@@ -25,9 +41,93 @@ priv layer ZeroInodeFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer FailCopyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to)
+    }
+    ..
+}
+
+priv layer DisappearOnOpenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/intern.pack") {
+            fail std.sys.io(.NotFound, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer VanishOnCopyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.remove(from) ?? ()
+        fail std.sys.io(.NotFound, from)
+    }
+    ..
+}
+
+priv struct LinkOnReadState {
+    priv tmp_path: str = ""
+    priv peer_path: str = ""
+    priv armed: bool = false
+    priv linked: bool = false
+}
+
+priv shareable service LinkOnReadHook {
+    fn arm(peer: str);
+    fn record_tmp(path: str);
+    fn maybe_link() -> Option<(str, str)>;
+    fn did_link() -> bool;
+}
+
+priv layer LinkOnReadStore(): LinkOnReadHook {
+    let state: std.sync.Shared<std.sync.Mutex<LinkOnReadState>> =
+        std.sync.Shared.new_mutex<LinkOnReadState>(LinkOnReadState {})
+    fn arm(peer: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            s = LinkOnReadState { peer_path: peer.clone(), armed: true }
+        }
+    }
+    fn record_tmp(path: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            if s.armed && path.contains(".intern.pack.blood-tmp-") {
+                s.tmp_path = path.clone()
+            }
+        }
+    }
+    fn maybe_link() -> Option<(str, str)> {
+        std.sync.Shared.with_mutex<LinkOnReadState, Option<(str, str)>>(state) { mut s: LinkOnReadState =>
+            if s.armed && !s.linked && s.tmp_path.len() > 0 {
+                s.linked = true
+                .Some((s.tmp_path.clone(), s.peer_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn did_link() -> bool {
+        std.sync.Shared.with_mutex<LinkOnReadState, bool>(state) { mut s: LinkOnReadState => s.linked }
+    }
+}
+
+priv layer LinkTempOnReadFs: std.sys.Fs needs { std.sys.Fs, LinkOnReadHook } {
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        LinkOnReadHook.record_tmp(to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if LinkOnReadHook.maybe_link() is .Some((tmp_path, peer_path)) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(peer_path))?
+        }
+        n
+    }
+    ..
+}
+
 priv fn pin_pack_test(from: str, to: str, size: u64) needs { std.sys.Fs } fails { CacheFault } {
     let installed = false
-    let _ = pin_pack(from, to, size, mut installed)?
+    let _ = pin_pack(from, to, size, .Some(.Stable), mut installed)?
 }
 
 priv fn proof_question() -> QueryRequest {
@@ -148,12 +248,27 @@ test "COW log tails leave both library files immutable; mixed ordinal reads surv
                 assert local.ordinals.observation(5)? == .Input(key)
                 assert read_blob(mut local, output_key(product, .DevInput), high_memo.outputs[0].blob)? == log_output(55)
                 if i == 0 {
-                    assert mixed.image.length - mixed.image.base > mixed.image.base / 4
-                    engine_install(mut local, q, pin.fence, mut wave)
+                    assert install_kind(local)? is .Append
+                    let pad = blood_core.Output {
+                        facet: .DevInput,
+                        answer: .Ready(std.rand.stream_bytes(7, mixed.image.length)),
+                    }
+                    let pfacet = stage_blob(mut local, p, pad, blood_core.projection(pad), .None)?
+                    let pwave = Wave { domains: q.domains, parameters: Map.new() }
+                    pwave.computed.insert(p, [pad])
+                    let row = ensure_row(mut local, 4)?
+                    local.rows[row].memos[0].outputs = [pfacet]
+                    pg_mark(mut local, 4)
+                    engine_install(mut local, q, pin.fence, mut pwave)
+                    assert local.stats.install_failures == 0 && install_kind(local)? is .Base
+                    let rwave = Wave { domains: q.domains, parameters: Map.new() }
+                    pg_mark(mut local, 4)
+                    engine_install(mut local, q, pin.fence, mut rwave)
+                    assert local.stats.install_failures == 0
                     let merged = read_seal(q.cache_dir)?
                     assert merged.image.prefix is .None && merged.intern_len == 5
-                    std.sys.Fs.remove("/project/std/memo.pack")?
-                    std.sys.Fs.remove("/project/std/intern.pack")?
+                    assert !std.sys.Fs.exists("/project/std/memo.pack")?
+                    assert !std.sys.Fs.exists("/project/std/intern.pack")?
                 }
             }
         }
@@ -547,8 +662,9 @@ test "std_question normalizes dev_image, exports, and state while preserving oth
     let normalized_cases: Vec<CloseTarget> = [
         CloseTarget { dev_image: true, ..canon.clone() },
         CloseTarget { exports: [exp1, exp2], ..canon.clone() },
+        CloseTarget { ffi_packages: ["app"], native_callbacks: ["cb_step"], ..canon.clone() },
         CloseTarget { state: .Some(st1), ..canon.clone() },
-        CloseTarget { dev_image: true, exports: [exp1, exp2], state: .Some(st1), ..canon.clone() },
+        CloseTarget { dev_image: true, exports: [exp1, exp2], ffi_packages: ["app"], native_callbacks: ["cb_step"], state: .Some(st1), ..canon.clone() },
     ]
     // Normalized targets are restricted strictly to `.Roots(_)`; `.Default(_)` stays rejected
     // (while canonical `.Default(skip)` above still returns `.Some`).
@@ -683,10 +799,19 @@ impl blood_core.Stage<WaveRecorder> for SeedTargetStage {
 }
 
 priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: CloseTarget) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
-    std.sys.Fs.make_dir_all("/std-cache")?
+    seed_target_build_proof_in("/std-cache", "/seed-store", key, base_target)?
+}
+
+priv fn seed_target_build_proof_in(
+    std_root: str,
+    seed_dir: str,
+    key: blood_core.ContentDigest,
+    base_target: CloseTarget,
+) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std_root)?
     let cuts = blood.store_v2.Cuts {}
-    blood.store_v2.initialize("/seed-store", 11u64, "std", mut cuts)?
-    let seed = blood.store_v2.recover_tip("/seed-store")?
+    blood.store_v2.initialize(seed_dir, 11, "std", mut cuts)?
+    let seed = blood.store_v2.recover_tip(seed_dir)?
     let edits: Vec<blood_core.EditOp> = []
     let shared = Set.new<blood_core.DraftId>()
     for lo in 1..5u64 {
@@ -699,12 +824,12 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
         })
     }
     let .Ok(tree) = seed.prepare_layers(edits, shared, LIBRARY_WRITER)? else { fail CacheFault.Invariant }
-    seed.save_genesis("/std-cache", key, LIBRARY_WRITER, tree.id().root)?
+    seed.save_genesis(std_root, key, LIBRARY_WRITER, tree.id().root)?
 
     let cert_req = proof_question()
     cert_req.upstream = .Some(key)
     cert_req.parameters.insert(close_target_key(), blood_core.packed(base_target))
-    let .Some(source) = StdSource.for_request(cert_req, "/std-cache") else { fail CacheFault.Invariant }
+    let .Some(source) = StdSource.for_request(cert_req, std_root) else { fail CacheFault.Invariant }
     std.sys.Fs.make_dir_all(source.dir)?
     cert_req.cache_dir = source.dir.clone()
 
@@ -721,14 +846,14 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
     ])
 
     let pin = CacheStamp.of(seed)
-    let c = engine_fresh(pin, cert_req.clone())
+    let c = engine_fresh(pin, cert_req)
     defer c.close()
     c.certifying = true
     for lo in 1..5u64 {
         assert (c.ordinals.intern(.Member(blood_core.DefId { hi: LIBRARY_WRITER, lo })) ?? 0).to_u64() == lo
     }
     let view = pin_delta(mut seed, .None)?
-    let wave = run_wave(mut c, mut seed, SeedTargetStage {}, cert_req.clone(), .WhenClean, move view)?
+    let wave = run_wave(mut c, mut seed, SeedTargetStage {}, cert_req, .WhenClean, move view)?
     assert wave.issues.len() == 0 && c.library.to_u64() == 9u64
 
     // Also plant `m4.Instance` and `m4.Link` reading only `c.library` so `replay_std`'s
@@ -737,7 +862,7 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
     let row4 = ensure_row(mut c, 4u32)?
     let p4_inst = member_product(m4, .Instance)
     let o4_inst = blood_core.Output { facet: .Body, answer: .Ready([7u8]) }
-    let f4_inst = stage_blob(mut c, p4_inst, o4_inst.clone(), blood_core.projection(o4_inst.clone()), .None)?
+    let f4_inst = stage_blob(mut c, p4_inst, o4_inst, blood_core.projection(o4_inst), .None)?
     wave.computed.insert(p4_inst, [o4_inst])
     c.rows[row4].memos.push(Memo {
         probe: blood_core.Probe { product: p4_inst, domain: cert_req.domains.instance }
@@ -745,7 +870,7 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
     })
     let p4_link = member_product(m4, .Link)
     let o4_link = blood_core.Output { facet: .LinkInputs, answer: .Ready([8u8]) }
-    let f4_link = stage_blob(mut c, p4_link, o4_link.clone(), blood_core.projection(o4_link.clone()), .None)?
+    let f4_link = stage_blob(mut c, p4_link, o4_link, blood_core.projection(o4_link), .None)?
     wave.computed.insert(p4_link, [o4_link])
     c.rows[row4].memos.push(Memo {
         probe: blood_core.Probe { product: p4_link, domain: cert_req.domains.link }
@@ -754,9 +879,10 @@ priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: Clos
     pg_mark(mut c, 4u32)
 
     let hints = std_hints(c.ordinals)
-    engine_commit(mut seed, cert_req.clone())?
+    let seed_cuts = blood.store_v2.Cuts { mode: cert_req.sync.mode() }
+    seed.publish(mut seed_cuts)?
     let moved: Vec<Relocation> = []
-    install_log(mut c, cert_req.clone(), seed.owner(), mut wave, mut moved)?
+    install_log(mut c, cert_req, seed.owner(), mut wave, mut moved)?
     c.close()
     let seal = read_seal(source.dir)?
     let ix_size = std.sys.Fs.lstat("${source.dir}/intern.pack")?.len
@@ -2304,7 +2430,7 @@ test "pin_pack atomically replaces a file or symlink target and leaves no stray 
     }
 }
 
-test "consecutive pin_pack on the same source leaves no stray hard-link temp" {
+test "consecutive pin_pack on the same source reuses private copy and leaves no stray temp" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
             std.sys.Fs.make_dir_all("/pin-same-src")?
@@ -2314,7 +2440,10 @@ test "consecutive pin_pack on the same source leaves no stray hard-link temp" {
             std.sys.Fs.write_atomic(source, data.view_of())?
             let target = "/pin-same-dst/memo.pack"
             pin_pack_test(source, target, data.len())?
+            let first_id = std.sys.Fs.lstat(target)?.file_id()
             pin_pack_test(source, target, data.len())?
+            assert std.sys.Fs.lstat(target)?.file_id() == first_id
+            assert first_id != std.sys.Fs.lstat(source)?.file_id()
             assert std.sys.Fs.read(target)? == data
             assert std.sys.Fs.lstat(target)?.kind is .File
             let entries = std.sys.Fs.list("/pin-same-dst")?
@@ -2323,8 +2452,8 @@ test "consecutive pin_pack on the same source leaves no stray hard-link temp" {
     }
 }
 
-test "pin_pack copies with default mode when hard links are unsupported and leaves no stray temp" {
-    provide { std.sim.SimDisk } {
+test "pin_pack stages its private copy without hard-linking and uses Default mode on virtual Fs" {
+    provide { std.sim.SimDisk, NoLinkProbeStore } {
         provide { std.sys.SimFs } {
             std.sys.Fs.make_dir_all("/pin-copy-src")?
             std.sys.Fs.make_dir_all("/pin-copy-dst")?
@@ -2335,6 +2464,7 @@ test "pin_pack copies with default mode when hard links are unsupported and leav
             provide { NoLinkFs } {
                 pin_pack_test(source, target, data.len())?
             }
+            assert NoLinkProbe.attempts() == 0
             assert std.sys.Fs.read(target)? == data
             assert std.sys.Fs.lstat(target)?.kind is .File
             let entries = std.sys.Fs.list("/pin-copy-dst")?
@@ -2354,20 +2484,24 @@ test "StdPrefix.pin rejects a symlink or file at its std directory and cleans up
             std.sys.Fs.make_dir_all("/pin-dst")?
             std.sys.Fs.make_dir_all("/pin-real")?
             std.sys.Fs.symlink("/pin-real", "/pin-dst/std")?
-            assert (try p.pin(source.dir, "/pin-dst")) is .Err(.Damaged)
+            assert (try std_prefix_pin(p, source.dir, "/pin-dst", .Some(.Stable))) is .Err(.Damaged)
             assert !(std.sys.Fs.exists("/pin-real/intern.pack")?)
             assert !(std.sys.Fs.exists("/pin-real/memo.pack")?)
 
             std.sys.Fs.make_dir_all("/pin-file")?
             std.sys.Fs.write_atomic("/pin-file/std", std.bytes.of_str("not-a-dir").view_of())?
-            assert (try p.pin(source.dir, "/pin-file")) is .Err(.Storage)
+            assert (try std_prefix_pin(
+                p, source.dir, "/pin-file", .Some(.Stable,
+            ))) is .Err(.Storage)
 
             let bad = StdPrefix { intern_digest: blood_core.input_digest(b"wrong"), ..p }
-            assert (try bad.pin(source.dir, "/pin-bad")) is .Err(.Damaged)
+            assert (try std_prefix_pin(
+                bad, source.dir, "/pin-bad", .Some(.Stable,
+            ))) is .Err(.Damaged)
             assert !(std.sys.Fs.exists("/pin-bad/std/intern.pack")?)
             assert !(std.sys.Fs.exists("/pin-bad/std/memo.pack")?)
 
-            let got = p.pin(source.dir, "/pin-good")?
+            let got = std_prefix_pin(p, source.dir, "/pin-good", .Some(.Stable))?
             assert got == p
             assert std.sys.Fs.exists("/pin-good/std/intern.pack")?
             assert std.sys.Fs.exists("/pin-good/std/memo.pack")?
@@ -2405,19 +2539,23 @@ test "StdPrefix.pin preserves a reused intern.pack and removes a fresh one when 
             let p = proof.prefix
             let intern_bytes = std.sys.Fs.read("${source.dir}/intern.pack")?
 
-            // Reuse a pre-existing same-inode intern.pack: rollback must keep it.
+            // Reuse a pre-existing private-copy intern.pack: rollback must keep it.
             std.sys.Fs.make_dir_all("/pin-keep/std")?
             pin_pack_test("${source.dir}/intern.pack", "/pin-keep/std/intern.pack", p.intern_size)?
             // Install a fresh intern.pack: rollback must remove it.
             std.sys.Fs.make_dir_all("/pin-fresh")?
 
             std.sys.Fs.remove("${source.dir}/memo.pack")?
-            assert (try p.pin(source.dir, "/pin-keep")) is .Err(.Missing)
+            assert (try std_prefix_pin(
+                p, source.dir, "/pin-keep", .Some(.Stable,
+            ))) is .Err(.Missing)
             assert std.sys.Fs.exists("/pin-keep/std/intern.pack")?
             assert std.sys.Fs.read("/pin-keep/std/intern.pack")? == intern_bytes
             assert std.sys.Fs.list("/pin-keep/std")?.len() == 1
 
-            assert (try p.pin(source.dir, "/pin-fresh")) is .Err(.Missing)
+            assert (try std_prefix_pin(
+                p, source.dir, "/pin-fresh", .Some(.Stable,
+            ))) is .Err(.Missing)
             assert !(std.sys.Fs.exists("/pin-fresh/std/intern.pack")?)
             assert std.sys.Fs.list("/pin-fresh/std")?.len() == 0
             assert std.sys.Fs.list("/pin-fresh")?.len() == 1
@@ -2438,6 +2576,7 @@ priv shareable service StdPinProbe {
     fn note_open(path: str);
     fn note_rename(to: str);
     fn note_sync_dir(dir: str);
+    fn note_sync(how: str)
 }
 
 priv layer StdPinProbeStore(): StdPinProbe {
@@ -2483,6 +2622,12 @@ priv layer StdPinProbeStore(): StdPinProbe {
     fn note_sync_dir(dir: str) {
         std.sync.Shared.with_mutex<StdPinProbeState, ()>(state, |mut s: StdPinProbeState| { s.log.push("sync_dir:$dir") })
     }
+
+    fn note_sync(how: str) {
+        std.sync.Shared.with_mutex<StdPinProbeState, ()>(state, |mut s: StdPinProbeState| {
+            s.log.push("sync:$how")
+        })
+    }
 }
 
 priv layer StdPinProbeFs: std.sys.Fs needs { std.sys.Fs, StdPinProbe } {
@@ -2505,6 +2650,11 @@ priv layer StdPinProbeFs: std.sys.Fs needs { std.sys.Fs, StdPinProbe } {
         let shown = to.display_safe()
         std.sys.Fs.rename_os(from, to)?
         StdPinProbe.note_rename(shown)
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        let tag = match how { .Stable => "stable", .Ordered => "ordered" }
+        StdPinProbe.note_sync(tag)
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         let shown = dir.display_safe()
@@ -2530,7 +2680,7 @@ test "StdPrefix.pin flushes dir once before renames and dir/std once after verif
 
             StdPinProbe.reset()
             provide { StdPinProbeFs } {
-                let got = p.pin(source.dir, dir)?
+                let got = std_prefix_pin(p, source.dir, dir, .Some(.Stable))?
                 assert got == p
             }
             let events = StdPinProbe.trace()
@@ -2578,7 +2728,7 @@ test "StdPrefix.pin flushes dir once before renames and dir/std once after verif
 
             StdPinProbe.reset()
             provide { StdPinProbeFs } {
-                let got = p.pin(source.dir, dir)?
+                let got = std_prefix_pin(p, source.dir, dir, .Some(.Stable))?
                 assert got == p
             }
             let repeat_events = StdPinProbe.trace()
@@ -2626,7 +2776,9 @@ test "StdPrefix.pin rolls back only freshly installed packs on verify or final s
             let bad = StdPrefix { intern_digest: blood_core.input_digest(b"wrong"), ..p }
             StdPinProbe.reset()
             provide { StdPinProbeFs } {
-                assert (try bad.pin(source.dir, "/pin-bad")) is .Err(.Damaged)
+                assert (try std_prefix_pin(
+                    bad, source.dir, "/pin-bad", .Some(.Stable,
+                ))) is .Err(.Damaged)
             }
             assert !(std.sys.Fs.exists("/pin-bad/std/intern.pack")?)
             assert !(std.sys.Fs.exists("/pin-bad/std/memo.pack")?)
@@ -2641,7 +2793,9 @@ test "StdPrefix.pin rolls back only freshly installed packs on verify or final s
             StdPinProbe.reset()
             StdPinProbe.fail_sync_dir(.Some("/pin-fail-fresh/std"))
             provide { StdPinProbeFs } {
-                assert (try p.pin(source.dir, "/pin-fail-fresh")) is .Err(.Storage)
+                assert (try std_prefix_pin(
+                    p, source.dir, "/pin-fail-fresh", .Some(.Stable,
+                ))) is .Err(.Storage)
             }
             let fresh_events = StdPinProbe.trace()
             let fresh_dir_syncs = 0u64
@@ -2653,15 +2807,1084 @@ test "StdPrefix.pin rolls back only freshly installed packs on verify or final s
             assert !(std.sys.Fs.exists("/pin-fail-fresh/std/memo.pack")?)
 
             // Final dir/std sync fails on a reused/fresh pin: keep intern.pack, remove fresh memo.pack.
-            let _ = p.pin(source.dir, "/pin-fail-reuse")?
+            let _ = std_prefix_pin(p, source.dir, "/pin-fail-reuse", .Some(.Stable))?
             std.sys.Fs.remove("/pin-fail-reuse/std/memo.pack")?
             StdPinProbe.reset()
             StdPinProbe.fail_sync_dir(.Some("/pin-fail-reuse/std"))
             provide { StdPinProbeFs } {
-                assert (try p.pin(source.dir, "/pin-fail-reuse")) is .Err(.Storage)
+                assert (try std_prefix_pin(
+                    p, source.dir, "/pin-fail-reuse", .Some(.Stable,
+                ))) is .Err(.Storage)
             }
             assert std.sys.Fs.exists("/pin-fail-reuse/std/intern.pack")?
             assert !(std.sys.Fs.exists("/pin-fail-reuse/std/memo.pack")?)
+        }
+    }
+}
+
+test "StdSource.certify rejects mismatched runtime root ids before certifying" {
+    let faults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    let sim_fs = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(faults))
+    defer std.sync.Shared.release_mutex<std.sim.SimFs>(move sim_fs)
+    provide { CertAliasDisk(sim_fs) } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-rt-cache"
+            let (key, base_req, _, _) = certify_stage_seed(cache_root)?
+            let probe = certify_stage_mount("/cert-rt-probe", cache_root, key)?
+            let rows = probe.admit_catalog()?
+            assert rows.len() > 0
+            let row0 = rows[0]
+            let row0_name = blood.declared_join(row0.name.ns, row0.name.label)
+            assert std_runtime_matches_rows([], rows.view_of())
+            let ok_rt = RuntimeRoot { name: row0_name.clone(), id: row0.id }
+            let ok_list: Vec<RuntimeRoot> = [ok_rt]
+            assert std_runtime_matches_rows(ok_list.view_of(), rows.view_of())
+
+            let bad_hi = blood_core.DefId { hi: K2_WRITER, lo: 1 }
+            let bad_zero = blood_core.DefId { hi: LIBRARY_WRITER, lo: 0 }
+            let bad_oob = blood_core.DefId { hi: LIBRARY_WRITER, lo: rows.len() + 1 }
+            let bad_roots: Vec<RuntimeRoot> = [
+                RuntimeRoot { name: "std.rt.wrong_name", id: row0.id },
+                RuntimeRoot { name: row0_name.clone(), id: bad_hi },
+                RuntimeRoot { name: row0_name.clone(), id: bad_zero },
+                RuntimeRoot { name: row0_name, id: bad_oob },
+            ]
+            for i in 0..bad_roots.len() {
+                let bad_rt: Vec<RuntimeRoot> = [bad_roots[i].clone()]
+                assert !std_runtime_matches_rows(bad_rt.view_of(), rows.view_of())
+                let bad_req = base_req.clone()
+                let tgt = CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime: bad_rt }
+                bad_req.parameters.insert(close_target_key(), blood_core.packed(tgt))
+                let .Some(src) = StdSource.for_request(bad_req, cache_root) else {
+                    fail QueryFault.Invalid
+                }
+                std.sys.Fs.make_dir_all(src.dir)?
+                let work = "/cert-rt-work-$i"
+                let owner = certify_stage_mount(work, cache_root, key)?
+                let res = try src.certify(move owner, bad_req, work, 1)
+                assert res is .Err(.Invalid)
+                assert !src.ready()
+            }
+        }
+    }
+}
+
+test "StdPrefix.pin rejects aliased source/dst directory, refuses ZeroInode reuse, and promotes volatile reused packs to Stable" {
+    // 1. Source/destination physical directory aliasing fails without modifying or unlinking source.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.pin-dir-alias", b"v1")
+            let source = seed_target_build_proof(key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+            let proof = source.open()?
+            let p = proof.prefix
+            let parent = "/alias-root"
+            let aliased = "$parent/std"
+            std.sys.Fs.make_dir_all(aliased)?
+            let intern_bytes = std.sys.Fs.read("${source.dir}/intern.pack")?
+            let memo_bytes = std.sys.Fs.read("${source.dir}/memo.pack")?
+            std.sys.Fs.write_atomic("$aliased/intern.pack", intern_bytes.view_of())?
+            std.sys.Fs.write_atomic("$aliased/memo.pack", memo_bytes.view_of())?
+            assert (try std_prefix_pin(p, aliased, parent, .Some(.Stable))) is .Err(.Storage)
+            // Physical directory alias through a symlinked source path is also rejected without mutating files.
+            let sym_src = "/alias-sym-src"
+            std.sys.Fs.symlink(aliased, sym_src)?
+            assert (try std_prefix_pin(p, sym_src, parent, .Some(.Stable))) is .Err(.Storage)
+            assert std.sys.Fs.read("$aliased/intern.pack")? == intern_bytes
+            assert std.sys.Fs.read("$aliased/memo.pack")? == memo_bytes
+        }
+    }
+    // 2. Under ZeroInodeFs, matching bytes are never reused (re-pinning replaces with a fresh copy),
+    //    and StdPrefix.pin still succeeds when source and dst have distinct normalized paths.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.pin-zero-prefix", b"v1")
+            let source = seed_target_build_proof(key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+            let proof = source.open()?
+            let p = proof.prefix
+            std.sys.Fs.make_dir_all("/pin-zero-reuse-src")?
+            std.sys.Fs.make_dir_all("/pin-zero-reuse-dst")?
+            let src = "/pin-zero-reuse-src/memo.pack"
+            let dst = "/pin-zero-reuse-dst/memo.pack"
+            let data = std.bytes.of_str("identical-zero-inode")
+            std.sys.Fs.write_atomic(src, data.view_of())?
+            std.sys.Fs.write_atomic(dst, data.view_of())?
+            let before_id = std.sys.Fs.lstat(dst)?.file_id()
+            provide { ZeroInodeFs } {
+                let installed = false
+                pin_pack(src, dst, data.len(), .Some(.Stable), mut installed)?
+                assert installed
+                let _ = std_prefix_pin(p, source.dir, "/pin-zero-full", .Some(.Stable))?
+            }
+            assert std.sys.Fs.lstat(dst)?.file_id() != before_id
+            assert std.sys.Fs.exists("/pin-zero-full/std/intern.pack")?
+        }
+    }
+    // 3. Reusing a genuinely volatile (Ordered-only, no dir sync) private copy promotes it to
+    //    Stable via `verify_and_sync_private_copy` so it survives a worst-case drop-all crash.
+    provide { std.sim.SimDisk } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+        let data = std.bytes.of_str("volatile-reused-pack-bytes")
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/vol-src")?
+            std.sys.Fs.make_dir_all("/vol-dst")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/vol-src"))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/vol-dst"))?
+            std.sys.Fs.write_durable("/vol-src/intern.pack", data.view_of(), .Stable)?
+            // Stage a raw Ordered-only file (no Stable sync, no dir sync) directly at `/vol-dst/intern.pack`.
+            {
+                let fd = std.sys.Fs.open("/vol-dst/intern.pack", .CreateNew)?
+                {
+                    errdefer std.sys.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd, data.view_of())?
+                    std.sys.Fs.sync(fd, .Ordered)?
+                }
+                std.sys.Fs.close(move fd)?
+            }
+            let vol_id = std.sys.Fs.lstat("/vol-dst/intern.pack")?.file_id()
+            let installed = false
+            pin_pack(
+                "/vol-src/intern.pack", "/vol-dst/intern.pack", data.len(),
+                .Some(.Stable), mut installed,
+            )?
+            assert !installed
+            assert std.sys.Fs.lstat("/vol-dst/intern.pack")?.file_id() == vol_id
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/vol-dst"))?
+        }
+        let drop_all = std.Tape.replaying_strict([])
+        std.sim.Disk.crash_from(mut drop_all)
+        provide { std.sys.SimFs } {
+            assert std.sys.Fs.read("/vol-dst/intern.pack")? == data
+        }
+    }
+}
+
+/// Real `SystemFs` regression for #1842 on `StdPrefix.pin` and `install_log`:
+/// - Workspaces A and B get distinct private inodes (`stat_nlink == 1` on `std-store`),
+///   so flipping or truncating A's `std/{intern,memo}.pack` never touches `std-store` or B.
+/// - Pre-existing legacy hard links (including third-party links and Main/Spare slots) are
+///   replaced with private inodes without following planted directory symlinks.
+/// - Both `can_reseal` and delta-append `install_log` paths detach legacy hard links on upgrade.
+/// - Read-only `std-store` proof packs (`0444` files inside a `0555` directory) pin cleanly
+///   into owner-writable private copies.
+test "real SystemFs StdPrefix.pin isolates proof packs, replaces legacy hard links, and supports read-only std-store" {
+    if std.os.target() is .Wasm { return }
+    let is_posix = std.os.target() is .Linux | .MacOs
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-iso")?
+        let src_dir = "$root/proof-src"
+        let src_intern = "$src_dir/intern.pack"
+        let src_memo = "$src_dir/memo.pack"
+        defer {
+            if (try std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)).ok() is .Some(dfd) {
+                std.os.fchmod(dfd.borrow().raw_fd(), 0o755) ?? ()
+                std.os.close_quiet(move dfd)
+            }
+            for f in [src_intern.clone(), src_memo.clone()] {
+                if (try std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)).ok() is .Some(ffd) {
+                    std.os.fchmod(ffd.borrow().raw_fd(), 0o644) ?? ()
+                    std.os.close_quiet(move ffd)
+                }
+            }
+            std.os.remove_all(root) ?? ()
+        }
+
+        // Certify a valid proof pair in SimFs and copy its bytes onto real SystemFs.
+        let (p, intern_bytes, memo_bytes): (StdPrefix, Vec<u8>, Vec<u8>) = provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let key = blood_core.digest("b2.test.pin-iso-1842", b"v1")
+                let source = seed_target_build_proof(key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+                let proof = source.open()?
+                (
+                    proof.prefix,
+                    std.sys.Fs.read("${source.dir}/intern.pack")?,
+                    std.sys.Fs.read("${source.dir}/memo.pack")?,
+                )
+            }
+        }
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.write_atomic(src_intern, intern_bytes.view_of())?
+        std.sys.Fs.write_atomic(src_memo, memo_bytes.view_of())?
+
+        let ws_a = "$root/ws-a"
+        let ws_b = "$root/ws-b"
+        let ws_legacy = "$root/ws-legacy"
+        let ws_ro = "$root/ws-ro"
+        let _ = std_prefix_pin(p, src_dir, ws_a, .Some(.Stable))?
+        let _ = std_prefix_pin(p, src_dir, ws_b, .Some(.Stable))?
+
+        let src_i_id = std.sys.Fs.lstat(src_intern)?.file_id()
+        let src_m_id = std.sys.Fs.lstat(src_memo)?.file_id()
+        let a_i_id = std.sys.Fs.lstat("$ws_a/std/intern.pack")?.file_id()
+        let a_m_id = std.sys.Fs.lstat("$ws_a/std/memo.pack")?.file_id()
+        let b_i_id = std.sys.Fs.lstat("$ws_b/std/intern.pack")?.file_id()
+        let b_m_id = std.sys.Fs.lstat("$ws_b/std/memo.pack")?.file_id()
+        assert a_i_id != src_i_id && b_i_id != src_i_id && a_i_id != b_i_id
+        assert a_m_id != src_m_id && b_m_id != src_m_id && a_m_id != b_m_id
+        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
+
+        // Corrupt and truncate workspace A's packs in place: source and workspace B stay intact.
+        for target in ["$ws_a/std/intern.pack", "$ws_a/std/memo.pack"] {
+            let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let b0 = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, 0, 1, mut b0)? == 1
+            let _ = std.sys.Fs.write_at(fd, 0, [b0.view_of()[0] ^ 0x20])?
+            std.sys.Fs.truncate(fd, 0)?
+        }
+        assert std.sys.Fs.read(src_intern)? == intern_bytes
+        assert std.sys.Fs.read(src_memo)? == memo_bytes
+        assert std.sys.Fs.read("$ws_b/std/intern.pack")? == intern_bytes
+        assert std.sys.Fs.read("$ws_b/std/memo.pack")? == memo_bytes
+        p.check(src_dir)?
+        p.check("$ws_b/std")?
+
+        // Shared hard-link replacement and detach regressions (run when host filesystem supports hard links).
+        if blood.store_v2.link_if_supported(src_intern, "$root/link-probe")? {
+            std.sys.Fs.remove("$root/link-probe")?
+            std.sys.Fs.make_dir_all("$ws_legacy/std")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src_intern), std.path.OsPath.from_str("$ws_legacy/std/intern.pack"))?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src_memo), std.path.OsPath.from_str("$ws_legacy/std/memo.pack"))?
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 2
+            assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 2
+            let _ = std_prefix_pin(p, src_dir, ws_legacy, .Some(.Stable))?
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
+            assert std.sys.Fs.lstat("$ws_legacy/std/intern.pack")?.file_id() != src_i_id
+            assert std.sys.Fs.lstat("$ws_legacy/std/memo.pack")?.file_id() != src_m_id
+            p.check("$ws_legacy/std")?
+
+            // Third-file hard link (nlink == 2 with a sibling other than source) is also replaced on re-pin.
+            let third_peer = "$root/third-peer.pack"
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$ws_legacy/std/intern.pack"), std.path.OsPath.from_str(third_peer))?
+            assert std.sys.stat_nlink(std.os.lstat("$ws_legacy/std/intern.pack")?) == 2
+            let _ = std_prefix_pin(p, src_dir, ws_legacy, .Some(.Stable))?
+            assert std.sys.stat_nlink(std.os.lstat("$ws_legacy/std/intern.pack")?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(third_peer)?) == 1
+
+            // `detach_shared_std_packs` detaches shared hard links in both Main and Spare slots.
+            let ws_up = "$root/ws-upgrade"
+            std.sys.Fs.make_dir_all("$ws_up/std")?
+            std.sys.Fs.make_dir_all("$ws_up/spare/std")?
+            for slot_std in ["$ws_up/std", "$ws_up/spare/std"] {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src_intern), std.path.OsPath.from_str("$slot_std/intern.pack"))?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src_memo), std.path.OsPath.from_str("$slot_std/memo.pack"))?
+            }
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 3
+            assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 3
+            // Ensure explicit `0644` on POSIX so fixture permissions stay independent of ambient umask.
+            if is_posix {
+                for f in [src_intern.clone(), src_memo.clone()] {
+                    let pfd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+                    defer std.os.close_quiet(move pfd)
+                    std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+                }
+            }
+            // Detachment I/O failure must propagate as CacheFault.Storage rather than silently succeeding.
+            let detach_failed = provide { FailCopyFs } { (try detach_shared_std_packs(ws_up)) is .Err(.Storage) }
+            assert detach_failed
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 3
+
+            detach_shared_std_packs(ws_up)?
+            assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
+            for slot_std in ["$ws_up/std", "$ws_up/spare/std"] {
+                for leaf in ["intern.pack", "memo.pack"] {
+                    let fd = std.sys.Fs.open("$slot_std/$leaf", .ReadWriteNoFollow)?
+                    defer std.sys.close_quiet(move fd)
+                    std.sys.Fs.truncate(fd, 0)?
+                }
+            }
+            assert std.sys.Fs.read(src_intern)? == intern_bytes
+            assert std.sys.Fs.read(src_memo)? == memo_bytes
+
+            // Symlink sentinels: `detach_shared_std_packs` must never follow a planted `spare` or `std` symlink outside cache_dir.
+            if is_posix {
+                let ext_dir = "$root/external-dir"
+                std.sys.Fs.make_dir_all("$ext_dir/std")?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src_intern), std.path.OsPath.from_str("$ext_dir/std/intern.pack"))?
+                let ws_sym = "$root/ws-sym"
+                std.sys.Fs.make_dir_all(ws_sym)?
+                std.sys.Fs.symlink(ext_dir, "$ws_sym/spare")?
+                assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 2
+                detach_shared_std_packs(ws_sym)?
+                // External hard link stays untouched because the `spare` symlink was not followed.
+                assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 2
+                let ws_sym_std = "$root/ws-sym-std"
+                std.sys.Fs.make_dir_all(ws_sym_std)?
+                std.sys.Fs.symlink("$ext_dir/std", "$ws_sym_std/std")?
+                detach_shared_std_packs(ws_sym_std)?
+                // External hard link stays untouched because the `std` symlink was not followed.
+                assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 2
+                std.sys.Fs.remove("$ext_dir/std/intern.pack")?
+                assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+            }
+
+            // End-to-end `install_log` detach regression (both `can_reseal` and `Install.Append`).
+            let e2e_std = "$root/e2e-std"
+            let e2e_store = "$root/e2e-store"
+            let e2e_cache = "$root/e2e-cache"
+            std.sys.Fs.make_dir_all(e2e_cache)?
+            let e2e_key = blood_core.digest("b2.test.e2e-install-log-detach", b"v1")
+            let e2e_source = seed_target_build_proof_in(e2e_std, "$root/e2e-seed", e2e_key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+            let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let p1_c = member_product(m1, .Contract)
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize(e2e_store, K2_WRITER, "main", mut cuts)?
+            let app_owner = blood.store_v2.recover_tip(e2e_store)?
+            let g_e2e = blood.store_v2.StdGenesis.open(e2e_std, e2e_key, LIBRARY_WRITER) ?? fail CacheFault.Missing
+            let .Ok(_) = app_owner.prepare_genesis(move g_e2e, [])? else { fail CacheFault.Invariant }
+            let app_req = proof_question()
+            app_req.upstream = .Some(e2e_key)
+            app_req.cache_dir = e2e_cache.clone()
+            app_req.scope = .Roots([p1_c])
+            app_req.proofs = .Some(e2e_source.clone())
+            let ev_init = run_query(move app_owner, SeedTargetStage {}, app_req.clone(), .WhenClean)?
+            assert ev_init.result.stats.std_prefix != 0
+            ev_init.reader.close()
+            let e2e_src_i = "${e2e_source.dir}/intern.pack"
+            let e2e_src_m = "${e2e_source.dir}/memo.pack"
+            let e2e_dst_i = "$e2e_cache/std/intern.pack"
+            let e2e_dst_m = "$e2e_cache/std/memo.pack"
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_i)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_m)?) == 1
+
+            // Plant shared hard links and change ONLY `checkout` with unchanged `pin` so `install_log`
+            // genuinely takes the `can_reseal` fast path (`staged_segment_bytes == 0`) and detaches both links.
+            std.sys.Fs.remove(e2e_dst_i)?
+            std.sys.Fs.remove(e2e_dst_m)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(e2e_src_i), std.path.OsPath.from_str(e2e_dst_i))?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(e2e_src_m), std.path.OsPath.from_str(e2e_dst_m))?
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_i)?) == 2
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_m)?) == 2
+            let owner_pin = blood.store_v2.recover_tip(e2e_store)?
+            let pin = CacheStamp.of(owner_pin)
+            let reseal_cache = open_cache(pin, app_req)?
+            let reseal_req = QueryRequest { checkout: .Some(blood_core.input_digest(b"co-reseal")), ..app_req }
+            let reseal_wave = Wave { domains: reseal_req.domains, parameters: Map.new() }
+            engine_install(mut reseal_cache, reseal_req.clone(), pin.fence, mut reseal_wave)
+            assert reseal_cache.stats.install_failures == 0
+            assert reseal_cache.stats.work.staged_segment_bytes == 0
+            assert reseal_cache.stats.work.staged_rebases == 0
+            assert reseal_cache.stats.work.staged_folds == 0
+            let reseal_slot = match reseal_cache.image {
+                .Some(img) => img.slot
+                .None => fail CacheFault.Invariant
+            }
+            reseal_cache.close()
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_i)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_m)?) == 1
+
+            // Re-plant shared hard links, advance store with a local `CreateDef`, and keep `scope`
+            // unchanged so `install_log` takes `Install.Append` (not `Install.Fold`) and detaches both links.
+            std.sys.Fs.remove(e2e_dst_i)?
+            std.sys.Fs.remove(e2e_dst_m)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(e2e_src_i), std.path.OsPath.from_str(e2e_dst_i))?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(e2e_src_m), std.path.OsPath.from_str(e2e_dst_m))?
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_i)?) == 2
+            let owner_append = blood.store_v2.recover_tip(e2e_store)?
+            let create_app = blood_core.EditOp.CreateDef {
+                birth: .Fresh(blood_core.DraftId { index: 0 })
+                name: blood_core.DefName { pkg: "app", ns: "app", label: "app_fn" }
+                body: blood_core.DefDraft { form: b"a".to_vec(), slots: [] }
+            }
+            let .Ok(_) = owner_append.prepare(owner_append.current(), [create_app])? else { fail CacheFault.Invariant }
+            let ev_append = run_query(move owner_append, SeedTargetStage {}, reseal_req, .WhenClean)?
+            assert ev_append.reader.cache.stats.install_failures == 0
+            assert ev_append.reader.cache.stats.work.staged_segment_bytes > 0
+            assert ev_append.reader.cache.stats.work.staged_folds == 0
+            assert ev_append.reader.cache.stats.work.staged_rebases == 0
+            let append_slot = match ev_append.reader.cache.image {
+                .Some(img) => img.slot
+                .None => fail CacheFault.Invariant
+            }
+            assert append_slot == reseal_slot
+            ev_append.reader.close()
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_i)?) == 1
+            assert std.sys.stat_nlink(std.os.lstat(e2e_src_m)?) == 1
+        }
+
+        // Read-only std-store (`0444` files inside a `0555` directory) pins cleanly into owner-writable private copies.
+        for f in [src_intern.clone(), src_memo.clone()] {
+            let ffd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move ffd)
+            std.os.fchmod(ffd.borrow().raw_fd(), 0o444)?
+        }
+        if is_posix {
+            let dfd = std.os.open(src_dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o555)?
+        }
+        let _ = std_prefix_pin(p, src_dir, ws_ro, .Some(.Stable))?
+        let ro_i_st = std.sys.Fs.lstat("$ws_ro/std/intern.pack")?
+        let ro_m_st = std.sys.Fs.lstat("$ws_ro/std/memo.pack")?
+        assert ro_i_st.file_id() != src_i_id && ro_m_st.file_id() != src_m_id
+        assert (ro_i_st.mode & 0o200) != 0 && (ro_m_st.mode & 0o200) != 0
+        assert std.sys.stat_nlink(std.os.lstat(src_intern)?) == 1
+        assert std.sys.stat_nlink(std.os.lstat(src_memo)?) == 1
+        p.check("$ws_ro/std")?
+    }
+}
+
+test "collect_shared_std_packs and detach_shared_std_pack_entries map concurrent disappearance and drift to Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-drift")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if blood.store_v2.link_if_supported(src, "$ws/std/intern.pack")? {
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            // Concurrent disappearance between lstat and open during detach maps to `.Stale`, never `.Storage`.
+            let open_vanished = provide { DisappearOnOpenFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
+            assert open_vanished
+
+            // Collected shared entry disappearing or drifting before detach fails `.Stale`
+            // (never silently returning `.Ok(())` to allow reseal).
+            std.sys.Fs.remove("$ws/std/intern.pack")?
+            assert (try detach_shared_std_pack_entries(collected)) is .Err(.Stale)
+            std.sys.Fs.write_atomic("$ws/std/intern.pack", bytes.view_of())?
+            assert (try detach_shared_std_pack_entries(collected)) is .Err(.Stale)
+        }
+    }
+}
+
+test "detach_shared_std_pack_entries maps copy_file_with source vanish to Stale and missing dst dir to Storage" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-copy-vanish")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if blood.store_v2.link_if_supported(src, "$ws/std/intern.pack")? {
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            let copy_vanished = provide { VanishOnCopyFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
+            assert copy_vanished
+            assert !(std.sys.Fs.exists("$ws/std/intern.pack")?)
+        }
+        // Intact source copied into a missing destination directory stays `.Storage`, not `.Stale`.
+        assert (try pin_pack_test(src, "$root/absent-dir/intern.pack", bytes.len())) is .Err(.Storage)
+    }
+}
+
+test "detach_shared_std_pack_entries rejects a hard link added to the staged temp during compare as Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, LinkOnReadStore } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-link-midcmp")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-midcmp-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/std")?
+        if blood.store_v2.link_if_supported(src, "$ws/std/intern.pack")? {
+            let collected = collect_shared_std_packs(ws)?
+            assert collected.len() == 1
+            let peer = "$root/midcmp-peer.pack"
+            LinkOnReadHook.arm(peer)
+            let stale = provide { LinkTempOnReadFs } { (try detach_shared_std_pack_entries(collected)) is .Err(.Stale) }
+            assert stale
+            assert LinkOnReadHook.did_link()
+            // Original link stays intact and no stray temp file remains in `$ws/std`.
+            assert std.sys.stat_nlink(std.os.lstat(src)?) == 2
+            assert std.sys.Fs.list("$ws/std")?.len() == 1
+        }
+    }
+}
+
+priv shareable service ZeroDstFds {
+    fn track(raw: i32);
+    fn untrack(raw: i32);
+    fn is_tracked(raw: i32) -> bool;
+}
+
+priv struct ZeroDstFdSet {
+    priv items: Vec<i32> = []
+}
+
+priv layer ZeroDstFdsStore(): ZeroDstFds {
+    let fds: std.sync.Shared<std.sync.Mutex<ZeroDstFdSet>> =
+        std.sync.Shared.new_mutex<ZeroDstFdSet>(ZeroDstFdSet {})
+    fn track(raw: i32) {
+        std.sync.Shared.with_mutex<ZeroDstFdSet, ()>(fds) { mut s: ZeroDstFdSet =>
+            if !s.items.contains(raw) { s.items.push(raw) }
+        }
+    }
+    fn untrack(raw: i32) {
+        std.sync.Shared.with_mutex<ZeroDstFdSet, ()>(fds) { mut s: ZeroDstFdSet =>
+            let i: u64 = 0
+            while i < s.items.len() {
+                if s.items[i] == raw {
+                    let _ = try s.items.swap_remove(i)
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
+    fn is_tracked(raw: i32) -> bool {
+        std.sync.Shared.with_mutex<ZeroDstFdSet, bool>(fds) { mut s: ZeroDstFdSet => s.items.contains(raw) }
+    }
+}
+
+/// Zeroes `FileId` strictly on destination paths and descriptors under `/mixed-dst`
+/// while preserving real source `FileId`s (simulating NTFS/APFS `std-store` pinned
+/// into FAT32/exFAT/SMB).
+priv layer ZeroDstFileIdFs: std.sys.Fs needs { std.sys.Fs, ZeroDstFds } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        zero_mixed_dst_stat(path, std.sys.Fs.stat(path)?)
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        zero_mixed_dst_stat(path.display_safe(), std.sys.Fs.stat_os(path)?)
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        zero_mixed_dst_stat(path.display_safe(), std.sys.Fs.stat_follow_os(path)?)
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path.starts_with("/mixed-dst") { ZeroDstFds.track(fd.borrow().raw_fd()) }
+        move fd
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
+    fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if path.display_safe().starts_with("/mixed-dst") {
+            ZeroDstFds.track(fd.borrow().raw_fd())
+        }
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        ZeroDstFds.untrack(fd.borrow().raw_fd())
+        std.sys.Fs.close(move fd)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if ZeroDstFds.is_tracked(fd.borrow().raw_fd()) {
+            st.inode = 0
+            st.inode_hi = 0
+        }
+        st
+    }
+    ..
+}
+
+test "StdPrefix.pin succeeds when source reports a FileId and destination filesystem does not" {
+    provide { std.sim.SimDisk, ZeroDstFdsStore } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.mixed-vol-pin", b"v1")
+            let source = seed_target_build_proof_in("/mixed-std", "/mixed-seed", key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+            let p = source.open()?.prefix
+            assert std.sys.Fs.lstat("${source.dir}/intern.pack")?.file_id() is .Some
+            provide { ZeroDstFileIdFs } {
+                let _ = std_prefix_pin(p, source.dir, "/mixed-dst", .Some(.Stable))?
+                let src_os = std.path.OsPath.from_str(source.dir)
+                let dst_os = std.path.OsPath.from_str("/mixed-dst/std")
+                assert std.sys.Fs.stat_follow_os(src_os)?.file_id() is .Some
+                assert std.sys.Fs.stat_follow_os(dst_os)?.file_id() is .None
+                assert std.sys.Fs.stat_os(dst_os)?.file_id() is .None
+            }
+            p.check("/mixed-dst/std")?
+            assert std.sys.Fs.read("/mixed-dst/std/intern.pack")? == std.sys.Fs.read("${source.dir}/intern.pack")?
+            assert std.sys.Fs.read("/mixed-dst/std/memo.pack")? == std.sys.Fs.read("${source.dir}/memo.pack")?
+        }
+    }
+}
+
+/// Zeroes directory `FileId`s returned by `stat_follow_os` to test
+/// `std_work_aliases_dir` (fail-closed) vs `std_pin_aliases_dir` (`Fs.resolve` fallback).
+priv layer ZeroDirIdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        if st.kind is .Dir {
+            st.inode = 0
+            st.inode_hi = 0
+        }
+        st
+    }
+    ..
+}
+
+test "std_work_aliases_dir fails closed on missing FileId while std_pin_aliases_dir resolves symlinks and verbatim prefixes" {
+    // Windows verbatim prefix normalization catches `\\?\` and `\\?\UNC\` spellings.
+    let win_os: u8 = 2
+    let posix_os: u8 = 0
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\C:\\work\\std", "C:\\work\\std")
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\UNC\\srv\\share\\std", "\\\\srv\\share\\std")
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\uNc\\srv\\share\\std", "\\\\srv\\share\\std")
+    assert std_alias_paths_equal_for(posix_os, "/work/std", "/work/std")
+    assert !std_alias_paths_equal_for(posix_os, "\\\\?\\C:\\work\\std", "C:\\work\\std")
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.zdir-alias", b"v1")
+            let source = seed_target_build_proof_in("/zdir-std", "/zdir-seed", key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+            let p = source.open()?.prefix
+            let parent = "/zdir-parent"
+            let real_std = "$parent/std"
+            let sym_src = "/zdir-sym-src"
+            let distinct = "/zdir-other"
+            let _ = std_prefix_pin(p, source.dir, parent, .Some(.Stable))?
+            std.sys.Fs.make_dir_all(distinct)?
+            std.sys.Fs.symlink(real_std, sym_src)?
+            let intern = std.sys.Fs.read("$real_std/intern.pack")?
+            let memo = std.sys.Fs.read("$real_std/memo.pack")?
+            provide { ZeroDirIdFs } {
+                // `StdSource.certify`'s guard stays strictly fail-closed when dir FileIds are missing,
+                // even for distinct resolved directories.
+                std.sys.Fs.make_dir_all("$distinct/cert-work")?
+                assert std_work_aliases_dir(real_std, "$distinct/cert-work")
+                // `StdPrefix.pin`'s guard catches symlinked aliases via `Fs.resolve` and rejects pinning.
+                assert std_pin_aliases_dir(sym_src, real_std)
+                assert (try std_prefix_pin(p, sym_src, parent, .Some(.Stable))) is .Err(.Storage)
+                assert std.sys.Fs.read("$real_std/intern.pack")? == intern
+                assert std.sys.Fs.read("$real_std/memo.pack")? == memo
+                // Distinct directories with missing dir FileIds are permitted for `StdPrefix.pin`.
+                assert !std_pin_aliases_dir(real_std, "$distinct/std")
+                let _ = std_prefix_pin(p, real_std, distinct, .Some(.Stable))?
+            }
+            p.check("$distinct/std")?
+            assert std.sys.Fs.read("$distinct/std/intern.pack")? == intern
+            assert std.sys.Fs.read("$distinct/std/memo.pack")? == memo
+        }
+    }
+}
+
+/// Injects a hard link to the staged temp file during `Fs.sync` to verify that
+/// `sync_regular_pack_with` rechecks private single-link ownership after sync.
+priv layer LinkDuringSyncFs: std.sys.Fs needs { std.sys.Fs, LinkOnReadHook } {
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        LinkOnReadHook.record_tmp(to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if LinkOnReadHook.maybe_link() is .Some((tmp, peer)) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(peer))?
+        }
+    }
+    ..
+}
+
+test "sync_regular_pack_with rejects a hard link created during Fs.sync and cleans up staged temp" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, LinkOnReadStore } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-sync-link")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let dst = "$root/dst/intern.pack"
+        let peer = "$root/sync-peer.pack"
+        std.sys.Fs.make_dir_all("$root/dst")?
+        let bytes = std.bytes.of_str("sync-link-race-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        // Probe hard-link support on this filesystem.
+        if blood.store_v2.link_if_supported(src, "$root/probe")? {
+            std.sys.Fs.remove("$root/probe")?
+            LinkOnReadHook.arm(peer)
+            let rejected: bool = provide { LinkDuringSyncFs } {
+                (try pin_pack_test(src, dst, bytes.len())) is .Err(.Storage)
+            }
+            assert LinkOnReadHook.did_link()
+            assert rejected
+            assert !(std.sys.Fs.exists(dst)?)
+            for entry in std.sys.Fs.list("$root/dst")? {
+                assert !entry.name.starts_with(".intern.pack.blood-tmp-")
+            }
+        }
+    }
+}
+
+test "rotating install_log rejects a planted spare symlink without touching external packs" {
+    if std.os.target() is .Wasm { return }
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-spare-symlink")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-root"
+        let app_store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        let ext_dir = "$root/external"
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all("$ext_dir/std")?
+        let sentinel = std.bytes.of_str("external-sentinel-do-not-touch")
+        std.sys.Fs.write_atomic("$ext_dir/std/intern.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/std/memo.pack", sentinel.view_of())?
+
+        let key = blood_core.digest("b2.test.spare-symlink-install", b"v1")
+        let source = seed_target_build_proof_in(std_root, "$root/seed-store", key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+        let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+        let p1_c = member_product(m1, .Contract)
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(app_store, K2_WRITER, "main", mut cuts)?
+        let app_owner = blood.store_v2.recover_tip(app_store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER) ?? fail CacheFault.Missing
+        let .Ok(_) = app_owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let req = proof_question()
+        req.upstream = .Some(key)
+        req.cache_dir = cache_dir.clone()
+        req.scope = .Roots([p1_c])
+        req.proofs = .Some(source.clone())
+        // First seeded install lands on `Main`.
+        let ev1 = run_query(move app_owner, SeedTargetStage {}, req.clone(), .WhenClean)?
+        assert ev1.reader.cache.stats.install_failures == 0
+        ev1.reader.close()
+
+        // Plant a symlink at `$cache_dir/spare -> $ext_dir` and trigger a rotating install
+        // (changing `scope` and `checkout` so `proof_parent_rewrite` targets `PackSlot.Spare`).
+        std.sys.Fs.symlink(ext_dir, "$cache_dir/spare")?
+        let owner2 = blood.store_v2.recover_tip(app_store)?
+        let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+        let req2 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-rotate-spare")),
+            scope: .Roots([p1_c, member_product(m2, .Contract)]),
+            ..req.clone()
+        }
+        let ev2 = run_query(move owner2, SeedTargetStage {}, req2.clone(), .WhenClean)?
+        assert ev2.reader.cache.stats.install_failures > 0
+        assert ev2.reader.cache.stats.install_fault == .Some(.Storage)
+        ev2.reader.close()
+        // External directory and its sentinel packs must remain completely untouched.
+        assert std.sys.Fs.read("$ext_dir/std/intern.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/std/memo.pack")? == sentinel
+        assert !(std.sys.Fs.exists("$ext_dir/memo.tmp")?)
+
+        // Reverse-rotation regression (`Spare` -> `Main`): let a legitimate rotating install
+        // land in real `spare`, then replace `spare` with a symlink to `$ext_dir` holding
+        // sentinel `memo.pack`, `intern.pack`, and `base.ref`, and trigger a fresh unseeded
+        // base install back to `Main`. `remove_retired_slot` must skip the symlinked `spare`
+        // and leave all external sentinel files intact.
+        std.sys.Fs.remove("$cache_dir/spare")?
+        let owner3 = blood.store_v2.recover_tip(app_store)?
+        let ev3 = run_query(move owner3, SeedTargetStage {}, req2, .WhenClean)?
+        assert ev3.reader.cache.stats.install_failures == 0
+        let spare_slot = match ev3.reader.cache.image {
+            .Some(img) => img.slot
+            .None => fail CacheFault.Invariant
+        }
+        assert spare_slot == PackSlot.Spare
+        ev3.reader.close()
+
+        std.os.remove_all("$cache_dir/spare")?
+        std.sys.Fs.write_atomic("$ext_dir/memo.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/intern.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/base.ref", sentinel.view_of())?
+        std.sys.Fs.symlink(ext_dir, "$cache_dir/spare")?
+        let owner4 = blood.store_v2.recover_tip(app_store)?
+        let req4 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-rotate-main")),
+            proofs: .None,
+            ..req
+        }
+        let ev4 = run_query(move owner4, SeedTargetStage {}, req4, .WhenClean)?
+        assert ev4.reader.cache.stats.install_failures == 0
+        assert ev4.reader.cache.stats.work.staged_segment_bytes > 0
+        let main_slot = match ev4.reader.cache.image {
+            .Some(img) => img.slot
+            .None => fail CacheFault.Invariant
+        }
+        assert main_slot == PackSlot.Main
+        ev4.reader.close()
+        assert std.sys.Fs.read("$ext_dir/memo.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/intern.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/base.ref")? == sentinel
+    }
+}
+
+test "StdPrefix.pin preserves restricted 0600 and 0400 POSIX permissions including when replacing legacy hard links" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-pin-restricted")?
+        defer { std.os.remove_all(root) ?? () }
+        let key = blood_core.digest("b2.test.pin-restricted-perms", b"v1")
+        let source = seed_target_build_proof_in("$root/std", "$root/seed", key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+        let p = source.open()?.prefix
+        let src_i = "${source.dir}/intern.pack"
+        let src_m = "${source.dir}/memo.pack"
+        let can_link = blood.store_v2.link_if_supported(src_i, "$root/probe")?
+        if can_link { std.sys.Fs.remove("$root/probe")? }
+
+        for mode in [0o600u32, 0o400u32] {
+            for f in [src_i.clone(), src_m.clone()] {
+                let fd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+                defer std.os.close_quiet(move fd)
+                std.os.fchmod(fd.borrow().raw_fd(), mode)?
+            }
+            let ws = "$root/ws-$mode"
+            std.sys.Fs.make_dir_all("$ws/std")?
+            // Pre-plant legacy hard links so `pin_pack` must reject reuse and re-pin privately.
+            if can_link {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src_i), std.path.OsPath.from_str("$ws/std/intern.pack"))?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src_m), std.path.OsPath.from_str("$ws/std/memo.pack"))?
+                assert std.sys.stat_nlink(std.os.lstat(src_i)?) == 2
+            }
+            let _ = std_prefix_pin(p, source.dir, ws, .Some(.Stable))?
+            let dst_i = std.sys.Fs.lstat("$ws/std/intern.pack")?
+            let dst_m = std.sys.Fs.lstat("$ws/std/memo.pack")?
+            assert dst_i.nlink == 1 && dst_m.nlink == 1
+            assert std.sys.Fs.lstat(src_i)?.nlink == 1 && std.sys.Fs.lstat(src_m)?.nlink == 1
+            assert (dst_i.mode & 0o077) == 0 && (dst_m.mode & 0o077) == 0
+            assert (dst_i.mode & 0o600) == 0o600 && (dst_m.mode & 0o600) == 0o600
+            p.check("$ws/std")?
+        }
+
+        // Tightening a previously `0644` source to `0600` must NOT reuse the looser `0644` destination.
+        for f in [src_i.clone(), src_m.clone()] {
+            let fd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 0o644)?
+        }
+        let ws_tight = "$root/ws-tighten"
+        let _ = std_prefix_pin(p, source.dir, ws_tight, .Some(.Stable))?
+        let before_i_id = std.sys.Fs.lstat("$ws_tight/std/intern.pack")?.file_id()
+        for f in [src_i.clone(), src_m.clone()] {
+            let fd = std.os.open(f, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        }
+        let _ = std_prefix_pin(p, source.dir, ws_tight, .Some(.Stable))?
+        let after_i = std.sys.Fs.lstat("$ws_tight/std/intern.pack")?
+        let after_m = std.sys.Fs.lstat("$ws_tight/std/memo.pack")?
+        assert after_i.file_id() != before_i_id
+        assert (after_i.mode & 0o077) == 0 && (after_m.mode & 0o077) == 0
+        assert (after_i.mode & 0o600) == 0o600 && (after_m.mode & 0o600) == 0o600
+        p.check("$ws_tight/std")?
+    }
+}
+
+priv fn zero_mixed_dst_stat(path: str, st: std.sys.Stat) -> std.sys.Stat {
+    if path.starts_with("/mixed-dst") {
+        std.sys.Stat { inode: 0, inode_hi: 0, ..st }
+    } else {
+        st
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that reports identity-less directories and
+/// returns caller-chosen `Fs.resolve` outputs for two paths.
+priv layer Fs.ResolvedAlias(
+    first_in: str, first_out: str, second_in: str, second_out: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(_path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat {
+            kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0,
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == first_in { return first_out.clone() }
+        if path == second_in { return second_out.clone() }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "std_dirs_alias_with handles Windows UNC and resolved drive paths without FileId" {
+    let win_os: u8 = 2
+    let posix_os: u8 = 0
+    assert std_alias_paths_equal_for(win_os, "//server/share/std", "//SERVER/share/std")
+    assert std_alias_paths_equal_for(
+        win_os, "\\\\?\\UNC\\SERVER\\share\\std", "//server/share/std",
+    )
+    assert std_alias_paths_equal_for(
+        win_os, "//server/share/std", "\\\\?\\UNC\\SERVER\\share\\std",
+    )
+    assert !std_alias_paths_equal_for(win_os, "//server/share/std", "//server/other/std")
+    assert !std_alias_paths_equal_for(posix_os, "//server/share/std", "//SERVER/share/std")
+    // Single-slash virtual-FS paths stay POSIX on Windows until `Fs.resolve` anchors them.
+    assert !std_alias_paths_equal_for(win_os, "/work/std", "/WORK/std")
+    // Non-drive, incomplete, and dot/slash verbatim paths stay unstripped before normalization.
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\Volume{abc}\\std", "Volume{abc}\\std")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:", "C:")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\", ".")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\UNC\\srv", "\\\\srv")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a/b", "C:\\a\\b")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a\\..\\b", "C:\\b")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a\\.\\b", "C:\\a\\b")
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // Forward-slash UNC destination matches case-folded and verbatim UNC source spellings.
+        let unc_alias = provide {
+            Fs.ResolvedAlias(
+                "\\\\?\\UNC\\SERVER\\share\\std", "\\\\?\\UNC\\SERVER\\share\\std",
+                "//server/share/std", "\\\\server\\share\\std",
+            )
+        } {
+            std_dirs_alias_with(
+                "\\\\?\\UNC\\SERVER\\share\\std", "//server/share/std",
+                .FallbackResolve, win_os,
+            )
+        }
+        assert unc_alias
+
+        // Distinct-looking inputs whose `Fs.resolve` outputs anchor to the same Windows drive
+        // or UNC share recompute flavor on the resolved paths instead of keeping `.Posix`.
+        let rooted_alias = provide {
+            Fs.ResolvedAlias(
+                "/work/std", "D:\\work\\std",
+                "/WORK/std", "\\\\?\\D:\\WORK\\std",
+            )
+        } {
+            std_dirs_alias_with("/work/std", "/WORK/std", .FallbackResolve, win_os)
+        }
+        assert rooted_alias
+
+        let resolved_unc_alias = provide {
+            Fs.ResolvedAlias(
+                "/link-a", "\\\\?\\UNC\\SERVER\\share\\std",
+                "/link-b", "//server/share/std",
+            )
+        } {
+            std_dirs_alias_with("/link-a", "/link-b", .FallbackResolve, win_os)
+        }
+        assert resolved_unc_alias
+
+        let resolved_distinct = provide {
+            Fs.ResolvedAlias(
+                "/link-a", "D:\\work\\std",
+                "/link-b", "D:\\other\\std",
+            )
+        } {
+            std_dirs_alias_with("/link-a", "/link-b", .FallbackResolve, win_os)
+        }
+        assert !resolved_distinct
+    }
+}
+
+priv fn count_pin_syncs(events: [str]) -> (u64, u64) {
+    let files = 0u64
+    let dirs = 0u64
+    for ev in events {
+        if ev.starts_with("sync:") { files += 1u64 }
+        if ev.starts_with("sync_dir:") { dirs += 1u64 }
+    }
+    (files, dirs)
+}
+
+test "LocalDev std_prefix_pin skips sync and recovers from mid-pack zeroed memo.pack" {
+    provide { std.sim.SimDisk, StdPinProbeStore } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("blood.test.localdev-pin-recovery.v1", b"v1")
+            let base_target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_target_build_proof(key, base_target)?
+            let p = source.open()?.prefix
+            let orig_memo = std.sys.Fs.read("${source.dir}/memo.pack")?
+            let root_at = p.memo_root.at
+            assert root_at > 8u64
+            let corrupt = orig_memo.clone()
+            for i in 1u64..(root_at - 1u64) { corrupt[i] = 0u8 }
+            assert corrupt.len() == orig_memo.len()
+            assert corrupt != orig_memo
+
+            // 1. `.None` skips `Fs.sync` and `sync_dir_os` on fresh pin and reuse while keeping
+            //    full-byte comparison on reuse; `.Some(.Stable)` flushes both packs and both dirs.
+            StdPinProbe.reset()
+            provide { StdPinProbeFs } { let _ = std_prefix_pin(p, source.dir, "/pin-none", .None)? }
+            assert count_pin_syncs(StdPinProbe.trace().view_of()) == (0u64, 0u64)
+            let first_id = std.sys.Fs.lstat("/pin-none/std/memo.pack")?.file_id()
+            StdPinProbe.reset()
+            provide { StdPinProbeFs } { let _ = std_prefix_pin(p, source.dir, "/pin-none", .None)? }
+            assert count_pin_syncs(StdPinProbe.trace().view_of()) == (0u64, 0u64)
+            assert std.sys.Fs.lstat("/pin-none/std/memo.pack")?.file_id() == first_id
+
+            std.sys.Fs.write_atomic("/pin-none/std/memo.pack", corrupt.view_of())?
+            p.check("/pin-none/std")?
+            let bad_id = std.sys.Fs.lstat("/pin-none/std/memo.pack")?.file_id()
+            StdPinProbe.reset()
+            provide { StdPinProbeFs } { let _ = std_prefix_pin(p, source.dir, "/pin-none", .None)? }
+            assert count_pin_syncs(StdPinProbe.trace().view_of()) == (0u64, 0u64)
+            assert std.sys.Fs.lstat("/pin-none/std/memo.pack")?.file_id() != bad_id
+            assert std.sys.Fs.read("/pin-none/std/memo.pack")? == orig_memo
+
+            StdPinProbe.reset()
+            provide { StdPinProbeFs } {
+                let _ = std_prefix_pin(p, source.dir, "/pin-stable", .Some(.Stable))?
+            }
+            let stable_evs = StdPinProbe.trace()
+            assert count_pin_syncs(stable_evs.view_of()) == (2u64, 2u64)
+            assert !stable_evs.contains("sync:ordered")
+
+            // 2. End-to-end `LocalDev` install skips stable/std-dir syncs; mid-pack zeroes pass
+            //    `StdPrefix.check`, leave `.ReadOnly` non-mutating, and get discarded and
+            //    re-pinned on `.WhenClean` so subsequent runs replay cleanly.
+            let store = "/ld-store"
+            let cache_dir = "/ld-cache"
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let p1_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)
+            let p2_i = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }, .Instance)
+            let req = proof_question()
+            req.upstream = .Some(key)
+            req.cache_dir = cache_dir.clone()
+            req.scope = .Roots([p1_c])
+            req.sync = .LocalDev
+            req.proofs = .Some(source.clone())
+            let owner1 = seed_target_owner(store, key, K2_WRITER, "main")?
+            StdPinProbe.reset()
+            let ev1 = provide { StdPinProbeFs } {
+                run_query(move owner1, SeedTargetStage {}, req.clone(), .WhenClean)?
+            }
+            let ld_evs = StdPinProbe.trace()
+            assert !ld_evs.contains("sync:stable")
+            assert !ld_evs.contains("sync_dir:/ld-cache")
+            assert !ld_evs.contains("sync_dir:/ld-cache/std")
+            assert ev1.result.stats.std_prefix != 0
+            assert ev1.result.stats.install_failures == 0
+            ev1.reader.close()
+            assert read_seal(cache_dir)?.image.slot is .Main
+
+            std.sys.Fs.write_atomic("$cache_dir/std/memo.pack", corrupt.view_of())?
+            p.check("$cache_dir/std")?
+            let req2 = QueryRequest { scope: .Roots([p1_c, p2_i]), ..req.clone() }
+            let ro_owner = blood.store_v2.recover_tip(store)?
+            let ev_ro = run_query(move ro_owner, SeedTargetStage {}, req2.clone(), .ReadOnly)?
+            assert ev_ro.result.issues.len() == 0
+            assert resident_facet(ev_ro.reader.wave, output_key(p1_c, .Signature)) == .Some([99u8])
+            ev_ro.reader.close()
+            assert std.sys.Fs.read("$cache_dir/std/memo.pack")? == corrupt
+
+            let fix_owner = blood.store_v2.recover_tip(store)?
+            let ev_fix = run_query(move fix_owner, SeedTargetStage {}, req2.clone(), .WhenClean)?
+            assert ev_fix.result.issues.len() == 0
+            assert ev_fix.result.stats.install_failures == 0
+            assert ev_fix.result.stats.std_prefix != 0
+            ev_fix.reader.close()
+            assert !(std.sys.Fs.exists("$cache_dir/std/memo.pack")?)
+            assert !(std.sys.Fs.exists("$cache_dir/std/intern.pack")?)
+            let repaired = read_seal(cache_dir)?
+            assert repaired.image.slot is .Spare
+            assert repaired.image.prefix is .Some(_)
+            assert std.sys.Fs.read("$cache_dir/spare/std/memo.pack")? == orig_memo
+
+            let warm_owner = blood.store_v2.recover_tip(store)?
+            let warm_req = QueryRequest { proofs: .None, ..req2 }
+            let ev_warm = run_query(move warm_owner, SeedTargetStage {}, warm_req, .WhenClean)?
+            assert ev_warm.result.issues.len() == 0
+            assert ev_warm.result.stats.producers == 0
+            let k1 = output_key(p1_c, .Signature)
+            open_for_close(mut ev_warm.reader.cache, mut ev_warm.reader.wave, k1)?
+            assert resident_facet(ev_warm.reader.wave, k1) == .Some([99u8])
+            ev_warm.reader.close()
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == orig_memo
         }
     }
 }

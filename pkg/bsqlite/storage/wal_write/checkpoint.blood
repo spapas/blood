@@ -131,48 +131,64 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
     // NORMAL commits may have left their frames volatile.
     let log = log
     if log.stable != .Through(gen.id, frames) {
-        ww_stable_wal(p)?
+        ww_stable_wal_or_poison(mut p)?
         log.stable = .Through(gen.id, frames)
     }
-    errdefer { p.phase = .Poisoned }
-    // The newest committed version of every address in ascending order, with
-    // the effective page 1 last and no clean gap read.
-    let buf = std.bytes.Bytes.new()
-    match log.map {
-        .Indexed(d) => {
-            let it = scan_dir(d)
-            loop {
-                let .Some((page, entry)) = next_entry(mut p.work, d, mut it)? else { break }
-                let .Frame(f) = entry else { fail Error.Corrupt }
-                // Page 1 installs last, and a shrunk extent excludes high frames.
-                if page.raw == 1 || page.raw.to_u64() > n { continue }
-                ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
-            }
+    let want = n * g.size
+    let already_installed = log.installed == .Through(gen.id, frames) && log.restart is .NextAppend
+    if !already_installed {
+        // Never leave a restartable or installed mark live while rewriting main:
+        // if backfill fails before main drains, the next commit must keep -wal.
+        if log.restart is .NextAppend || !(log.installed is .Unknown) {
+            let pending = log
+            pending.installed = .Unknown
+            pending.restart = .Continuing
+            p.snap.base = .Wal(pending)
         }
-        .Replay(_) => {
-            let gap = lock_page(g)
-            for addr in 1..(n + 1) {
-                if addr == gap || addr == 1 { continue }
-                let page = PageId { raw: addr.to_u32() }
-                // A page with no committed frame is already current in main.
-                match committed_frame(mut p, page)? {
-                    .Some(f) => ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
-                    .None => ()
+        // The newest committed version of every address in ascending order, with
+        // the effective page 1 last and no clean gap read.
+        let buf = std.bytes.Bytes.new()
+        match log.map {
+            .Indexed(d) => {
+                let it = scan_dir(d)
+                loop {
+                    let .Some((page, entry)) = next_entry(mut p.work, d, mut it)? else { break }
+                    let .Frame(f) = entry else { fail Error.Corrupt }
+                    // Page 1 installs last, and a shrunk extent excludes high frames.
+                    if page.raw == 1 || page.raw.to_u64() > n { continue }
+                    ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                }
+            }
+            .Replay(_) => {
+                let gap = lock_page(g)
+                for addr in 1..(n + 1) {
+                    if addr == gap || addr == 1 { continue }
+                    let page = PageId { raw: addr.to_u32() }
+                    // A page with no committed frame is already current in main.
+                    match committed_frame(mut p, page)? {
+                        .Some(f) => ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                        .None => ()
+                    }
                 }
             }
         }
+        match committed_frame(mut p, PageId { raw: 1 })? {
+            .Some(f) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)?
+            .None => ()
+        }
+        if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }
+        ww_stable_main(p)?
     }
-    match committed_frame(mut p, PageId { raw: 1 })? {
-        .Some(f) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)?
-        .None => ()
+    // Until main is drained, -wal stays intact and serves every modified page;
+    // only failures while advancing snapshot metadata or retiring -wal poison.
+    errdefer { p.phase = .Poisoned }
+    if !already_installed {
+        p.snap.main_bytes = want
+        p.snap.main_epoch = tick(mut p.clock)?
     }
-    let want = n * g.size
-    if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }
-    ww_stable_main(p)?
-    p.snap.main_bytes = want
-    p.snap.main_epoch = tick(mut p.clock)?
     let next = log
     next.installed = .Through(gen.id, frames)
+    next.restart = .NextAppend
     if mode is .Truncate {
         // Installation is finished and drained; the log retires to a drained zero.
         ww_cut(p, 0)?
@@ -181,11 +197,9 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
         next.committed = Frontier { frames: 0, pages: 0, sum: Pair { a: 0, b: 0 } }
         next.map = .Indexed(empty_directory(.Frames))
         next.stable = .Empty
-        next.restart = .NextAppend
         p.snap.base = .Wal(next)
         return CheckpointResult { log: 0, installed: 0 }
     }
-    if mode is .Restart { next.restart = .NextAppend }
     p.snap.base = .Wal(next)
     CheckpointResult { log: frames.to_u64().to_i64(), installed: frames.to_u64().to_i64() }
 }
@@ -193,15 +207,6 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
 priv fn passive_index_current(mut p: Pager, gen: Generation, frames: u32) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(pub) = sample_published(mut p)? else { return false }
     pub.salt1 == gen.header.salt1 && pub.salt2 == gen.header.salt2 && pub.end == frames
-}
-
-/// Shared-writer checkpoint implementing SQLite's lock protocol:
-priv fn ww_revert_created_wal(mut p: Pager, log: WalState, created_wal: bool) {
-    if !created_wal { return }
-    let back = log
-    back.handoff = .Inherited
-    back.stable = .Unknown
-    p.snap.base = .Wal(back)
 }
 
 priv fn ww_acquire_reader_locks(mut p: Pager, mut lock0_held: bool, mut span_held: bool, deadline: u64) needs { std.sys.Fs } fails { Error } {
@@ -221,6 +226,15 @@ priv fn ww_poison_wal(mut p: Pager) {
     p.wal_token = .None
 }
 
+/// Drain already-published WAL frames before rewriting main, poisoning the
+/// local pager on failure so a consumed writeback error is never retried.
+priv fn ww_stable_wal_or_poison(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if (try ww_stable_wal(p)) is .Err(e) {
+        ww_poison_wal(mut p)
+        fail e
+    }
+}
+
 priv fn ww_write_shm_mark(p: Pager, slot: u64, mark: u32) needs { std.sys.Fs } fails { Error } {
     if (try { write_shm_u32(p, GUARD_SHM_MARKS + slot * 4, mark)?; true }) is .Err(e) {
         let _ = (try { write_shm_u32(p, GUARD_SHM_MARKS + slot * 4, GUARD_MARK_UNUSED)?; true }).ok()
@@ -228,10 +242,13 @@ priv fn ww_write_shm_mark(p: Pager, slot: u64, mark: u32) needs { std.sys.Fs } f
     }
 }
 
-priv fn ww_reset_wal_after_ckpt(mut p: Pager, mut next: WalState, truncate: bool) needs { std.sys.Fs } fails { Error } {
+@derive(Copy)
+priv enum WalReset { Restart, Truncate }
+
+priv fn ww_reset_wal_after_ckpt(mut p: Pager, mut next: WalState, reset: WalReset) needs { std.sys.Fs } fails { Error } {
     let _ = reset_index_truncate(mut p)?
     let cleaned = try {
-        if truncate {
+        if reset is .Truncate {
             ww_cut(p, 0)?
             ww_stable_wal(p)?
         }
@@ -241,7 +258,8 @@ priv fn ww_reset_wal_after_ckpt(mut p: Pager, mut next: WalState, truncate: bool
     if cleaned is .Err(e) { ww_poison_wal(mut p); fail e }
     next.committed = Frontier { frames: 0, pages: 0, sum: Pair { a: 0, b: 0 } }
     next.map = .Indexed(empty_directory(.Frames))
-    next.stable = .Empty
+    // Only .Truncate cut and drained -wal to zero; .Restart leaves old frames on disk.
+    next.stable = if reset is .Truncate { .Empty } else { .Unknown }
     next.restart = .NextAppend
     p.snap.base = .Wal(next)
 }
@@ -303,11 +321,11 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
     let .Some(gen) = log.generation else { fail Error.Corrupt }
     check_extent(mut p)?
     let .Some(main) = p.files.main else { fail Error.Io }
-    let _ = p.files.wal
+    if p.files.wal is .None { fail Error.Io }
     // The log must be durable through this frontier before main changes:
     // NORMAL commits may have left their frames volatile.
     if log.stable != .Through(gen.id, frames) {
-        ww_stable_wal(p)?
+        ww_stable_wal_or_poison(mut p)?
     }
     if !passive {
         ww_acquire_reader_locks(mut p, mut lock0_held, mut span_held, deadline)?
@@ -370,8 +388,7 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
             let want = n * g.size
             if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }
         }
-        ww_stable_main(p)?
-        ww_main_moved(mut p)?
+        stabilize_backfill(mut p)?
         write_shm_u32(p, GUARD_SHM_BACKFILL, mxSafe)?
         if passive {
             return CheckpointResult { log: frames.to_u64().to_i64(), installed: mxSafe.to_u64().to_i64() }
@@ -388,11 +405,11 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
     if mode is .Restart | .Truncate {
         // SQLite RESTART resets the shared header (mxFrame 0, new salt) while preserving
         // WAL bytes; TRUNCATE additionally cuts and drains the WAL file to 0 bytes.
-        let truncate = mode is .Truncate
+        let reset: WalReset = if mode is .Truncate { .Truncate } else { .Restart }
         ww_acquire_reader_locks(mut p, mut lock0_held, mut span_held, deadline)?
-        if mxSafe <= nBackfill { ww_main_moved(mut p)? }
-        ww_reset_wal_after_ckpt(mut p, mut next, truncate)?
-        if truncate { return CheckpointResult { log: 0, installed: 0 } }
+        if mxSafe <= nBackfill { stabilize_backfill(mut p)? }
+        ww_reset_wal_after_ckpt(mut p, mut next, reset)?
+        if reset is .Truncate { return CheckpointResult { log: 0, installed: 0 } }
         return CheckpointResult { log: frames.to_u64().to_i64(), installed: mxSafe.to_u64().to_i64() }
     }
     p.snap.base = .Wal(next)
@@ -429,6 +446,13 @@ priv fn checkpoint(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs { s
 priv fn try_truncate_after_passive(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
     if !(p.lease.access is .SharedWriter) || in_transaction(p) { return false }
     release_read_lock(mut p)
+    try_reset_backfilled(mut p, .Truncate)?
+}
+
+/// Never wait for a checkpointer while holding WRITE. Even a reader at
+/// mxFrame can still fetch WAL pages; slot zero only reads main.
+priv fn try_reset_backfilled(mut p: Pager, reset: WalReset) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned || p.read_lock_held { return false }
     let ckpt_held = false
     let write_held = false
     let lock0_held = false
@@ -440,8 +464,10 @@ priv fn try_truncate_after_passive(mut p: Pager) -> bool needs { std.sys.Fs } fa
         if !try_shm_lock(p, GUARD_WAL_WRITE_LOCK, 1)? { return false }
         write_held = true
     }
-    if !try_shm_lock(p, GUARD_WAL_READ_LOCK, 1)? { return false }
-    lock0_held = true
+    if reset is .Truncate {
+        if !try_shm_lock(p, GUARD_WAL_READ_LOCK, 1)? { return false }
+        lock0_held = true
+    }
     if !try_shm_lock(p, GUARD_WAL_READ_LOCK + 1, GUARD_SHM_READERS - 1)? { return false }
     span_held = true
     // Once excluded, prove the names are still ours before resetting or truncating.
@@ -453,38 +479,81 @@ priv fn try_truncate_after_passive(mut p: Pager) -> bool needs { std.sys.Fs } fa
     if cur.salt1 != gen.header.salt1 || cur.salt2 != gen.header.salt2 { return false }
     let backfill = read_shm_u32(mut p, GUARD_SHM_BACKFILL)?
     if backfill != cur.end { return false }
-    ww_main_moved(mut p)?
+    stabilize_backfill(mut p)?
     let next = log
-    ww_reset_wal_after_ckpt(mut p, mut next, true)?
+    ww_reset_wal_after_ckpt(mut p, mut next, reset)?
     true
+}
+
+/// SQLite `walClose` protocol on clean session close: when a writable
+/// connection closes a named WAL database and no other connection (including a
+/// read-only one) has it open, proved via non-blocking exclusive locks on main
+/// and any `-shm` lock span, checkpoint committed frames into main, drain main,
+/// and retire `-wal` and `-shm` while still holding the exclusive main lock.
+/// Contention leaves both sidecars intact. A failure after acquiring exclusion
+/// poisons `p` and leaves `-wal` intact (unless `ww_retire_log` already unlinked
+/// it); if this connection created `-shm` (`made_shm`), `Pager.close` may still
+/// unlink that connection's own unowned `-shm` via `retire_index`.
+priv fn wal_close(mut p: Pager) needs { std.sys.Fs } {
+    if !(p.phase is .Snapshot) || in_transaction(p) { return }
+    if !(p.lease.scope is .Named) || is_virtual(p) { return }
+    if !writer_access(p.lease.access) { return }
+    if !(p.snap.base is .Wal(_)) { return }
+    let _ = (try wal_close_inner(mut p)).ok()
+}
+
+priv fn wal_close_inner(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.main is .None { return }
+    let upgraded = false
+    if p.lease.access is .SharedWriter {
+        release_tx_locks(mut p)
+        if p.phase is .Poisoned || p.read_lock_held || p.tx_write_lock { return }
+        lock_shared_writer_exclusive_until(mut p, 0)?
+        upgraded = true
+    } else if !(p.lease.access is .Exclusive && (
+        p.lease.guard is .IdleLocked ||
+        (p.lease.guard is .Watch | .Private && p.main_lock is .Exclusive && p.files.shm is .None)
+    )) {
+        return
+    }
+    errdefer { p.phase = .Poisoned }
+    if upgraded {
+        // Verify names and refresh under exclusion before leaving SharedWriter
+        // so contended closes skip I/O and peer commits are never dropped.
+        check_main_and_shm_names(p, .Single)?
+        let _ = refresh_writer_locked(mut p)?
+        if !(p.snap.base is .Wal(_)) { fail Error.Busy }
+        enter_idle_locked(mut p)
+    }
+    check_lease_names(p)?
+    if p.files.wal is .None && p.files.shm is .None { return }
+    let _ = checkpoint_run(mut p, .Full)?
+    ww_retire_log(mut p)?
 }
 
 /// Auto-checkpoint runs a non-blocking PASSIVE (never sleeping or waiting on
 /// busy_timeout). When the only participant is this connection, the fully
 /// backfilled WAL is truncated without blocking so callers observe an empty log.
+/// The commit is already published and installed, so non-poisoning `Busy` and
+/// `Full` errors are ignored and retried later; poisoning errors (preserving
+/// their typed `Error`) and all other errors such as `Io`, `Corrupt`, or
+/// `Truncated` are propagated.
 priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { Error } {
     if !(p.snap.base is .Wal) || cfg.threshold == 0 || wal_pages(p) < cfg.threshold { return }
     // An exclusive WAL owner has no reader to wait for: truncate outright.
-    let mode: Checkpoint = if p.lease.access is .Exclusive { .Truncate } else { .Passive }
+    let mode = if p.lease.access is .Exclusive { Checkpoint.Truncate } else { Checkpoint.Passive }
     let tried = try { checkpoint_until(mut p, mode, guard_deadline(p))? }
     match tried {
         .Ok(done) => {
             if done.log > 0 && done.log == done.installed {
-                let _ = try {
-                    let _ = try_truncate_after_passive(mut p)?
-                    true
-                } catch {
-                    e => {
-                        if p.phase is .Poisoned { fail e }
-                        false
-                    }
+                if (try try_truncate_after_passive(mut p)) is .Err(e) {
+                    if p.phase is .Poisoned || !(e is .Busy | .Full) { fail e }
                 }
             }
         }
         .Err(e) => {
-            if !(e is .Busy) { fail e }
-            if p.phase is .Poisoned { fail Error.Io }
-        },
+            if p.phase is .Poisoned || !(e is .Busy | .Full) { fail e }
+        }
     }
     if p.phase is .Poisoned { fail Error.Io }
 }
@@ -512,10 +581,12 @@ priv fn ww_set_versions(mut p: Pager, version: u8, cfg: Settings) needs { std.sy
 /// pinned, and an unexpected nonempty one is never silently removed.
 priv fn ww_enable_wal(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { Error } {
     let name = ww_wal_path(p)
-    // An inherited leftover is refused before any name is created (P10).
-    if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
-    // A virtual genesis has no main yet: its publication creates and drains it.
-    if p.files.main is .Some { ww_stable_main(p)? }
+    // Refuse inherited data before creating any name.
+    if slot_len(p.files.wal)? != 0 { fail .Corrupt }
+    // Hold the exclusive main lock across the probe and page 1 publication.
+    // Otherwise a peer can adopt the empty probe and commit before unlink.
+    uj_ensure_main(mut p)?
+    ww_stable_main(p)?
     if p.files.wal is .None { ww_probe_wal(name)? } else { ww_stable_wal(p)? }
     sync_parent(name)?
     // Rollback publication drains the empty log before arming (uj_settle_sidecars).
@@ -538,7 +609,7 @@ priv fn ww_probe_wal(name: str) needs { std.sys.Fs } fails { Error } {
     }
     defer std.sys.close_quiet(move fd)
     let drained = try stable(fd)
-    if verify_locked_path(name, fd)?.len != 0 { fail Error.Busy }
+    if verify_locked_path(name, fd, .Single)?.len != 0 { fail Error.Busy }
     try { std.sys.Fs.remove(name)? } catch { e => fail io_to_err(e) }
     if drained is .Err(e) { fail e }
 }
@@ -571,7 +642,7 @@ priv fn change_mode_until(mut p: Pager, to: MainMode, mut config: Settings, dead
     if p.lease.access is .SharedWriter && p.files.wal is .None {
         adopt_live_wal_sidecar(mut p)?
     }
-    check_lease_names(p)?
+    check_lease_names_allow_new_wal(p)?
     if journal_mode(header(p)) == to { return }
     let upgraded = false
     let owned_write = false

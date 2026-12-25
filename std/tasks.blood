@@ -46,9 +46,8 @@ priv fn cell_cas(c: ScopeCell, expect: u64, want: u64, ok: std.sync.Ordering, fa
 priv fn task_tid() -> u64 = @intrinsic("current_tid");
 
 /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
-/// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted
-/// on first call (zero atomics for jobs that never read it); returns `0` on a legacy 256-byte
-/// TLS host.
+/// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted on
+/// first call (zero atomics for jobs that never read it).
 @inline(always)
 pub fn job_id() -> u64 { std.rt.current_job_id() }
 
@@ -1342,28 +1341,69 @@ pub fn std.rt.cancel_poll_arm(node: CancelWaitNode) -> bool {
 /// How long [[std.rt.park_cancel]] parks at a time inside an `@export` frame (20 ms, like [[std.sys.Poll.Live]]).
 priv const PARK_CANCEL_SLICE_NS: u64 = 20_000_000u64
 
+/// Outcome of [[park_cancel_inner]], keeping the exact `Option<u64>` timeout passed to
+/// [[std.rt.park_point]] so an untimed park (`.None`) is distinct from `.Some(0)`.
+@derive(Copy)
+priv enum ParkCancelOutcome {
+    /// The calling scope was already cancelled; `park_point` was not called.
+    Cancelled,
+    /// `park_point` ran with the carried timeout (`.None` when untimed and unclamped).
+    Parked(Option<u64>),
+}
+
+/// Shared body of [[std.rt.park_cancel]] and [[std.sync.park_cancel_timed]], forwarding
+/// `min_last_now` to [[std.rt.park_point]] so a backward clock step or catch-up jump cannot end an
+/// inner timed wait before the caller's watermark.
+priv fn park_cancel_inner(
+    addr: u64,
+    expect: u32,
+    timeout_ns: Option<u64>,
+    min_last_now: u64,
+) -> ParkCancelOutcome {
+    if std.perf.steps() == 0 {
+        let state = std.rt.cancel_scope_state()
+        if state == std.rt.CANCEL_SCOPE_CANCELLED { return .Cancelled }
+        if state == std.rt.CANCEL_SCOPE_NONE {
+            std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+            return .Parked(timeout_ns)
+        }
+        if !std.rt.cancel_poll_trackable() {
+            let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
+            let slice = if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }
+            std.rt.park_point(addr, expect, .Some(slice), min_last_now)
+            return .Parked(.Some(slice))
+        }
+    }
+    let node = std.rt.cancel_wait_futex_node(addr)
+    if !std.rt.cancel_poll_arm(node) { return .Cancelled }
+    defer std.rt.cancel_wait_unregister(node)
+    std.rt.park_point(addr, expect, timeout_ns, min_last_now)
+    .Parked(timeout_ns)
+}
+
 /// [[std.rt.park_point]] for a wait that a cancel may end. Returns `false`, without parking, once the
 /// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
 /// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
 pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
-    if std.perf.steps() == 0u64 {
-        let state = std.rt.cancel_scope_state()
-        if state == std.rt.CANCEL_SCOPE_CANCELLED { return false }
-        if state == std.rt.CANCEL_SCOPE_NONE {
-            std.rt.park_point(addr, expect, timeout_ns)
-            return true
-        }
-        if !std.rt.cancel_poll_trackable() {
-            let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
-            std.rt.park_point(addr, expect, .Some(if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }))
-            return true
-        }
+    park_cancel_inner(addr, expect, timeout_ns, 0) is .Parked
+}
+
+/// Timed [[std.rt.park_cancel]] for `std.sync` `WaitBudget` callers, forwarding `min_last_now` to
+/// [[std.rt.park_point]]. Returns `.None` without parking when the calling scope is already
+/// cancelled, or `.Some(actual_ns)` carrying the exact bound passed to [[std.rt.park_point]]
+/// (reflecting the [[PARK_CANCEL_SLICE_NS]] clamp inside an `@export` frame so callers never
+/// over-credit a sliced wait).
+@inline
+priv fn std.sync.park_cancel_timed(
+    addr: u64,
+    expect: u32,
+    timeout_ns: u64,
+    min_last_now: u64,
+) -> Option<u64> {
+    match park_cancel_inner(addr, expect, .Some(timeout_ns), min_last_now) {
+        .Cancelled => .None,
+        .Parked(bound) => bound,
     }
-    let node = std.rt.cancel_wait_futex_node(addr)
-    if !std.rt.cancel_poll_arm(node) { return false }
-    defer std.rt.cancel_wait_unregister(node)
-    std.rt.park_point(addr, expect, timeout_ns)
-    true
 }
 
 /// Status returned by [[std.rt.cancel_coop_register]] and [[std.rt.cancel_coop_arm]].
@@ -1680,7 +1720,7 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // pre-defer low 32 bits of `TLS_MASK_DEPTH` and would clobber `prev_mask`), matching
     // `pool_run_on_exec` and `pool_run_inline`. `TLS_JOB_ID` (the caller's id and
     // `JOB_INLINE_BIT`) is also saved and restored, on normal return and on that unwind.
-    let fiber = if std.perf.steps() == 0u64 && std.rt.rt_tls_has_ext512() {
+    let fiber = if std.perf.steps() == 0 {
         let prev_mask = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
         let prev_cont = std.rt.tls_get(std.rt.TLS_CONT_STATE)
         let prev_job_id = std.rt.tls_get(std.rt.TLS_JOB_ID)
@@ -1804,6 +1844,8 @@ priv const VM_TIMER_FIRED: u32 = 2u32
 priv const VM_TIMER_FIRING: u32 = 3u32
 priv const VM_TIMER_REFS_OFF: u64 = 4u64
 priv const VM_TIMER_BYTES: u64 = 8u64
+/// Opaque handle for a saturated (non-expiring) VM wait; disjoint from 0 and aligned or VM cell addresses.
+priv const VM_TIMER_UNTIMED: u64 = std.u64.MAX
 
 priv fn vm_timer_drop(cell: u64) {
     if std.rt.atomic_fetch_sub_at<u32>(cell + VM_TIMER_REFS_OFF, 1u32, std.sync.Ordering.AcqRel) == 1u32 {
@@ -1811,8 +1853,13 @@ priv fn vm_timer_drop(cell: u64) {
     }
 }
 
-priv fn vm_timer_run(cell: u64, wake_a: u64, timeout_ns: u64) {
-    fiber_sleep(timeout_ns)
+priv fn vm_timer_run(cell: u64, wake_a: u64, deadline_ns: u64) {
+    if std.rt.atomic_load_at<u32>(cell, .Acquire) != VM_TIMER_ARMED {
+        vm_timer_drop(cell)
+        return
+    }
+    let now = fiber_now()
+    if deadline_ns > now { fiber_sleep(deadline_ns - now) }
     let (_, won) = std.rt.atomic_cas_at<u32>(cell, VM_TIMER_ARMED, VM_TIMER_FIRING, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
     if won {
         std.rt.wake_all_u32(wake_a)
@@ -1824,13 +1871,17 @@ priv fn vm_timer_run(cell: u64, wake_a: u64, timeout_ns: u64) {
 /// Arms a virtual-clock timer fiber that wakes `wake_a` after `timeout_ns` nanoseconds unless
 /// disarmed first via [[std.rt.vm_wait_disarm]]. Caller must have verified
 /// `std.rt.fibers_active()` and must keep `wake_a` live until `vm_wait_disarm` returns.
+/// When `fiber_now() + timeout_ns >= std.u64.MAX`, returns an opaque untimed handle without allocating a cell or spawning a timer fiber.
 pub fn std.rt.vm_wait_arm(wake_a: u64, timeout_ns: u64) -> u64 {
     if timeout_ns == 0u64 { return 0u64 }
+    let now = fiber_now()
+    if timeout_ns >= std.u64.MAX - now { return VM_TIMER_UNTIMED }
+    let deadline_ns = now + timeout_ns
     let cell: u64 = std.rt.cell_alloc(VM_TIMER_BYTES)
     if cell == 0u64 { return 0u64 }
     std.rt.atomic_store_at<u32>(cell, VM_TIMER_ARMED, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u32>(cell + VM_TIMER_REFS_OFF, 2u32, std.sync.Ordering.Release)
-    let _ = fiber_spawn(|| -> () { vm_timer_run(cell, wake_a, timeout_ns) })
+    let _ = fiber_spawn({ => vm_timer_run(cell, wake_a, deadline_ns) })
     cell
 }
 
@@ -1838,6 +1889,10 @@ pub fn std.rt.vm_wait_arm(wake_a: u64, timeout_ns: u64) -> u64 {
 /// without parking once the armed timer has started firing or expired.
 pub fn std.rt.vm_wait_park(cell: u64, wake_a: u64, expected: u32) -> bool {
     if cell == 0u64 { return false }
+    if cell == VM_TIMER_UNTIMED {
+        std.rt.park_u32(wake_a, expected)
+        return true
+    }
     let st: u32 = std.rt.atomic_load_at<u32>(cell, std.sync.Ordering.Acquire)
     if st == VM_TIMER_FIRED || st == VM_TIMER_FIRING { return false }
     std.rt.park_u32(wake_a, expected)
@@ -1847,7 +1902,7 @@ pub fn std.rt.vm_wait_park(cell: u64, wake_a: u64, expected: u32) -> bool {
 /// Disarms a timer from [[std.rt.vm_wait_arm]] and drops the waiter's reference. Once this
 /// returns, the timer fiber will never read or wake `wake_a`.
 pub fn std.rt.vm_wait_disarm(cell: u64) {
-    if cell == 0u64 { return }
+    if cell == 0 || cell == VM_TIMER_UNTIMED { return }
     loop {
         let (cur, won) = std.rt.atomic_cas_at<u32>(cell, VM_TIMER_ARMED, VM_TIMER_DISARMED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
         if won || cur == VM_TIMER_FIRED || cur == VM_TIMER_DISARMED { break }
@@ -1858,7 +1913,9 @@ pub fn std.rt.vm_wait_disarm(cell: u64) {
 /// Waits until fiber `id` has run to the end.
 pub fn fiber_join(id: u64) { let _ = id }
 pub fn fiber_yield() {}
-/// Parks this fiber for `ns` of virtual time; the VM's clock jumps to the earliest sleeper once no fiber can run.
+/// Parks this fiber for `ns` of virtual time (`0` yields while staying ready); the VM's clock jumps
+/// to the earliest finite sleeper (`< std.u64.MAX`) once no fiber can run, and deadlines reaching
+/// `std.u64.MAX` never expire.
 pub fn fiber_sleep(ns: u64) { let _ = ns }
 /// The VM's virtual clock in nanoseconds; 0 natively.
 pub fn fiber_now() -> u64 { 0u64 }
@@ -1892,7 +1949,7 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 }
 
 /// Real threads: every fork a job on the process's work-stealing pool ([[std.rt.pool_fork]]), every
-/// join and scope exit spent running its own subtree's jobs ([[std.rt.pool_wait]]), with `width()`
+/// join and scope exit running its own scope's jobs ([[std.rt.pool_wait]]), with `width()`
 /// runnable tokens sized from the CPUs the process may run on. The calling thread holds a token from
 /// a fork to its join, never a reserved seat: a thread about to park (a channel, `Mutex`,
 /// `WaitFlag`, `Poll.wait`, `Signals.wait`, a fork past `max_concurrency`, or a join out of its own
@@ -2137,7 +2194,7 @@ priv fn pool_scope_exit(frame: ScopeFrame) {
         }
     }
     if live_v != 0u64 || std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64 {
-        std.rt.pool_wait(live_addr, 0u64, 1u64)
+        std.rt.pool_wait(live_addr, 0, 1)
     }
     if tracked || live_v != 0u64 {
         std.rt.scope_meta_finish(live_addr)

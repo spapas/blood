@@ -1,5 +1,6 @@
-/// Unit tests for `src/ingest/frozen_bind.blood`: the LPT chunk plan over `SourceUnit`s,
-/// the 32-chunk width cap, 1-worker vs 8/32-worker `frozen_m1_par` / `frozen_m2_par_inner` parity,
+/// Unit tests for `compiler/ingest/frozen_bind.blood`: the LPT chunk plan over `SourceUnit`s,
+/// the 32-chunk width cap, 1-worker vs 8/32-worker `frozen_m1_par_meta` /
+/// `frozen_m2_par_inner` parity,
 /// M1 `Surface`s carried into parallel M2 (`frozen_m1_par_keep` / `frozen_m2_par_cached_list`),
 /// large (>128 KB) unit handling, and inline parse/resolve fault fidelity.
 namespace blood.ingest;
@@ -33,6 +34,26 @@ priv fn fb_fixture() -> Vec<SourceUnit> {
         fb_unit("src/c.blood", "namespace fb; fn chain(n: u64) -> u64 { use_pair(n) * 2 }")
         fb_unit("src/d.blood", "namespace fb; fn leaf(n: u64) -> u64 { n }")
     ]
+}
+
+/// Parallel M1 parse + `M1FileInfo` extraction, each worker reading `units` in place, returning the
+/// optional syntax and name data requested by the stage. Keeps no `Surface`: every worker drops
+/// its syntax as soon as the file is summarized.
+priv fn frozen_m1_par_meta(units: Vec<SourceUnit>, workers: u64, need: M1Needs) -> Vec<M1FileInfo> {
+    let (infos, _) = frozen_m1_par_inner_list(.Units(units.view_of()), workers, need, false)
+    infos
+}
+
+/// M1 that keeps every parsed `Surface` for M2 (`frozen_m2_par_cached_list`): `surfs[i]` is unit
+/// `i`'s syntax, `None` when it did not parse.
+priv fn frozen_m1_par_keep(units: Vec<SourceUnit>, workers: u64, need: M1Needs) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
+    frozen_m1_par_inner_list(.Units(units.view_of()), workers, need, true)
+}
+
+priv fn fb_enrich_unbound_keys(mut bound: Vec<ParBindOut>, units: UnitList, keys: [str], trusts: [u8]) {
+    let pub_by_name: Map<str, Lineage> = Map.with_capacity(keys.len())
+    for k in keys { pub_by_name.insert_str_view(k, zero_lineage()) }
+    fb_enrich_unbound_entries(mut bound, units, NameIndex.empty(), pub_by_name, trusts)
 }
 
 test "frozen_bind: chunk_bounds partitions exact half-open ranges without overlap or gaps" {
@@ -223,11 +244,11 @@ test "frozen_bind: a faulted M1 row is summarized locally and keeps no Surface" 
 
 /// Meta-only parallel M1 drops every `Surface` on its worker yet summarizes exactly what the
 /// keeping pass does, a parse fault included; parallel stages keep syntax under a larger budget.
-test "frozen_bind: frozen_m1_par_inner without keep_surface holds no Surface and matches keep" {
+test "frozen_bind: frozen_m1_par_inner_list without keep_surface holds no Surface and matches keep" {
     let units = fb_fixture()
     units.push(fb_unit("src/bad.blood", "namespace fb; fn broken( {"))
-    let (meta, none) = frozen_m1_par_inner(units, 4, M1Needs { lazy_meta: true }, false)
-    let (kept, surfs) = frozen_m1_par_inner(units, 4, M1Needs { lazy_meta: true }, true)
+    let (meta, none) = frozen_m1_par_inner_list(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, false)
+    let (kept, surfs) = frozen_m1_par_inner_list(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, true)
     assert none.len() == 0 && surfs.len() == units.len()
     assert meta.len() == kept.len() && meta.len() == units.len()
     for i in 0..meta.len() {
@@ -840,7 +861,7 @@ test "checkout_index: frozen_slab_shape_ok bounds empty slot slabs and probe rej
         raw.push_u32_le(pair.0)
         raw.push_u32_le(pair.1)
         let span = FrozenLookupSpan { slots_lo: 0u64, slots_hi: 16u64, rows_lo: 16u64, rows_hi: 16u64 }
-        assert frozen_lookup_probe_backing<CatalogName, Lineage>(.Mem { bytes: move raw }, span, key) is .None
+        assert frozen_lookup_probe_backing_verified<CatalogName, Lineage>(.Mem(move raw), span, ChunkAuth.empty(), key) is .None
     }
 }
 
@@ -849,7 +870,7 @@ priv fn fbt_deriver_outputs(src: str) -> (Vec<M1DeriveOut>, Vec<str>, Vec<str>) 
     assert parsed is .Ok(_)
     let .Ok(s) = parsed else { return ([], [], []) }
     assert s.items.len() == 1u64
-    fb_trait_derive_outputs(s, s.items[0])
+    fb_trait_derive_outputs(s, s.items[0], fb_trait_lex(s.items[0].ns, s.ns), "src/d.blood")
 }
 
 test "frozen_bind: fb_trait_derive_outputs matches trait_shape_ok and derive_out_specs_ok" {
@@ -964,7 +985,30 @@ test "frozen_bind: fb_trait_derive_outputs @attrs key check, M2 parity, and impl
     assert o_fwd_dot.len() == 1u64 && f_fwd_dot == ["{T}.S"] && e_fwd_dot.len() == 0u64
     assert o_fwd_dot[0] == M1DeriveOut.Named { kind: blood.OutKind.Struct, pattern: "{T}.S", trait_path: "" }
 
-    assert fb_specs_to_m1_outputs([], []).len() == 0u64
+    let drv = "namespace std\n@deriver(std.gen, outputs: [\"struct {T}S\"])"
+    let out_at: fn(str, str) -> (Vec<M1DeriveOut>, Vec<str>, Vec<str>) = { path, src =>
+        let parsed = cold_parse_unit(fb_unit(path, src))
+        assert parsed is .Ok(_)
+        let .Ok(s) = parsed else { return ([], [], []) }
+        fb_trait_derive_outputs(s, s.items[0], fb_trait_lex(s.items[0].ns, s.ns), path)
+    }
+    let (o_foo, f_foo, e_foo) = out_at("std/foo.blood", "${drv} @prelude pub trait std.Foo {}")
+    assert o_foo == [.Named { kind: .Struct, pattern: "{T}S", trait_path: "" }]
+    assert f_foo.len() == 0
+    assert e_foo.len() == 0
+    let enum_src = "namespace std\n@deriver(expand_derives: [std.Name, std.FromName]) "
+        .concat("@prelude pub trait std.Enum {}")
+    let (_, _, e_enum) = out_at("std/foo.blood", enum_src)
+    assert e_enum == ["std.Name", "std.FromName"]
+    for (bpath, bsrc) in [
+        ("std/foo.blood", "${drv} @prelude(1) pub trait std.A {}"),
+        ("std/foo.blood", "${drv} @prelude @prelude pub trait std.B {}"),
+        ("std/foo.blood", "${drv} @prelude priv trait std.C {}"),
+        ("src/d.blood", "${drv} @prelude pub trait std.D {}"),
+    ] {
+        let (bo, _, _) = out_at(bpath, bsrc)
+        assert bo.len() == 0
+    }
 
     // Reject keyed/empty/duplicate standalone @attrs, duplicate/unknown clauses, bad trait_shape_ok, and malformed outputs.
     let bad: Vec<str> = [
@@ -1015,7 +1059,8 @@ test "frozen_bind: fb_trait_derive_outputs @attrs key check, M2 parity, and impl
         assert bo.len() == 0u64 && bf.len() == 0u64 && be.len() == 0u64
     }
 
-    // M2 parity (`item_trait` -> `attr_ref`): positional @attrs/@uses and keyed @deriver clauses bind; keyed standalone @attrs/@uses fault as Malformed.
+    // M2 parity (`item_trait` -> `parse_trait_deriver_attrs`): positional @attrs/@uses and keyed
+    // @deriver clauses bind; keyed standalone @attrs/@uses fault as Malformed.
     let hdr = "namespace fba;\nfn gen() {}\nstruct A {}\nstruct U {}\nstruct V {}\n"
     assert fbt_m2_malformed("${hdr}@deriver(gen, outputs: [\"struct {T}S\"]) @attrs(A) pub trait OkPos {}\n")? == (0u64, false)
     assert fbt_m2_malformed("${hdr}@deriver(gen, attrs: A, outputs: [\"struct {T}S\"]) pub trait OkKeyed {}\n")? == (0u64, false)
@@ -1148,7 +1193,6 @@ priv fn fbt_dirty_codec() -> blood.codec.CodecScratch {
     prep.iface.push(99u8)
     prep.full_stem.push(88u8)
     prep.slot_of.insert(blood.Hash { a: 7u64, b: 0u64, c: 0u64, d: 0u64 }, 123u64)
-    prep.expr_work.push(blood.codec.ExprReadWork.QuoteName)
     prep.expr_depths.push(5u64)
     prep
 }
@@ -1601,10 +1645,7 @@ test "fb_m2_scratch reuse and fb_info_digests match fresh M2 binding" {
 }
 
 priv fn fbt_unbound_hint(out: Vec<ParBindOut>, idx: u64) -> str {
-    if idx >= out.len() || out[idx].faults.len() == 0 || out[idx].faults[0].diags.len() == 0 { return "" }
-    let d = out[idx].faults[0].diags[0]
-    if !(d.code is blood.Code.UnboundName) || d.args.len() < 2 { return "" }
-    match d.args[1] { blood.DiagArg.Word { text } => text.clone(), _ => "" }
+    fault_hint_at(out, idx, 0)
 }
 
 priv fn fbt_has_item(out: Vec<ParBindOut>, idx: u64, ku: u32) -> bool {
@@ -1716,6 +1757,88 @@ test "frozen_bind: cold UnboundName hints enrich from the full index across work
     let cross_bad = frozen_m2_par_inner(priv_callers, bad_priv, priv_dot, priv_lins, 1, false, [])
     assert cross_bad[0].faults[0].diags[0].args.len() == 1
     assert fbt_unbound_hint(cross_bad, 0) == ""
+}
+
+/// What the first refusal of each file in `bodies` says after the unknown name, and whether it takes
+/// the name for a local. Each file starts in the namespace `app` and is bound beside `others`.
+priv fn hints_beside(others: Vec<SourceUnit>, bodies: Vec<str>) -> Vec<(str, bool)> fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let callers: Vec<SourceUnit> = [fb_unit("src/f$i.blood", "namespace app; ${bodies[i]}") for i in 0..bodies.len()]
+    let units = others.clone()
+    for u in callers { units.push(u.clone()) }
+    let ix = fbt_ix(units)?
+    let out = frozen_m2_par_inner(callers, ix, build_dot_index(ix), fbt_own_lins(callers, ix), 1, false, [])
+    [(fbt_unbound_hint(out, i), blood.resolve.unbound_means_local(out[i].faults[0].diags[0])) for i in 0..callers.len()]
+}
+
+test "frozen_bind: cold UnboundName enrichment keeps the local a name misspells" {
+    let tools = fb_unit("src/tools.blood", "namespace app.tools; pub fn number() -> u64 { 1 } pub fn width() -> u64 { 1 } pub fn count(n: u64) -> u64 { n }")
+    let hints = hints_beside([tools], [
+        "fn f(numbers: u64) -> u64 { number }",
+        "fn g(point: u64) -> u64 { pont.width }",
+        "fn h(count: u64) -> u64 { coutn(1u64) }",
+    ])?
+    assert hints == [
+        ("number is not bound; did you mean numbers?", true),
+        ("pont.width is not bound; did you mean point.width?", true),
+        ("coutn is not bound; did you mean app.tools.count?", false),
+    ]
+}
+
+test "frozen_bind: a namespace of another file wins over the local that is one typo away" {
+    let gem = fb_unit("src/gem.blood", "namespace app.gem; pub fn cut() -> u64 { 1 }")
+    let show = fb_unit("std/show.blood", "namespace std; pub trait Show { fn show(x: Self) -> u64; }")
+    let gem_note = blood.resolve.bare_dollar_note("gem")
+    let hints = hints_beside([gem.clone(), show], [
+        "fn f(gen: u64) -> u64 { gem.cutt }",
+        "fn g(gen: u64) -> u64 { gem.cutt() }",
+        "fn h(gen: u64) -> str { \"$$gem\" }",
+        "fn k(gen: u64) -> u64 { gem }",
+        "fn m(sta: u64) -> u64 { std }",
+        "fn n(apps: u64) -> u64 { app }",
+        "fn p(gen: u64) -> str { \"$${gem.cutt()}\" }",
+    ])?
+    assert hints == [
+        ("gem.cutt is not bound; did you mean app.gem.cut?", false),
+        ("", false),
+        ("gem is not bound; did you mean gen?; $gem_note", true),
+        ("gem is not bound; did you mean gen?", true),
+        ("std is not bound; did you mean sta?", true),
+        ("app is not bound; did you mean apps?", true),
+        ("", false),
+    ]
+    let own = hints_beside([gem], [
+        "fn f(gen: u64) -> u64 { gem.cutt() } priv fn gems() -> u64 { 1 }",
+        "fn g(gen: u64) -> u64 { gem } priv fn gems() -> u64 { 1 }",
+    ])?
+    assert own == [
+        ("gem is not bound; did you mean app.gems?", false),
+        ("gem is not bound; did you mean gen?", true),
+    ]
+
+    let vault = fb_unit("src/vault.blood", "namespace vault; priv const CODE: u64 = 2")
+    let hidden = hints_beside([vault], ["fn f(vaults: u64) -> u64 { vault.CODE }"])?
+    assert hidden[0].0.starts_with("`vault.CODE` is `priv` in `src/vault.blood`")
+    assert !hidden[0].1
+}
+
+test "frozen_bind: a name is looked up from the namespace that it is written in" {
+    let gem = fb_unit("src/gem.blood", "namespace app.deep.gem; pub fn cut() -> u64 { 1 }")
+    let hints = hints_beside([gem], [
+        "fn f(gen: u64) -> u64 { gem.cutt } namespace app.deep; pub fn ok() -> u64 { 1 }",
+        "pub fn ok() -> u64 { 1 } namespace app.deep; fn g(gen: u64) -> u64 { gem.cutt }",
+    ])?
+    assert hints == [
+        ("gem.cutt is not bound; did you mean gen.cutt?", true),
+        ("gem.cutt is not bound; did you mean app.deep.gem.cut?", false),
+    ]
+}
+
+test "frozen_bind: a namespace that has only tests leaves the local as the suggestion" {
+    let body = "fn f(point: u64) -> u64 { pont.width }"
+    let tests = fb_unit("src/pont.blood", "namespace app.pont; test \"smoke\" { () }")
+    assert hints_beside([tests], [body.clone()])? == [("pont.width is not bound; did you mean point.width?", true)]
+    let public = fb_unit("src/pont.blood", "namespace app.pont; pub fn height() -> u64 { 1 }")
+    assert hints_beside([public], [body])? == [("", false)]
 }
 
 test "frozen_bind: cold UnboundName enrichment preserves bare dollar interpolation note" {
@@ -1835,8 +1958,8 @@ test "frozen_bind: cold enrichment excludes test and prop items and clears test-
     let out1 = frozen_m2_par_inner(callers, ix, dot_ix, own_lins, 1, false, [])
     let out4 = frozen_m2_par_inner(callers, ix, dot_ix, own_lins, 4, false, [])
     for i in 0..callers.len() { assert fbt_unbound_args_eq(out1, out4, i) }
-    assert fbt_unbound_hint(out1, 0) == "std.swap is not bound; did you mean std.Vec.swap or std.buf.swap or std.mem.swap?"
-    assert fbt_unbound_hint(out1, 1) == "std.swap is not bound; did you mean std.Vec.swap or std.buf.swap or std.mem.swap?"
+    assert fbt_unbound_hint(out1, 0) == "std.swap is not bound; did you mean std.mem.swap or std.Vec.swap or std.buf.swap?"
+    assert fbt_unbound_hint(out1, 1) == "std.swap is not bound; did you mean std.mem.swap or std.Vec.swap or std.buf.swap?"
     assert out1[2].faults.len() == 1 && out1[2].faults[0].diags[0].args.len() == 1
     assert out1[2].faults[0].diags[0].args[0] is blood.DiagArg.Word { text: "sep.zzz_only_propx" }
     // When the only near candidate from pass 1 was a same-file or sibling private test, strip args[1].
@@ -1853,11 +1976,11 @@ test "frozen_bind: cold enrichment excludes test and prop items and clears test-
     let probe_tbl: Vec<ParBindOut> = [out1[1].clone()]
     probe_tbl[0].faults[0].diags[0].args.truncate(1)
     fb_enrich_unbound_with_tbl(mut probe_tbl, UnitList.Units { units: sep_only.view_of() }, ix, tbl, [])
-    assert fbt_unbound_hint(probe_tbl, 0) == "std.swap is not bound; did you mean std.Vec.swap or std.buf.swap or std.mem.swap?"
+    assert fbt_unbound_hint(probe_tbl, 0) == "std.swap is not bound; did you mean std.mem.swap or std.Vec.swap or std.buf.swap?"
     let probe_ix: Vec<ParBindOut> = [out1[1].clone()]
     probe_ix[0].faults[0].diags[0].args.truncate(1)
     fb_enrich_unbound_from_ix(mut probe_ix, UnitList.Units { units: sep_only.view_of() }, ix, [])
-    assert fbt_unbound_hint(probe_ix, 0) == "std.swap is not bound; did you mean std.Vec.swap or std.buf.swap or std.mem.swap?"
+    assert fbt_unbound_hint(probe_ix, 0) == "std.swap is not bound; did you mean std.mem.swap or std.Vec.swap or std.buf.swap?"
     let priv_only: Vec<SourceUnit> = [priv_caller]
     let note = blood.resolve.bare_dollar_note("zzz_only_testx")
     let probe_note: Vec<ParBindOut> = [out1[3].clone()]
@@ -2387,4 +2510,711 @@ test "frozen_bind: qualified priv item in another file reports visibility rule a
     }, CommitRule.WhenClean, 1)?
     assert c_realm.faults.len() == 1 && c_realm.faults[0].diags[0].code is blood.Code.UnboundName
     assert c_realm.faults[0].diags[0].args.len() == 1 && c_realm.faults[0].diags[0].args[0] is blood.DiagArg.Word { text: "blood.sec.secret" }
+}
+
+test "frozen_bind: provide file-private companion skips test lineages and cross-realm owners" {
+    let owner = fb_unit("lib/a.blood", "namespace probe;\npub shareable service Dig { fn dig() -> u64 }\npriv layer Dig.Live: Dig { fn dig() -> u64 { 1 } }\n")
+    let caller = fb_unit("lib/b.blood", "namespace probe;\nfn f() -> u64 { provide { Dig.Live } { Dig.dig() } }\n")
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: blood.PackageId.of_root("lib"), trust: .User, allow_ffi: false, root: "lib", entry: "" },
+    ]
+    let seed = stage_projected(IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: owner }] }, .WhenClean, 1)?
+    let base = stage_mounted(IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert { unit: caller.clone() }] }, .WhenClean, 1, seed.index.clone())?
+    assert base.faults.len() == 1 && base.faults[0].diags[0].code is .PrivacyViolation
+
+    let pk = NsShortKey { pkg: pkg_id_of_path(seed.index.pkgs, "lib/a.blood"), ns: "probe.Dig", short: "Live" }
+    let .Some(po) = seed.index.privs.get_view(pk) else { fail NotFound {} }
+    let test_ix = seed.index.clone()
+    let _ = test_ix.test_lineages.insert(po.lineage)
+    let r_test = stage_mounted(IngestDelta { pkgs, ops: [.Upsert { unit: caller }] }, .WhenClean, 1, test_ix)?
+    assert r_test.faults.len() == 1 && r_test.faults[0].diags.len() == 1
+    let d_test = r_test.faults[0].diags[0]
+    assert d_test.code is .UnboundName && d_test.args.len() == 2
+    assert d_test.args[0] is .Word { text: "probe.Dig.Live" }
+    let .Word { text: t_msg } = d_test.args[1] else { fail NotFound {} }
+    assert t_msg == blood.resolve.unknown_layer_message("probe.Dig.Live", "")
+
+    // Same-package cross-realm isolation: both callers share the root package, differing only by realm.
+    let shared_pkg: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: blood.PackageId.of_root(""), trust: .Compiler, allow_ffi: false, root: "", entry: "" },
+    ]
+    assert pkg_id_of_path(shared_pkg, "compiler/sec.blood") == pkg_id_of_path(shared_pkg, "src/app.blood")
+    assert !ix_priv_kin("src/app.blood", "compiler/sec.blood", "blood.sec.Gate.Live", .Some(.Compiler), .Some(.Compiler))
+    let comp_owner = fb_unit("compiler/sec.blood", "namespace blood.sec;\npub shareable service Gate { fn ok() -> u64 }\npriv layer Gate.Live: Gate { fn ok() -> u64 { 1 } }\n")
+    let comp_seed = stage_projected(IngestDelta { pkgs: shared_pkg.clone(), ops: [.Upsert { unit: comp_owner }] }, .WhenClean, 1)?
+    let comp_sib = fb_unit("compiler/sec2.blood", "namespace blood.sec;\nfn f() { provide { Gate.Live } { () } }\n")
+    let r_same = stage_mounted(IngestDelta { pkgs: shared_pkg.clone(), ops: [.Upsert { unit: comp_sib }] }, .WhenClean, 1, comp_seed.index.clone())?
+    assert r_same.faults.len() == 1 && r_same.faults[0].diags[0].code is .PrivacyViolation
+    let user_caller = fb_unit("src/app.blood", "namespace blood.sec;\nfn f() { provide { Gate.Live } { () } }\n")
+    let r_realm = stage_mounted(IngestDelta { pkgs: shared_pkg, ops: [.Upsert { unit: user_caller }] }, .WhenClean, 1, comp_seed.index)?
+    assert r_realm.faults.len() == 1 && r_realm.faults[0].diags.len() == 1
+    let d_realm = r_realm.faults[0].diags[0]
+    assert d_realm.code is .UnboundName && d_realm.args.len() == 2
+    assert d_realm.args[0] is .Word { text: "blood.sec.Gate.Live" }
+    let .Word { text: r_msg } = d_realm.args[1] else { fail NotFound {} }
+    assert r_msg == blood.resolve.unknown_layer_message("blood.sec.Gate.Live", "")
+}
+
+/// Extract the second diagnostic word for fault `fi` of unit `idx`, or `""` when absent.
+priv fn fault_hint_at(out: Vec<ParBindOut>, idx: u64, fi: u64) -> str {
+    if idx >= out.len() || fi >= out[idx].faults.len() { return "" }
+    let ds = out[idx].faults[fi].diags
+    if ds.len() == 0 || !(ds[0].code is .UnboundName) { return "" }
+    if ds[0].args.len() < 2 { return "" }
+    match ds[0].args[1] {
+        .Word { text } => text.clone()
+        _ => ""
+    }
+}
+
+test "frozen_bind: cold enrichment caches across files without leaking privates or std.rt" {
+    let lib_src = "namespace lib\n"
+    for i in 0..80 { lib_src.push("pub fn ok_$i() -> u64 { $i }\n") }
+    lib_src.push("pub fn shared_target() -> u64 { 1 }\n")
+    lib_src.push("test \"only_in_t\" { () }\n")
+    let rt_src = "namespace std.rt\npub fn secret_target() -> u64 { 1 }\n"
+
+    let a_src = "namespace app\npriv fn only_in_a() -> u64 { 1 }\n"
+    let s_src = "namespace std\n"
+    let b_src = "namespace app_b\n"
+    for i in 0..20 {
+        a_src.push("pub fn pad_a_$i() -> u64 { $i }\n")
+        b_src.push("pub fn pad_b_$i() -> u64 { $i }\n")
+    }
+    // 5+ distinct misses so NearBoundIndex is built, plus repeats across Hide -> Allow -> Hide.
+    for i in 0..4 {
+        a_src.push("pub fn bad_a_m_$i() -> u64 { distinct_miss_$i() }\n")
+    }
+    for i in 0..6 {
+        a_src.push("pub fn bad_a_$i() -> u64 { only_in_x() }\n")
+        b_src.push("pub fn bad_b_$i() -> u64 { only_in_x() }\n")
+    }
+    a_src.push("pub fn bad_a_rt() -> u64 { secret_targe() }\n")
+    s_src.push("pub fn bad_s_rt() -> u64 { secret_targe() }\n")
+    b_src.push("pub fn bad_b_rt() -> u64 { secret_targe() }\n")
+    a_src.push("pub fn bad_a_pub() -> u64 { shared_targe() }\n")
+    b_src.push("pub fn bad_b_pub() -> u64 { shared_targe() }\n")
+
+    let all: Vec<SourceUnit> = [
+        fb_unit("src/lib.blood", lib_src),
+        fb_unit("std/rt.blood", rt_src),
+        fb_unit("src/a.blood", a_src),
+        fb_unit("std/s.blood", s_src),
+        fb_unit("src/b.blood", b_src),
+    ]
+    let ix = fbt_ix(all)?
+    let dot_ix = build_dot_index(ix)
+    let callers: Vec<SourceUnit> = [all[2].clone(), all[3].clone(), all[4].clone()]
+    let own_lins = fbt_own_lins(callers, ix)
+    let trusts: Vec<u8> = [0, 2, 0]
+    let out1 = frozen_m2_par_inner(callers, ix, dot_ix, own_lins, 1, false, trusts.view_of())
+    let out4 = frozen_m2_par_inner(callers, ix, dot_ix, own_lins, 4, false, trusts.view_of())
+    assert out1[0].faults.len() == 12
+    assert out1[1].faults.len() == 1
+    assert out1[2].faults.len() == 8
+    for u in 0..3 {
+        assert out1[u].faults.len() == out4[u].faults.len()
+        for fi in 0..out1[u].faults.len() {
+            assert fault_hint_at(out1, u, fi) == fault_hint_at(out4, u, fi)
+        }
+    }
+    for fi in 4..10 {
+        assert fault_hint_at(out1, 0, fi) == "only_in_x is not bound; did you mean app.only_in_a?"
+    }
+    for fi in 0..6 {
+        assert fault_hint_at(out1, 2, fi) == ""
+    }
+    assert fault_hint_at(out1, 0, 10) == ""
+    assert fault_hint_at(out1, 1, 0)
+        == "secret_targe is not bound; did you mean std.rt.secret_target?"
+    assert fault_hint_at(out1, 2, 6) == ""
+    assert fault_hint_at(out1, 0, 11)
+        == "shared_targe is not bound; did you mean lib.shared_target?"
+    assert fault_hint_at(out1, 2, 7)
+        == "shared_targe is not bound; did you mean lib.shared_target?"
+}
+
+test "frozen_bind: fb_diag_realm indexed path matches linear path across all stub branches" {
+    let src = "namespace syntax\n"
+    for i in 0..18 { src.push("pub fn ok_$i() -> u64 { $i }\n") }
+    src.push("pub struct blood.bar.RowA { v: u64 }\n")
+    src.push("pub struct blood.bar.RowB { v: u64 }\n")
+    let unit = fb_unit("compiler/t.blood", src)
+    let ix = fbt_ix([unit.clone()])?
+    let dot_ix = build_dot_index(ix)
+    let bound = frozen_m2_par_inner(
+        [unit.clone()], ix, dot_ix, fbt_own_lins([unit], ix), 1, false, [1],
+    )
+    let bo = bound.pop() ?? fail NotFound {}
+    let s = blood.parse(src)?
+    // Drop RowA (18) and RowB (19) from `bo.items` so ok_0..ok_17 exercise `bound_indices`.
+    bo.items.truncate(18)
+    for item in bo.items { assert item.item_idx < 18 }
+    let row_a = s.items[18].span
+    let row_b = s.items[19].span
+    let ok0 = s.items[0].span
+    // Include an UnboundName BEFORE InternalError (not a stub yet), InternalError, then after.
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", row_a, .UnboundName, .Text { lo: row_a.lo, hi: row_a.hi }, "BeforeA",
+    ))
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", row_a, .InternalError, .Text { lo: row_a.lo, hi: row_a.hi }, "boom",
+    ))
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", row_a, .UnboundName, .Text { lo: row_a.lo, hi: row_a.hi }, "AfterA",
+    ))
+    // Same sequence with NotBuiltYet on RowB.
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", row_b, .NotBuiltYet, .Text { lo: row_b.lo, hi: row_b.hi }, "gap",
+    ))
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", row_b, .UnboundName, .Text { lo: row_b.lo, hi: row_b.hi }, "AfterB",
+    ))
+    // Fault on already-bound ok_0 (exercises `bound_indices`) plus sub-span enclosing lookup.
+    let sub_ok0 = blood.TextSpan { lo: ok0.lo + 1, hi: ok0.hi - 1 }
+    // Use Site.Whole so non-stub would return (.None, ""), proving `bound_indices` fires.
+    bo.faults.push(fb_diag_fault("compiler/t.blood", ok0, .UnboundName, .Whole, "StubOk"))
+    bo.faults.push(fb_diag_fault(
+        "compiler/t.blood", sub_ok0, .UnboundName,
+        .Text { lo: sub_ok0.lo, hi: sub_ok0.hi }, "EnclosingOk",
+    ))
+    for i in 1..4 {
+        let sp = s.items[i].span
+        bo.faults.push(fb_diag_fault(
+            "compiler/t.blood", sp, .UnboundName, .Text { lo: sp.lo, hi: sp.hi }, "Pad$i",
+        ))
+    }
+    let parsed: Option<blood.Surface> = .Some(s)
+    let ridx = file_realm_index_new(bo, parsed)
+    assert ridx is .Some(idx) && idx.sorted_disjoint
+    let empty: Option<FileRealmIndex> = .None
+    for fi in 0..bo.faults.len() {
+        let f = bo.faults[fi]
+        let want = fb_diag_realm(bo, fi, parsed, empty, f.span, f.diags[0].site)
+        let got = fb_diag_realm(bo, fi, parsed, ridx, f.span, f.diags[0].site)
+        assert got.0 == want.0
+        assert got.1 == want.1
+        if fi == 0 { assert got.1 == "blood.bar" }
+        if fi == 2 { assert got.1 == "" }
+        if fi == 4 { assert got.1 == "" }
+        if fi == 5 {
+            assert got.0 == .Some("syntax")
+            assert got.1 == ""
+        }
+        if fi == 6 { assert got.1 == "" }
+        file_realm_index_record_fault(mut ridx, f)
+    }
+    // Duplicate-span surface forces the unsorted/non-disjoint enclosing fallback.
+    let s_dup = blood.parse(src)?
+    let dup_clone = s_dup.items[0].clone()
+    s_dup.items.push(dup_clone)
+    let parsed_dup: Option<blood.Surface> = .Some(s_dup)
+    let ridx_dup = file_realm_index_new(bo, parsed_dup)
+    assert ridx_dup is .Some(idx_dup) && !idx_dup.sorted_disjoint
+    let f6 = bo.faults[6]
+    let want_dup = fb_diag_realm(bo, 6, parsed_dup, empty, f6.span, f6.diags[0].site)
+    let got_dup = fb_diag_realm(bo, 6, parsed_dup, ridx_dup, f6.span, f6.diags[0].site)
+    assert got_dup.0 == want_dup.0
+    assert got_dup.1 == want_dup.1
+}
+
+/// Enriches a cloned `UnboundName` result whose `args` are replaced with `[missed, hint]` and
+/// returns the resulting `UnboundName` `args` words.
+priv fn reenrich_unbound(
+    base: ParBindOut, unit: SourceUnit, ix: NameIndex, missed: str, hint: str,
+) -> Vec<str> {
+    let probe: Vec<ParBindOut> = [base.clone()]
+    probe[0].faults[0].diags[0].args = [
+        .Word(missed.clone()),
+        .Word(hint.clone()),
+    ]
+    let units: Vec<SourceUnit> = [unit.clone()]
+    let trusts: Vec<u8> = [0]
+    fb_enrich_unbound_from_ix(mut probe, .Units(units.view_of()), ix, trusts.view_of())
+    let d = probe[0].faults[0].diags[0]
+    assert d.code is .UnboundName
+    let words: Vec<str> = []
+    for arg in d.args {
+        if arg is .Word(text) { words.push(text.clone()) }
+    }
+    assert words.len() == d.args.len() && !words.is_empty() && words[0] == missed
+    words
+}
+
+/// Asserts that `faults` contains a single `UnboundName` diagnostic for `missed` with hint `want`.
+priv fn assert_unbound(faults: Vec<LocatedFault>, missed: str, want: str) {
+    assert faults.len() == 1 && faults[0].diags.len() == 1
+    let d = faults[0].diags[0]
+    assert d.code is .UnboundName && d.args.len() == 2
+    assert d.args[0] is .Word(got_name) && got_name == missed
+    assert d.args[1] is .Word(got_hint) && got_hint == want
+}
+
+test "frozen_bind: unknown-layer enrichment prefers same owner, drops tests, and handles privs" {
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta {
+            id: blood.PackageId.of_root("lib"),
+            trust: .User,
+            allow_ffi: false,
+            root: "lib",
+            entry: "",
+        },
+    ]
+
+    // 1. A same-owner layer suggestion survives three earlier-sorting foreign `.Live` layers and
+    //    an exact-leaf layer belonging to an unrelated service, and a cross-file same-owner layer
+    //    replaces a foreign local 1-edit hint.
+    let db_svc = "pub shareable service Db { fn go() -> u64 }\n"
+    let db_live = "pub layer Db.Live: Db { fn go() -> u64 { 1 } }\n"
+    let db_use = "fn f() -> u64 { provide { Db.Liv } { Db.go() } }\n"
+    let web_caller = fb_unit("lib/web.blood", "namespace web\n${db_svc}${db_live}${db_use}")
+    let want_web = blood.resolve.unknown_layer_message("web.Db.Liv", "web.Db.Live")
+    let solo = stage_projected(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(web_caller.clone())] },
+        .WhenClean,
+        1,
+    )?
+    assert_unbound(solo.faults, "web.Db.Liv", want_web)
+
+    let f_a = fb_unit("lib/fa.blood", "namespace a\n${db_svc}${db_live}")
+    let f_b = fb_unit("lib/fb.blood", "namespace b\n${db_svc}${db_live}")
+    let f_c = fb_unit("lib/fc.blood", "namespace c\n${db_svc}${db_live}")
+    let f_exact = fb_unit(
+        "lib/fd.blood",
+        "namespace d\n${db_svc}pub layer Db.Liv: Db { fn go() -> u64 { 2 } }\n",
+    )
+    let seed_foreign = stage_projected(
+        IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [
+                .Upsert(f_a),
+                .Upsert(f_b),
+                .Upsert(f_c),
+                .Upsert(f_exact),
+            ],
+        },
+        .WhenClean,
+        1,
+    )?
+    let crowded = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(web_caller)] },
+        .WhenClean,
+        1,
+        seed_foreign.index.clone(),
+    )?
+    assert_unbound(crowded.faults, "web.Db.Liv", want_web)
+
+    let split_def = fb_unit("lib/db_def.blood", "namespace web\n${db_svc}${db_live}")
+    let split_use_src = "namespace web\npriv fn Liv2() -> u64 { 0 }\n${db_use}"
+    let split_use = fb_unit("lib/db_use.blood", split_use_src)
+    let seed_split = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(split_def)] },
+        .WhenClean,
+        1,
+        seed_foreign.index.clone(),
+    )?
+    let split_res = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(split_use)] },
+        .WhenClean,
+        1,
+        seed_split.index.clone(),
+    )?
+    assert_unbound(split_res.faults, "web.Db.Liv", want_web)
+
+    // 1b. An own-file `priv` layer survives pass-1 top-3 crowding by three earlier-sorting
+    //     foreign `.Live` layers and by a foreign exact-leaf `.Liv` layer in the same file.
+    let same_file_abc = "namespace web\n"
+    same_file_abc.push("pub shareable service A { fn go() -> u64 }\n")
+    same_file_abc.push("pub layer A.Live: A { fn go() -> u64 { 1 } }\n")
+    same_file_abc.push("pub shareable service B { fn go() -> u64 }\n")
+    same_file_abc.push("pub layer B.Live: B { fn go() -> u64 { 1 } }\n")
+    same_file_abc.push("pub shareable service C { fn go() -> u64 }\n")
+    same_file_abc.push("pub layer C.Live: C { fn go() -> u64 { 1 } }\n")
+    let z_tail = "pub shareable service Z { fn go() -> u64 }\n"
+    z_tail.push("priv layer Z.Live: Z { fn go() -> u64 { 9 } }\n")
+    z_tail.push("fn f() -> u64 { provide { Z.Liv } { Z.go() } }\n")
+    let want_z = blood.resolve.unknown_layer_message("web.Z.Liv", "web.Z.Live")
+    let priv_near = stage_projected(
+        IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [.Upsert(fb_unit("lib/z_near.blood", "${same_file_abc}${z_tail}"))],
+        },
+        .WhenClean,
+        1,
+    )?
+    assert_unbound(priv_near.faults, "web.Z.Liv", want_z)
+
+    let d_exact = "pub shareable service D { fn go() -> u64 }\n"
+    d_exact.push("pub layer D.Liv: D { fn go() -> u64 { 2 } }\n")
+    let priv_exact = stage_projected(
+        IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [.Upsert(fb_unit("lib/z_exact.blood", "${same_file_abc}${d_exact}${z_tail}"))],
+        },
+        .WhenClean,
+        1,
+    )?
+    assert_unbound(priv_exact.faults, "web.Z.Liv", want_z)
+
+    // 2. When the resolved service is `priv` in a sibling file, an unknown-layer typo keeps its
+    //    layer suggestion instead of misreporting the already-resolved `priv` service prefix.
+    let p_svc_src = "namespace psvc\npriv shareable service Dig { fn dig() -> u64 }\n"
+    let p_svc = fb_unit("lib/psvc.blood", p_svc_src)
+    let p_layer = "priv layer Dig.Live: Dig { fn dig() -> u64 { 1 } }\n"
+    let p_fn = "fn f() -> u64 { provide { Dig.Liv } { Dig.dig() } }\n"
+    let p_use = fb_unit("lib/puse.blood", "namespace psvc\n${p_layer}${p_fn}")
+    let p_res = stage_projected(
+        IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [.Upsert(p_svc.clone()), .Upsert(p_use)],
+        },
+        .WhenClean,
+        1,
+    )?
+    assert_unbound(
+        p_res.faults,
+        "psvc.Dig.Liv",
+        blood.resolve.unknown_layer_message("psvc.Dig.Liv", "psvc.Dig.Live"),
+    )
+    let p_bare = fb_unit(
+        "lib/pbare.blood",
+        "namespace psvc\nfn f() -> u64 { provide { Dig.Missing } { Dig.dig() } }\n",
+    )
+    let p_bare_res = stage_projected(
+        IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [.Upsert(p_svc), .Upsert(p_bare)],
+        },
+        .WhenClean,
+        1,
+    )?
+    assert_unbound(
+        p_bare_res.faults,
+        "psvc.Dig.Missing",
+        blood.resolve.unknown_layer_message("psvc.Dig.Missing", ""),
+    )
+
+    // 3. Dropped test-only suggestion resets `args[1]` to bare `unknown_layer_message` (instead of
+    //    truncating `args` to 1), or replaces it with a visible non-test binding. Pass 1's
+    //    `fb_own_unquals` skips `Test` items, so `no_tl_out` runs `frozen_m2_par_inner` with
+    //    `test_lineages` cleared to capture a real `ParBindOut` whose pass-2 enrichment carries
+    //    `probe.ZzzOnly`.
+    let probe_hdr = "namespace probe\npub shareable service Dig { fn dig() -> u64 }\n"
+    let tst_decl = "test \"ZzzOnly\" { () }\n"
+    let tst_fn = "fn f() -> u64 { provide { Dig.ZzzOnlx } { Dig.dig() } }\n"
+    let tst_caller = fb_unit("lib/tst.blood", "${probe_hdr}${tst_decl}${tst_fn}")
+    let c_tst = stage_projected(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(tst_caller.clone())] },
+        .Always,
+        1,
+    )?
+    let tst_units: Vec<SourceUnit> = [tst_caller.clone()]
+    let tst_dot = build_dot_index(c_tst.index)
+    let tst_lins = fbt_own_lins(tst_units, c_tst.index)
+    let trusts: Vec<u8> = [0]
+    let no_tl = c_tst.index.clone()
+    no_tl.test_lineages = Set.new()
+    let no_tl_out = frozen_m2_par_inner(
+        tst_units, no_tl, tst_dot, tst_lins, 1, false, trusts.view_of(),
+    )
+    let bare_zzz = blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "")
+    let hint_tst = blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "probe.ZzzOnly")
+    assert_unbound(no_tl_out[0].faults, "probe.Dig.ZzzOnlx", hint_tst)
+
+    let w_no_note = reenrich_unbound(
+        no_tl_out[0], tst_caller, c_tst.index, "probe.Dig.ZzzOnlx", hint_tst,
+    )
+    assert w_no_note.len() == 2 && w_no_note[1] == bare_zzz
+
+    // Defensive: preserve a trailing bare-dollar note if present on an unknown-layer diagnostic.
+    let note_zzz = blood.resolve.bare_dollar_note("probe.Dig.ZzzOnlx")
+    let w_note = reenrich_unbound(
+        no_tl_out[0], tst_caller, c_tst.index, "probe.Dig.ZzzOnlx", "${hint_tst}; ${note_zzz}",
+    )
+    assert w_note.len() == 2 && w_note[1] == "${bare_zzz}; ${note_zzz}"
+
+    let vis_src = "namespace other\npub shareable service Dig { fn dig() -> u64 }\n"
+    let vis_layer = "pub layer Dig.ZzzOnlw: Dig { fn dig() -> u64 { 3 } }\n"
+    let vis_unit = fb_unit("lib/vis.blood", "${vis_src}${vis_layer}")
+    let c_vis = stage_mounted(
+        IngestDelta { pkgs: pkgs.clone(), ops: [.Upsert(vis_unit)] },
+        .Always,
+        1,
+        move c_tst.index,
+    )?
+    let w_vis = reenrich_unbound(
+        no_tl_out[0], tst_caller, c_vis.index, "probe.Dig.ZzzOnlx", hint_tst,
+    )
+    assert w_vis.len() == 2
+        && w_vis[1] == blood.resolve.unknown_layer_message("probe.Dig.ZzzOnlx", "other.Dig.ZzzOnlw")
+
+    // 4. Non-companion `priv` item under a real resolved service owner still gets the visibility
+    //    message even when pass 1 carried a near hint.
+    let sec_unit = fb_unit("lib/sec.blood", "namespace probe.Dig\npriv fn Secret() -> u64 { 1 }\n")
+    let c_sec = stage_projected(
+        IngestDelta { pkgs, ops: [.Upsert(sec_unit)] },
+        .WhenClean,
+        1,
+    )?
+    let w_priv = reenrich_unbound(
+        no_tl_out[0],
+        tst_caller,
+        c_sec.index,
+        "probe.Dig.Secret",
+        blood.resolve.unknown_layer_message("probe.Dig.Secret", "probe.Dig.Secre2"),
+    )
+    let want_priv = fb_priv_visibility_msg("probe.Dig.Secret", "lib/sec.blood", "", false, false)
+    assert w_priv.len() == 2 && w_priv[1] == want_priv
+
+    // 5. Defensive: bare unknown-layer hint with a trailing bare-dollar note still enriches, and
+    //    cross-file same-owner `web.Db.Live` replaces a foreign pass-1 hint `web.Liv2`.
+    let bare_web = blood.resolve.unknown_layer_message("web.Db.Liv", "")
+    let note_web = blood.resolve.bare_dollar_note("web.Db.Liv")
+    let w_bare_note = reenrich_unbound(
+        no_tl_out[0], tst_caller, seed_split.index, "web.Db.Liv", "${bare_web}; ${note_web}",
+    )
+    assert w_bare_note.len() == 2 && w_bare_note[1] == "${want_web}; ${note_web}"
+
+    let w_foreign_hint = reenrich_unbound(
+        no_tl_out[0],
+        tst_caller,
+        seed_split.index,
+        "web.Db.Liv",
+        blood.resolve.unknown_layer_message("web.Db.Liv", "web.Liv2"),
+    )
+    assert w_foreign_hint.len() == 2 && w_foreign_hint[1] == want_web
+
+    // 6. Unrelated custom `args[1]` is left unchanged.
+    let w_custom = reenrich_unbound(
+        no_tl_out[0], tst_caller, seed_split.index, "web.Db.Liv", "custom reason",
+    )
+    assert w_custom.len() == 2 && w_custom[1] == "custom reason"
+}
+
+test "frozen_bind: invalid @derive and @uses() emit one DeriveAttr fault each without Copy or stacked claims" {
+    let src = """
+        namespace fbd;
+        pub trait Eq { fn eq(a: Self, b: Self) -> bool; }
+        pub trait Show { fn show(a: Self) -> str; }
+        @derive(Eq)
+        @derive(Show)
+        pub struct Stacked { pub x: u64 }
+        @derive(Eq)
+        @derive(Eq)
+        pub struct StackedDup { pub x: u64 }
+        @derive()
+        pub struct EmptyDerive { pub x: u64 }
+        @derive(123)
+        pub struct BadArg { pub x: u64 }
+        @derive(k: Eq)
+        pub struct KeyedArg { pub x: u64 }
+        @derive(Copy)
+        pub fn copy_fn() -> u64 { 1 }
+        @derive(std.Copy)
+        pub service CopySvc { fn ping(); }
+        @derive(Eq)
+        pub trait DeriveTrait {}
+        @uses()
+        pub trait EmptyUses { fn f(x: Self) -> u64; }
+        @derive(Eq, Show)
+        pub struct Valid { pub x: u64 }
+    """
+    let unit = fb_unit("src/d.blood", src)
+    let .Ok(s) = cold_parse_unit(unit) else { fail NotFound {} }
+    let (claims, claim_faults) = surface_derive_claims(s, unit.path)
+    // EmptyDerive, BadArg, and KeyedArg surface in M1 so early M1 aborts keep their DeriveAttr.
+    assert claim_faults.len() == 3
+    for f in claim_faults {
+        assert f.diags.len() == 1 && f.diags[0].code is .DeriveAttr
+    }
+    let claim_names: Vec<str> = [c.full.clone() for c in claims]
+    assert claim_names == ["fbd.Eq_for_Stacked", "fbd.Eq_for_StackedDup", "fbd.Eq_for_Valid", "fbd.Show_for_Valid"]
+
+    let units: Vec<SourceUnit> = [unit]
+    let (m1_rows, _) = frozen_m1_par_keep(units, 1, M1Needs {})
+    assert m1_rows[0].faults.len() == 3
+    let staged = stage_projected(sv3_upsert_delta(units), .Always, 1)?
+    assert staged.faults.len() == 9
+    for f in staged.faults {
+        assert f.diags.len() == 1 && f.diags[0].code is .DeriveAttr
+    }
+    let ix = fbt_ix(units)?
+    let out = frozen_m2_par_inner(units, ix, build_dot_index(ix), fbt_own_lins(units, ix), 1, true, [])
+    let stubs: Vec<str> = [it.store_name.clone() for it in out[0].items if it.kind is .DeriveStub]
+    assert stubs == ["fbd.Eq_for_Valid", "fbd.Show_for_Valid"]
+}
+
+test "frozen_bind: expand_derives drops Copy and Clone markers and emits no Copy_for_T stub" {
+    for src in [
+        "@deriver(expand_derives: [Copy, Eq]) pub trait V {}",
+        "@deriver(expand_derives: [std.Copy, std.Eq]) pub trait V {}",
+        "@deriver(expand_derives: [Clone, Eq]) pub trait V {}",
+        "@deriver(expand_derives: [std.Clone, Eq]) pub trait V {}",
+    ] {
+        let (bo, bf, be) = fbt_deriver_outputs(src)
+        assert bo.len() == 0 && bf.len() == 0 && be.len() == 0
+    }
+    let (_, _, kept) = fbt_deriver_outputs("@deriver(expand_derives: [other.Copy, Eq]) pub trait V {}")
+    assert kept == ["other.Copy", "Eq"]
+
+    let std_unit = fb_unit("std/m.blood", "namespace std;\npub trait Copy {}\npub trait Eq { fn eq(a: Self, b: Self) -> bool; }\n")
+    let app_src = """
+        namespace p;
+        @deriver(expand_derives: [Copy, Eq])
+        pub trait Value {}
+        @derive(Value)
+        pub struct Point { pub x: u64 }
+    """
+    let staged = stage_projected(sv3_upsert_delta([std_unit, fb_unit("src/p.blood", app_src)]), .Always, 1)?
+    assert staged.faults.len() == 1
+    assert staged.faults[0].diags.len() == 1 && staged.faults[0].diags[0].code is .DeriveAttr
+    assert lookup_key(staged.index, bind_key_of_store_name("p.Copy_for_Point")) is .Missing
+    assert lookup_key(staged.index, bind_key_of_store_name("p.Eq_for_Point")) is .Missing
+}
+
+priv fn session_unbound_arg_count(
+    mut sess: blood.resolve.Session,
+    unit: SourceUnit,
+    names: blood.Names,
+    hints: blood.resolve.UnboundHints,
+) -> u64 fails { NotFound } {
+    let .Ok(s) = cold_parse_unit(unit) else { fail NotFound {} }
+    let docs = blood.resolve.doc_index(s)
+    let snap = blood.resolve.DotSnapshot { names: names.clone(), path: unit.path.clone(), hints }
+    blood.resolve.resolve_session_reuse(mut sess, move docs, move snap)
+    let slot: Vec<blood.Surface> = [s]
+    let .Rejected { diags } = blood.resolve.resolve_session_item(mut sess, mut slot, 0u32) else {
+        fail NotFound {}
+    }
+    if diags.len() != 1 || !(diags[0].code is .UnboundName) { fail NotFound {} }
+    diags[0].args.len()
+}
+
+test "frozen_bind: whole-file parse fault skips unbound hints and preserves privacy errors" {
+    let lib = fb_unit("lib/a.blood", """
+        namespace probe;
+        pub fn my_swap(x: u64) -> u64 { x }
+        pub shareable service Dig { fn dig() -> u64 }
+        priv layer Dig.Live: Dig { fn dig() -> u64 { 1 } }
+    """)
+    let caller = fb_unit("lib/use.blood", """
+        namespace probe;
+        priv fn local_swap(x: u64) -> u64 { x }
+        pub fn call_pub() -> u64 { my_swpa(1u64) }
+        pub fn call_own() -> u64 { local_swpa(1u64) }
+    """)
+    let priv_use = fb_unit("lib/priv.blood", """
+        namespace probe;
+        pub fn run() -> u64 { provide { Dig.Live } { Dig.dig() } }
+    """)
+    let gem = fb_unit("lib/gem.blood", "namespace probe.gem;\npub fn cut() -> u64 { 1 }\n")
+    let local_use = fb_unit("lib/local.blood", """
+        namespace probe;
+        pub fn field_typo(gen: u64) -> u64 { gem.cutt }
+        pub fn call_typo(gen: u64) -> u64 { gem.cutt() }
+    """)
+    let broken = fb_unit("lib/bad.blood", "namespace probe;\nfn (\n")
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta {
+            id: blood.PackageId.of_root("lib"), trust: .User,
+            allow_ffi: false, root: "lib", entry: "",
+        },
+    ]
+
+    // Without a whole-file parse fault, both cross-file and same-file typos get suggestions.
+    let ok_delta = IngestDelta {
+        pkgs: pkgs.clone(),
+        ops: [.Upsert { unit: lib.clone() }, .Upsert { unit: caller.clone() }],
+    }
+    let ok_staged = stage_projected(ok_delta, .WhenClean, 1)?
+    assert ok_staged.faults.len() == 2
+    for f in ok_staged.faults {
+        assert f.diags.len() == 1
+        assert f.diags[0].code is .UnboundName
+        assert f.diags[0].args.len() == 2
+    }
+
+    // With a whole-file parse fault, suggestions are skipped on 1 and 2 workers, while the
+    // file-private companion rewrite to `.PrivacyViolation` still fires.
+    for workers in [1u64, 2u64] {
+        let bad_delta = IngestDelta {
+            pkgs: pkgs.clone(),
+            ops: [
+                .Upsert { unit: lib.clone() },
+                .Upsert { unit: caller.clone() },
+                .Upsert { unit: gem.clone() },
+                .Upsert { unit: local_use.clone() },
+                .Upsert { unit: priv_use.clone() },
+                .Upsert { unit: broken.clone() },
+            ],
+        }
+        let staged = stage_projected(bad_delta, .WhenClean, workers)?
+        let saw_parse = false
+        let saw_priv = false
+        let unbound_count = 0u64
+        let local_count = 0u64
+        for f in staged.faults {
+            if f.path == "lib/bad.blood" && f.whole_file { saw_parse = true }
+            if f.path == "lib/priv.blood" && f.diags.len() == 1
+                && f.diags[0].code is .PrivacyViolation { saw_priv = true }
+            if f.path == "lib/use.blood" || f.path == "lib/local.blood" {
+                assert f.diags.len() == 1
+                assert f.diags[0].code is .UnboundName
+                assert f.diags[0].args.len() == 1
+                if f.path == "lib/use.blood" { unbound_count += 1 } else { local_count += 1 }
+            }
+        }
+        assert saw_parse
+        assert saw_priv
+        assert unbound_count == 2
+        assert local_count == 2
+    }
+
+    // Non-whole-file faults keep `.Full`, and `frozen_m2_par_inner_list` honors `.Skip`.
+    let item_fault = LocatedFault {
+        path: "lib/x.blood", span: blood.TextSpan { lo: 0u32, hi: 0u32 }, diags: [],
+    }
+    let item_info = M1FileInfo {
+        origin: UnitOrigin.Snippet { file: "x" }, ns: "probe", faults: [item_fault],
+    }
+    assert unbound_hints_for([item_info]) == .Full
+    let ix = fbt_ix([lib, caller.clone()])?
+    let dot_ix = build_dot_index(ix)
+    let one: Vec<SourceUnit> = [caller]
+    let lins = fbt_own_lins(one, ix)
+    let skipped = frozen_m2_par_inner_list(
+        UnitList.Units { units: one.view_of() }, ix, dot_ix, lins, [], [], 1, false, [], .Skip,
+    )
+    assert skipped[0].faults.len() == 2
+    for f in skipped[0].faults {
+        assert f.diags.len() == 1
+        assert f.diags[0].code is .UnboundName
+        assert f.diags[0].args.len() == 1
+    }
+
+    // `resolve_session_reuse` updates `hints` in both directions without leaking `.Skip`.
+    let names = blood.Names {
+        bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude(),
+    }
+    blood.Names.bind(mut names, "probe.my_swap", source_digest("my_swap"))
+    let probe_u = fb_unit("lib/p.blood", "namespace probe;\npub fn f() -> u64 { my_swpa(1u64) }\n")
+    let .Ok(init_s) = cold_parse_unit(probe_u) else { fail NotFound {} }
+    let init_docs = blood.resolve.doc_index(init_s)
+    let init_snap = blood.resolve.DotSnapshot {
+        names: names.clone(), path: "lib/p.blood", hints: .Skip,
+    }
+    let sess = blood.resolve.resolve_session_new(move init_docs, move init_snap)
+    let init_slot: Vec<blood.Surface> = [init_s]
+    let .Rejected { diags: init_d } = blood.resolve.resolve_session_item(
+        mut sess, mut init_slot, 0u32,
+    ) else { fail NotFound {} }
+    assert init_d.len() == 1
+    assert init_d[0].args.len() == 1
+    assert session_unbound_arg_count(mut sess, probe_u, names, .Full)? == 2
+    assert session_unbound_arg_count(mut sess, probe_u, names, .Skip)? == 1
+    let param_u = fb_unit(
+        "lib/q.blood", "namespace probe;\npub fn f(gen: u64) -> u64 { gem.cutt }\n",
+    )
+    assert session_unbound_arg_count(mut sess, param_u, names, .Full)? == 3
+    assert session_unbound_arg_count(mut sess, param_u, names, .Skip)? == 1
 }

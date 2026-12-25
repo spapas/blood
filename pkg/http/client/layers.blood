@@ -85,6 +85,10 @@ priv fn client_open_capped(
                 Client.open(req)?
             } else {
                 let cloned: ClientRequest = client_mw_clone_request(req)
+                if std.tasks.scope_cancelled() {
+                    client_request_zeroize(mut cloned)
+                    fail client_fetch_cancelled(req.method, req.url)
+                }
                 let post_clone_ns: u64 = try { client_remaining_deadline_ns(req, deadline)? } catch {
                     err => {
                         client_request_zeroize(mut cloned)
@@ -156,11 +160,25 @@ priv fn client_batch_response(req: ClientRequest, move resp: ClientResponse) -> 
     ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
 }
 
-/// Wipes the URL, headers, and body (or downgrade target) of a batch result nobody will see.
+/// Wipes the URL, headers, body, and owned error strings of a batch result nobody will see.
 priv fn client_batch_discard(move res: Result<ClientResponse, ClientError>) {
     match move res {
         .Ok(resp) => client_response_zeroize(mut resp),
         .Err(err) => client_error_zeroize(move err),
+    }
+}
+
+/// Stores `value` at `out[slot]`, wiping the replaced slot value (or `value` itself if `slot`
+/// is out of range).
+priv fn client_batch_set(
+    mut out: Vec<Result<ClientResponse, ClientError>>,
+    slot: u64,
+    move value: Result<ClientResponse, ClientError>,
+) {
+    if slot < out.len() {
+        client_batch_discard(std.mem.replace(mut out[slot], move value))
+    } else {
+        client_batch_discard(move value)
     }
 }
 
@@ -276,7 +294,7 @@ priv fn client_batch_settle(
             }
         },
     }
-    out.set(slot, move settled) ?? ()
+    client_batch_set(mut out, slot, move settled)
 }
 
 /// Sends one batch through the wrapped client with each request rewritten (`Ok(None)` keeps the
@@ -305,7 +323,7 @@ priv fn client_execute_rewritten(
                 slots.push(slot)
             },
             .Err(err) => {
-                out.set(slot, Result.Err(move err)) ?? ()
+                client_batch_set(mut out, slot, .Err(move err))
             },
         }
     }
@@ -323,10 +341,10 @@ priv fn client_execute_rewritten(
         sent += 1u64
         match move res {
             .Ok(resp) => {
-                out.set(slot, Result.Ok(client_batch_response(reqs[slot], move resp))) ?? ()
+                client_batch_set(mut out, slot, .Ok(client_batch_response(reqs[slot], move resp)))
             },
             .Err(err) => {
-                out.set(slot, Result.Err(move err)) ?? ()
+                client_batch_set(mut out, slot, .Err(move err))
             },
         }
     }
@@ -689,7 +707,7 @@ priv fn client_execute_all_redirects(
                         },
                         .Err(err) => {
                             client_response_zeroize(mut resp)
-                            out.set(slot, Result.Err(move err)) ?? ()
+                            client_batch_set(mut out, slot, .Err(move err))
                         },
                     }
                 },
@@ -1041,7 +1059,7 @@ priv fn client_execute_all_retrying(
             if std.tasks.scope_cancelled() {
                 for k in from..due.len() {
                     let slot: u64 = due[k]
-                    out.set(slot, client_batch_failed(reqs[slot], RequestError.Cancelled)) ?? ()
+                    client_batch_set(mut out, slot, client_batch_failed(reqs[slot], .Cancelled))
                 }
                 stopped = true
                 break
@@ -1082,7 +1100,7 @@ priv fn client_execute_all_retrying(
             } else {
                 RequestError.Timeout { phase: TimeoutPhase.Total }
             }
-            out.set(slot, client_batch_failed(reqs[slot], move kind)) ?? ()
+            client_batch_set(mut out, slot, client_batch_failed(reqs[slot], move kind))
         }
     }
     out
@@ -1099,7 +1117,13 @@ priv fn client_execute_all_retrying(
 /// `RequestError.Timeout { phase: TimeoutPhase.Total }`). Returns the winning [[OpenedResponse]]
 /// without buffering; mid-body `read_body` errors are not retried. Each `open` call receives its
 /// own deadline budget (when provided to the left of [[Client.Redirects]], as shown in the
-/// module example, each redirect hop gets a fresh budget).
+/// module example, each redirect hop gets a fresh budget). `open` checks
+/// `std.tasks.scope_cancelled()` before each attempt, before discarding/sleeping, and after
+/// `Clock.sleep` returns: an already-received response or error is kept if the scope is cancelled
+/// before discarding the body or entering `Clock.sleep`, while an unsent attempt or a retry
+/// cancelled after closing the discarded body or during `Clock.sleep` fails with
+/// `RequestError.Cancelled`. Backoff still calls `std.sys.Clock.sleep` once per wait, so a `Clock`
+/// that ignores cancellation (such as `Clock.Live`) is not woken early.
 ///
 /// `execute_all` gives the whole batch one budget: it sends every request once, then resends the
 /// ones that failed in groups as their own backoff comes due. A retry that could not start before the
@@ -1132,12 +1156,13 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
         let rng: std.rand.Rng = std.rand.seeded(config.seed)
         let can_retry: bool = client_retry_permitted(req, config.retry_non_idempotent)
         loop {
+            client_fetch_check_cancel(req.method, req.url)?
             let outcome = try client_open_capped(req, abs_deadline)
             match move outcome {
                 .Ok(opened) => {
                     let (status, headers, body): (u16, ClientHeaders, BodyHandle) =
                         OpenedResponse.into_parts(move opened)
-                    if !can_retry || !is_retryable_status(status) {
+                    if !can_retry || !is_retryable_status(status) || std.tasks.scope_cancelled() {
                         break OpenedResponse.new(status, move headers, move body)
                     }
                     let hint: Option<u64> = client_retry_after_hint_headers_ns(
@@ -1150,10 +1175,14 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                     match client_retry_next_delay_ns(mut driver, mut rng, hint, abs_deadline) {
                         .None => break OpenedResponse.new(status, move headers, move body),
                         .Some(delay_ns) => {
+                            if std.tasks.scope_cancelled() {
+                                break OpenedResponse.new(status, move headers, move body)
+                            }
                             let wake_at: u64 = sat_add_u64(now_before_close, delay_ns)
                             // Release the discarded attempt's body/connection before backing off.
                             Client.close_body_quiet(move body)
                             client_headers_zeroize(mut headers)
+                            client_fetch_check_cancel(req.method, req.url)?
                             let after_close: u64 = std.sys.Clock.now()
                             let sleep_ns: u64 = std.u64.saturating_sub(wake_at, after_close)
                             match abs_deadline {
@@ -1171,16 +1200,25 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                             }
                             if sleep_ns > 0u64 {
                                 std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+                                client_fetch_check_cancel(req.method, req.url)?
                             }
                         },
                     }
                 },
                 .Err(err) => {
-                    if !can_retry || !client_error_is_retryable(err, config.retry_non_idempotent) {
+                    if !can_retry
+                        || !client_error_is_retryable(err, config.retry_non_idempotent)
+                        || std.tasks.scope_cancelled()
+                    {
                         fail err
                     }
-                    if !client_retry_wait(mut driver, mut rng, Option.None, abs_deadline) {
-                        fail err
+                    match client_retry_wait(mut driver, mut rng, .None, abs_deadline) {
+                        .Continue => client_error_zeroize(move err),
+                        .Stop => fail err,
+                        .Cancelled => {
+                            client_error_zeroize(move err)
+                            fail client_fetch_cancelled(req.method, req.url)
+                        },
                     }
                 },
             }

@@ -146,8 +146,10 @@ rt_cleanup() {
     fi
 }
 
-# Loads the workspace into a database and sets $db. BLOOD_SHARED_DB reuses one database across
-# calls and loads it only while it is empty; otherwise the caller's own database is loaded.
+# Stage-loads the workspace into a database and sets $db, so the pinned seed does not check
+# unrelated test files that rely on post-seed compiler fixes (matching seed-load-check).
+# BLOOD_SHARED_DB reuses one database across calls and loads it only while it is empty;
+# otherwise the caller's own database is loaded.
 rt_load() { # database, log, label for failures
     db=$1
     if [ -n "${BLOOD_SHARED_DB:-}" ]; then
@@ -157,7 +159,7 @@ rt_load() { # database, log, label for failures
         fi
     fi
     mkdir -p "$db"
-    if ! "$blood" --db "$db" load . > "$2" 2>&1; then
+    if ! "$blood" --db "$db" load --stage-only . > "$2" 2>&1; then
         printf 'FAILED\n'
         tail -n 20 "$2" >&2
         die "blood load failed for $3 (full log: $2)"

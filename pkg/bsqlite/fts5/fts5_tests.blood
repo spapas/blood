@@ -48,17 +48,7 @@ priv fn fts_t_init_notes(mut db: Database) needs { std.sys.Fs } fails { Error } 
 
 
 priv fn fts_t_stock_raw(db: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
-    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
-    std.sys.arg(mut cmd, "sqlite3")
-    std.sys.arg(mut cmd, "-batch")
-    std.sys.arg(mut cmd, "-tabs")
-    std.sys.arg(mut cmd, "-cmd")
-    std.sys.arg(mut cmd, ".dbconfig defensive off")
-    std.sys.arg(mut cmd, db)
-    std.sys.arg(mut cmd, sql)
-    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Error.Io }
-    if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Error.Io }
-    out.stdout
+    run_stock_sqlite3(db, sql, ["-cmd", ".dbconfig defensive off"])?
 }
 
 priv fn fts_t_has_stock_fts5() -> bool needs { std.sys.Process } {
@@ -729,7 +719,7 @@ test "fts5: stock UPDATE merged delete+poslist, varint-safe split, invalid UTF-8
 
         // 4. Writer rejects existing secondary index, trigger, and FK on shadow tables, and crafted PK order.
         let p_ix = "$dir/ix.db"
-        let _ = b8_stock(p_ix, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE VIRTUAL TABLE f USING fts5(x, content='t'); CREATE INDEX extra ON f_docsize(sz);")?
+        let _ = fts_t_stock_raw(p_ix, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE VIRTUAL TABLE f USING fts5(x, content='t'); CREATE INDEX extra ON f_docsize(sz);")?
         let r_ix = match (try Database.open_writer(p_ix, dir)) { .Ok(w) => { Database.close(move w); false }, .Err(e) => e is .Unsupported }
         assert r_ix
 
@@ -1460,7 +1450,7 @@ test "fts5: bidirectional stock sqlite3 interop for contentless_delete=1 and def
         if !fts_t_has_stock_fts5() { return }
         let has_cd = try b8_stock(":memory:", "CREATE VIRTUAL TABLE _t USING fts5(x, content='', contentless_delete=1);")
         if !(has_cd is .Ok) { return }
-        let tmp = std.r#test.TempDir.with_prefix("fts5-b2703")?
+        let tmp = std.r#test.TempDir.with_prefix("fts5-cd-interop")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.r#test.TempDir.path(tmp)
 
@@ -1565,7 +1555,7 @@ test "fts5: bidirectional stock sqlite3 interop for contentless_delete=1 and def
 
 test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col DELETE, trigger scope/affinity, corrupt tomb)" {
     provide { std.sys.MemFs } {
-        let db = Database.open_writer("/fts_rev_b2703.db", "/")?
+        let db = Database.open_writer("/fts_edge_cases.db", "/")?
         defer Database.close(move db)
 
         // B1: remove_diacritics 0 drops leading/standalone combining diacritics while preserving mid-token ones.
@@ -2063,5 +2053,191 @@ test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col 
         fts_t_exec(mut db, "CREATE TRIGGER tr_del_corr_sql AFTER INSERT ON t_r5 BEGIN DELETE FROM del_tgt WHERE EXISTS (SELECT del_tgt.x UNION ALL SELECT 1 ORDER BY 3); END")?
         assert (try fts_t_exec(mut db, "INSERT INTO t_r5(rowid, x) VALUES (70, 4);")) is .Err(.Sql { .. })
         fts_t_exec(mut db, "DROP TRIGGER tr_del_corr_sql")?
+    }
+}
+
+priv fn assert_fts5_ids(
+    mut db: Database,
+    sql: str,
+    params: [OwnedVal],
+    want: [i64],
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let got = fts_t_ids(mut db, sql, params)?
+    if !fts_t_rows_eq(got.view_of(), want) {
+        let want_vec = std.slice.to_vec(want)
+        std.test.fail_msg("rowid mismatch for $sql (got $got, want $want_vec)")
+    }
+}
+
+test "fts5: bounded single-token and prefix MATCH preserves merge semantics across segments" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/lim.db", "/")?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(a, b)")?
+        fts_t_exec(mut db, "INSERT INTO f(f, rank) VALUES('pgsz', 64)")?
+        // Segment 1: 'tea' spans multiple 64-byte leaf pages, and 'the' holds smaller rowids.
+        fts_t_exec(mut db, "BEGIN")?
+        for i in 10..=80 {
+            fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES($i, 'tea leaf', 'other')")?
+        }
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(2, 'the', 'x')")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(5, 'the', 'x')")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(7, 'tea the', 'x')")?
+        fts_t_exec(mut db, "COMMIT")?
+
+        // Bounded exact MATCH and LIMIT 0 OFFSET must stop before reading every leaf page of 'tea'.
+        let r0 = db.session.pager.requests
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' LIMIT 3", [], [7, 10, 11])?
+        let lim_reqs = db.session.pager.requests - r0
+        let r1 = db.session.pager.requests
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' LIMIT 0 OFFSET 1000000000", [], [])?
+        let zero_reqs = db.session.pager.requests - r1
+        let r2 = db.session.pager.requests
+        assert fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea'", [])?.len() == 72
+        let full_reqs = db.session.pager.requests - r2
+        std.test.assert_msg(lim_reqs < full_reqs, "expected LIMIT 3 ($lim_reqs) < full ($full_reqs) requests")
+        std.test.assert_msg(zero_reqs < full_reqs, "expected LIMIT 0 ($zero_reqs) < full ($full_reqs) requests")
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' LIMIT 3 OFFSET 2", [], [11, 12, 13])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' LIMIT 0", [], [])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' ORDER BY rowid ASC LIMIT 2", [], [7, 10])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' ORDER BY rowid DESC LIMIT 2", [], [80, 79])?
+        // Prefix 't*' must skip past the rest of 'tea' and still pick smaller rowids from 'the' without duplicating 7.
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 't*' LIMIT 4", [], [2, 5, 7, 10])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 't*' LIMIT 3 OFFSET 2", [], [7, 10, 11])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 't*' AND rowid > 5 AND rowid <= 12 LIMIT 3", [], [7, 10, 11])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 't*' AND rowid < 0 LIMIT 3", [], [])?
+
+        // Newer segments delete early rowids and move 'tea' from column a to column b.
+        fts_t_exec(mut db, "DELETE FROM f WHERE rowid IN (2, 7, 10)")?
+        fts_t_exec(mut db, "DELETE FROM f WHERE rowid = 11")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(11, 'moved', 'tea')")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(1, 'top', 'x')")?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' LIMIT 3", [], [11, 12, 13])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE a MATCH 'tea' LIMIT 2", [], [12, 13])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE b MATCH 'tea' LIMIT 2", [], [11])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 't*' LIMIT 4", [], [1, 5, 11, 12])?
+        // Unpushed WHERE predicate (with a match past the first LIMIT rowids), AND, and phrase queries stay exact.
+        fts_t_exec(mut db, "DELETE FROM f WHERE rowid = 50")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(50, 'moved', 'tea')")?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' AND a = 'moved' LIMIT 2", [], [11, 50])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea' AND a = 'tea leaf' LIMIT 2", [], [12, 13])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'tea leaf' LIMIT 2", [], [12, 13])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH '\"tea leaf\"' LIMIT 2", [], [12, 13])?
+
+        // contentless_delete=1 tombstones skip deleted leading rowids.
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE cd USING fts5(a, content='', contentless_delete=1)")?
+        fts_t_exec(mut db, "BEGIN")?
+        for i in 1..=10 {
+            fts_t_exec(mut db, "INSERT INTO cd(rowid, a) VALUES($i, 'tea')")?
+        }
+        fts_t_exec(mut db, "COMMIT")?
+        fts_t_exec(mut db, "DELETE FROM cd WHERE rowid IN (1, 2, 3, 4)")?
+        assert_fts5_ids(mut db, "SELECT rowid FROM cd WHERE cd MATCH 'tea' LIMIT 3", [], [5, 6, 7])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM cd WHERE cd MATCH 't*' LIMIT 2 OFFSET 1", [], [6, 7])?
+
+        // Cursor accounting includes page.offs and close_segment_cursor releases it.
+        let dummy_seg = FtsSeg { segid: 1, pgno_first: 1, pgno_last: 1 }
+        let sc = FtsSegCursor {
+            dr: FtsDocReader {
+                segid: 1, pgno_last: 1, pg: 1,
+                page: FtsLeafPage { bytes: [1u8, 2u8], roff: 0, sz: 2, offs: [4u64, 8u64, 12u64] },
+                pos: 0, end: 0, can_continue: false, on_cont: false, cont_roff: 0,
+            },
+            tomb: fts_tomb_cache_new(dummy_seg),
+            ti: 0, cur_term: [0x74u8], in_term: true, start_pg: 1, first_row: false, prev_rowid: 1,
+            rank: 0, done: false, rowid: 1, delete: false, has_pos: true, poslist: [2u8],
+        }
+        let term_cap = sc.cur_term.cap()
+        let pos_cap = sc.poslist.cap()
+        assert term_cap >= 1 && pos_cap >= 1
+        let want_bytes = 2 + 3 * 8 + term_cap + pos_cap
+        assert fts_sc_bytes(sc) == want_bytes
+        sc.cur_term.clear()
+        sc.poslist.clear()
+        assert fts_sc_bytes(sc) == want_bytes
+        let tomb_ret = 0u64
+        close_segment_cursor(mut sc, mut tomb_ret)
+        assert fts_sc_bytes(sc) == 0 && sc.dr.page.bytes.cap() == 0 && sc.dr.page.offs.cap() == 0 &&
+            sc.cur_term.cap() == 0 && sc.poslist.cap() == 0
+
+        // merge_pending_ids moves into empty best with no extra charge, charges non-empty merges,
+        // and drops oversized pending buffers even when dedup shrinks them.
+        let best: Vec<i64> = []
+        let pend: Vec<i64> = [5, 2, 5, 1]
+        merge_pending_ids(mut best, mut pend, 2, MAX_RETAINED)?
+        assert best.len() == 2 && best[0] == 1 && best[1] == 2 && pend.len() == 0
+        let pend_over: Vec<i64> = [0]
+        assert (try merge_pending_ids(mut best, mut pend_over, 2, MAX_RETAINED)) is .Err(.ResourceLimit)
+        let pend_big = Vec.filled(8_193, 0i64)
+        merge_pending_ids(mut best, mut pend_big, 2, 0)?
+        assert best.len() == 2 && best[0] == 0 && best[1] == 1 && pend_big.cap() == 0
+        let best_empty: Vec<i64> = []
+        let pend_dup = Vec.filled(8_193, 7i64)
+        let old_cap = pend_dup.cap()
+        merge_pending_ids(mut best_empty, mut pend_dup, 8_193, 0)?
+        assert best_empty.len() == 1 && best_empty[0] == 7 && best_empty.cap() < old_cap && pend_dup.cap() == 0
+
+        // lookup_token_bounded validates base_retained, skips allocating for done segments,
+        // and charges Vec<FtsSegCursor> backing-capacity growth against MAX_RETAINED.
+        let cat = read_catalog(mut db.session.pager, .Committed)?
+        let .Some(fi_f) = cat.schema.fts_index("f") else { fail Error.Corrupt }
+        let sh_f = fts_open_shadows_cat(cat, cat.schema.fts[fi_f])?
+        let dec = decode_new()
+        let tea_key: [u8; 4] = [FTS_TERM_PREFIX, 't', 'e', 'a']
+        let tea_bound = TermBound.Exact(tea_key[0..4])
+        assert (try lookup_token_bounded(mut db.session.pager, sh_f, [], tea_bound, .None, [], 1, MAX_RETAINED + 1, mut dec)) is .Err(.ResourceLimit)
+        let done_seg = FtsSeg { segid: 1, pgno_first: 0, pgno_last: 0 }
+        assert lookup_token_bounded(mut db.session.pager, sh_f, [done_seg], tea_bound, .None, [], 1, MAX_RETAINED, mut dec)?.len() == 0
+        let st_f = fts_read_struct(mut db.session.pager, sh_f, mut dec)?
+        let live_seg: Option<(FtsSeg, u64)> = .None
+        for lvl in st_f.levels {
+            for seg in lvl.segs {
+                if live_seg is .Some { break }
+                let pt = 0u64
+                let probe = fts_sc_open(mut db.session.pager, sh_f, seg, 0, tea_bound, .Skip, mut pt, mut dec)?
+                let pb = fts_sc_bytes(probe)
+                let ok = !probe.done && probe.has_pos && pt == 0
+                close_segment_cursor(mut probe, mut pt)
+                if ok { live_seg = .Some((seg, pb)) }
+            }
+        }
+        let .Some((seg_f, seg_bytes)) = live_seg else { fail Error.Corrupt }
+        let .Some(first_grow) = vec_grow_delta_bytes(0, 0, 1, std.mem.size_of<FtsSegCursor>()) else { fail Error.Corrupt }
+        assert first_grow > 16
+        let tight = MAX_RETAINED - seg_bytes - (first_grow - 1)
+        assert (try lookup_token_bounded(mut db.session.pager, sh_f, [seg_f], tea_bound, .None, [], 1, tight, mut dec)) is .Err(.ResourceLimit)
+        let fits = MAX_RETAINED - seg_bytes - first_grow - 8
+        assert lookup_token_bounded(mut db.session.pager, sh_f, [seg_f], tea_bound, .None, [], 1, fits, mut dec)?.len() == 1
+
+        // fts_sc_open releases any tombstone-cache charge when its initial fts_sc_next fails.
+        let bad_tomb_seg = FtsSeg {
+            segid: seg_f.segid, pgno_first: seg_f.pgno_first, pgno_last: seg_f.pgno_last,
+            n_pg_tombstone: 1,
+        }
+        let err_ret = 100u64
+        assert (try fts_sc_open(mut db.session.pager, sh_f, bad_tomb_seg, 0, tea_bound, .Skip, mut err_ret, mut dec)) is .Err(.Corrupt)
+        assert err_ret == 100u64
+    }
+}
+
+test "FTS5 LEFT JOIN keeps WHERE rowid predicates out of RHS scan" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fts_lj_rid.db", "/")?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE TABLE a(id INT); INSERT INTO a VALUES (1);")?
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f(rowid, body) VALUES (1, 'hello'), (2, 'world');")?
+        // Pushing any of these WHERE conjuncts into f would drop row 1, fabricate
+        // (1, NULL), and overflow abs(-9223372036854775808) instead of returning 0.
+        let guard = "abs(coalesce(f.rowid, -9223372036854775808)) > 0"
+        for pred in ["f.rowid = 2", "f.rowid != 1", "f.rowid IN (2, 3)", "f.rowid NOT IN (1)", "f.rowid BETWEEN 2 AND 3", "0"] {
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid WHERE $guard AND $pred")? == 0
+        }
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid AND f MATCH 'hello' WHERE $guard AND f.rowid = 2")? == 0
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid WHERE f.rowid IS NULL")? == 0
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid WHERE f.rowid IS NOT 1")? == 0
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid WHERE f.rowid NOT IN ()")? == 1
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid WHERE f.rowid = 1")? == 1
+        // ON-clause rowid predicates still filter the LEFT JOIN RHS before NULL padding.
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid AND f.rowid = 2 WHERE f.rowid IS NULL")? == 1
     }
 }

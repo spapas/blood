@@ -1,182 +1,5 @@
-/// Shard-batch unit emission (`UnitShardBatch`, `prepare_unit_shard_batch`,
-/// `emit_fn_unit_in_batch`), buffer-clean analysis, and inline leaf emission for `llvm_unit.blood`.
+/// Callee nocapture seeding, buffer-clean analysis, and inline leaf emission for `llvm_unit.blood`.
 namespace compiler;
-
-/// Every function unit and baked const of one shard over one set of tables (a comptime library):
-/// the tables are checked, laid out and indexed once (`prepare_unit_shard_batch`), then each unit
-/// writes the rows `emit_fn_unit_in_shard` writes for its own `UnitInput` (`emit_fn_unit_in_batch`)
-/// and each const those of `unit_const_rows` (`unit_const_rows_in_batch`).
-pub struct UnitShardBatch {
-    /// The shared tables; `function` (reduced to its `unit_fn_head` once validated),
-    /// `self_sym`, `steps` and `rt_decls` are the latest unit's.
-    priv input: UnitInput
-    /// Every callee record, each unit's own function's included, and each one's row by def.
-    priv callees: Vec<UnitCallee>
-    priv callee_rows: Map<u32, u64>
-    priv tables: UnitTableCheck
-    priv target: LlvmTarget
-    /// A stub of every callee record. A unit swaps in its own body or stub, takes its own escape
-    /// answers and effect out, and clears its result enums' layout refs while it emits.
-    priv m: BirModule
-    priv e: Emit
-    /// The batch's consts' type spellings, apart from the units' (`const_emit_syms`).
-    priv const_memo: EmitMemo
-    /// The result enums `e.memo`'s result tags, type names and glue tags are settled for.
-    priv results: Option<Vec<u32>>
-}
-
-/// A shard batch over `input`'s tables (its types, structs, enums with every layout hash,
-/// runtime, services, consts and flags) and `callees`, the record of every function a unit is
-/// or calls. `input`'s own `function`, `self_sym`, `steps` and `rt_decls` stand in until the
-/// first unit; it names no callee and carries no leaves.
-pub fn prepare_unit_shard_batch(move input: UnitInput, move callees: Vec<UnitCallee>) -> UnitShardBatch fails { BodyGap } {
-    if input.callees.len() > 0 || input.leaves.len() > 0 { fail BodyGap { reason: "a shard batch takes each unit's callees from its own table and carries no leaves" } }
-    input.elide_heap_deadline = false
-    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
-    let tables = check_unit_tables(input, callees)?
-    let callee_rows: Map<u32, u64> = Map.with_capacity(callees.len())
-    let min_defs: u64 = 1
-    for i: u64 in 0..callees.len() {
-        callee_rows.insert(callees[i].def, i)
-        bump_max_def(mut min_defs, callees[i].def)
-        if callees[i].fails is Option.Some { value: fen } { bump_max_def(mut min_defs, fen.def) }
-    }
-    for r in input.runtime { bump_max_def(mut min_defs, r.def) }
-    for sv in input.services { bump_max_def(mut min_defs, sv.slot); bump_max_def(mut min_defs, sv.target) }
-    for cr in input.consts { bump_max_def(mut min_defs, cr.def) }
-    for q in input.quotes { bump_max_def(mut min_defs, q.def) }
-    let m = nominal_unit_module(input.types, input.structs, input.enums, min_defs)
-    m.uses_arena = true; m.runtime = input.runtime.clone()
-    m.functions = Vec.with_capacity(callees.len())
-    m.callee_effects = Map.with_capacity(callees.len())
-    for c in callees {
-        m.functions.push(BirFunctionEntry { def: c.def, function: callee_stub_fn(c) })
-        m.callee_effects.insert(c.def, FnEffect { memory: c.memory, willreturn: c.willreturn })
-    }
-    push_unit_const_headers(mut m, input.consts)
-    m.services = [(sv.slot, sv.target) for sv in input.services]
-    fill_unit_quote_refs(mut m, input.quotes)
-    let memo = unit_emit_memo_for(m, target, build_batch_emit_syms(input, callees))
-    if m.structs.len() > 0 || m.enums.len() > 0 { populate_nominal_layouts(m, mut memo) }
-    // `emit_unit_on_target`'s escape answers, once for every record: a unit only calls its own.
-    for c in callees { seed_callee_nocapture(m, mut memo.abi, c) }
-    let const_memo = unit_emit_memo_for(m, target, const_emit_syms(m, memo.syms.nominal_layouts.clone()))
-    let e = Emit { memo, md: module_metadata_at(0), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    UnitShardBatch { input, callees, callee_rows, tables, target, m, e, const_memo, results: Option<Vec<u32>>.None }
-}
-
-/// `unit_const_rows` for a const of `batch` (`pack_batch_const_unit`), whose type indexes the
-/// batch's tables. Its type spellings are kept for the batch's next const.
-pub fn unit_const_rows_in_batch(mut batch: UnitShardBatch, input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails { BodyGap } {
-    if input.types.len() > 0 || input.structs.len() > 0 || input.enums.len() > 0 { fail BodyGap { reason: "a shard batch's const names the batch's own type tables" } }
-    if input.target != batch.input.target { fail BodyGap { reason: "a shard batch's const targets ${input.target}, not ${batch.input.target}" } }
-    check_const_parts(input, batch.input.types.len())?
-    const_rows_in(input, batch.m, mut batch.const_memo, owner)?
-}
-
-/// `emit_fn_unit_in_shard` for one unit of `batch`: `function` (one of the batch's callee
-/// records, with its symbols `self_sym`) counted under `steps`, calling the records `callees`
-/// names and declaring `rt_decls`. Its rows are byte for byte the ones `emit_fn_unit_in_shard`
-/// writes for a `UnitInput` of the batch's tables, those records, and its result enums' hashes
-/// cleared; the batch is the same after it as before, whether the unit emits or fails.
-pub fn emit_fn_unit_in_batch(mut batch: UnitShardBatch, self_sym: UnitFnSyms, move function: BirFunction, steps: StepCount, callees: Vec<u32>, move rt_decls: Vec<UnitRtDecl>, metadata_base: u64, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
-    let self_def = function.def
-    let self_row = batch.callee_rows.lookup(self_def) ?? fail BodyGap { reason: "a shard batch emits only a function its callee table records: def ${self_def.to_u64()}" }
-    let own: Vec<u64> = Vec.with_capacity(callees.len())
-    for d in callees { own.push(batch.callee_rows.lookup(d) ?? fail BodyGap { reason: "missing callee record in shard batch: def ${d.to_u64()}" }) }
-    batch.input.self_sym = self_sym.clone()
-    batch.input.function = move function
-    batch.input.steps = steps
-    batch.input.rt_decls = move rt_decls
-    check_batch_unit_in(batch.input, batch.tables, batch.callees, own, self_row, batch.m)?
-    let native_checks = has_native_checks(batch.input.function)
-    let head = unit_fn_head(batch.input.function)
-    let f = std.mem.replace<BirFunction>(mut batch.input.function, move head)
-    prune_target_blocks(mut f, batch.input.types, batch.target, batch.input.target)?
-    let results: Vec<u32> = Vec.new()
-    let results_spill = SpillU32Set {}
-    if f.fails is Option.Some { value: fen } { results.push(fen.def) }
-    // The unit's own fail exits: records that never meet in one unit may give a result enum different ones.
-    put_batch_fail_exit(mut batch.e.memo.syms, batch.callees[self_row])
-    let callee_clean: Map<u32, u64> = Map.new()
-    let callee_with_cap: Vec<u32> = Vec.new()
-    let callee_switch_inline: Vec<u32> = Vec.new()
-    for r in own {
-        if batch.callees[r].fails is Option.Some { value: fen } && !spill_u32_has(results, mut results_spill, fen.def) { spill_u32_push(mut results, mut results_spill, fen.def) }
-        put_batch_fail_exit(mut batch.e.memo.syms, batch.callees[r])
-        if batch.callees[r].clean_buf_params != 0 { callee_clean.insert(batch.callees[r].def, batch.callees[r].clean_buf_params) }
-        if batch.callees[r].with_capacity_empty { callee_with_cap.push(batch.callees[r].def) }
-        if batch.input.optimized && batch.callees[r].switch_arm_inline && !batch.callees[r].cold && !fn_sym_is_crypto_or_tls(unit_sym_text(batch.callees[r].syms.fn_sym)) { callee_switch_inline.push(batch.callees[r].def) }
-    }
-    let fn_at = fn_row(batch.e.memo.abi.functions, self_def) ?? fail BodyGap { reason: "a shard batch lost its stub of def ${self_def.to_u64()}" }
-    // The unit's own row, escape answers and effect are its own unit's, never its callee record's.
-    let self_fn = if fn_calls_def(f, self_def) { f.clone() } else { self_stub_fn(f) }
-    let saved = SavedBatchSelf {
-        abi: batch.e.memo.abi.fn_abis.remove(self_def),
-        effect: batch.m.callee_effects.remove(self_def),
-        nocapture: batch.e.memo.abi.callee_nocapture.remove(self_def),
-    }
-    batch.m.functions[fn_at].function = move self_fn
-    batch.m.entry = self_def
-    for d in results {
-        if batch.tables.enum_rows.lookup(d) is Option.Some { value: at } && batch.input.enums[at].hash is Option.Some {
-            batch.m.refs[d.to_u64()] = BirRef.Layout { id: LayoutHash { a: 0, b: 0, c: 0, d: 0 } }
-        }
-    }
-    begin_tracking(mut batch.e.memo, batch.target)
-    reset_type_tracking(mut batch.e.memo, TypeTracking.Off)
-    batch.e.memo.arena_drops = Option<bool>.Some { value: true }
-    batch.e.memo.heap_clean = Vec.new()
-    // Every other row in `batch.m.functions` stays its immutable uncounted stub across the batch,
-    // so only `fn_at` can change between units (and an earlier caller may have cached `fn_at`).
-    LazyBuf.set(mut batch.e.memo.abi.body_captures, fn_at, 0u8)
-    batch.e.memo.syms.unit_name = batch.input.self_sym.unit_name.clone()
-    let em = try {
-        settle_batch_results(mut batch, results)?
-        emit_unit_body_in(batch.input, move f, batch.m, mut batch.e, batch.target, metadata_base, callee_clean, move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue)?
-    } catch {
-        err => { restore_batch_unit(mut batch, self_row, fn_at, results, saved); fail err }
-    }
-    restore_batch_unit(mut batch, self_row, fn_at, results, saved)
-    em
-}
-
-/// Settles `batch.e.memo` for a unit whose result enums are `results`, their layout refs already
-/// cleared: the result tags `emit_unit_on_target` populates, and the labels, type names and glue
-/// tags spelled under them. A unit with the previous unit's result enums keeps all of them.
-priv fn settle_batch_results(mut batch: UnitShardBatch, results: Vec<u32>) fails { BodyGap } {
-    let key = results.clone()
-    key.sort()
-    match batch.results {
-        Option.Some { value: prev } => if same_defs(prev, key) { return () },
-        Option.None => (),
-    }
-    batch.results = Option<Vec<u32>>.None
-    batch.e.memo.ty_names = std.buf.filled(batch.m.types.len(), "")
-    batch.e.memo.glue_tags.clear()
-    if batch.e.memo.syms.nominal_def_labels.len() > 0 { batch.e.memo.syms.nominal_labels = unit_nominal_labels(batch.input, results, batch.e.memo.syms) }
-    let tags: Map<u32, str> = Map.with_capacity(results.len())
-    for d in results { tags.insert(d, "") }
-    batch.e.memo.syms.result_enum_tags = tags
-    if results.len() > 0 { populate_result_enum_tags(batch.m, mut batch.e.memo)? }
-    batch.results = Option.Some { value: key }
-}
-
-priv fn put_batch_fail_exit(mut es: EmitSyms, c: UnitCallee) {
-    if c.fails is Option.Some { value: fen } && c.syms.fail_exit_sym is Option.Some { value: fe } { es.fail_exit_syms.insert(fen.def, fe.raw.clone()) }
-}
-
-priv fn same_defs(a: Vec<u32>, b: Vec<u32>) -> bool {
-    if a.len() != b.len() { return false }
-    for i: u64 in 0..a.len() { if a[i] != b[i] { return false } }
-    true
-}
-
-priv struct SavedBatchSelf {
-    abi: Option<FnAbi>
-    effect: Option<FnEffect>
-    nocapture: bool
-}
 
 /// Seeds `memo.fn_abis` and `memo.callee_nocapture` from one callee's proved `body_nocapture`.
 priv fn seed_callee_nocapture(m: BirModule, mut memo: AbiMemo, c: UnitCallee) {
@@ -185,26 +8,6 @@ priv fn seed_callee_nocapture(m: BirModule, mut memo: AbiMemo, c: UnitCallee) {
     let base = callee_abi(m, mut memo, def, callee_stub_fn(c))
     memo.fn_abis.insert(def, FnAbi { escape: escape_answers(PtrEscape.Cannot, base.params), ..base })
     memo.callee_nocapture.insert(def); ()
-}
-
-/// Puts back what `emit_fn_unit_in_batch` lent its unit: the callee record's stub, escape answers,
-/// capture-cache row and effect for the unit's own def, and its result enums' layout refs.
-priv fn restore_batch_unit(mut batch: UnitShardBatch, self_row: u64, fn_at: u64, results: Vec<u32>, saved: SavedBatchSelf) {
-    reset_type_tracking(mut batch.e.memo, TypeTracking.Off)
-    let def = batch.callees[self_row].def
-    batch.m.functions[fn_at].function = callee_stub_fn(batch.callees[self_row])
-    let _ = batch.e.memo.abi.fn_abis.remove(def)
-    if saved.abi is Option.Some { value } { batch.e.memo.abi.fn_abis.insert(def, value.clone()) }
-    let _ = batch.m.callee_effects.remove(def)
-    if saved.effect is Option.Some { value } { batch.m.callee_effects.insert(def, value) }
-    let _ = batch.e.memo.abi.callee_nocapture.remove(def)
-    if saved.nocapture { batch.e.memo.abi.callee_nocapture.insert(def); () }
-    LazyBuf.set(mut batch.e.memo.abi.body_captures, fn_at, 0u8)
-    for d in results {
-        if batch.tables.enum_rows.lookup(d) is Option.Some { value: at } && batch.input.enums[at].hash is Option.Some { value: h } {
-            batch.m.refs[d.to_u64()] = BirRef.Layout { id: h }
-        }
-    }
 }
 
 priv fn place_has_index(p: BirPlace) -> bool {
@@ -623,23 +426,48 @@ pub fn leaf_is_tier0(f: BirFunction, weight: u64) -> bool {
     true
 }
 
-/// Returns the local callee `def` matching `std.rt.spin_loop_hint` in `callees`, if present.
-pub fn unit_spin_loop_hint_def(callees: Vec<UnitCallee>) -> Option<u32> {
+/// Returns the first local callee `def` in `callees` whose `unit_name` matches `pred`.
+priv fn unit_callee_def(callees: Vec<UnitCallee>, pred: str -> bool) -> Option<u32> {
     for c in callees {
-        if unit_name_is_spin_loop_hint(c.syms.unit_name) { return .Some(c.def) }
+        if pred(c.syms.unit_name) { return .Some(c.def) }
     }
     .None
+}
+
+/// Returns the local callee `def` matching `std.rt.spin_loop_hint` in `callees`, if present.
+pub fn unit_spin_loop_hint_def(callees: Vec<UnitCallee>) -> Option<u32> {
+    unit_callee_def(callees, { name => unit_name_is_spin_loop_hint(name) })
+}
+
+/// Returns the local callee `def` matching `std.rt.frame_address` in `callees`, if present.
+priv fn unit_frame_address_def(callees: Vec<UnitCallee>) -> Option<u32> {
+    unit_callee_def(callees, { name => unit_name_is_frame_address(name) })
 }
 
 /// Emit every attached leaf as `available_externally`: forced `@inline(always)` and fixed-array
 /// SROA leaves (`<= 128` w-ops) get `alwaysinline`; soft `@inline`, pure Tier 0 (`<= 14` w-ops)
 /// and Tier 1 (`<= 40` w-ops) get `inlinehint`, so LLVM's `-O3` cost model rather than
 /// `AlwaysInliner` weighs every unannotated copy; Tier 2 (`41..96` w-ops) uses `InlineAttr.Auto`.
-priv fn emit_unit_leaves(input: UnitInput, m: BirModule, target: LlvmTarget, mut strings: StaticStrings, clean: Map<u32, u64>, no_buf: [bool], with_cap_defs: Vec<u32>, move leaf_ops: Vec<Vec<BirOp>>, mut all_ops: Vec<BirOp>, mut e: Emit, mut bodies: Vec<EmitRow>) -> Vec<u32> fails { Malformed, BodyGap } {
+priv fn emit_unit_leaves(
+    input: UnitInput,
+    m: BirModule,
+    target: LlvmTarget,
+    mut strings: StaticStrings,
+    clean: Map<u32, u64>,
+    no_buf: [bool],
+    with_cap_defs: Vec<u32>,
+    move leaf_ops: Vec<Vec<BirOp>>,
+    clmul_leaves: ClmulLeafPlan,
+    mut all_ops: Vec<BirOp>,
+    mut e: Emit,
+    mut bodies: Vec<EmitRow>,
+) -> EmittedLeaves fails { Malformed, BodyGap } {
     let n_leaves = input.leaves.len()
     let leaf_defs: Vec<u32> = Vec.with_capacity(n_leaves)
-    if n_leaves == 0 { return leaf_defs }
+    let clmul_attr: ClmulAttributeNeed = .None
+    if n_leaves == 0 { return EmittedLeaves { defs: leaf_defs, clmul_attr } }
     let spin_hint_def = unit_spin_loop_hint_def(input.callees)
+    let frame_addr_def = unit_frame_address_def(input.callees)
     let saved_debug = e.md.debug; let saved_mode = e.md.mode
     defer { e.md.debug = saved_debug; e.md.mode = saved_mode }
     if !locate_line_tables(saved_mode) { e.md.debug = false }
@@ -672,18 +500,49 @@ priv fn emit_unit_leaves(input: UnitInput, m: BirModule, target: LlvmTarget, mut
             }
             .None => .None
         }
-        let lrun = FnEmit { ctx: FnCtx { f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings, recoverable_handles: input.recoverable_handles, never_static: lns, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: move cur_target_attrs, monotonic_contracts: input.monotonic_contracts, with_cap_defs: with_cap_defs.clone(), spin_loop_hint: spin_hint_def is .Some(sd) && ldef == sd }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops: move lops, scan: check_scan(), loop_hint: LoopHint.Normal, inline_attr: inline_attr, linkage: IrLinkage.AvailableExternally, source: leaf_source, decl_attrs: input.leaves[li].decl_attrs.clone() }
-        let leaf_def = match classify_std_box_primitive_in_module(m, lrun.ctx.f) {
-            Option.Some(prim) => emit_std_box_primitive(mut e, mut lrun, m, prim)?
-            Option.None => emit_function(mut e, mut lrun, m)?
+        let box_prim = classify_std_box_primitive_in_module(m, lf)
+        let leaf_twin_own: Option<FnOwnership> = if clmul_leaves.emit_twins.contains(ldef) {
+            .Some(lown.clone())
+        } else {
+            .None
         }
-        leaf_def.ret = render_ret_signature(m, lrun.ctx.f.return_type, lrun.ctx.abi.ret)
+        let is_spin = spin_hint_def is .Some(sd) && ldef == sd
+        let ldot = target_has_dotprod(target, cur_target_attrs)
+        let lrun = FnEmit {
+            ctx: FnCtx {
+                f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings,
+                recoverable_handles: input.recoverable_handles, never_static: lns,
+                simd_isa: input.simd_isa, simd_dotprod: ldot, rt_mode: input.rt_mode,
+                target_attrs: move cur_target_attrs,
+                monotonic_contracts: input.monotonic_contracts,
+                with_cap_defs: with_cap_defs.clone(), spin_loop_hint: is_spin,
+                frame_addr_def,
+            },
+            key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops: move lops,
+            scan: check_scan(), inline_attr,
+            linkage: IrLinkage.AvailableExternally, source: leaf_source,
+            decl_attrs: input.leaves[li].decl_attrs.clone(),
+        }
+        let leaf_def = match box_prim {
+            .Some(prim) => emit_std_box_primitive(mut e, mut lrun, m, prim)?
+            .None => emit_function(mut e, mut lrun, m)?
+        }
+        let lret = render_ret_signature(m, lrun.ctx.f.return_type, lrun.ctx.abi.ret)
+        let lsym = leaf_def.sym.clone()
+        leaf_def.ret = lret.clone()
         bodies.push(fn_def_row(move leaf_def))
+        if leaf_twin_own is .Some(base_own) {
+            clmul_attr = .Needed
+            push_clmul_helper_twins(
+                mut e, mut lrun, m, base_own, clmul_leaves.twin_callees,
+                lsym, lret, inline_attr, mut bodies,
+            )?
+        }
         cur_strings = move lrun.ctx.strings
         cur_target_attrs = move lrun.ctx.target_attrs
         all_ops.append_move(move lrun.ops)
         leaf_defs.push(ldef)
     }
     strings = move cur_strings
-    leaf_defs
+    EmittedLeaves { defs: leaf_defs, clmul_attr }
 }

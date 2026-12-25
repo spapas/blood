@@ -338,8 +338,41 @@ priv fn ss_same_scrutinee(head_reg: u32, head_place: Option<compiler.BirPlace>, 
     false
 }
 
-/// Only rewrite when dispatch strictly improves over the linear chain: `u8` enables byte tries,
-/// otherwise at least two distinct lengths or a single 4/8-byte word switch must apply.
+/// Single-switch packing strategy for an entire equal-length bucket (`2..=8` bytes).
+@derive(Copy)
+priv enum PackedWord {
+    Bytes(u32)
+    U32(u32)
+    OverlapU32(u32)
+    U64
+}
+
+/// Choose the single-word `Switch` encoding for a bucket of byte length `len` when `tys` carries
+/// the needed scalar type. Lengths 2 and 3 pack `StrByte` loads into `u64` (LLVM folds the low
+/// pair into a 16-bit load); lengths 5..=7 pack two overlapping `u32` `LoadLe` reads (`0` and
+/// `len - 4`) into `u64`, covering every byte without adding a BIR op.
+priv fn StrSwitchTypes.packed_kind(tys: StrSwitchTypes, len: u64) -> Option<PackedWord> {
+    match len {
+        2 | 3 => match tys.u8_ty {
+            .Some(u8_ty) => .Some(.Bytes(u8_ty))
+            .None => .None
+        }
+        4 => match tys.u32_ty {
+            .Some(u32_ty) => .Some(.U32(u32_ty))
+            .None => .None
+        }
+        5 | 6 | 7 => match tys.u32_ty {
+            .Some(u32_ty) => .Some(.OverlapU32(u32_ty))
+            .None => .None
+        }
+        8 => .Some(.U64)
+        _ => .None
+    }
+}
+
+/// Only rewrite when dispatch strictly improves over the linear chain: `u8` enables byte tries and
+/// 2/3-byte packed switches, otherwise at least two distinct lengths or a single 4..=8-byte packed
+/// word switch must apply.
 priv fn ss_worthwhile(arms: Vec<StrArm>, tys: StrSwitchTypes) -> bool {
     if arms.len() < SS_MIN_ARMS { return false }
     if tys.u8_ty is Option.Some { return true }
@@ -347,7 +380,7 @@ priv fn ss_worthwhile(arms: Vec<StrArm>, tys: StrSwitchTypes) -> bool {
     for i in 1..arms.len() {
         if arms[i].lit.len != first_len { return true }
     }
-    first_len == 8 || (first_len == 4 && tys.u32_ty is Option.Some)
+    tys.packed_kind(first_len) is .Some
 }
 
 priv fn ss_compute_entry_after(f: compiler.BirFunction, head_bb: u64, keep_end: u64) -> Vec<compiler.SlotState> {
@@ -538,19 +571,44 @@ priv fn ss_le_word(s: str, off: u64, width: u64) -> u64 {
     w
 }
 
-priv fn ss_fill_word_check(mut e: SwitchEmit, bb: u32, off: u64, word_ty: u32, is_u64: bool, want: u64, ok_bb: u32, origin: Option<u32>) {
+priv fn SwitchEmit.load_le(mut e: SwitchEmit, bb: u32, off: u64, word_ty: u32, sc: compiler.BirScalar, origin: Option<u32>) -> u32 {
     let idx_r = ss_const_u64(mut e, bb, off, origin)
     let w_r = ss_new_reg(mut e, word_ty)
-    let sc = if is_u64 { compiler.BirScalar.U64 } else { compiler.BirScalar.U32 }
-    ss_push_inst(mut e, bb, write_inst(compiler.BirOp.LoadLe { dst: w_r, is_u64, src: e.scrut_reg, index: idx_r, bounds: compiler.Bounds.Checked }, Option.None, origin))
-    e.f.blocks[bb.to_u64()].term = compiler.BirTerminator.Switch { discr: w_r, discr_ty: sc, cases: [compiler.BirSwitchCase { case: want, block: ok_bb }], default_bb: e.final_else }
+    let is_u64 = sc is .U64
+    ss_push_inst(mut e, bb, write_inst(.LoadLe { dst: w_r, is_u64, src: e.scrut_reg, index: idx_r, bounds: .Checked }, .None, origin))
+    w_r
+}
+
+priv fn SwitchEmit.load_byte(mut e: SwitchEmit, bb: u32, off: u64, u8_ty: u32, origin: Option<u32>) -> u32 {
+    let idx_r = ss_const_u64(mut e, bb, off, origin)
+    let b_r = ss_new_reg(mut e, u8_ty)
+    ss_push_inst(mut e, bb, write_inst(.StrByte { dst: b_r, src: e.scrut_reg, index: idx_r, bounds: .Checked }, .None, origin))
+    b_r
+}
+
+priv fn SwitchEmit.zext_u64(mut e: SwitchEmit, bb: u32, src: u32, src_ty: u32, origin: Option<u32>) -> u32 {
+    let dst = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Cast { dst, src_ty, dst_ty: e.tys.u64_ty, kind: .IntExtendUnsigned, src }, .None, origin))
+    dst
+}
+
+priv fn SwitchEmit.or_shifted_u64(mut e: SwitchEmit, bb: u32, acc: u32, part: u32, shift: u64, origin: Option<u32>) -> u32 {
+    let sh_r = ss_const_u64(mut e, bb, shift, origin)
+    let hi_r = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Binary { dst: hi_r, operand_ty: e.tys.u64_ty, op: .ShlWrap, lhs: part, rhs: sh_r }, .None, origin))
+    let out_r = ss_new_reg(mut e, e.tys.u64_ty)
+    ss_push_inst(mut e, bb, write_inst(.Binary { dst: out_r, operand_ty: e.tys.u64_ty, op: .BitOr, lhs: acc, rhs: hi_r }, .None, origin))
+    out_r
+}
+
+priv fn ss_fill_word_check(mut e: SwitchEmit, bb: u32, off: u64, word_ty: u32, sc: compiler.BirScalar, want: u64, ok_bb: u32, origin: Option<u32>) {
+    let w_r = e.load_le(bb, off, word_ty, sc, origin)
+    e.f.blocks[bb.to_u64()].term = .Switch { discr: w_r, discr_ty: sc, cases: [compiler.BirSwitchCase { case: want, block: ok_bb }], default_bb: e.final_else }
 }
 
 priv fn ss_fill_byte_check(mut e: SwitchEmit, bb: u32, u8_ty: u32, off: u64, want: u8, ok_bb: u32, origin: Option<u32>) {
-    let idx_r = ss_const_u64(mut e, bb, off, origin)
-    let b_r = ss_new_reg(mut e, u8_ty)
-    ss_push_inst(mut e, bb, write_inst(compiler.BirOp.StrByte { dst: b_r, src: e.scrut_reg, index: idx_r, bounds: compiler.Bounds.Checked }, Option.None, origin))
-    e.f.blocks[bb.to_u64()].term = compiler.BirTerminator.Switch { discr: b_r, discr_ty: compiler.BirScalar.U8, cases: [compiler.BirSwitchCase { case: want.to_u64(), block: ok_bb }], default_bb: e.final_else }
+    let b_r = e.load_byte(bb, off, u8_ty, origin)
+    e.f.blocks[bb.to_u64()].term = .Switch { discr: b_r, discr_ty: .U8, cases: [compiler.BirSwitchCase { case: want.to_u64(), block: ok_bb }], default_bb: e.final_else }
 }
 
 /// Emit a sequential `StrEq` tail reusing each arm's original `StrConst` and `StrEq` registers so
@@ -601,13 +659,13 @@ priv fn ss_emit_leaf(mut e: SwitchEmit, ai: u64, len: u64, checked: Vec<u64>) ->
     if span <= 4 && len >= 4 && e.tys.u32_ty is Option.Some(u32_id) {
         let start = if lo + 4 <= len { lo } else { len - 4 }
         let bb = ss_alloc_block(mut e)
-        ss_fill_word_check(mut e, bb, start, u32_id, false, ss_le_word(lit, start, 4), then_bb, origin)
+        ss_fill_word_check(mut e, bb, start, u32_id, .U32, ss_le_word(lit, start, 4), then_bb, origin)
         return bb
     }
     if span <= 8 && len >= 8 {
         let start = if lo + 8 <= len { lo } else { len - 8 }
         let bb = ss_alloc_block(mut e)
-        ss_fill_word_check(mut e, bb, start, e.tys.u64_ty, true, ss_le_word(lit, start, 8), then_bb, origin)
+        ss_fill_word_check(mut e, bb, start, e.tys.u64_ty, .U64, ss_le_word(lit, start, 8), then_bb, origin)
         return bb
     }
     if unchecked <= 3 && len <= 64 && e.tys.u8_ty is Option.Some(u8_id) {
@@ -619,14 +677,6 @@ priv fn ss_emit_leaf(mut e: SwitchEmit, ai: u64, len: u64, checked: Vec<u64>) ->
             ss_fill_byte_check(mut e, bbs[i], u8_id, offs[i], lit.byte(offs[i]), ok_bb, origin)
         }
         return bbs[0]
-    }
-    if len >= 5 && len <= 7 && e.tys.u32_ty is Option.Some(u32_id) {
-        let b0 = ss_alloc_block(mut e)
-        let b1 = ss_alloc_block(mut e)
-        let off1 = len - 4
-        ss_fill_word_check(mut e, b0, 0, u32_id, false, ss_le_word(lit, 0, 4), b1, origin)
-        ss_fill_word_check(mut e, b1, off1, u32_id, false, ss_le_word(lit, off1, 4), then_bb, origin)
-        return b0
     }
     ss_emit_streq_chain(mut e, [ai])
 }
@@ -696,33 +746,55 @@ priv fn ss_sort_cases(mut cases: Vec<compiler.BirSwitchCase>) {
     }
 }
 
-priv fn ss_emit_word_switch(mut e: SwitchEmit, idxs: Vec<u64>, word_ty: u32, is_u64: bool) -> u32 {
+priv fn PackedWord.key(kind: PackedWord, lit: str, len: u64) -> u64 {
+    match kind {
+        .Bytes => ss_le_word(lit, 0, len)
+        .U32 => ss_le_word(lit, 0, 4)
+        .OverlapU32 => ss_le_word(lit, 0, 4) | (ss_le_word(lit, len - 4, 4) << 32)
+        .U64 => ss_le_word(lit, 0, 8)
+    }
+}
+
+priv fn SwitchEmit.emit_packed_switch(mut e: SwitchEmit, idxs: Vec<u64>, len: u64, kind: PackedWord) -> u32 {
     let bb = ss_alloc_block(mut e)
     let origin = e.arms[idxs[0]].eq_origin
-    let idx_r = ss_const_u64(mut e, bb, 0, origin)
-    let sc = if is_u64 { compiler.BirScalar.U64 } else { compiler.BirScalar.U32 }
-    let width = if is_u64 { 8u64 } else { 4u64 }
-    let w_r = ss_new_reg(mut e, word_ty)
-    ss_push_inst(mut e, bb, write_inst(compiler.BirOp.LoadLe { dst: w_r, is_u64, src: e.scrut_reg, index: idx_r, bounds: compiler.Bounds.Checked }, Option.None, origin))
-    let cases = [compiler.BirSwitchCase { case: ss_le_word(e.arms[ai].lit, 0, width), block: e.arms[ai].then_bb } for ai in idxs]
+    let (discr, discr_ty) = match kind {
+        .Bytes(u8_ty) => {
+            let b0 = e.load_byte(bb, 0, u8_ty, origin)
+            let acc = e.zext_u64(bb, b0, u8_ty, origin)
+            for off in 1..len {
+                let bk = e.load_byte(bb, off, u8_ty, origin)
+                let zk = e.zext_u64(bb, bk, u8_ty, origin)
+                acc = e.or_shifted_u64(bb, acc, zk, off * 8, origin)
+            }
+            (acc, compiler.BirScalar.U64)
+        }
+        .U32(u32_ty) => (e.load_le(bb, 0, u32_ty, .U32, origin), compiler.BirScalar.U32)
+        .OverlapU32(u32_ty) => {
+            let lo = e.load_le(bb, 0, u32_ty, .U32, origin)
+            let hi = e.load_le(bb, len - 4, u32_ty, .U32, origin)
+            let lo64 = e.zext_u64(bb, lo, u32_ty, origin)
+            let hi64 = e.zext_u64(bb, hi, u32_ty, origin)
+            (e.or_shifted_u64(bb, lo64, hi64, 32, origin), compiler.BirScalar.U64)
+        }
+        .U64 => (e.load_le(bb, 0, e.tys.u64_ty, .U64, origin), compiler.BirScalar.U64)
+    }
+    let cases = [compiler.BirSwitchCase { case: kind.key(e.arms[ai].lit, len), block: e.arms[ai].then_bb } for ai in idxs]
     ss_sort_cases(mut cases)
-    e.f.blocks[bb.to_u64()].term = compiler.BirTerminator.Switch { discr: w_r, discr_ty: sc, cases, default_bb: e.final_else }
+    e.f.blocks[bb.to_u64()].term = .Switch { discr, discr_ty, cases, default_bb: e.final_else }
     bb
 }
 
 priv fn ss_emit_bucket(mut e: SwitchEmit, idxs: Vec<u64>, len: u64, checked: Vec<u64>, depth: u64) -> u32 {
+    if e.tys.packed_kind(len) is .Some(kind) { return e.emit_packed_switch(idxs, len, kind) }
     if idxs.len() == 1 { return ss_emit_leaf(mut e, idxs[0], len, checked) }
-    if len == 4 && e.tys.u32_ty is Option.Some(u32_id) { return ss_emit_word_switch(mut e, idxs, u32_id, false) }
-    if len == 8 { return ss_emit_word_switch(mut e, idxs, e.tys.u64_ty, true) }
     let Option.Some(u8_id) = e.tys.u8_ty else { return ss_emit_streq_chain(mut e, idxs) }
     if depth >= SS_MAX_DEPTH || len > SS_MAX_STR_LEN { return ss_emit_streq_chain(mut e, idxs) }
     let Option.Some(k) = ss_pick_disc_byte(e.arms, idxs, len, checked) else { return ss_emit_streq_chain(mut e, idxs) }
 
     let bb = ss_alloc_block(mut e)
     let origin = e.arms[idxs[0]].eq_origin
-    let idx_r = ss_const_u64(mut e, bb, k, origin)
-    let b_r = ss_new_reg(mut e, u8_id)
-    ss_push_inst(mut e, bb, write_inst(compiler.BirOp.StrByte { dst: b_r, src: e.scrut_reg, index: idx_r, bounds: compiler.Bounds.Checked }, Option.None, origin))
+    let b_r = e.load_byte(bb, k, u8_id, origin)
 
     let groups: Vec<Vec<u64>> = []
     let keys: Vec<u8> = []
@@ -797,9 +869,13 @@ priv fn ss_apply_chain(move f: compiler.BirFunction, tys: StrSwitchTypes, move c
 }
 
 /// Lower chains of `>= 4` side-effect-free `BirOp.StrEq` literal comparisons on one `str` (or
-/// `view str`) into a `Switch` on `StrLen`, then recursive `Switch`es on discriminating `StrByte`
-/// offsets (emitted `Bounds.Checked` so `blood.prove` upgrades them to `Bounds.Proved`), ending in
-/// exact `LoadLe` word compares, `StrByte` checks, or the original arm's `StrConst` + `StrEq`.
+/// `view str`) into a `Switch` on `StrLen`, then a single packed-word `Switch` for `2..=8`-byte
+/// buckets when the needed scalar type is interned (`u8` for `2..=3`, `u32` for `4..=7`, `u64` for
+/// `8`). Other buckets use recursive `Switch`es on discriminating `StrByte` offsets, or fall back
+/// to a sequential `StrEq` chain when `u8` is missing, depth or length limits apply, or no byte
+/// differs. All `StrByte` and `LoadLe` reads are emitted `Bounds.Checked` so `blood.prove` upgrades
+/// them to `Bounds.Proved`, ending in exact `LoadLe` word compares, `StrByte` checks, or the
+/// original arm's `StrConst` + `StrEq`.
 /// Keeps new registers strictly scalar (`u64`/`u32`/`u8`), preserves `FnOwnership`, and splices
 /// new blocks directly after each chain head in pre-order so forward-only bodies stay acyclic in
 /// block-index order. Like `fold_identity_tag_switches`, final reachability compaction drops any

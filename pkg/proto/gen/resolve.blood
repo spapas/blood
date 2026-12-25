@@ -1,6 +1,6 @@
 /// Shared schema resolution state: symbols, import graph and visibility, Blood name collision
 /// table, and scoped proto type-name resolution.
-namespace proto.gen;
+namespace proto.gen
 
 @derive(Copy, Eq)
 priv enum SymKind { Message, Enum, Service }
@@ -25,11 +25,18 @@ priv struct CycleFrame {
     priv edge: u64
 }
 
+@derive(Copy, Eq)
+priv enum NameVisibility {
+    Public
+    Private
+}
+
 priv struct NameSeen {
     pub key: str
     pub file: str
     pub span: Span
     pub what: str
+    priv visibility: NameVisibility = .Public
 }
 
 @derive(Copy)
@@ -122,7 +129,7 @@ priv fn add_related_diag(mut b: Builder, code: Code, file_idx: u64, span: Span, 
     add_diag(mut b, code, file_idx, span, message, .Some(related))
 }
 
-priv fn note_blood_name(mut b: Builder, file_idx: u64, span: Span, key: str, what: str) {
+priv fn note_blood_name(mut b: Builder, file_idx: u64, span: Span, key: str, what: str, visibility: NameVisibility = .Public) {
     if b.name_index.lookup_str(key) is .Some(i) {
         let rel_file: str = b.names[i].file.clone()
         let rel_span: Span = b.names[i].span
@@ -138,7 +145,7 @@ priv fn note_blood_name(mut b: Builder, file_idx: u64, span: Span, key: str, wha
     }
     let idx: u64 = b.names.len()
     b.name_index.insert(key.clone(), idx)
-    b.names.push(NameSeen { key: key.clone(), file: b.paths[file_idx].clone(), span, what: what.clone() })
+    b.names.push(NameSeen { key: key.clone(), file: b.paths[file_idx].clone(), span, what: what.clone(), visibility })
 }
 
 priv fn blood_key(package: str, blood_name: str) -> str {
@@ -222,9 +229,9 @@ priv fn register_service_symbol(mut b: Builder, file_idx: u64, package: str, svc
         note_blood_name(mut b, file_idx, svc.span,
             blood_key(package, "${svc.name}Dispatcher"), "typed gRPC dispatcher")
         note_blood_name(mut b, file_idx, svc.span,
-            blood_key(package, "${svc.name}DispatchState"), "typed gRPC dispatch state")
+            blood_key(package, "${svc.name}DispatchState"), "typed gRPC dispatch state", .Private)
         note_blood_name(mut b, file_idx, svc.span,
-            blood_key(package, "${svc.name}DispatchEntry"), "typed gRPC dispatch entry")
+            blood_key(package, "${svc.name}DispatchEntry"), "typed gRPC dispatch entry", .Private)
     }
     let wrappers: Map<str, ServiceMemberSeen> = Map.new<str, ServiceMemberSeen>()
     let state_variants: Map<str, ServiceMemberSeen> = Map.new<str, ServiceMemberSeen>()
@@ -299,7 +306,12 @@ priv fn collect_message_symbols(mut b: Builder, file_idx: u64, package: str, par
             RawMember.Field { field } => {
                 if field.is_map {
                     let synthetic: str = "${blood}_${to_upper_camel(field.name)}Entry"
-                    note_blood_name(mut b, file_idx, field.span, blood_key(package, synthetic), "map entry")
+                    let entry_key = blood_key(package, synthetic)
+                    let had_entry = b.name_index.lookup_str(entry_key) is .Some
+                    note_blood_name(mut b, file_idx, field.span, entry_key, "map entry")
+                    if !had_entry {
+                        note_blood_name(mut b, file_idx, field.span, blood_key(package, map_find_index_name(synthetic)), "map lookup helper", .Private)
+                    }
                 }
             },
         }
@@ -513,6 +525,10 @@ priv fn decoder_marker_name(blood_name: str) -> str {
     escape_ident("${blood_name}Decoder")
 }
 
+priv fn map_find_index_name(entry_name: str) -> str {
+    "find_index_${entry_name}"
+}
+
 priv fn file_declares_message(f: FileModel, full_name: str) -> bool {
     for i in 0..f.messages.len() {
         if f.messages[i].full_name == full_name { return true }
@@ -630,6 +646,79 @@ priv fn check_grpc_decoder_names(mut b: Builder, files: Vec<FileModel>) {
                     }
                 }
             },
+        }
+    }
+}
+
+/// Rejects a reference from a non-empty Blood namespace to a type in another namespace whose
+/// emitted Blood path matches a top-level item in `b.name_index` under the using namespace (any
+/// binding for bare package-less references, or a `pub` binding in a child namespace for packaged
+/// references; dotted `pub const`/`pub fn` companions are not indexed). Blood resolves non-`std`
+/// paths relative to the current namespace first and has no root-namespace qualifier syntax.
+priv fn check_root_type_ref(mut b: Builder, file_idx: u64, package: str, full_name: str, span: Span) {
+    let .Some(si) = b.symbol_index.lookup_str(full_name) else { return }
+    let symbol_package = b.symbols[si].package
+    if symbol_package == package { return }
+    if symbol_package == "std" || symbol_package.starts_with("std.") { return }
+    let emitted = blood_key(symbol_package, b.symbols[si].blood_name)
+    let key = blood_key(package, emitted)
+    let .Some(ni) = b.name_index.lookup_str(key) else { return }
+    if symbol_package.len() > 0 && b.names[ni].visibility is .Private { return }
+    let label = if symbol_package.len() == 0 { "package-less type" } else { "type" }
+    let related = Related {
+        file: b.names[ni].file.clone(),
+        span: b.names[ni].span,
+        message: "${b.names[ni].what} declares Blood name '${key}' here",
+    }
+    add_diag(mut b, .BloodNameCollision, file_idx, span,
+        "${label} '${full_name}' is shadowed by '${key}' in Blood namespace '${package}' and cannot be qualified",
+        .Some(related))
+}
+
+priv fn check_root_field_type(mut b: Builder, file_idx: u64, package: str, field: Field) {
+    let target = match field.typ {
+        .Plain { typ } => typ
+        .Map { value, .. } => value
+    }
+    match target {
+        .Message { name } | .Enum { name } => check_root_type_ref(mut b, file_idx, package, name, field.span)
+        .Scalar => ()
+    }
+}
+
+priv fn check_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for m in 0..f.messages.len() {
+            let msg = f.messages[m]
+            for k in 0..msg.members.len() {
+                match msg.members[k] {
+                    .Field { field } => check_root_field_type(mut b, i, f.package, field)
+                    .Oneof { oneof } => {
+                        for j in 0..oneof.fields.len() {
+                            check_root_field_type(mut b, i, f.package, oneof.fields[j])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_grpc_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for s in 0..f.services.len() {
+            let svc = f.services[s]
+            for k in 0..svc.methods.len() {
+                let method = svc.methods[k]
+                check_root_type_ref(mut b, i, f.package, method.input, method.span)
+                if method.output != method.input {
+                    check_root_type_ref(mut b, i, f.package, method.output, method.span)
+                }
+            }
         }
     }
 }

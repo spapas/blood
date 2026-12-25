@@ -1,8 +1,9 @@
 # color
 
 Pure-Blood, zero-FFI color science (`caps: []`, no `unsafe`, no dependencies outside `std`). All
-per-pixel operations run with `@budget(max_heap_allocs: 0)`, evaluate curves and matrices in `f64`,
-preserve negative and HDR excursions, and map non-finite input channels to `0.0`.
+per-pixel operations allocate no heap memory (verified with `@budget(max_heap_allocs: 0)` in
+`color_tests.blood`), evaluate curves and matrices in `f64`, preserve negative and HDR excursions,
+and map non-finite input channels to `0.0`.
 
 ## Layout
 
@@ -37,6 +38,8 @@ let packed = color.to_rgba_u32(back.with_alpha(1.0))
 - **Non-finite hygiene:** `NaN` and `±inf` input channels become `0.0`; `CubeLut.sample` clamps
   `NaN` to `domain_min`; invalid correction controls fall back to neutral; `Rgba.unpremultiply`
   returns `Rgba.clear()` when `a <= 0.0`.
-- **`.cube` parsing:** Accepts LF/CRLF/CR, an optional UTF-8 BOM, and full-line or trailing `#`
-  comments. `parse_3d` enforces `max_side` before reserving storage and returns the red-fastest
-  `(side, domain_min, domain_max, data)` tuple without copying samples.
+- **`.cube` parsing:** Accepts LF/CRLF/CR, an optional UTF-8 BOM, full-line or trailing `#`
+  comments, and matching DaVinci Resolve `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE` headers as
+  uniform domain bounds (one 1D or 3D table per file; combining with `DOMAIN_MIN` / `DOMAIN_MAX`
+  is rejected as duplicate). `parse_3d` enforces `max_side` before reserving storage and returns
+  the red-fastest `(side, domain_min, domain_max, data)` tuple without copying samples.

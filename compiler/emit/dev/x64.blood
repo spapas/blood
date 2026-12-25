@@ -288,7 +288,7 @@ priv fn x64_collect_const_blobs(
 /// the thin resident shim `.so`. Returns `(layer1_consts, const_rows, const_exports, l1_glue)`
 /// when every condition holds; returns `Err(reason)` to fall back to the monolithic provider.
 priv fn x64_layer1_check(
-    prog: blood.query.ClosedBundle,
+    bundle: DevBundleSummary,
     inp: DirectEmitInput,
     units: DevUnits,
     simple_main_no_site: bool,
@@ -297,19 +297,21 @@ priv fn x64_layer1_check(
 ) -> Result<(Vec<blood.dev_x64.StandaloneConst>, Vec<ConstShardRow>, Vec<str>, Vec<ParGlueRef>), str> {
     if !blood.dev_x64.layer1_dir_linkable(l1.dir) { return .Err("layer 1 dir not rpath-safe") }
     if blood.dev_x64.layer1_so_name_digest(l1.manifest.lib_name) is .None { return .Err("layer 1 lib_name is not digest-bound") }
-    if l1.manifest.target != prog.target { return .Err("layer 1 target mismatch") }
-    let .Main { entry_unit, .. } = prog.entry else { return .Err("not a program entry") }
-    if entry_unit >= prog.units.len() { return .Err("unknown entry unit") }
+    if l1.manifest.target != bundle.target { return .Err("layer 1 target mismatch") }
+    let entry_id = match bundle.entry {
+        .NotProgram => return .Err("not a program entry")
+        .UnknownUnit => return .Err("unknown entry unit")
+        .Main(id) => id
+    }
     if !simple_main_no_site { return .Err("main is not simple or requires caller_site") }
-    if prog.const_trap is .Trapped { return .Err("trapping const requires runtime prelude") }
+    if bundle.const_trapped { return .Err("trapping const requires runtime prelude") }
     if units.companion_units != 0u64 { return .Err("has ${units.companion_units} LLVM companion unit(s): ${dev_gaps(units)}") }
     if units.objects.len() == 0u64 { return .Err("no direct x64 functions") }
-    let entry_id = prog.units[entry_unit].content
     if !units.direct.contains(entry_id) { return .Err("entry function was not lowered directly") }
-    if prog.rt_by_name.contains("std.rt.arena_release") && !l1.manifest.has_arena_release {
+    if bundle.has_arena_release && !l1.manifest.has_arena_release {
         return .Err("layer 1 lacks arena_release bridge")
     }
-    if prog.rt_by_name.contains("std.rt.buf_flush") && !l1.manifest.has_buf_flush {
+    if bundle.has_buf_flush && !l1.manifest.has_buf_flush {
         return .Err("layer 1 lacks buf_flush bridge")
     }
     if !layer1_has_shim_bridges(l1_idx, l1.manifest.has_arena_release, l1.manifest.has_buf_flush) {
@@ -1010,7 +1012,10 @@ priv fn x64_default_cfg_names(loc_base: str, res_base: str, triple: str) -> Vec<
     names
 }
 
-priv fn x64_cfg_dir_no_cfg_files(opened: std.os.DirFd) -> bool needs { std.os.Libc } {
+@derive(Copy)
+priv enum X64CfgEntries { Any, RegularOnly }
+
+priv fn x64_cfg_dir_no_cfg_files(opened: std.os.DirFd, entries: X64CfgEntries) -> bool needs { std.os.Libc } {
     let buf = std.bytes.Bytes.zeroed(4096u64)
     let cur = std.os.DirCursor.new()
     loop {
@@ -1024,7 +1029,7 @@ priv fn x64_cfg_dir_no_cfg_files(opened: std.os.DirFd) -> bool needs { std.os.Li
             .Ok(v) => v.ends_with(".cfg"),
             .Err { .. } => return false,
         }
-        if is_cfg { return false }
+        if is_cfg || (entries is .RegularOnly && d.dtype != 8u8) { return false }
     }
     true
 }
@@ -1038,7 +1043,7 @@ priv fn x64_cfg_dir_absent(parent: str, names: Vec<str>) -> bool needs { std.os.
         }
     }
     defer { std.os.DirFd.close_quiet(move opened) }
-    if !x64_cfg_dir_no_cfg_files(opened) { return false }
+    if !x64_cfg_dir_no_cfg_files(opened, .Any) { return false }
     for nm in names {
         match (try opened.fstatat(nm, std.os.AT_SYMLINK_NOFOLLOW)) {
             .Ok(_) => return false,
@@ -1097,7 +1102,10 @@ priv fn x64_driver_cfg_dirs(resolved_parent: str, etc_clang_dir: str, raw: Vec<(
     Option.Some { value: dirs }
 }
 
-priv fn x64_cfg_root_clean_stamp(dir: str, now_sec: i64) -> Option<X64DirStamp> needs { std.os.Libc } {
+@derive(Copy)
+priv enum X64CfgScan { StatOnly, CheckClean }
+
+priv fn x64_cfg_root_stamp(dir: str, now_sec: i64, scan: X64CfgScan) -> Option<X64DirStamp> needs { std.os.Libc } {
     if dir == "" { return .None }
     let opened: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(dir)) {
         .Ok(dfd) => dfd
@@ -1129,72 +1137,14 @@ priv fn x64_cfg_root_clean_stamp(dir: str, now_sec: i64) -> Option<X64DirStamp> 
     let gen = tool_generation(st)
     if gen.ino == 0u64 || gen.changed <= 0i64 { return .None }
     if !x64_gen_aged(gen, now_sec) { return .None }
-    let buf = std.bytes.Bytes.zeroed(4096u64)
-    let cur = std.os.DirCursor.new()
-    loop {
-        let next: Option<std.os.RawDirent> = match (try cur.next(opened, mut buf, 4096u64)) {
-            .Ok(v) => v
-            .Err { .. } => return .None,
-        }
-        let .Some(d) = next else { break }
-        let raw_name = buf.view_range(d.name_off, d.name_off + d.name_len)
-        let bad: bool = match (try std.bytes.to_str(raw_name)) {
-            .Ok(v) => v.ends_with(".cfg"),
-            .Err { .. } => return .None,
-        }
-        if bad || d.dtype != 8u8 { return .None }
-    }
+    if scan is .CheckClean && !x64_cfg_dir_no_cfg_files(opened, .RegularOnly) { return .None }
     Option.Some { value: X64DirStamp { dir: dir.clone(), dir_gen: Option.Some { value: gen }, candidates: [] } }
 }
 
-priv fn x64_cfg_stamps(dirs: Vec<str>, now_sec: i64) -> Option<Vec<X64DirStamp>> needs { std.os.Libc } {
+priv fn x64_cfg_stamps(dirs: Vec<str>, now_sec: i64, scan: X64CfgScan) -> Option<Vec<X64DirStamp>> needs { std.os.Libc } {
     let out: Vec<X64DirStamp> = Vec.with_capacity(dirs.len())
     for i in 0u64..dirs.len() {
-        let stamp = x64_cfg_root_clean_stamp(dirs[i], now_sec) ?? return .None
-        out.push(stamp)
-    }
-    Option.Some { value: out }
-}
-
-priv fn x64_cfg_root_stat_only(dir: str, now_sec: i64) -> Option<X64DirStamp> needs { std.os.Libc } {
-    if dir == "" { return .None }
-    let opened: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(dir)) {
-        .Ok(dfd) => dfd
-        .Err(std.os.Errno { code }) => {
-            if code == std.os.ENOENT || code == std.os.ENOTDIR {
-                let lst: std.sys.CStat = try {
-                    std.os.lstat(dir)?
-                } catch {
-                    std.os.Errno { code: lcode } => {
-                        if lcode == std.os.ENOENT {
-                            return Option.Some { value: X64DirStamp { dir: dir.clone(), dir_gen: Option.None, candidates: [] } }
-                        }
-                        return .None
-                    }
-                }
-                if std.sys.stat_meta(lst).kind is std.sys.FileKind.Symlink { return .None }
-                if std.sys.stat_meta(lst).kind is std.sys.FileKind.Dir { return .None }
-                return Option.Some { value: X64DirStamp { dir: dir.clone(), dir_gen: Option.None, candidates: [] } }
-            }
-            return .None
-        }
-    }
-    defer { std.os.DirFd.close_quiet(move opened) }
-    let st: std.sys.CStat = match (try opened.borrow().fstat()) {
-        .Ok(s) => s
-        .Err { .. } => return .None,
-    }
-    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) { return .None }
-    let gen = tool_generation(st)
-    if gen.ino == 0u64 || gen.changed <= 0i64 { return .None }
-    if !x64_gen_aged(gen, now_sec) { return .None }
-    Option.Some { value: X64DirStamp { dir: dir.clone(), dir_gen: Option.Some { value: gen }, candidates: [] } }
-}
-
-priv fn x64_cfg_stat_stamps(dirs: Vec<str>, now_sec: i64) -> Option<Vec<X64DirStamp>> needs { std.os.Libc } {
-    let out: Vec<X64DirStamp> = Vec.with_capacity(dirs.len())
-    for i in 0u64..dirs.len() {
-        let stamp = x64_cfg_root_stat_only(dirs[i], now_sec) ?? return .None
+        let stamp = x64_cfg_root_stamp(dirs[i], now_sec, scan) ?? return .None
         out.push(stamp)
     }
     Option.Some { value: out }
@@ -1762,7 +1712,7 @@ priv fn x64_driver_hit_valid(ck: X64DriverToolCacheKey, hit: X64DriverToolProbe,
     if ck.located_parent != "" && !x64_stamp_has_dir(hit.dir_stamps, ck.located_parent) { return false }
     if ck.resolved_parent != "" && !x64_stamp_has_dir(hit.dir_stamps, ck.resolved_parent) { return false }
     if !x64_dir_list_matches(hit.cfg_stamps, ck.cfg_dirs) { return false }
-    let cfg_now = x64_cfg_stat_stamps(ck.cfg_dirs, now_sec) ?? return false
+    let cfg_now = x64_cfg_stamps(ck.cfg_dirs, now_sec, .StatOnly) ?? return false
     if !(cfg_now == hit.cfg_stamps) { return false }
     if !x64_restamp_matches(hit.dir_stamps, hit.cand_names, now_sec) { return false }
     if !x64_restamp_matches(hit.extra_dirs, hit.cand_names, now_sec) { return false }
@@ -1805,7 +1755,7 @@ priv fn x64_probe_driver_tool_miss(
     if !x64_chain_matches_driver(pre_canon, pre_chain, ck.resolved, ck.driver_gen) {
         return x64_probe_driver_tool(ck.located, name, prefix_dirs, snap_env, style)
     }
-    let pre_cfgs = match x64_cfg_stamps(ck.cfg_dirs, now_sec) {
+    let pre_cfgs = match x64_cfg_stamps(ck.cfg_dirs, now_sec, .CheckClean) {
         .Some(v) => v
         .None => return x64_probe_driver_tool(ck.located, name, prefix_dirs, snap_env, style),
     }
@@ -1919,7 +1869,7 @@ priv fn x64_probe_driver_tool_miss(
         let cwd_after = provide { std.sys.FsSys } { std.sys.cwd() ?? return Option.Some { value: found } }
         if cwd_after != ck.cwd { return Option.Some { value: found } }
     }
-    let after_cfgs = match x64_cfg_stamps(ck.cfg_dirs, now_sec) {
+    let after_cfgs = match x64_cfg_stamps(ck.cfg_dirs, now_sec, .CheckClean) {
         .Some(v) => v
         .None => return Option.Some { value: found },
     }
@@ -2078,7 +2028,13 @@ priv fn x64_lld_choice_with(clang: str, link_args: Vec<str>, mode: X64LldMode) -
     if mode is .Literal || !blood.drive_core.link_cc_is_clang(clang) {
         return (.None, "default", x64_resolve_driver_tool(clang, "ld", prefix_dirs))
     }
-    match blood.drive_core.link_elf_lld() {
+    // Omit `link_args`: `x64_parse_link_search_args` already rejected `@file`/`--config`/`--prefix`
+    // and extracted existing `-B` dirs into `prefix_dirs`, and explicit/ambiguous linker overrides
+    // already returned above (passing `prefix_dirs` in `search_dirs` avoids re-parsing them).
+    let lld_req = blood.drive_core.ElfLldRequest {
+        target: blood.drive_core.LINUX_X64, cc_path: clang.clone(), search_dirs: prefix_dirs.clone(),
+    }
+    match blood.drive_core.link_elf_lld(lld_req) {
         .Absent => (.None, "default", x64_resolve_driver_tool(clang, "ld", prefix_dirs))
         .Lld => (.Some("-fuse-ld=lld"), "lld", x64_resolve_driver_tool(clang, "ld.lld", prefix_dirs))
         .Versioned { ver } => (.Some("-fuse-ld=lld-$ver"), "lld-$ver", x64_resolve_driver_tool(clang, "ld.lld-$ver", prefix_dirs))
@@ -2163,7 +2119,7 @@ priv fn x64_provider_compiler(cc: CcIdentity) -> (ObjOptions, bool, str, Vec<str
 /// `plan_provider`, and binds the resolved `libLLVM` path and `ToolGeneration` when in-process
 /// compilation is active (failing closed when unavailable).
 pub fn dev_x64_effective_compiler_id(clang: str, cc: CcIdentity) -> Option<blood.Hash> needs { std.os.Libc } {
-    if cc.version == "" { return .None }
+    if cc.version == "" || cc.trust is .Unverified { return .None }
     let (_, use_libllvm, compiler_id, compile_flags) = x64_provider_compiler(cc)
     let module_inputs = blood.dev_x64.provider_compile_identity(clang, cc.version, compile_flags, compiler_id)
     let raw: Vec<u8> = []
@@ -2233,26 +2189,6 @@ priv fn x64_verify_provider_tool(clang: str, target: str, link_args: Vec<str>, w
     if live != want { fail blood.dev.Fallback { reason: reason.clone() } }
 }
 
-/// Test-only bridge keeping borrowed `modules`/`toolchain` signatures for `dev_x64_tests.blood`
-/// callers that reuse those arguments across calls.
-priv fn x64_provision_modules_borrowed(root: str, modules: Vec<str>, clang: str, toolchain: str, move dependencies: Vec<u8>, link_args: Vec<str>, workers: u64, cc: CcIdentity, pinned: Option<DevProviderTool>) -> blood.dev_x64.Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
-    x64_provision_modules_at_pinned(
-        root,
-        X64ProvisionPayload { modules: modules.clone(), toolchain: toolchain.clone(), dependencies: move dependencies },
-        clang, link_args, cc,
-        X64ProvisionOpts { workers, opt: 0i32, layer1_link: false },
-        pinned,
-    )?
-}
-
-priv fn x64_provision_modules(root: str, modules: Vec<str>, clang: str, toolchain: str, move dependencies: Vec<u8>, link_args: Vec<str>, workers: u64, cc: CcIdentity) -> blood.dev_x64.Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
-    x64_provision_modules_borrowed(root, modules, clang, toolchain, move dependencies, link_args, workers, cc, .None)?
-}
-
-priv fn x64_provision_modules_pinned(root: str, modules: Vec<str>, clang: str, toolchain: str, move dependencies: Vec<u8>, link_args: Vec<str>, workers: u64, cc: CcIdentity, move pinned: DevProviderTool) -> blood.dev_x64.Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
-    x64_provision_modules_borrowed(root, modules, clang, toolchain, move dependencies, link_args, workers, cc, .Some(pinned))?
-}
-
 /// Owned modules, toolchain string, and packed dependency bytes moved into
 /// `x64_provision_modules_at_pinned`.
 priv struct X64ProvisionPayload {
@@ -2278,6 +2214,7 @@ priv fn x64_provision_modules_at_pinned(
     opts: X64ProvisionOpts,
     pinned: Option<DevProviderTool>,
 ) -> blood.dev_x64.Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if cc.trust is .Unverified { fail blood.dev.Fallback { reason: "unverified compiler default config" } }
     let pin = dev_capture_provider_tool_for(true, clang, cc.target, link_args)
         ?? fail blood.dev.Fallback { reason: "cannot pin x64 provider toolchain" }
     if pinned is .Some(want) && pin != want {
@@ -2302,25 +2239,17 @@ priv fn x64_provision_modules_at_pinned(
         x64_verify_provider_tool(clang, cc.target, link_args, pin, "provider toolchain changed")?
         return blood.dev_x64.Provision { provider, tools: 0u64 }
     }
-    let lock = blood.dev_x64.lock_provider(root)?
-    let res: Result<blood.dev_x64.Provision, blood.dev.Fallback> = try {
+    provide { std.sys.SystemFs } {
+        let lock = blood.dev_x64.lock_provider(root)?
+        defer blood.host.Lock.release(move lock)
         x64_verify_provider_tool(clang, cc.target, link_args, pin, "provider toolchain changed")?
         let locked_plan = blood.dev_x64.plan_provider(root, input)?
         if locked_plan.hit is .Some(provider) {
             x64_verify_provider_tool(clang, cc.target, link_args, pin, "provider toolchain changed")?
-            .Ok(blood.dev_x64.Provision { provider, tools: 0u64 })
-        } else {
-            let compiled = x64_compile_provider_libllvm(input.modules, locked_plan.missing, o)?
-            .Ok(blood.dev_x64.finish_provider_locked(root, input, locked_plan, move compiled, 0u64)?)
+            return blood.dev_x64.Provision { provider, tools: 0u64 }
         }
-    } catch { e => .Err(e) }
-    let closed = blood.dev_x64.close_provider_lock(move lock)
-    match move res {
-        .Ok(prov) => {
-            if !closed { fail blood.dev.Fallback { reason: "close provider lock" } }
-            prov
-        }
-        .Err(e) => fail e
+        let compiled = x64_compile_provider_libllvm(input.modules, locked_plan.missing, o)?
+        blood.dev_x64.finish_provider_locked(root, input, locked_plan, move compiled, 0u64)?
     }
 }
 

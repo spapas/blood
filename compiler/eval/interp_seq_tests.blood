@@ -643,6 +643,24 @@ fn seq_copy_traps_oob(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFram
     }
 }
 
+priv fn seq_copy_hits_byte_limit(
+    m: compiler.BirModule,
+    op: compiler.BirOp,
+    mut f: EvalFrame,
+    mut h: Heap,
+    at: u64,
+    from: u64,
+    count: u64,
+) -> bool fails { Gap } {
+    seq_copy_at(mut f, at, from, count)?
+    let clk = seq_clock(m)
+    let hit = try { let _ = eval_sequence(m, op, mut f, mut h, mut clk)?; false } catch {
+        Gap { what } => what == "byte copy materialization limit",
+        Trap { .. } => false,
+    }
+    hit && clk.bytes == 0 && clk.allocs == 0
+}
+
 test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames" {
     let h = heap_new()
     let m = seq_copy_module(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 })
@@ -752,7 +770,8 @@ test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames"
     eval_set(mut f, 0, move Val.Bits { bits: 42 })?
     assert eval_sequence(m, compiler.BirOp.BufPush { place: interp_root(0), elem: 0 }, mut f, mut h, mut big_clk)?
     assert big_clk.allocs == p_allocs + 1 && heap_cap(h, f.slots[0])? is .Some(8192)
-    // Explicit SEQ_MAX_BYTES end check traps even when both logical capacity and source length exceed SEQ_MAX_BYTES.
+    // In-bounds copies past SEQ_MAX_BYTES return a materialization-limit Gap for both Checked and
+    // Proved bounds, while a source-OOB span past SEQ_MAX_BYTES still traps BoundsCheck.
     let huge = heap_put(mut h, Cell.Buf { items: [Val.Bits { bits: 1 }] })
     heap_set_cap(mut h, huge, SEQ_MAX_BYTES + 16)?
     let huge_src = t_bytes(mut h, Vec.filled(SEQ_MAX_BYTES + 1, 0u8), SEQ_MAX_BYTES + 1)
@@ -760,8 +779,12 @@ test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames"
     let hf = seq_frame([Val.Bits { bits: 0 }, Val.Bits { bits: 0 }, Val.Bits { bits: 0 }, huge_src])
     hf.func = 0
     hf.slots = [huge]
-    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
-    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_hits_byte_limit(m, from_str, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
+    assert seq_copy_hits_byte_limit(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_hits_byte_limit(m, proved, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
+    assert seq_copy_hits_byte_limit(m, proved, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 2)?
+    assert heap_buf_len(h, eval_load(interp_root(0), hf, h)?)? == 1
 
     // Explicit cap == 0 on a non-empty buffer uses extent == len, matching native static-buffer semantics.
     let static_like = heap_put(mut h, Cell.Buf { items: [Val.Bits { bits: 5 }, Val.Bits { bits: 6 }] })
@@ -3386,6 +3409,198 @@ test "staged baked fixed array skips clone while whole-value and non-staged clon
     }
 }
 
+@derive(Copy)
+priv enum MultiFillVmCase {
+    CleanAcquireConsume
+    CleanBranchTakeConsume
+    CleanBranchTakeDrop
+    AcquireOnlyWithConsumeDropValue
+    MutateSecondSlot
+    SameSlotTwoFills
+    CrossConstTwoFills
+    ScopeEndSecondSlot
+    ExtraCopyReg
+    OwnDefRegOverwriteOnDst
+    OwnedLoadConstDef
+    AcquireWithoutConsume
+}
+
+priv fn run_multi_fill_staged_vm(case_kind: MultiFillVmCase, limit: u64) -> (bool, u64) fails { Gap } {
+    let root0 = interp_root(0)
+    let root1 = interp_root(1)
+    let idx0 = compiler.BirPlace { root: 0, projections: [.Index { index: 1, elem_ty: 3, bounds: .Checked }] }
+    let idx1 = compiler.BirPlace { root: 1, projections: [.Index { index: 1, elem_ty: 3, bounds: .Checked }] }
+    let regs: Vec<u32> = [10, 0, 11, 11]
+    let blocks: Vec<compiler.BirBlock> = []
+    let block_owns: Vec<compiler.BlockOwnership> = []
+    if case_kind is .CleanBranchTakeConsume || case_kind is .CleanBranchTakeDrop {
+        // Real reachable two-branch CFG: bb_0 fills slot 0 (Acquire) and branches to bb_1
+        // (normal Consume fill) or bb_2 (early-exit DropValue(Consume)).
+        let take_normal = case_kind is .CleanBranchTakeConsume
+        regs.push(1)
+        let b0 = interp_block(0, [
+            interp_u(1, 0),
+            .LoadConstDef { dst: 0, def_hash: 0 },
+            .StorePlace { place: root0.clone(), src: 0 },
+            .LendPlace { dst: 2, place: idx0 },
+            .Const { dst: 4, value: .Bool { value: take_normal } },
+        ], .Branch { cond: 4, then_bb: 1, else_bb: 2, weights: .None })
+        b0.insts[2].ownership = .Some(.Fill { access: .Root { at: root0 }, src: .Acquire { reg: 0 } })
+        let b1 = interp_block(1, [
+            .StorePlace { place: root1.clone(), src: 0 },
+            .LendPlace { dst: 3, place: idx1 },
+        ], interp_ret(3))
+        b1.insts[0].ownership = .Some(.Fill { access: .Root { at: root1 }, src: .Consume { reg: 0 } })
+        let b2 = interp_block(2, [.ContractEnd], interp_ret(2))
+        b2.insts[0].ownership = .Some(.DropValue { src: .Consume { reg: 0 } })
+        blocks = [b0, b1, b2]
+        let empty_io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+        let b0_owns: Vec<compiler.InstOwnership> = [empty_io.clone() for _i in 0..5]
+        b0_owns[2].changes = [compiler.SlotChange { slot: 0, state: .Init }]
+        block_owns = [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit, .Uninit], insts: b0_owns },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init, .Uninit], insts: [empty_io.clone() for _i in 0..2] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init, .Uninit], insts: [empty_io] },
+        ]
+    } else {
+        let ops: Vec<compiler.BirOp> = [
+            interp_u(1, 0),
+            .LoadConstDef { dst: 0, def_hash: 0 },
+            .StorePlace { place: root0.clone(), src: 0 },
+            .LendPlace { dst: 2, place: idx0 },
+            .StorePlace { place: root1.clone(), src: 0 },
+            .LendPlace { dst: 3, place: idx1 },
+        ]
+        let blk = interp_block(0, ops, interp_ret(3))
+        blk.insts[2].ownership = .Some(.Fill { access: .Root { at: root0.clone() }, src: .Acquire { reg: 0 } })
+        let second_use: compiler.BirValueUse = if case_kind is .AcquireWithoutConsume || case_kind is .AcquireOnlyWithConsumeDropValue {
+            .Acquire { reg: 0 }
+        } else {
+            .Consume { reg: 0 }
+        }
+        blk.insts[4].ownership = .Some(.Fill { access: .Root { at: root1.clone() }, src: second_use })
+        if case_kind is .OwnedLoadConstDef { blk.insts[1].ownership = .Some(.End { loan: 0 }) }
+        if case_kind is .AcquireOnlyWithConsumeDropValue {
+            let drop_inst = compiler.BirInst { ownership: .Some(.DropValue { src: .Consume { reg: 0 } }), origin: .None, op: .ContractEnd, body_start: 0, body_len: 0 }
+            blk.insts.push(drop_inst)
+        }
+        if case_kind is .SameSlotTwoFills {
+            // Second fill targets slot 0 again, disqualifying staging.
+            blk.insts[4].op = .StorePlace { place: root0.clone(), src: 0 }
+            blk.insts[4].ownership = .Some(.Fill { access: .Root { at: root0 }, src: .Consume { reg: 0 } })
+            blk.insts[5].op = .LendPlace { dst: 3, place: compiler.BirPlace { root: 0, projections: [.Index { index: 1, elem_ty: 3, bounds: .Checked }] } }
+        }
+        blocks = [blk]
+        match case_kind {
+            .CleanAcquireConsume | .AcquireOnlyWithConsumeDropValue | .SameSlotTwoFills | .OwnedLoadConstDef | .AcquireWithoutConsume | .CleanBranchTakeConsume | .CleanBranchTakeDrop => ()
+            .MutateSecondSlot => {
+                regs.push(10)
+                blocks.push(interp_block(1, [.StorePlace { place: root1, src: 4 }], .Trap { kind: .RequiresViolation, origin: .None }))
+            }
+            .CrossConstTwoFills => {
+                // Unreachable sibling block fills slot 1 from a second const load.
+                regs.push(10)
+                let cc_blk = interp_block(1, [.LoadConstDef { dst: 4, def_hash: 1 }, .StorePlace { place: root1.clone(), src: 4 }], .Trap { kind: .RequiresViolation, origin: .None })
+                cc_blk.insts[1].ownership = .Some(.Fill { access: .Root { at: root1 }, src: .Consume { reg: 4 } })
+                blocks.push(cc_blk)
+            }
+            .ScopeEndSecondSlot => {
+                let se_blk = interp_block(1, [.ContractEnd], .Trap { kind: .RequiresViolation, origin: .None })
+                se_blk.insts[0].ownership = .Some(.ScopeEnd { slots: [1] })
+                blocks.push(se_blk)
+            }
+            .ExtraCopyReg => {
+                regs.push(10)
+                let cr_blk = interp_block(1, [.ContractEnd], .Trap { kind: .RequiresViolation, origin: .None })
+                cr_blk.insts[0].ownership = .Some(.CopyReg { dst: 4, src: .Acquire { reg: 0 } })
+                blocks.push(cr_blk)
+            }
+            .OwnDefRegOverwriteOnDst => {
+                regs.push(0)
+                let od_blk = interp_block(1, [interp_u(4, 0)], .Trap { kind: .RequiresViolation, origin: .None })
+                od_blk.insts[0].ownership = .Some(.CopyReg { dst: 0, src: .Inspect { reg: 4 } })
+                blocks.push(od_blk)
+            }
+        }
+    }
+    let entry = interp_function(0, blocks, regs, [interp_slot(0, 10), interp_slot(1, 10)], [])
+    if block_owns.len() > 0 {
+        let rc0 = compiler.RcFlags { borrowed: false, needs_zero: false }
+        entry.function.counted = .Some(compiler.FnOwnership {
+            regs: [rc0 for _i in 0..entry.function.reg_types.len()],
+            slots: [rc0, rc0],
+            blocks: block_owns,
+        })
+    } else {
+        entry.function.counted = .Some(r3_counted_single(entry.function.reg_types.len(), 2, entry.function.blocks[0].insts.len(), .None, .None))
+    }
+    entry.function.budget = .Some(compiler.BirBudget { max_buffer_copies: .None, max_heap_allocs: .Some(limit), max_steps: .None })
+    let m = b1943_baked_list2_module(entry)
+    if case_kind is .CrossConstTwoFills {
+        let c1 = m.consts[0].clone()
+        c1.def = 1
+        m.consts.push(c1)
+    }
+    let h = heap_new()
+    let clk = eval_clock(m, Budget { max_steps: 400 }, .None, Reach {})
+    let bc = bc_new(m); let cap = TraceCapture {}; let dl = NoDeadline {}
+    let trapped = try {
+        let ans = eval_run_deadline(m, eval_callees(m), 0, [], mut h, meta_hosts_empty(), mut cap, mut bc, mut clk, mut dl)?
+        assert heap_enum_tag(h, ans.value)? == 1 && eval_bits(heap_enum_at(h, ans.value, 1, 0)?)? == 1
+        false
+    } catch {
+        Trap { kind, .. } => if kind is .HeapBudgetExceeded { true } else { fail Gap { what: "unexpected trap in multi-fill VM test" } }
+        Gap { what } => fail Gap { what }
+    }
+    (trapped, clk.allocs)
+}
+
+test "multi-fill staged baked const array skips LoadConstDef and Acquire Fill clones in VM (#400)" {
+    let cleans: [MultiFillVmCase; 4] = [
+        .CleanAcquireConsume,
+        .CleanBranchTakeConsume,
+        .CleanBranchTakeDrop,
+        .AcquireOnlyWithConsumeDropValue,
+    ]
+    for clean in cleans {
+        let (trapped, allocs) = run_multi_fill_staged_vm(clean, 0)?
+        assert !trapped && allocs == 0
+    }
+    let hazards: [MultiFillVmCase; 7] = [
+        .MutateSecondSlot,
+        .SameSlotTwoFills,
+        .CrossConstTwoFills,
+        .ScopeEndSecondSlot,
+        .ExtraCopyReg,
+        .OwnDefRegOverwriteOnDst,
+        .OwnedLoadConstDef,
+    ]
+    for hazard in hazards {
+        let (low_trap, _) = run_multi_fill_staged_vm(hazard, 2)?
+        assert low_trap
+        let (ok_trap, ok_allocs) = run_multi_fill_staged_vm(hazard, 4)?
+        assert !ok_trap && ok_allocs == 4
+    }
+    // Two Acquire fills without any Consume disqualify staging and clone on load + both fills (6 allocs).
+    let (acq_low, _) = run_multi_fill_staged_vm(.AcquireWithoutConsume, 4)?
+    assert acq_low
+    let (acq_ok, acq_allocs) = run_multi_fill_staged_vm(.AcquireWithoutConsume, 6)?
+    assert !acq_ok && acq_allocs == 6
+
+    // A LoadConstDef with zero slot fills (only DropValue(Consume)) must not stage vacuously (2 allocs).
+    let zr_blk = interp_block(0, [.LoadConstDef { dst: 0, def_hash: 0 }, .ContractEnd, interp_u(1, 7)], interp_ret(1))
+    zr_blk.insts[1].ownership = .Some(.DropValue { src: .Consume { reg: 0 } })
+    let zr_fn = interp_function(0, [zr_blk], [10, 0], [interp_slot(0, 10)], [])
+    zr_fn.function.counted = .Some(r3_counted_single(2, 1, 3, .None, .None))
+    zr_fn.function.budget = .Some(compiler.BirBudget { max_buffer_copies: .None, max_heap_allocs: .Some(2), max_steps: .None })
+    let zr_m = b1943_baked_list2_module(zr_fn)
+    let zr_h = heap_new()
+    let zr_clk = eval_clock(zr_m, Budget { max_steps: 200 }, .None, Reach {})
+    let zr_bc = bc_new(zr_m); let zr_cap = TraceCapture {}; let zr_dl = NoDeadline {}
+    let zr_ans = eval_run_deadline(zr_m, eval_callees(zr_m), 0, [], mut zr_h, meta_hosts_empty(), mut zr_cap, mut zr_bc, mut zr_clk, mut zr_dl)?
+    assert eval_bits(zr_ans.value)? == 7 && zr_clk.allocs == 2
+}
+
 test "MakeArrayRepeat shares sealed buf<List> and clones unsealed buf<List> per element (b1943)" {
     let fn_ = interp_function(0, [interp_block(0, [], interp_ret(0))], [6u32, 7u32], [], [])
     let m = b1771_list_module(fn_)
@@ -4092,12 +4307,28 @@ test "seq_slot_cost rejects a view over a cyclic diff chain" {
     }
 }
 
+priv fn push_within_cap_rng_tape_module(dead_reg: Option<(u64, u32)>) -> compiler.BirModule {
+    let m = tape_ops_module()
+    m.types.push(.Enum(9))
+    m.enums.push(compiler.BirEnumDef {
+        def: 9,
+        variants: [
+            compiler.BirVariantDef { name: "Ok", fields: [compiler.BirField { name: "value", ty: 2 }], field_ranges: [.None] },
+            compiler.BirVariantDef { name: "Err", fields: [compiler.BirField { name: "error", ty: 7 }], field_ranges: [.None] },
+        ],
+        group: [],
+    })
+    m.functions[0].function.reg_types = [7, 11]
+    m.functions[0].function.counted = .Some(r3_counted_single(2, 2, 1, dead_reg, .None))
+    m
+}
+
 priv fn bwp_seq_test_op() -> compiler.BirOp {
     compiler.BirOp.BufPushWithinCap { dst: 1u32, enum_hash: 9u32, place: interp_root(0), elem: 0u32 }
 }
 
 priv fn assert_bwp_seq_rejects_counted(movable: bool) fails { Trap, Gap } {
-    let m = bwp_rng_tape_mod(movable)
+    let m = push_within_cap_rng_tape_module(if movable { .Some((0, 0)) } else { .None })
     let (h, _, clk) = tape_direct_env(m, Budget { max_steps: 2048 })
     let Option.Some { value: hrid } = clk.harness_rng else { assert false; return }
     let buf = heap_put_move(mut h, move Cell.Buf { items: [] })
@@ -4117,12 +4348,71 @@ priv fn assert_bwp_seq_rejects_counted(movable: bool) fails { Trap, Gap } {
     }
 }
 
+test "VM BufPushWithinCap detaches non-movable counted Rng on Ok and Err and preserves movable identity" {
+    // Non-movable with spare capacity: the pushed element detaches and reg 0 keeps harness_rng.
+    let ok_mod = push_within_cap_rng_tape_module(.None)
+    let (ok_heap, _, ok_clk) = tape_direct_env(ok_mod, Budget { max_steps: 2_048 })
+    let .Some(ok_rng) = ok_clk.harness_rng else {
+        assert false
+        return
+    }
+    let ok_buf = heap_put_move(mut ok_heap, .Buf([]))
+    heap_set_cap(mut ok_heap, ok_buf, 1)?
+    let ok_frame = eval_frame_with([.Cell(ok_rng), .Unit], [ok_buf], 0, 0)
+    let ok_bc = bc_new(ok_mod)
+    let ok_pending = EvalCallee {}
+    let _ = eval_inst(ok_mod, eval_callees(ok_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut ok_frame, mut ok_heap, mut ok_clk, mut ok_pending, mut ok_bc)?
+    let ok_pushed = tape_cell_raw(heap_buf_at(ok_heap, ok_frame.slots[0], 0)?)
+    assert ok_pushed != ok_rng.raw
+    assert ok_pushed != std.u32.MAX
+    assert tape_cell_raw(eval_reg(ok_frame, 0)?) == ok_rng.raw
+
+    // Non-movable at capacity 0: the returned Err payload detaches and reg 0 keeps harness_rng.
+    let err_mod = push_within_cap_rng_tape_module(.None)
+    let (err_heap, _, err_clk) = tape_direct_env(err_mod, Budget { max_steps: 2_048 })
+    let .Some(err_rng) = err_clk.harness_rng else {
+        assert false
+        return
+    }
+    let err_buf = heap_put_move(mut err_heap, .Buf([]))
+    let err_frame = eval_frame_with([.Cell(err_rng), .Unit], [err_buf], 0, 0)
+    let err_bc = bc_new(err_mod)
+    let err_pending = EvalCallee {}
+    let _ = eval_inst(err_mod, eval_callees(err_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut err_frame, mut err_heap, mut err_clk, mut err_pending, mut err_bc)?
+    let err_slot = tape_cell_raw(eval_reg(err_frame, 1)?)
+    assert err_slot != std.u32.MAX
+    let .Plain(.Enum { variant: 1, fields }) = err_heap.cells[err_slot.to_u64()] else {
+        assert false
+        return
+    }
+    assert fields.len() == 1
+    let err_payload = tape_cell_raw(fields[0])
+    assert err_payload != err_rng.raw
+    assert err_payload != std.u32.MAX
+    assert tape_cell_raw(eval_reg(err_frame, 0)?) == err_rng.raw
+
+    // Movable with spare capacity: the pushed element keeps harness_rng identity.
+    let movable_mod = push_within_cap_rng_tape_module(.Some((0, 0)))
+    let (movable_heap, _, movable_clk) = tape_direct_env(movable_mod, Budget { max_steps: 2_048 })
+    let .Some(movable_rng) = movable_clk.harness_rng else {
+        assert false
+        return
+    }
+    let movable_buf = heap_put_move(mut movable_heap, .Buf([]))
+    heap_set_cap(mut movable_heap, movable_buf, 1)?
+    let movable_frame = eval_frame_with([.Cell(movable_rng), .Unit], [movable_buf], 0, 0)
+    let movable_bc = bc_new(movable_mod)
+    let movable_pending = EvalCallee {}
+    let _ = eval_inst(movable_mod, eval_callees(movable_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut movable_frame, mut movable_heap, mut movable_clk, mut movable_pending, mut movable_bc)?
+    assert tape_cell_raw(heap_buf_at(movable_heap, movable_frame.slots[0], 0)?) == movable_rng.raw
+}
+
 test "eval_sequence fails closed on BufPushWithinCap for counted functions and runs uncounted ones" {
     assert_bwp_seq_rejects_counted(true)?
     assert_bwp_seq_rejects_counted(false)?
 
     // Same fixture with counted metadata removed still runs the standalone sequence path.
-    let m_plain = bwp_rng_tape_mod(false)
+    let m_plain = push_within_cap_rng_tape_module(.None)
     m_plain.functions[0].function.counted = Option.None
     let (h_plain, _, clk_plain) = tape_direct_env(m_plain, Budget { max_steps: 2048 })
     let Option.Some { value: hrid_plain } = clk_plain.harness_rng else { assert false; return }
@@ -4683,7 +4973,7 @@ test "projected StrPush bills once and rolls back the clock when eval_store fail
 }
 
 test "eval_sequence_at threads counted position to BufPushWithinCap" {
-    let m = bwp_rng_tape_mod(true)
+    let m = push_within_cap_rng_tape_module(.Some((0, 0)))
     let (h, _, clk) = tape_direct_env(m, Budget { max_steps: 2048 })
     let Option.Some { value: hrid } = clk.harness_rng else { assert false; return }
     let buf = heap_put_move(mut h, move Cell.Buf { items: [] })

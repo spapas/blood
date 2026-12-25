@@ -19,6 +19,7 @@ Short reference cards built into the `blood` binary. They work offline and outsi
 | [`style`](style.md) | Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs |
 | [`naming`](naming.md) | Canonical vocabulary, lookup/ownership suffixes, predicates, avoiding stutter |
 | [`traps`](traps.md) | Common compiler/runtime traps, CLI refusals, and what Blood does not have yet |
+| [`upgrading`](upgrading.md) | blood update, toolchain use, UPGRADE.md, api-diff.txt, pkg update, rewrite, lint --fix |
 
 ## Changing a card
 

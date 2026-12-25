@@ -28,8 +28,10 @@ priv fn state_cell_slot(fe: FnEmitter, slot: u32) -> Option<StateCell> {
     } else { .None }
 }
 
-/// The cell's address: `llvm.threadlocal.address` for a thread-local cell (one `%fs:off` once
-/// folded) and the global itself for the plane's process-wide ones.
+/// The cell's address: for a thread-local cell, emitted via `rt_tls_addr_call`
+/// (`llvm.threadlocal.address`, one `%fs:off` once folded, except on Mach-O `RtMode.Shared`, which
+/// calls the host-exported `@__blood_tls_addr_<stem>()` accessor), and the global itself for the
+/// plane's process-wide ones.
 priv fn state_cell_addr(mut out: str, mut fe: FnEmitter, cell: StateCell, n: u64) -> str {
     if cell.tls {
         add_rt_sym(mut fe.tls_refs, cell.symbol.clone())
@@ -55,7 +57,7 @@ priv fn state_cell_get(mut out: str, mut fe: FnEmitter, cell: StateCell, dst: u3
 }
 
 /// Calls `@__blood_arena_thread_attach()` when `v` is non-zero, registering the foreign-thread
-/// teardown hook (`@__blood_arena_foreign_exit`) for this thread in native `RtMode.Library`.
+/// teardown hook (`@__blood_arena_thread_dtor`) for this thread under [[thread_exit_attach]].
 priv fn emit_thread_attach_if_nz(mut out: str, mut fe: FnEmitter, rt_mode: RtMode, n: u64, v: str) {
     let link = rt_visibility(rt_mode)
     fe.traps.sites.push(decl_row("@__blood_arena_thread_attach", "declare ${link}void @__blood_arena_thread_attach() nounwind"))
@@ -63,14 +65,15 @@ priv fn emit_thread_attach_if_nz(mut out: str, mut fe: FnEmitter, rt_mode: RtMod
 }
 
 /// `RtTls` offsets whose direct non-zero stores (`tls_set_buf_ext`, `tls_set_flags_attach`,
-/// `tls_set_buf_head_attach`, `tls_set_box16_head_attach`) attach the thread's exit hook in native
-/// `RtMode.Library`.
+/// `tls_set_buf_head_attach`, `tls_set_box16_head_attach`) attach the thread's exit hook under
+/// [[thread_exit_attach]].
 priv fn is_buf_tls_attach_offset(off: u64) -> bool {
     off == std.rt.TLS_BUF_EXT || off == std.rt.TLS_BUF_HEAD_0 || off == std.rt.TLS_BUF_HEAD_1 || off == std.rt.TLS_BOX_HEAD_16 || off == std.rt.TLS_FLAGS
 }
 
 priv fn maybe_attach_buf_tls_store(mut out: str, mut fe: FnEmitter, rt_mode: RtMode, target: LlvmTarget, base: u32, off: u32, v: str) {
-    if !cdylib_firewall(rt_mode, target) || fe.frame.tls_addr_regs.len() == 0 || !has_index(fe.frame.tls_addr_regs, base) { return }
+    if !thread_exit_attach(target) || fe.frame.tls_addr_regs.len() == 0 { return }
+    if !has_index(fe.frame.tls_addr_regs, base) { return }
     let .Some(slot_off) = reg_uint_const(fe, off) else { return }
     if is_buf_tls_attach_offset(slot_off) {
         let n = fresh_tmp(mut fe)
@@ -78,17 +81,17 @@ priv fn maybe_attach_buf_tls_store(mut out: str, mut fe: FnEmitter, rt_mode: RtM
     }
 }
 
-/// One `store` (with the accessor's own narrowing) for a writable cell. On a native `--cdylib`,
-/// storing a non-null block into `STATE_ARENA_BASE` binds this thread to the arena exit hook
-/// (`@__blood_arena_thread_attach`), so adopting a block registers its foreign-thread teardown at
-/// the adoption site itself.
+/// One `store` (with the accessor's own narrowing) for a writable cell. Under
+/// [[thread_exit_attach]], storing a non-null block into `STATE_ARENA_BASE` binds this thread to
+/// the arena exit hook (`@__blood_arena_thread_attach`), so adopting a block registers its
+/// foreign-thread teardown at the adoption site itself.
 priv fn state_cell_set(mut out: str, mut fe: FnEmitter, cell: StateCell, val: u32, rt_mode: RtMode, target: LlvmTarget) {
     let n = fresh_tmp(mut fe)
     let p = state_cell_addr(mut out, mut fe, cell, n)
     let v = reg_ssa(fe, val)
     if cell.width == 0 {
         emit_ir2(mut out, fe, "  %scv_~n = inttoptr i64 ~0 to ptr\n  store ptr %scv_~n, ptr ~1, align ~p\n", n, v, p)
-        if cell.slot == std.rt.STATE_ARENA_BASE && cdylib_firewall(rt_mode, target) {
+        if cell.slot == std.rt.STATE_ARENA_BASE && thread_exit_attach(target) {
             emit_thread_attach_if_nz(mut out, mut fe, rt_mode, n, v)
         }
     } else if cell.width == 4 {
@@ -242,11 +245,41 @@ priv fn emit_rt_job_parts(mut out: str, mut fe: FnEmitter, dst: u32, src: u32) {
     emit_ir1(mut out, fe, "  %rtjt0_~n = insertvalue { i64, i64, i64 } poison, i64 %rtjci_~n, 0\n  %rtjt1_~n = insertvalue { i64, i64, i64 } %rtjt0_~n, i64 %rtjei_~n, 1\n  %rtjt2_~n = insertvalue { i64, i64, i64 } %rtjt1_~n, i64 %rtjs_~n, 2\n  store { i64, i64, i64 } %rtjt2_~n, ptr %areg_~0, align 8\n", n, ir_id("", dst.to_u64()))
 }
 
+/// Unsigned 64-bit upper bound enforced by [[emit_b32_bound_trap]] on `PtrWidth.B32`.
+@derive(Copy)
+priv enum B32TrapBound { I32Max, U32Max }
+
+/// On `PtrWidth.B32`, branch to a cold `@llvm.trap()` + `unreachable` when unsigned `val` exceeds
+/// `bound`, leaving `<ok_pfx><n>:` as the fallthrough label. Callers must ensure `DECL_TRAP` is
+/// collected for the unit.
+priv fn emit_b32_bound_trap(
+    mut out: str, fe: FnEmitter, n: u64, pfx: str, ok_pfx: str, val: str, bound: B32TrapBound,
+) {
+    let limit = match bound {
+        .I32Max => "2147483647"
+        .U32Max => "4294967295"
+    }
+    emit_ir3(mut out, fe, "  %~0hi_~n = icmp ugt i64 ~1, ~2\n", n, pfx, val, limit)
+    emit_ir2(
+        mut out, fe, "  br i1 %~0hi_~n, label %~0_trap_~n, label %~1~n~T\n", n, pfx, ok_pfx,
+    )
+    emit_ir2(
+        mut out, fe, "~0_trap_~:  call void @llvm.trap()\n  unreachable\n~1~:", n, pfx, ok_pfx,
+    )
+}
+
 /// On `PtrWidth.B32`, branch to a cold `@llvm.trap()` + `unreachable` when `len > i32::MAX`
 /// (`2147483647`) before `trunc i64 ... to i32`, leaving `<ok_pfx><n>:` as the fallthrough label.
 /// Callers must ensure `DECL_TRAP` is collected for the unit.
 pub fn emit_b32_len_trap(mut out: str, fe: FnEmitter, n: u64, pfx: str, ok_pfx: str, len: str) {
-    emit_ir3(mut out, fe, "  %~0hi_~n = icmp ugt i64 ~2, 2147483647\n  br i1 %~0hi_~n, label %~0_trap_~n, label %~1~n~T\n~0_trap_~:  call void @llvm.trap()\n  unreachable\n~1~:", n, pfx, ok_pfx, len)
+    emit_b32_bound_trap(mut out, fe, n, pfx, ok_pfx, len, .I32Max)
+}
+
+/// On `PtrWidth.B32`, branch to a cold `@llvm.trap()` + `unreachable` when `addr > u32::MAX`
+/// (`4294967295`) before `inttoptr i64 ... to ptr`, allowing `0` (`NULL`) and leaving
+/// `<ok_pfx><n>:` as the fallthrough label. Callers must ensure `DECL_TRAP` is collected.
+priv fn emit_b32_ptr_trap(mut out: str, fe: FnEmitter, n: u64, pfx: str, ok_pfx: str, addr: str) {
+    emit_b32_bound_trap(mut out, fe, n, pfx, ok_pfx, addr, .U32Max)
 }
 
 pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
@@ -434,6 +467,26 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             emit_ir1(mut out, fe, "  %csp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr))
             init_value(mut out, mut fe, c, m, mut memo, val, ir_id("%csp_", n), CopyMode.Move)?
         }
+        // One access of width `width` (`al` bytes). Neither line carries per-instruction `!noundef`,
+        // `!range`, or alias metadata, and no `freeze` is emitted, so callers must ensure loaded
+        // and stored bits are initialized/defined (function param/return sigs carry `noundef`).
+        // Caller preconditions: `addr` is naturally aligned to `width` (asserted by `align`), and
+        // `addr != 0` in LLVM address space 0 without `null_pointer_is_valid` (deferred to
+        // bare-metal target support). On `wasm32`, `inttoptr i64` truncates addresses above
+        // `0xffff_ffff`. `volatile` orders only relative to other volatile accesses, not ordinary
+        // memory, and is neither an atomic nor a fence. LLVM still picks the instruction: x86-64
+        // may read as the memory operand of a same-width `testl`, `cmpl`, or `addl`, which an
+        // SEV-ES or TDX guest's `mov`-only MMIO decoder refuses.
+        .VolatileLoad { dst, addr, width } => {
+            let (ity, al) = volatile_width_ty(c.target, width)?
+            let n = fresh_tmp(mut fe)
+            emit_ir4(mut out, fe, "  %vlp_~n = inttoptr i64 ~0 to ptr\n  ~1 = load volatile ~2, ptr %vlp_~n, align ~3\n", n, reg_ssa(fe, addr), reg_ssa(fe, dst), ity, ir_id("", al))
+        }
+        .VolatileStore { addr, val, width } => {
+            let (ity, al) = volatile_width_ty(c.target, width)?
+            let n = fresh_tmp(mut fe)
+            emit_ir4(mut out, fe, "  %vsp_~n = inttoptr i64 ~0 to ptr\n  store volatile ~1 ~2, ptr %vsp_~n, align ~3\n", n, reg_ssa(fe, addr), ity, reg_ssa(fe, val), ir_id("", al))
+        }
         BirOp.Park { op: park_op, addr, expected } => {
             if target_is_wasm(c.target) { return }
             let n = fresh_tmp(mut fe)
@@ -441,35 +494,43 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             if target_is_darwin(c.target) {
                 match park_op {
                     ParkOp.Wait => {
-                        push_c_decls(mut fe.traps.sites, ["__ulock_wait"])
+                        push_c_decls(mut fe.traps.sites, ["os_sync_wait_on_address"], c.target)
                         let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
-                        emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  %pke_~n = zext i32 ~1 to i64\n  %pkr_~n = call i32 @__ulock_wait(i32 16777217, ptr %pkp_~n, i64 %pke_~n, i32 0)\n", n, a, reg_ssa(fe, er))
+                        let ev = reg_ssa(fe, er)
+                        emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
+                        emit_ir1(mut out, fe, "  %pke_~n = zext i32 ~0 to i64\n", n, ev)
+                        emit_ir0(mut out, fe, DARWIN_PARK_WAIT_CALL_IR, n)
                     }
-                    ParkOp.WakeOne | ParkOp.WakeAll => {
-                        push_c_decls(mut fe.traps.sites, ["__ulock_wake"])
-                        let flags = if park_op is ParkOp.WakeAll { "16777473" } else { "16777217" }
-                        emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  %pkr_~n = call i32 @__ulock_wake(i32 ~1, ptr %pkp_~n, i64 0)\n", n, a, flags)
+                    ParkOp.WakeOne => {
+                        push_c_decls(mut fe.traps.sites, ["os_sync_wake_by_address_any"], c.target)
+                        emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
+                        emit_ir0(mut out, fe, DARWIN_PARK_WAKE_ANY_CALL_IR, n)
+                    }
+                    ParkOp.WakeAll => {
+                        push_c_decls(mut fe.traps.sites, ["os_sync_wake_by_address_all"], c.target)
+                        emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
+                        emit_ir0(mut out, fe, DARWIN_PARK_WAKE_ALL_CALL_IR, n)
                     }
                 }
             } else if target_is_windows(c.target) {
                 match park_op {
                     ParkOp.Wait => {
-                        push_c_decls(mut fe.traps.sites, ["WaitOnAddress"])
+                        push_c_decls(mut fe.traps.sites, ["WaitOnAddress"], c.target)
                         fe.traps.allocs.push(text_def_row("@__blood_win_park_wait", "define internal i32 @__blood_win_park_wait(ptr %addr, i32 %expected) #0 {\nentry:\n  %exp = alloca i32, align 4\n  store i32 %expected, ptr %exp, align 4\n  %r = call i32 @WaitOnAddress(ptr %addr, ptr %exp, i64 4, i32 -1)\n  ret i32 %r\n}\n", true))
                         let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
                         emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  %pkr_~n = call i32 @__blood_win_park_wait(ptr %pkp_~n, i32 ~1)\n", n, a, reg_ssa(fe, er))
                     }
                     ParkOp.WakeOne => {
-                        push_c_decls(mut fe.traps.sites, ["WakeByAddressSingle"])
+                        push_c_decls(mut fe.traps.sites, ["WakeByAddressSingle"], c.target)
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  call void @WakeByAddressSingle(ptr %pkp_~n)\n", n, a)
                     }
                     ParkOp.WakeAll => {
-                        push_c_decls(mut fe.traps.sites, ["WakeByAddressAll"])
+                        push_c_decls(mut fe.traps.sites, ["WakeByAddressAll"], c.target)
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  call void @WakeByAddressAll(ptr %pkp_~n)\n", n, a)
                     }
                 }
             } else {
-                push_c_decls(mut fe.traps.sites, ["syscall"])
+                push_c_decls(mut fe.traps.sites, ["syscall"], c.target)
                 let nr = if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { "98" } else { "202" }
                 match park_op {
                     ParkOp.Wait => {
@@ -485,15 +546,41 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
     }
 }
 
+priv const DARWIN_PARK_WAIT_CALL_IR: str =
+    "  %pkr_~n = call i32 @os_sync_wait_on_address(ptr %pkp_~n, i64 %pke_~n, i64 4, i32 0)\n"
+priv const DARWIN_PARK_WAKE_ANY_CALL_IR: str =
+    "  %pkr_~n = call i32 @os_sync_wake_by_address_any(ptr %pkp_~n, i64 4, i32 0)\n"
+priv const DARWIN_PARK_WAKE_ALL_CALL_IR: str =
+    "  %pkr_~n = call i32 @os_sync_wake_by_address_all(ptr %pkp_~n, i64 4, i32 0)\n"
+
 priv fn atom_width_ty(w: AtomWidth) -> (str, u64) {
     match w { AtomWidth.U8 => ("i8", 1), AtomWidth.U16 => ("i16", 2), AtomWidth.U32 => ("i32", 4), AtomWidth.U64 => ("i64", 8) }
+}
+
+/// The LLVM type and natural alignment of one volatile access. Exhaustive over
+/// `target_profile(target).arch` so any future 32-bit architecture that splits `i64` must decide
+/// `U64` explicitly (`Wasm32` has native `i64.load` and `i64.store`).
+priv fn volatile_width_ty(target: LlvmTarget, w: AtomWidth) -> (str, u64) fails { BodyGap } {
+    if !volatile_width_ok(target_profile(target).arch, w) {
+        fail BodyGap { reason: "a 64-bit volatile access is not one instruction on this target" }
+    }
+    atom_width_ty(w)
+}
+
+/// Whether `arch` lowers `w` as a single volatile access (exhaustive so new arches decide `U64`).
+priv fn volatile_width_ok(arch: TargetArch, w: AtomWidth) -> bool {
+    match w {
+        .U8 | .U16 | .U32 => true
+        .U64 => match arch {
+            .Aarch64 | .X86_64 | .Wasm32 => true
+        }
+    }
 }
 
 /// Stamped scratch buffers and lazy first-wins block-id index reused across [[block_dominates_with]]
 /// queries and atomic-ordering lookups for one immutable `BirFunction`.
 priv struct DomScratch {
-    seen: Vec<u32> = []
-    stamp: u32 = 0u32
+    seen: StampBuf = StampBuf.new()
     stack: Vec<u64> = []
     map_built: bool = false
     by_id: Map<u32, u64> = Map.new<u32, u64>()
@@ -501,21 +588,6 @@ priv struct DomScratch {
 
 @derive(Copy)
 priv struct ReachOutcome { hit_goal: bool, saw_skip: bool }
-
-priv fn dom_next_mark(mut sc: DomScratch, nb: u64) -> u32 {
-    if sc.seen.len() != nb {
-        sc.seen = Vec.filled<u32>(nb, 0u32)
-        sc.stamp = 1u32
-        return 1u32
-    }
-    if sc.stamp == std.u32.MAX {
-        for i in 0..nb { sc.seen[i] = 0u32 }
-        sc.stamp = 1u32
-        return 1u32
-    }
-    sc.stamp = sc.stamp + 1u32
-    sc.stamp
-}
 
 priv fn dom_block_index(f: BirFunction, id: u32, mut sc: DomScratch) -> Option<u64> {
     let i = id.to_u64()
@@ -536,16 +608,17 @@ priv fn dom_block_index(f: BirFunction, id: u32, mut sc: DomScratch) -> Option<u
 priv fn dom_push_succ(f: BirFunction, target: u32, skip: Option<u64>, mark: u32, mut sc: DomScratch, mut saw_skip: bool) {
     let Option.Some(si) = dom_block_index(f, target, mut sc) else { return }
     if skip is Option.Some(s) && si == s { saw_skip = true; return }
-    if sc.seen[si] != mark { sc.seen[si] = mark; sc.stack.push(si) }
+    if sc.seen.get(si) != mark { sc.seen.set(si, mark); sc.stack.push(si) }
 }
 
 priv fn dom_reach(f: BirFunction, from: u64, goal: u64, skip: Option<u64>, mut sc: DomScratch) -> ReachOutcome {
     if skip is Option.Some(s) && from == s { return ReachOutcome { hit_goal: false, saw_skip: true } }
     if from == goal { return ReachOutcome { hit_goal: true, saw_skip: false } }
-    let mark = dom_next_mark(mut sc, f.blocks.len())
+    let nb = f.blocks.len()
+    let mark = sc.seen.alloc(nb, 1u64, nb)
     sc.stack.clear()
     sc.stack.push(from)
-    sc.seen[from] = mark
+    sc.seen.set(from, mark)
     let saw_skip = false
     while sc.stack.len() > 0u64 {
         let cur = sc.stack.pop() ?? break
@@ -561,7 +634,7 @@ priv fn dom_reach(f: BirFunction, from: u64, goal: u64, skip: Option<u64>, mut s
             }
             BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
         }
-        if sc.seen[goal] == mark { return ReachOutcome { hit_goal: true, saw_skip } }
+        if sc.seen.get(goal) == mark { return ReachOutcome { hit_goal: true, saw_skip } }
     }
     ReachOutcome { hit_goal: false, saw_skip }
 }
@@ -588,11 +661,6 @@ priv fn block_dominates_cached(f: BirFunction, def_bi: u64, use_bi: u64, mut sc:
             d
         }
     }
-}
-
-priv fn block_dominates(f: BirFunction, def_bi: u64, use_bi: u64) -> bool {
-    let sc = DomScratch {}
-    block_dominates_with(f, def_bi, use_bi, mut sc)
 }
 
 priv fn atom_op_const_order(op: BirOp, reg: u32) -> Option<u64> {

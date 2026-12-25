@@ -363,9 +363,9 @@ priv struct BasicWalkPos {
     priv depth: u32
 }
 
-/// 128-bit set of active `stack` indices reached by a cached open walk (`TypeQ.Kind`,
-/// `TypeQ.Reference`, or `TypeQ.HasClosure`; `MAX_TYPE_DEPTH = 64` keeps normal stacks within
-/// `0..=64`; `overflow` disables open-cache insertion if exceeded).
+/// 128-bit set of active `stack` indices reached by a cached open walk (any `uses_open_cache`
+/// basic query or crossing walk; `MAX_TYPE_DEPTH = 64` keeps normal stacks within `0..=64`;
+/// `overflow` disables open-cache insertion if exceeded).
 @derive(Copy)
 priv struct AncMask {
     priv lo: u64
@@ -404,10 +404,10 @@ priv fn anc_highest(a: AncMask) -> u64 {
     if a.hi != 0u64 { 127u64 - a.hi.leading_zeros() } else { 63u64 - a.lo.leading_zeros() }
 }
 
-/// Call-local cache for `TypeQ.Kind` / `TypeQ.Reference` / `TypeQ.HasClosure` results that depend
-/// on active `stack` frames (`w.low < size` skips `tm_keep`). Never written into `TypeMemo.ans`;
-/// discarded when the outer walk returns, and `tm_walk_basic` allocates a fresh cache per query
-/// so queries never share one.
+/// Call-local cache entry for `uses_open_cache` basic queries and crossing walks whose result
+/// depends on active `stack` frames (`w.low < size` skips `tm_keep`). Never written into
+/// `TypeMemo.ans`; discarded when the outer walk returns, and `tm_walk_basic_sub` allocates a
+/// fresh cache per basic query (while crossing keys carry `CrossingQ` explicitly).
 @derive(Copy)
 priv struct OpenKindEntry {
     priv value: u8
@@ -422,22 +422,31 @@ priv struct OpenKindEntry {
 priv enum OpenKindKey {
     Node { key: ArgKey }
     Frame { id: u32 }
+    CrossingNode { q: CrossingQ, key: ArgKey }
+    CrossingFrame { q: CrossingQ, id: u32 }
 }
 
-/// Maximum `walk_basic_in` visits per outer `TypeQ.Kind` / `TypeQ.Reference` /
-/// `TypeQ.HasClosure` query (mirrors `MAX_CELL_CANON_STEPS`). Bounds exact stack-sensitive
-/// `MAX_TYPE_DEPTH` exploration on cyclic graphs whose back-edges target distinct sibling
-/// wrappers (so branch pops must evict
+/// Maximum node visits (incremented before cache lookup) per outer `uses_open_cache` basic or
+/// crossing type walk (mirrors `MAX_CELL_CANON_STEPS`). Bounds exact stack-sensitive
+/// `MAX_TYPE_DEPTH` exploration on cyclic
+/// graphs whose back-edges target distinct sibling wrappers (so branch pops must evict
 /// `OpenKindCache`), failing closed with `Feature.Budget` rather than hanging or masking an
 /// unresolved walk behind another refusal.
 priv const MAX_KIND_WALK_STEPS: u64 = 65536u64
 
-/// Queries that reuse the call-local `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget.
-/// `TypeQ.Kind`, `TypeQ.Reference`, and `TypeQ.HasClosure` are pure monotone max walks
-/// without early stop (`stop > max value`), so cached open entries never skip a later field's
-/// value or `Unsupported` refusal.
+/// Non-crossing `TypeQ` queries whose cycle edge returns below `stop` reuse the call-local
+/// `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget (`OwnsNonText`, `ImplicitCopy`, and `Packet`
+/// return `stop` directly on a cycle and short-circuit immediately, so they can never form an
+/// open entry with `value < stop` or branch exponentially on cycles). Insertions are gated on
+/// `value < stop`, so cached open subwalks always visited every field/variant without stopping
+/// early and never hide a later field's value or `Unsupported` refusal.
 @inline
-priv fn uses_open_cache(q: TypeQ) -> bool { q is TypeQ.Kind || q is TypeQ.HasClosure || q is TypeQ.Reference }
+priv fn uses_open_cache(q: TypeQ) -> bool {
+    match q {
+        .Kind | .Copy | .Linear | .Reference | .HasStr | .HasParam | .OwnsElements | .InlineCell | .OwnsStr | .HasClosure => true
+        .Portable | .Shareable | .Scoped | .OwnsNonText | .ImplicitCopy | .Packet => false
+    }
+}
 
 /// Owner-ordered Pareto-undominated entries on `(owner, guards, height)` per `OpenKindKey`.
 /// Each `buckets[owner]` is a superset of the keys currently holding an entry owned by that stack
@@ -447,7 +456,8 @@ priv fn uses_open_cache(q: TypeQ) -> bool { q is TypeQ.Kind || q is TypeQ.HasClo
 /// pushes are bounded by `2 * MAX_KIND_WALK_STEPS`, because a single uncached
 /// `TyNode.Named`/`TyNode.Variant` visit depending on an active ancestor calls `open_kind_put` at
 /// most twice (once for `OpenKindKey.Frame` in `tm_walk_nominal` and once for `OpenKindKey.Node`
-/// in `walk_basic_in`).
+/// in `walk_basic_in`, or likewise `OpenKindKey.CrossingFrame` and `OpenKindKey.CrossingNode` in
+/// crossing walks).
 priv struct OpenKindCache {
     priv entries: Map<OpenKindKey, Vec<OpenKindEntry>>
     priv buckets: Vec<Vec<OpenKindKey>>
@@ -582,10 +592,21 @@ priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: 
     let child_anc = open.cur_anc
     open.cur_anc = anc_or(prev_anc, child_anc)
     tm_keep(mut m, types, env, q, a, depth, stack.len(), w)
-    if uses_open_cache(q) {
+    if w.value < stop && uses_open_cache(q) {
         open_kind_put(mut open, OpenKindKey.Node { key: a }, depth, stack.len(), guards, w, child_anc)
     }
     w
+}
+
+/// Nested basic walk for a distinct `TypeQ` (e.g. `OwnsElements` querying `Kind`/`HasClosure` on
+/// a `Buf` element): keeps a separate `OpenKindCache` map while sharing `MAX_KIND_WALK_STEPS` and
+/// returning the active-stack ancestor mask reached by the subwalk so the caller's eviction
+/// owner stays exact.
+priv fn tm_walk_basic_sub(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, home: u32, t: blood.TyId, guards: u32, depth: u32, steps: u64) -> (Walked, AncMask, u64) fails { blood.Unsupported } {
+    let sub = open_kind_new()
+    sub.steps = steps
+    let w = walk_basic_in(g, types, env, node, q, mut m, mut stack, mut sub, home, t, guards, depth)?
+    (w, sub.cur_anc, sub.steps)
 }
 
 /// Walks a non-crossing `TypeQ` query from `(home, t)`. Crossing queries (`Portable`,
@@ -593,8 +614,7 @@ priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: 
 /// rejected with `own_malformed` before consulting or populating `TypeMemo`.
 priv fn tm_walk_basic(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
     if q is TypeQ.Portable | TypeQ.Shareable | TypeQ.Scoped { fail own_malformed(g.def_hash, node) }
-    let open = open_kind_new()
-    let w = walk_basic_in(g, types, env, node, q, mut m, mut stack, mut open, home, t, guards, depth)?
+    let (w, _, _) = tm_walk_basic_sub(g, types, env, node, q, mut m, mut stack, home, t, guards, depth, 0)?
     w
 }
 
@@ -658,7 +678,7 @@ priv fn tm_walk_node(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFra
                 return walked_join(walked_at(0, depth), if e.value == 2 { 2 } else { 0 }, e)
             }
             blood.TyNode.Param | blood.TyNode.Variant => return walked_at(2, depth)
-            blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => return walked_at(1, depth)
+            .Unit | .Bool | .Int | .Float | .Fn => return walked_at(1, depth)
             _ => ()
         }
     }
@@ -685,11 +705,8 @@ priv fn tm_walk_node(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFra
             TypeQ.Reference => walked_at(1, depth)
             _ => walked_at(0, depth)
         }
-        blood.TyNode.Fn => match q {
-            // Capture-free fn pointers own no storage, so TypeQ.Kind falls through to Bits (0).
-            TypeQ.Reference => walked_at(1, depth)
-            _ => walked_at(0, depth)
-        }
+        // Capture-free fn pointers own no storage and hold no borrow.
+        .Fn => walked_at(0, depth)
         blood.TyNode.Closure => match q {
             TypeQ.Copy => fail own_gap(ctx.g.def_hash, ctx.node, blood.Feature.Closure)
             TypeQ.Reference | TypeQ.ImplicitCopy | TypeQ.HasClosure => walked_at(1, depth)
@@ -706,11 +723,15 @@ priv fn tm_walk_node(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFra
         }
         blood.TyNode.Buf { elem } => if q is TypeQ.InlineCell { walked_at(0, depth) }
         else if q is TypeQ.OwnsElements {
-            let k = tm_walk_basic(ctx.g, ctx.types, ctx.env, ctx.node, TypeQ.Kind, mut m, mut stack, a.home, elem, guards + 1, depth + 1)?
+            let (k, k_anc, k_steps) = tm_walk_basic_sub(ctx.g, ctx.types, ctx.env, ctx.node, .Kind, mut m, mut stack, a.home, elem, guards + 1, depth + 1, open.steps)?
+            open.steps = k_steps
+            open.cur_anc = anc_or(open.cur_anc, k_anc)
             if k.value > 0 {
                 walked_join(walked_at(0, depth), 1, k)
             } else {
-                let hc = tm_walk_basic(ctx.g, ctx.types, ctx.env, ctx.node, TypeQ.HasClosure, mut m, mut stack, a.home, elem, guards + 1, depth + 1)?
+                let (hc, hc_anc, hc_steps) = tm_walk_basic_sub(ctx.g, ctx.types, ctx.env, ctx.node, .HasClosure, mut m, mut stack, a.home, elem, guards + 1, depth + 1, open.steps)?
+                open.steps = hc_steps
+                open.cur_anc = anc_or(open.cur_anc, hc_anc)
                 let joined = walked_join(k, if hc.value > 0 { 1 } else { 0 }, hc)
                 walked_join(walked_at(0, depth), joined.value, joined)
             }
@@ -828,7 +849,9 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
         let nom_anc = anc_clear(open.cur_anc, saved)
         open.cur_anc = anc_or(prev_anc, nom_anc)
         open_kind_evict(mut open, saved)
-        open_kind_put(mut open, OpenKindKey.Frame { id }, depth, saved, guards, out, nom_anc)
+        if out.value < ctx.stop {
+            open_kind_put(mut open, .Frame { id }, depth, saved, guards, out, nom_anc)
+        }
     }
     out
 }

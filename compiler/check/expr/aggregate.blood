@@ -216,8 +216,8 @@ pub fn agg_field_of(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
         blood.TyNode.Array { len, .. } => {
             if name != "len" { fail agg_name_error(at, blood.Code.UnknownField, name) }
             let word = index_ty(mut s, at)?
-            // The array's own code already ran; a place it names is not read.
-            if v_is_dead(s, b) { v_dead(mut s, word, r.expr) } else { v_lit(mut s, len.to_u64(), word, r.expr)? }
+            // The array's own code already ran; only lazy index steps still need a bounds check.
+            if !agg_check_indexed_base(env, mut s, read, bt, at)? { v_dead(mut s, word, r.expr) } else { v_lit(mut s, len.to_u64(), word, r.expr)? }
         }
         blood.TyNode.Tuple { items } => {
             let i = agg_tuple_index(name, items.len(), at)?
@@ -235,18 +235,51 @@ pub fn agg_field_of(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
     }
 }
 
+/// Force the bounds check of a lazy indexed base whose value is not otherwise read. View-typed
+/// elements are read directly; every other base is reduced to a local-rooted place (staging any
+/// non-addressable, moved, or intermediate-view root into a local) and lent in place so non-Copy,
+/// linear, and `@interior_mut` elements are neither copied nor moved. Returns `false` if dead.
+priv fn agg_check_indexed_base(env: Env, mut s: State, n: u32, elem: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if v_is_dead(s, n) || s.b.is_dead() { return false }
+    let roots: Vec<u32> = []
+    if v_lazy_walk(s, n, mut roots).len() == 0 { return true }
+    let rev: Vec<VStep> = []
+    let cur = n
+    let root_local: Option<u32> = loop (steps: u64 = 0) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break .None }
+        let ct = node_ty(mut s, cur)?
+        if v_view_elem(s, ct) is .Some { break .None }
+        match s.vals[cur.to_u64()].shape {
+            .Place { local, path } => { let k = path.len(); while k > 0 { k -= 1; rev.push(path[k]) }; break .Some(local) }
+            .Use { place, access: .View, copy: false } => { cur = place; continue(steps + 1) }
+            .Project { base, path } if !v_is_lend(env, s, cur) => { let k = path.len(); while k > 0 { k -= 1; rev.push(path[k]) }; cur = base; continue(steps + 1) }
+            .Get { buffer, at: idx } => { rev.push(.Index { at: idx, ty: ct }); cur = buffer; continue(steps + 1) }
+            _ => break .None
+        }
+    }
+    let local = match root_local {
+        .Some(l) => l
+        .None => {
+            if !rev.any({ st => st is .Index }) { return v_value(env, mut s, cur)? is .Some }
+            let l = new_view_local(mut s, node_ty(mut s, cur)?)
+            if !v_bind(env, mut s, l, cur)? { return false }
+            l
+        }
+    }
+    rev.reverse()
+    let start = v_local_place(mut s, local)?
+    let .Some(raw) = v_path(env, mut s, start, rev)? else { return false }
+    let place = v_deref_to(env, mut s, raw, elem)
+    let view_ty = ty(mut s, .View { elem }, at)?
+    v_at_val(mut s, n)
+    let _ = v_lend_site(mut s, place, view_ty)?
+    true
+}
+
 priv fn agg_named_field(env: Env, mut s: State, r: Request, b: u32, slot: blood.SlotPath, sig: blood.Sig, sub: Subst, name: str, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
     match sig.node {
         blood.SigNode.Struct { fields, repr, .. } => {
-            let i = agg_member(env, fields, slot, name, at, blood.Code.UnknownField, AggFieldAccess.Read)?
-            if fields[i].private && agg_read_sealed(env, slot, at)? {
-                // Only attach a standard library name as accessor evidence for its own package.
-                if !provide_row_trusted(env, slot, true) { fail agg_name_error(at, blood.Code.SealedFieldRead, name) }
-                fail reject(at, blood.Code.SealedFieldRead, [
-                    .Word { text: name.clone() },
-                    .Word { text: agg_owner_text(env, slot, at)? },
-                ])
-            }
+            let i = agg_read_member(env, fields, slot, name, at)?
             let is_union = repr is blood.StructRepr.Union
             if is_union { agg_union_access(env, s, r, slot, sig, fields[i].ty, name, at)? }
             let t = import_inst(env, mut s, sig.types, slot, fields[i].ty, sub, at)?
@@ -273,34 +306,84 @@ pub fn agg_union_access(env: Env, s: State, r: Request, slot: blood.SlotPath, si
         union_field_exact(env.sigs, std.u32.MAX, sig.types, ty)
     }
     if exact { return }
-    for entry in r.provided {
-        if agg_has_unsafe(env, s, r, entry.path, at)? { return }
-    }
-    if !r.in_plain_fn && env.own.node is blood.SigNode.Fn { needs, .. } {
-        for q in needs { if agg_has_unsafe(env, s, r, q, at)? { return } }
+    if agg_union_unsafe(env, s, r, at)? {
+        if env_own_pkg_id(env) is .None {
+            let seen_types = Set.new<u64>()
+            agg_union_read_fields(env, slot, sig.types, ty, mut seen_types, at)?
+        }
+        return
     }
     fail agg_name_error(at, blood.Code.UnsupportedType, "`${name}` is a @repr(C, union) member whose type has bit patterns that are no value of it, and its bytes are whatever member C last wrote: declare `needs { std.Unsafe }`, or read a fixed-width number member")
 }
 
+priv fn agg_union_unsafe(
+    env: Env, s: State, r: Request, at: blood.Site,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
+    for entry in r.provided {
+        if agg_has_unsafe(env, s, r, entry.path, at)? { return true }
+    }
+    if !r.in_plain_fn && env.own.node is blood.SigNode.Fn { needs, .. } {
+        for q in needs { if agg_has_unsafe(env, s, r, q, at)? { return true } }
+    }
+    false
+}
+
 priv fn agg_has_unsafe(env: Env, s: State, r: Request, path: blood.SlotPath, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
-    if !provide_is_std_unsafe(env, path, at)? { return false }
+    if !provide_is_std_unsafe(env, path, at)? || !provide_row_trusted(env, path, true) { return false }
     provide_require(env, s, r, path, at)?
     true
 }
 
-/// A `priv` field of a type bound into std or the compiler is read only from those trees
-/// (`privacy_name_realm`): an application file reads `std.Vec`'s length through its functions,
-/// never its `priv` buffer, whatever namespace it claims. Inside one realm a `priv` field stays
-/// readable; sealing guards building, destructuring and writing it. A body whose file the caller
-/// cannot name (fixtures, a stub) is not judged here.
+/// Reading a `priv` field requires the declaring package, across its namespaces. The vouched
+/// standard library and compiler also share reads with each other, never with user packages.
+/// An impl's `Self` belongs to the implemented type, not the impl's package.
 priv fn agg_read_sealed(env: Env, slot: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
-    if env.path == "" || slot.slots.len() == 0 { return false }
-    let row = row_of(env, slot, at)?
-    if row < env.sigs.names.len() {
-        !blood.resolve.privacy_name_realm_trusted(env.path, env.home, env.sigs.names[row], env.trust)
-    } else {
-        !blood.resolve.privacy_name_realm_trusted(env.path, env.home, "", env.trust)
+    let .Some(own) = env_own_pkg_id(env) else { return true }
+    if slot.slots.len() == 0 {
+        if env.d.kind is .Struct { .. } | .Enum { .. }
+            && env.own.node is .Struct { .. } | .Enum { .. }
+        {
+            return false
+        }
+        let .Some(owner) = assign_self_path(env) else { return true }
+        if owner.slots.len() == 0 { return true }
+        return agg_read_sealed(env, owner, at)?
     }
+    let row = row_of(env, slot, at)?
+    // An unnamed row has no authority, even in the root package (both can have the empty-root id).
+    if env_row_ns(env, row) is .None { return true }
+    let platform_name = row < env.sigs.names.len() && blood.resolve.realm_name(env.sigs.names[row])
+    let same = assign_same_pkg(env, row)
+    if same && !platform_name { return false }
+    let platform = match provide_env_trust(env) {
+        .Some(.Std) => own == blood.PackageId.of_root("std")
+        .Some(.Compiler) => own == blood.PackageId.of_root("compiler")
+        _ => false
+    }
+    !(platform && provide_platform_home(env) && (same || provide_row_trusted(env, slot, true) || provide_row_trusted(env, slot, false)))
+}
+
+/// Look up `name` in `fields` for a read (omitting sealed `priv` fields from `UnknownField`
+/// suggestions) and reject reading a sealed `priv` field with `SealedFieldRead`.
+priv fn agg_read_member(
+    env: Env, fields: Vec<blood.SigField>, slot: blood.SlotPath, name: str, at: blood.Site,
+) -> u64 fails { blood.Rejected, blood.Unsupported } {
+    let i = agg_member(env, fields, slot, name, at, .UnknownField, .Read)?
+    agg_check_field_read(env, slot, fields[i], at)?
+    i
+}
+
+/// Check an explicit field read or an implicit projection such as an arena index's raw word.
+priv fn agg_check_field_read(
+    env: Env, slot: blood.SlotPath, field: blood.SigField, at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    if !field.private || !agg_read_sealed(env, slot, at)? { return }
+    // Only attach a standard library name as accessor evidence for its own package.
+    if !std_backing_vouched(env, slot) { fail agg_name_error(at, blood.Code.SealedFieldRead, field.name) }
+    fail reject(at, blood.Code.SealedFieldRead, [
+        .Word { text: field.name.clone() },
+        .Word { text: agg_owner_text(env, slot, at)? },
+    ])
 }
 
 /// A `priv` field is built only at its type's own home namespace (`privacy_at_home`): two
@@ -313,7 +396,7 @@ priv fn agg_build_sealed(env: Env, slot: blood.SlotPath, at: blood.Site) -> bool
     !(assign_same_pkg(env, row) && blood.resolve.privacy_at_home(env.own_ns, env_row_ns(env, row)) && blood.resolve.privacy_name_realm_trusted(env.path, env.home, target, env.trust))
 }
 
-/// Whether a `priv` field of `owner` is sealed for `access`: reads follow the realm rule, writes
+/// Whether a `priv` field of `owner` is sealed for `access`: reads follow the package rule, writes
 /// require the type's home, and builds require its home namespace.
 priv fn agg_field_sealed(env: Env, owner: blood.SlotPath, at: blood.Site, access: AggFieldAccess) -> bool fails { blood.Unsupported } {
     match access {
@@ -403,25 +486,185 @@ pub fn agg_default(env: Env, mut s: State, r: Request, owner_path: blood.SlotPat
     agg_default_owner(env, mut s, r, DefaultOwner { path: owner_path, sig: owner_sig, sub }, id, expected, limit)?
 }
 
+/// Borrow an array default into a slice slot at a `.View` site when either side is still open,
+/// deferring the `coerce_view` gap until element types close.
+priv fn agg_defer_open_slice(
+    env: Env,
+    mut s: State,
+    n: u32,
+    expected: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let want = elab_head(mut s, expected)
+    let .Slice { elem: raw_want_elem } = pat_node(s.b.g.types, want, at)? else { return n }
+    let got = node_ty(mut s, n)?
+    let got_head = elab_head(mut s, got)
+    if !ty_open(mut s, want) && !ty_open(mut s, got) { return n }
+    let .Array { elem: raw_got_elem, .. } = pat_node(s.b.g.types, got_head, at)? else { return n }
+    let want_elem = below(want, raw_want_elem, at)?
+    let got_elem = below(got_head, raw_got_elem, at)?
+    elab_unify_cty(env, mut s, want_elem, got_elem, .Exact, .Slot { site: at }, .TypeMismatch)?
+    if elab_try_zonk(mut s, want)? is .Some(closed_want) && !node_open(mut s, n)? {
+        elab_settle_place_ty(mut s, n)?
+        return coerce_view(env, mut s, n, closed_want, .View, origin)?
+    }
+    if s.b.is_dead() || v_is_dead(s, n) { return v_dead(mut s, want, origin) }
+    elab_defer_coerce(mut s, n, want, .View, .View, origin)?
+}
+
 priv fn agg_default_owner(env: Env, mut s: State, r: Request, owner: DefaultOwner, id: u32, expected: blood.TyId, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let n = agg_default_value_owner(env, mut s, r, owner, id, Option.Some(expected), limit)?
-    let n = refine_read(env, mut s, n, expected, blood.Binder.View, r.expr)?
-    expect_node(env, mut s, n, expected, site(r.expr), blood.Code.TypeMismatch)?
+    let at = site(r.expr)
+    let mode: Mode = .Check { expected, origin: .Slot { site: at } }
+    let n = agg_default_value_owner(env, mut s, r, owner, id, mode, .View, limit)?
+    // A signed default bypasses expr_enter; settle and borrow it like a written field.
+    let n = expr_finish_step(env, mut s, mode, r.expr, n)?
+    let n = agg_defer_open_slice(env, mut s, n, expected, r.expr)?
+    let n = if field_default_prove(env, mut s, n, expected, r.expr)? is .Some(proved) {
+        proved
+    } else {
+        refine_read(env, mut s, n, expected, .View, r.expr)?
+    }
+    expect_node(env, mut s, n, expected, at, .TypeMismatch)?
+    let want_head = elab_head(mut s, expected)
+    let got_ty = node_ty(mut s, n)?
+    let got_head = elab_head(mut s, got_ty)
+    if pat_node(s.b.g.types, want_head, at)? is .View
+        && !(pat_node(s.b.g.types, got_head, at)? is .View)
+    {
+        if elab_try_zonk(mut s, expected)? is .Some(closed_want) && !ty_open(mut s, got_ty) {
+            elab_settle_place_ty(mut s, n)?
+            return coerce_view(env, mut s, n, closed_want, .View, r.expr)?
+        }
+        if !s.b.is_dead() && !v_is_dead(s, n) {
+            return elab_defer_coerce(mut s, n, want_head, .View, .View, r.expr)?
+        }
+    }
     n
 }
 
-pub fn agg_default_value(env: Env, mut s: State, r: Request, owner_path: blood.SlotPath, owner_sig: blood.Sig, sub: Subst, id: u32, hint: Option<blood.TyId>, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    agg_default_value_owner(env, mut s, r, DefaultOwner { path: owner_path, sig: owner_sig, sub }, id, hint, limit)?
+pub fn agg_default_value(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    sub: Subst,
+    id: u32,
+    mode: Mode,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    agg_default_value_for(env, mut s, r, owner_path, owner_sig, sub, id, mode, .View, limit)?
 }
 
-priv fn agg_default_value_owner(env: Env, mut s: State, r: Request, owner: DefaultOwner, id: u32, hint: Option<blood.TyId>, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
+/// Materialize a stored default for a caller-supplied binding convention so `move` parameters do
+/// not defer-borrow an open empty `[]` into a slice.
+priv fn agg_default_value_for(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    sub: Subst,
+    id: u32,
+    mode: Mode,
+    access: blood.Binder,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let owner = DefaultOwner { path: owner_path, sig: owner_sig, sub }
+    agg_default_value_owner(env, mut s, r, owner, id, mode, access, limit)?
+}
+
+/// Whether stored `SigValue` `id` (below `limit`) in `owner_sig.values` is a bare untyped scalar
+/// literal or a result-linked generic call whose matching arguments are open literals. Strictly
+/// decreasing indices (`arg < call`) bound the walk in O(visited + edges) time without cycles.
+priv fn sig_value_is_open_lit(
+    env: Env,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    root: u32,
+    limit: u64,
+) -> bool {
+    let n = owner_sig.values.len()
+    if root.to_u64() >= limit || root.to_u64() >= n { return false }
+    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
+    let stack: Vec<(u32, u64)> = [(root, limit)]
+    while stack.len() > 0 {
+        let (id, bound) = stack.pop() ?? break
+        let iu = id.to_u64()
+        if iu >= bound || iu >= n { return false }
+        if (sparse_id_get(seen, iu) ?? .Unseen) is .Done { continue }
+        sparse_id_set(mut seen, iu, .Done)
+        match owner_sig.values[iu] {
+            .Lit { lit: .Int { .. } | .Float { .. } | .Char { .. } } => ()
+            .Call { callee, args } => {
+                let indices_opt: Option<Vec<u64>> = try {
+                    let path = rebase(env, owner_path, callee, .Whole)?
+                    if path.slots.len() != 1 { .None } else {
+                        let sig = nominal_sig_view(env, path, .Whole)?
+                        scalar_sig_result_param_indices(sig, args.len())
+                    }
+                } catch {
+                    blood.Unsupported { .. } => .None
+                }
+                let .Some(indices) = indices_opt else { return false }
+                for k in indices { stack.push((args[k], iu)) }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Select an open `Mode.Check` expectation for a stored `SigValue` argument filling an open
+/// generic parameter in `agg_default_call` or `provide_step_call`.
+priv fn sig_value_arg_mode(
+    env: Env,
+    mut s: State,
+    owner_path: blood.SlotPath,
+    owner_sig: blood.Sig,
+    t: Target,
+    mut inf: Infer,
+    p: blood.SigParam,
+    hint: Option<blood.TyId>,
+    arg_id: u32,
+    limit: u64,
+    index: u64,
+    at: blood.Site,
+) -> Mode fails { blood.Unsupported } {
+    let origin: ExpectOrigin = .Param { site: at, index: index.to_u32() }
+    match hint {
+        .Some(h) => .Check { expected: h, origin }
+        .None => if !(p.binder is .Mut)
+            && infer_slot_accepts_open_lit(t.sig, inf, p.ty)
+            && sig_value_is_open_lit(env, owner_path, owner_sig, arg_id, limit)
+        {
+            .Check { expected: infer_param_cty(env, mut s, mut inf, t.sig, t.path, p.ty, origin)?, origin }
+        } else {
+            .Synth
+        }
+    }
+}
+
+priv fn agg_default_value_owner(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner: DefaultOwner,
+    id: u32,
+    mode: Mode,
+    access: blood.Binder,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     if id.to_u64() >= limit || id.to_u64() >= owner.sig.values.len() { fail missing(at, blood.Construct.Malformed) }
+    // Preserve open structural expectations (e.g. `Vec<?0>` for omitted `items: Vec<T> = []`).
+    let hint = Mode.expected(mode)
     match owner.sig.values[id.to_u64()] {
-        blood.SigValue.Lit { lit } => match lit {
-            blood.SigLit.Int { high, low } => scalar_bare_lit(env, mut s, std.meta.Literal.Int { high, low }, child(r, r.expr, hint))?
-            blood.SigLit.Float { bits } => scalar_bare_lit(env, mut s, std.meta.Literal.Float { bits }, child(r, r.expr, hint))?
-            blood.SigLit.Char { code } => scalar_bare_lit(env, mut s, std.meta.Literal.Char { code }, child(r, r.expr, hint))?
+        .Lit { lit } => match lit {
+            .Int { high, low } => scalar_bare_lit(env, mut s, .Int { high, low }, child_mode(r, r.expr, mode))?
+            .Float { bits } => scalar_bare_lit(env, mut s, .Float { bits }, child_mode(r, r.expr, mode))?
+            .Char { code } => scalar_bare_lit(env, mut s, .Char { code }, child_mode(r, r.expr, mode))?
             blood.SigLit.Typed { ty: t, bits } => {
                 let t = import_inst(env, mut s, owner.sig.types, owner.path, t, owner.sub, at)?
                 v_lit(mut s, bits, t, r.expr)?
@@ -430,7 +673,10 @@ priv fn agg_default_value_owner(env: Env, mut s: State, r: Request, owner: Defau
         blood.SigValue.Bool { value } => scalar_lit(env, mut s, std.meta.Literal.Bool { value }, child(r, r.expr, hint))?
         blood.SigValue.Unit => scalar_lit(env, mut s, std.meta.Literal.Unit, child(r, r.expr, hint))?
         blood.SigValue.Text { value } => scalar_lit(env, mut s, std.meta.Literal.Str { value: value.clone() }, child(r, r.expr, hint))?
-        blood.SigValue.List { items } => agg_default_list(env, mut s, r, owner, items, hint ?? fail missing(at, blood.Construct.FieldDefault), id.to_u64())?
+        blood.SigValue.List { items } => {
+            let want = hint ?? fail missing(at, blood.Construct.FieldDefault)
+            agg_default_list(env, mut s, r, owner, items, want, access, id.to_u64())?
+        }
         blood.SigValue.MakeStruct { ty: t, fields } => agg_default_make(env, mut s, r, owner, t, fields, Option.None, hint, id.to_u64())?
         blood.SigValue.MakeEnum { ty: t, variant, fields } => agg_default_make(env, mut s, r, owner, t, fields, Option.Some(variant), hint, id.to_u64())?
         blood.SigValue.Const { path } => agg_default_const(env, mut s, r, owner.path, path)?
@@ -441,9 +687,9 @@ priv fn agg_default_value_owner(env: Env, mut s: State, r: Request, owner: Defau
             let buffer = ty(mut s, blood.TyNode.Buf { elem }, at)?
             v_intrinsic_vals(env, mut s, "buf_new", [], [], buffer, r.expr)?
         }
-        blood.SigValue.Call { callee, args } => agg_default_call(env, mut s, child(r, r.expr, hint), owner, callee, args, id.to_u64())?
-        // A layer's state is a provider's local: only a step's call there reads one (`provide_step_call`).
-        blood.SigValue.State => fail missing(at, blood.Construct.FieldDefault)
+        .Call { callee, args } => agg_default_call(env, mut s, child_mode(r, r.expr, mode), owner, callee, args, id.to_u64())?
+        // Layer state and message assertions are materialized only in a provider's step.
+        .State { .. } | .AssertMessage { .. } => fail missing(at, .FieldDefault)
     }
 }
 
@@ -467,8 +713,14 @@ priv fn agg_default_call(env: Env, mut s: State, r: Request, owner: DefaultOwner
                         blood.DiagArg.Conv { b: p.binder }, blood.DiagArg.Conv { b: blood.Binder.Move }])
                 }
                 let hint = infer_hint(env, mut s, t.sig, t.path, inf, p.ty, at)?
+                let arg_mode = sig_value_arg_mode(env, mut s, owner.path, owner.sig, t, mut inf, p, hint, args[i], limit, i, at)?
                 let m = v_mark(s)
-                let n = agg_default_value_owner(env, mut s, r, owner, args[i], hint, limit)?
+                let n = if p.binder is .View && call_sig_site_arg(env, mut s, t, i, owner.path, owner.sig, args[i], limit, r.expr)? is .Some(filled) { filled }
+                    else {
+                        agg_default_value_owner(
+                            env, mut s, r, owner, args[i], arg_mode, p.binder, limit,
+                        )?
+                    }
                 if p.binder is blood.Binder.Move && owner.sig.values[args[i].to_u64()] is blood.SigValue.Const {
                     let vt = known_ty(mut s, n, at)?
                     let cut = ty_cut(s)
@@ -481,7 +733,15 @@ priv fn agg_default_call(env: Env, mut s: State, r: Request, owner: DefaultOwner
                 }
                 checked.push(call_arg_checked(env, mut s, r, t, mut inf, p, m, n, p.binder, hint, r.expr)?)
             }
-            fn_call_finish(env, mut s, r, t, inf, checked)?
+            // Default-value calls have no AST node of their own and reuse the outer `r.expr`
+            // for diagnostics and CFG spans, so suppress `SealPatch` writes (including any
+            // deferred `PendingCall` queued by `fn_call_finish`).
+            s.elab.suppress_patches += 1
+            let res = try { fn_call_finish(env, mut s, r, t, inf, checked)? } catch {
+                err => { s.elab.suppress_patches -= 1; fail err }
+            }
+            s.elab.suppress_patches -= 1
+            res
         }
         _ => fail missing(at, blood.Construct.FieldDefault)
     }
@@ -489,15 +749,24 @@ priv fn agg_default_call(env: Env, mut s: State, r: Request, owner: DefaultOwner
 
 priv fn agg_default_repeat(env: Env, mut s: State, r: Request, owner: DefaultOwner, len: u32, item: u32, expected: blood.TyId, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
-    let elem = match pat_node(s.b.g.types, expected, at)? {
+    let want = elab_try_zonk(mut s, expected)? ?? elab_head(mut s, expected)
+    let elem = match pat_node(s.b.g.types, want, at)? {
         blood.TyNode.Array { elem, len: count } => {
             if count != len {
                 let found = ty(mut s, blood.TyNode.Array { elem, len }, at)?
-                fail reject_mismatch(s.b.g.types, at, expected, found)
+                fail reject_mismatch(s.b.g.types, at, want, found)
             }
-            below(expected, elem, at)?
+            below(want, elem, at)?
         }
-        _ => fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "a `[x; n]` default fills only an array field" }, blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, expected) }])
+        blood.TyNode.Slice { elem } => below(want, elem, at)?
+        _ => fail reject(
+            at,
+            .TypeMismatch,
+            [
+                .Word { text: "a `[x; n]` default fills only an array or slice" },
+                .Ty { ty: blood.detach_ty(s.b.g.types, want) },
+            ],
+        )
     }
     agg_concrete(env, s.b.g.types, elem, at)?
     let value = agg_default_owner(env, mut s, r, owner, item, elem, limit)?
@@ -505,21 +774,56 @@ priv fn agg_default_repeat(env: Env, mut s: State, r: Request, owner: DefaultOwn
     build_repeat(env, mut s, r, len, array, value)?
 }
 
-priv fn agg_default_list(env: Env, mut s: State, r: Request, owner: DefaultOwner, items: Vec<u32>, expected: blood.TyId, limit: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
+priv fn agg_default_list(
+    env: Env,
+    mut s: State,
+    r: Request,
+    owner: DefaultOwner,
+    items: Vec<u32>,
+    expected: blood.TyId,
+    access: blood.Binder,
+    limit: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
-    let elem = match s.b.g.types.nodes[blood.Ordinal.index(expected)] {
+    let closed = elab_try_zonk(mut s, expected)?
+    let want = closed ?? elab_head(mut s, expected)
+    // A slice borrows an array of the literal's length, including zero.
+    let target = match pat_node(s.b.g.types, want, at)? {
+        .Slice { elem } => {
+            let elem = below(want, elem, at)?
+            if access is .View && closed is .None && items.len() == 0 {
+                agg_concrete(env, s.b.g.types, elem, at)?
+                if s.b.is_dead() { return v_dead(mut s, want, r.expr) }
+                let mode: Mode = .Check { expected: want, origin: .Slot { site: at } }
+                // Default values reuse the outer `r.expr`, so suppress `SealPatch` writes.
+                s.elab.suppress_patches += 1
+                let node = try {
+                    elab_defer_empty(env, mut s, child_mode(r, r.expr, mode))?
+                } catch {
+                    err => { s.elab.suppress_patches -= 1; fail err }
+                }
+                s.elab.suppress_patches -= 1
+                let t = node_ty(mut s, node)?
+                elab_unify_cty(env, mut s, want, t, .Exact, .Slot { site: at }, .TypeMismatch)?
+                return node
+            }
+            ty(mut s, .Array { elem, len: items.len().to_u32() }, at)?
+        }
+        _ => want
+    }
+    let elem = match s.b.g.types.nodes[blood.Ordinal.index(target)] {
         blood.TyNode.Array { elem, len } => {
             if len.to_u64() != items.len() {
                 let found = ty(mut s, blood.TyNode.Array { elem, len: items.len().to_u32() }, at)?
-                fail reject_mismatch(s.b.g.types, at, expected, found)
+                fail reject_mismatch(s.b.g.types, at, want, found)
             }
             elem
         }
-        _ => std_vec(env, s, expected, at)? ?? fail missing(at, blood.Construct.FieldDefault)
+        _ => std_vec(env, s, want, at)? ?? fail missing(at, blood.Construct.FieldDefault)
     }
     agg_concrete(env, s.b.g.types, elem, at)?
     let values: Vec<u32> = [agg_default_owner(env, mut s, r, owner, id, elem, limit)? for id in items]
-    v_make_vals(env, mut s, blood.cfg.Shape.Array, values, [], expected, r.expr)?
+    build_list(env, mut s, values, target, r.expr)?
 }
 
 priv fn agg_default_make_sig(env: Env, mut s: State, r: Request, build: DefaultBuild) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -585,14 +889,44 @@ priv fn agg_default_const(env: Env, mut s: State, r: Request, owner_path: blood.
     agg_default_const_sig(env, mut s, r, callee, rebased, nominal_sig_view(env, rebased, at)?, at)?
 }
 
+priv fn agg_concrete_node(env: Env, n: blood.TyNode, at: blood.Site) fails { blood.Unsupported } {
+    if n is .Named { slot, args } && args.len() != nominal_generics_len(env, slot, at)? {
+        fail gap(at, .Generics)
+    }
+}
+
+/// Checks that every nominal type reachable from `t` carries its declared generic arity.
+/// Leaf and single-child chains stay allocation-free; branching types deduplicate shared
+/// DAG nodes in `O(V + E)` while preserving left-to-right DFS error order.
 pub fn agg_concrete(env: Env, ts: blood.Types, t: blood.TyId, at: blood.Site) fails { blood.Unsupported } {
-    if blood.Ordinal.index(t) >= ts.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-    let n = ts.nodes[blood.Ordinal.index(t)]
-    if n is blood.TyNode.Named { slot, args } { if args.len() != nominal_generics_len(env, slot, at)? { fail gap(at, blood.Feature.Generics) } }
-    let ci: u64 = 0
-    while blood.ty_child_at(n, ci) is .Some(c) {
-        agg_concrete(env, ts, below(t, c, at)?, at)?
-        ci += 1
+    let cur = t
+    loop {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= ts.nodes.len() { fail missing(at, .Malformed) }
+        let n = ts.nodes[idx]
+        agg_concrete_node(env, n, at)?
+        let .Some(c0) = blood.ty_child_at(n, 0) else { return }
+        if blood.ty_child_at(n, 1) is .Some { break }
+        cur = below(cur, c0, at)?
+    }
+    let seen = Set.new<u64>()
+    let stack: Vec<(blood.TyId, u64)> = [(cur, 0)]
+    while stack.len() != 0 {
+        let top = stack.len() - 1
+        let (parent, ci) = stack[top]
+        let .Some(raw) = blood.ty_child_at(ts.nodes[blood.Ordinal.index(parent)], ci) else {
+            let _ = stack.pop() ?? break
+            continue
+        }
+        stack[top] = (parent, ci + 1)
+        let child = below(parent, raw, at)?
+        let k = blood.Ordinal.index(child)
+        let cn = ts.nodes[k]
+        let has_child = blood.ty_child_at(cn, 0) is .Some
+        if !(cn is .Named) && !has_child { continue }
+        if !seen.insert(k) { continue }
+        agg_concrete_node(env, cn, at)?
+        if has_child { stack.push((child, 0)) }
     }
 }
 
@@ -640,26 +974,91 @@ pub fn agg_update_field(mut s: State, base: AggUpdate, index: u32, t: blood.TyId
     v_new(mut s, VShape.Use { place, access: blood.Binder.View, copy: base.copy }, t, e)
 }
 
-pub fn agg_update_named(env: Env, mut s: State, r: Request, e: std.meta.Expr, result: blood.TyId) -> Option<AggUpdate> fails { blood.Rejected, blood.Unsupported } {
+priv enum AggBasePending {
+    Unchecked
+    Named { mark: CMark, update: AggUpdate }
+    Expr { mark: CMark, node: u32 }
+}
+
+/// Resolve a `Local` or `Param` update base to its local index, visiting `e` exactly once.
+priv fn agg_update_named_local(
+    env: Env, mut s: State, r: Request, e: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected } {
+    if e.id >= env.d.exprs.len() { return .None }
     let at = site(e)
-    let goal = UnifyGoal { code: blood.Code.TypeMismatch, rel: Rel.Write, origin: ExpectOrigin.Slot { site: at } }
     match env.d.exprs[e.id] {
         std.meta.ExprNode.Local { name } => {
             visit_expr(mut s, e)?
-            let l = local(r.scope, name, at)?
-            let got = known_local_ty(mut s, l, at)?
-            unify_rel(env, s.b.g.types, TyPair { left: result, right: got }, goal)?
-            Option<AggUpdate>.Some(AggUpdate { local: l, path: [], copy: false })
+            .Some(local(r.scope, name, at)?)
         }
         std.meta.ExprNode.Param { index } => {
             visit_expr(mut s, e)?
-            if index >= s.param_count { fail reject(at, blood.Code.UnboundName, [blood.DiagArg.Num { n: index.to_u64() }]) }
-            let got = known_local_ty(mut s, index, at)?
-            unify_rel(env, s.b.g.types, TyPair { left: result, right: got }, goal)?
-            Option<AggUpdate>.Some(AggUpdate { local: index, path: [], copy: false })
+            if index >= s.param_count {
+                fail reject(at, .UnboundName, [.Num { n: index.to_u64() }])
+            }
+            .Some(index)
         }
-        _ => Option<AggUpdate>.None
+        _ => .None
     }
+}
+
+/// Seed open generic slots from a direct `Local`/`Param` base via `fill_nominal_from_open` without
+/// visiting `e` or emitting IR, so overridden fields see concrete types and link open base vars
+/// while keeping written-fields-before-base order. Non-local bases are checked after written fields
+/// in `agg_check_open_base`.
+priv fn agg_seed_update_base(
+    env: Env, mut s: State, r: Request, owner: Target, mut pending: Infer,
+    e: std.meta.Expr, at: blood.Site,
+) fails { blood.Unsupported } {
+    if !pending.open() || e.id >= env.d.exprs.len() { return }
+    let id: u32 = match env.d.exprs[e.id] {
+        std.meta.ExprNode.Local { name } => local_opt(r.scope.view_of(), name) ?? return
+        std.meta.ExprNode.Param { index } if index < s.param_count => index
+        _ => return
+    }
+    let raw = local_ty(mut s, id)?
+    fill_nominal_from_open(env, mut s, owner, mut pending, raw, at)?
+}
+
+/// Check `..e` after written fields when `pending` still has open generic slots, unifying under
+/// `Rel.Write` before `fill_nominal_close` freezes type arguments.
+priv fn agg_check_open_base(
+    env: Env, mut s: State, r: Request, owner: Target, mut pending: Infer, e: std.meta.Expr,
+) -> AggBasePending fails { blood.Rejected, blood.Unsupported } {
+    let mb = v_mark(s)
+    let eat = site(e)
+    let origin: ExpectOrigin = .UpdateBase { site: eat }
+    let args_cty = infer_args_cty(env, mut s, mut pending, origin)?
+    let owner_cty = ty(
+        mut s, blood.TyNode.Named { slot: owner.path.clone(), args: args_cty }, eat,
+    )?
+    if agg_update_named_local(env, mut s, r, e)? is .Some(id) {
+        let got = local_ty(mut s, id)?
+        elab_unify_cty(env, mut s, owner_cty, got, .Write, origin, .TypeMismatch)?
+        infer_sync_vars(mut s, mut pending)?
+        return .Named { mark: mb, update: AggUpdate { local: id, path: [], copy: false } }
+    }
+    let n = expr(env, mut s, child_check(r, e, owner_cty, origin))?
+    let _ = elab_expect(env, mut s, n, owner_cty, .Write, origin, .TypeMismatch)?
+    infer_sync_vars(mut s, mut pending)?
+    .Expr { mark: mb, node: n }
+}
+
+pub fn agg_update_named(
+    env: Env, mut s: State, r: Request, e: std.meta.Expr, result: blood.TyId,
+) -> Option<AggUpdate> fails { blood.Rejected, blood.Unsupported } {
+    let .Some(id) = agg_update_named_local(env, mut s, r, e)? else { return .None }
+    let at = site(e)
+    let origin: ExpectOrigin = .Slot { site: at }
+    let got = local_ty(mut s, id)?
+    if ty_open(mut s, got) {
+        elab_unify_cty(env, mut s, result, got, .Write, origin, .TypeMismatch)?
+        let _ = known_local_ty(mut s, id, at)?
+    } else {
+        let goal = UnifyGoal { code: .TypeMismatch, rel: .Write, origin }
+        unify_rel(env, s.b.g.types, TyPair { left: result, right: got }, goal)?
+    }
+    .Some(AggUpdate { local: id, path: [], copy: false })
 }
 
 /// Written field positions for `e`, indexing `env.d.init_orders` at most once per body.
@@ -687,11 +1086,20 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
     let seen: Vec<bool> = Vec.filled(decl.len(), false)
     let index: Vec<u64> = if decl.len() > AGG_FIELD_INDEX_MIN { agg_field_index(decl) } else { [] }
     if is_union { agg_union_literal(env, owner, decl, fields.len(), base is Option.Some, at)? }
+    if base is .Some(be) { agg_seed_update_base(env, mut s, r, owner, mut pending, be, at)? }
     for k in seq {
         let f = fields[k]
         let code = if variant is Option.Some { blood.Code.UnknownField } else { blood.Code.ExtraStructField }
         let i = agg_member_at(env, decl, index, owner.path, f.name, site(f.value), code, AggFieldAccess.Build)?
         if decl[i].private && agg_build_sealed(env, owner.path, at)? { fail agg_name_error(site(f.value), blood.Code.SealedFieldWrite, f.name) }
+        if is_union {
+            // The literal exposes the written value's bytes through every plain member.
+            let seen_types = Set.new<u64>()
+            try { agg_union_read_fields(env, owner.path, owner.sig.types, decl[i].ty, mut seen_types, site(f.value))? } catch {
+                blood.Rejected { diags } => if env_own_pkg_id(env) is .None || !agg_union_unsafe(env, s, r, at)? { fail blood.Rejected { diags } }
+                _ => ?
+            }
+        }
         if seen[i] { fail agg_name_error(site(f.value), blood.Code.ExtraStructField, f.name) }
         slots[k] = i
         seen[i] = true
@@ -719,6 +1127,10 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
             return elab_defer_init(env, mut s, r, owner, pending, vi, values, order, field_sites)?
         }
     }
+    let base_pending: AggBasePending = match base {
+        .Some(be) if pending.open() => agg_check_open_base(env, mut s, r, owner, mut pending, be)?
+        _ => .Unchecked
+    }
     let sub = fill_nominal_close(env, mut s, owner, pending, at)?
     let expr_id = r.expr.id.to_u32()
     let sub_args = subst_args(sub)
@@ -741,14 +1153,31 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
         Option.Some(e) => {
             // The base's code runs after every written field, so each field read from a local the
             // base's code writes is settled ahead of it.
-            let mb = v_mark(s)
-            let named = agg_update_named(env, mut s, r, e, result)?
-            let source: Option<AggUpdate> = match named {
-                Option.Some(value) => if s.b.is_dead() { Option<AggUpdate>.None } else { Option<AggUpdate>.Some(value) }
-                Option.None => {
-                    let n = expr(env, mut s, child(r, e, Option.Some(result)))?
-                    let _ = elab_expect(env, mut s, n, result, Rel.Write, ExpectOrigin.Slot { site: site(e) }, blood.Code.TypeMismatch)?
-                    agg_update_base(env, mut s, n, result, e)?
+            let (mb, source): (CMark, Option<AggUpdate>) = match base_pending {
+                .Named { mark, update } => {
+                    let _ = known_local_ty(mut s, update.local, site(e))?
+                    (mark, if s.b.is_dead() { .None } else { .Some(update) })
+                }
+                .Expr { mark, node } => {
+                    let origin: ExpectOrigin = .Slot { site: site(e) }
+                    let _ = elab_expect(env, mut s, node, result, .Write, origin, .TypeMismatch)?
+                    (mark, agg_update_base(env, mut s, node, result, e)?)
+                }
+                .Unchecked => {
+                    let mb = v_mark(s)
+                    let named = agg_update_named(env, mut s, r, e, result)?
+                    let src: Option<AggUpdate> = match named {
+                        .Some(value) => if s.b.is_dead() { .None } else { .Some(value) }
+                        .None => {
+                            let n = expr(env, mut s, child(r, e, .Some(result)))?
+                            let origin: ExpectOrigin = .Slot { site: site(e) }
+                            let _ = elab_expect(
+                                env, mut s, n, result, .Write, origin, .TypeMismatch,
+                            )?
+                            agg_update_base(env, mut s, n, result, e)?
+                        }
+                    }
+                    (mb, src)
                 }
             }
             for k in 0..decl.len() {
@@ -771,7 +1200,12 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
             values.push(CArg { value: 0, access: blood.Binder.View, mark: mb.op, block: mb.block })
             v_settle_args(env, mut s, values)?
             values.truncate(saved)
-            if source is Option.None { return v_dead(mut s, result, r.expr) }
+            let .Some(base_place) = move source else { return v_dead(mut s, result, r.expr) }
+            if order.len() == seq.len() && base_place.path.any({ st => st is .Index }) {
+                let AggUpdate { local, path, .. } = move base_place
+                let p = v_new(mut s, .Place { local, path }, result, e)
+                if !agg_check_indexed_base(env, mut s, p, result, site(e))? { return v_dead(mut s, result, r.expr) }
+            }
         }
         Option.None => for k in 0..decl.len() {
             if !seen[k] && !is_union {
@@ -837,6 +1271,40 @@ priv fn agg_union_literal(env: Env, owner: Target, decl: Vec<blood.SigField>, wr
         agg_union_own_fields_plain(env, owner.sig, decl, at)?
     } else {
         agg_union_fields_plain(env.sigs, row_of(env, owner.path, at)?.to_u32(), owner.sig.types, decl, at)?
+    }
+}
+
+/// A union literal can disclose every by-value field through a public integer alias. Check the
+/// same authority as direct reads, including nested records, arrays and sealed variants. Pointer
+/// type arguments are not stored by value; their address field is.
+priv fn agg_union_read_fields(
+    env: Env, prefix: blood.SlotPath, types: blood.Types, t: blood.TyId,
+    mut seen: Set<u64>, at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    if blood.Ordinal.index(t) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    match types.nodes[blood.Ordinal.index(t)] {
+        blood.TyNode.Array { elem, .. } => agg_union_read_fields(env, prefix, types, below(t, elem, at)?, mut seen, at)?
+        blood.TyNode.Named { slot, .. } => {
+            let path = rebase(env, prefix, slot, at)?
+            let row = if path.slots.len() == 0 { std.u64.MAX } else { row_of(env, path, at)? }
+            if !seen.insert(row) { return }
+            let sig = nominal_sig_view(env, path, at)?
+            match sig.node {
+                blood.SigNode.Struct { fields, .. } => for f in fields {
+                    agg_check_field_read(env, path, f, at)?
+                    agg_union_read_fields(env, path, sig.types, f.ty, mut seen, at)?
+                }
+                blood.SigNode.Enum { variants, .. } => for v in variants {
+                    if agg_variant_is_private(v) && (agg_build_sealed(env, path, at)? || agg_read_sealed(env, path, at)?) {
+                        fail agg_name_error(at, blood.Code.PrivacyViolation, v.name)
+                    }
+                    for f in v.fields { agg_union_read_fields(env, path, sig.types, f.ty, mut seen, at)? }
+                }
+                blood.SigNode.Refined { base } => agg_union_read_fields(env, path, sig.types, base, mut seen, at)?
+                _ => ()
+            }
+        }
+        _ => ()
     }
 }
 
@@ -983,8 +1451,12 @@ pub fn agg_init(env: Env, mut s: State, r: Request, d: std.meta.Def, args: Vec<s
         }
     }
     let inf = fill_nominal_start(env, mut s, owner, args, expected, at)?
-    if owner.sig.node is blood.SigNode.Enum && args.len() == 0 && expected is Option.None && r.ctx.elab is Mode.Check { expected: exp_cty, .. } {
-        fill_nominal_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+    if args.len() == 0 && expected is .None && r.ctx.elab is .Check { expected: exp_cty, origin } {
+        if owner.sig.node is .Enum {
+            fill_nominal_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+        } else if owner.sig.node is .Struct && (origin is .UpdateBase || base is .Some) {
+            fill_struct_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+        }
     }
     match (owner.sig.node, env.d.exprs[r.expr.id]) {
         (blood.SigNode.Struct { fields: decl, ownership, .. }, std.meta.ExprNode.StructInit) | (blood.SigNode.Struct { fields: decl, ownership, .. }, std.meta.ExprNode.StructUpdate) => {

@@ -140,16 +140,12 @@ pub fn CfgBuilder.end_defer(mut b: CfgBuilder, move scope: DeferScope) -> DeferI
 /// of the scope from here that `kind` runs on gets a copy of it (defer_run). `may_fail`: the
 /// checker's row for the action names a failure (DeferTemplate.may_fail).
 pub fn CfgBuilder.end_cleanup(mut b: CfgBuilder, move scope: DeferScope, kind: blood.DeferKind, may_fail: bool) -> DeferId fails { blood.Unsupported } {
-    try {
+    {
+        errdefer b.abort_defer(move scope)
         b.unwind(0)?
         if !b.is_dead() {
             let marker = b.temp(b.g.header.ret)
             b.end(blood.cfg.Term.Return { value: marker })?
-        }
-    } catch {
-        blood.Unsupported { feature, site, rule } => {
-            b.abort_defer(move scope)
-            fail blood.Unsupported { feature, site, rule }
         }
     }
     b.epoch += 1
@@ -219,6 +215,10 @@ priv fn CfgBuilder.outer_leaves(mut b: CfgBuilder, calls: Vec<(Option<ViaId>, bl
     let out: Vec<OuterLeave> = Vec.with_capacity(calls.len())
     std.mem.swap(mut b.unwinds, mut unwinds)
     std.mem.swap(mut b.handlers, mut handlers)
+    defer {
+        std.mem.swap(mut b.unwinds, mut unwinds)
+        std.mem.swap(mut b.handlers, mut handlers)
+    }
     for (via, op) in calls {
         let own_fail = (!b.g.header.signal_safe && via is Option.Some) || (for bc in b.g.block_calls { if bc.op == op { break bc.fail_leave is Option.Some } } else { false })
         let leave = b.leave_chain(0)?
@@ -226,8 +226,6 @@ priv fn CfgBuilder.outer_leaves(mut b: CfgBuilder, calls: Vec<(Option<ViaId>, bl
         let fail = if fail_needed { b.leave_chain_as(0, DeferExit.Unwinding)? } else { Option<blood.cfg.UnwindChain>.None }
         out.push(OuterLeave { op, via, leave, fail, fail_needed })
     }
-    std.mem.swap(mut b.unwinds, mut unwinds)
-    std.mem.swap(mut b.handlers, mut handlers)
     out
 }
 /// Whether an exit other than a failure runs defer `id`, as written so far.
@@ -255,6 +253,13 @@ pub fn CfgBuilder.settle_defer(mut b: CfgBuilder, env: blood.Sigs, id: DeferId) 
     if raising.len() == 0 { return }
     let saved = EmitCursor { at: b.at, unwinds: std.mem.take(mut b.unwinds), handlers: std.mem.take(mut b.handlers), template: b.template }
     let span = b.span
+    defer {
+        b.at = saved.at
+        b.unwinds = move saved.unwinds
+        b.handlers = move saved.handlers
+        b.template = saved.template
+        b.span = span
+    }
     // The defer's runs and its action's failures, as they stand: landing a failure adds blocks and
     // runs of the defers around this one, never a run or a failure of this one.
     let runs = b.defers[di].expansions.clone()
@@ -285,11 +290,6 @@ pub fn CfgBuilder.settle_defer(mut b: CfgBuilder, env: blood.Sigs, id: DeferId) 
         }
         b.defers[di].expansions[k].raises = raises
     }
-    b.at = saved.at
-    b.unwinds = saved.unwinds
-    b.handlers = saved.handlers
-    b.template = saved.template
-    b.span = span
 }
 /// Copies every defer to each of its runs, innermost action first (a run inside another action is
 /// copied with it); the actions themselves stay unreached and finish drops them.
@@ -298,11 +298,15 @@ pub fn CfgBuilder.expand_defers(mut b: CfgBuilder, env: blood.Sigs) fails { bloo
     let saved = EmitCursor { at: b.at, unwinds: std.mem.take(mut b.unwinds), handlers: std.mem.take(mut b.handlers) }
     let span = b.span
     let template = b.template
+    let plain_q: Option<blood.own.TypeQuery> = .None
     loop (i: u64 = b.defers.len()) {
         if i == 0 { break () }
         if b.defers[i - 1].expansions.len() == 0 { continue(i - 1) }
         let tpl = b.defers[i - 1].clone()
-        for e in tpl.expansions { b.splice_defer(env, tpl, e)? }
+        let order = b.reach_from(tpl.entry)
+        for bb in order { if b.blocks[blood.Ordinal.index(bb)].term is blood.cfg.Term.Open { fail emit_malformed() } }
+        let mask = !b.g.header.signal_safe && b.defer_needs_mask(env, order, mut plain_q)
+        for e in tpl.expansions { b.splice_defer(env, tpl, order, e, mask)? }
         continue(i - 1)
     }
     b.at = saved.at
@@ -344,20 +348,170 @@ priv fn CfgBuilder.unwind_end_chain(mut b: CfgBuilder, unit_ty: blood.TyId, prev
     b.at = saved
     Option.Some(blood.cfg.UnwindChain { entry, last: entry })
 }
+/// Whether `id` names a valid, settled plain-bits temp (no drop, borrow, cell, or generic part).
+priv fn CfgBuilder.defer_temp_plain_bits(b: CfgBuilder, env: blood.Sigs, id: blood.cfg.TempId, mut q: Option<blood.own.TypeQuery>) -> bool {
+    let ti = blood.Ordinal.index(id)
+    ti < b.g.temps.rows.len() && sn_type_is_plain_bits_in(mut q, b.g.types, env, b.g.temps.rows[ti])
+}
+/// Whether `id` names a valid local of settled plain-bits type.
+priv fn CfgBuilder.defer_local_plain_bits(b: CfgBuilder, env: blood.Sigs, id: blood.LocalId, mut q: Option<blood.own.TypeQuery>) -> bool {
+    let li = blood.Ordinal.index(id)
+    li < b.g.locals.rows.len() && sn_type_is_plain_bits_in(mut q, b.g.types, env, b.g.locals.rows[li].ty)
+}
+/// Whether `id` names a non-indexed, non-arena place of settled plain-bits type. Root local places
+/// read `locals` directly because `sync_local_places` runs after `expand_defers`; indexed places
+/// stay masked so buffer writes never run copy-on-write detachment unmasked.
+priv fn CfgBuilder.defer_place_plain_bits(b: CfgBuilder, env: blood.Sigs, id: blood.cfg.PlaceId, mut q: Option<blood.own.TypeQuery>) -> bool {
+    if blood.Ordinal.index(id) >= b.g.places.rows.len() { return false }
+    let pv = b.g.place_view(id)
+    if pv.root is .Arena || pv.indexes() { return false }
+    if pv.steps.len() == 0 {
+        return match pv.root {
+            .Local { local } => b.defer_local_plain_bits(env, local, mut q)
+            .Temp { temp } => b.defer_temp_plain_bits(env, temp, mut q)
+            .Arena => false
+        }
+    }
+    sn_type_is_plain_bits_in(mut q, b.g.types, env, pv.ty)
+}
+/// Whether `site` names a valid use of a plain-bits place for `defer_needs_mask`.
+priv fn CfgBuilder.defer_site_plain_bits(b: CfgBuilder, env: blood.Sigs, site: blood.cfg.UseId, mut q: Option<blood.own.TypeQuery>) -> bool {
+    let si = blood.Ordinal.index(site)
+    si < b.uses.len() && b.defer_place_plain_bits(env, b.uses[si].place, mut q)
+}
+/// Cheap kind-only screen for `defer_needs_mask`, run before touching `TypeQuery`.
+priv fn defer_op_kind_mask_free(op: blood.cfg.Op) -> bool {
+    match op {
+        .Read | .Fill | .Bind | .ScopeEnd => true
+        .Make { shape, .. } => match shape {
+            .Struct | .Enum | .Tuple | .Array => true
+            .Repeat => false
+        }
+        .Pure { scalar, .. } => match scalar {
+            .Lit | .Unary | .Binary | .Const => true
+            .Text | .QuoteDef => false
+        }
+        .Call | .Intrinsic | .Closure | .Assert | .Enter | .Leave | .SpliceMut => false
+    }
+}
+/// Whether every operand of an op that already passed `defer_op_kind_mask_free` is plain bits.
+priv fn CfgBuilder.defer_op_types_plain_bits(b: CfgBuilder, env: blood.Sigs, op: blood.cfg.Op, mut q: Option<blood.own.TypeQuery>) -> bool {
+    match op {
+        .Read { dst, site } => b.defer_temp_plain_bits(env, dst, mut q) && b.defer_site_plain_bits(env, site, mut q)
+        .Fill { dst, src } => b.defer_place_plain_bits(env, dst, mut q) && b.defer_temp_plain_bits(env, src, mut q)
+        .Bind { local, site } => b.defer_local_plain_bits(env, local, mut q) && b.defer_site_plain_bits(env, site, mut q)
+        .Make { dst, parts, .. } => {
+            if !b.defer_temp_plain_bits(env, dst, mut q) { return false }
+            for p in parts { if !b.defer_temp_plain_bits(env, p, mut q) { return false } }
+            true
+        }
+        .Pure { dst, args, .. } => {
+            if !b.defer_temp_plain_bits(env, dst, mut q) { return false }
+            for a in args {
+                let ok = match a {
+                    .Temp { temp } => b.defer_temp_plain_bits(env, temp, mut q)
+                    .Site { site } => b.defer_site_plain_bits(env, site, mut q)
+                }
+                if !ok { return false }
+            }
+            true
+        }
+        .ScopeEnd { locals } => {
+            for l in locals { if !b.defer_local_plain_bits(env, l, mut q) { return false } }
+            true
+        }
+        .Call | .Intrinsic | .Closure | .Assert | .Enter | .Leave | .SpliceMut => false
+    }
+}
+/// Whether the closed reachable block set `order` contains a cycle (where a loop-backedge
+/// preemption safepoint could poll `TLS_MASK_DEPTH`). Fails closed on edges leaving `order`.
+priv fn CfgBuilder.defer_has_cycle(b: CfgBuilder, order: Vec<blood.cfg.BlockId>) -> bool {
+    let n = order.len()
+    if n == 0 { return false }
+    if n == 1 {
+        let bi = blood.Ordinal.index(order[0])
+        return !(b.blocks[bi].term is .Return | .Unreachable) || b.side_successors(bi).len() != 0
+    }
+    let pos = Map.new<u64, u64>()
+    for i in 0..n { pos.insert(blood.Ordinal.index(order[i]), i) }
+    let indeg = Vec.filled(n, 0u64)
+    for i in 0..n {
+        for to in b.successors(blood.Ordinal.index(order[i])) {
+            let .Some(j) = pos.get_cloned(blood.Ordinal.index(to)) else { return true }
+            indeg[j] += 1
+        }
+    }
+    let ready: Vec<u64> = []
+    for i in 0..n { if indeg[i] == 0 { ready.push(i) } }
+    let seen: u64 = 0
+    while seen < ready.len() {
+        let i = ready[seen]
+        seen += 1
+        for to in b.successors(blood.Ordinal.index(order[i])) {
+            let .Some(j) = pos.get_cloned(blood.Ordinal.index(to)) else { return true }
+            indeg[j] -= 1
+            if indeg[j] == 0 { ready.push(j) }
+        }
+    }
+    seen != n
+}
+/// Whether defer action `order` requires `UnwindBegin`/`UnwindEnd`, reusing `q` across templates.
+/// Only calls, intrinsics, loop-backedge preemption polls, and non-local or fallible exits can
+/// observe or trigger an interrupt; traps restore `TLS_MASK_DEPTH` before scope unwind (or abort),
+/// and implicit buffer drops invoke no user code and never read `TLS_MASK_DEPTH`. Restricting every
+/// op, place, join param, and `ScopeEnd` local to plain bits also keeps owning/linear values and
+/// copy-on-write buffer writes masked. Disqualifying kinds, block calls, and cycles are screened
+/// before querying `q` so non-elidable defers never allocate a `TypeQuery` memo table.
+priv fn CfgBuilder.defer_needs_mask(b: CfgBuilder, env: blood.Sigs, order: Vec<blood.cfg.BlockId>, mut q: Option<blood.own.TypeQuery>) -> bool {
+    for bb in order {
+        let bi = blood.Ordinal.index(bb)
+        if b.blocks[bi].loop_head is .Some { return true }
+        match b.blocks[bi].term {
+            // `Term.Return` in a template is `end_cleanup`'s discarded `header.ret` fall-through
+            // sentinel (rewritten to `Goto` below); explicit returns emit `Nonlocal`.
+            .Goto | .Unreachable | .Return | .Branch | .Switch => ()
+            .Fallible | .Raise | .Trap | .Open | .Nonlocal | .Interrupt => return true
+        }
+        for oid in b.blocks[bi].ops {
+            if !defer_op_kind_mask_free(b.g.op_view(oid)) { return true }
+        }
+    }
+    if b.g.block_calls.len() != 0 {
+        let ops = Set.new<u64>()
+        for bb in order {
+            for oid in b.blocks[blood.Ordinal.index(bb)].ops { ops.insert(blood.Ordinal.index(oid)) }
+        }
+        if b.g.block_calls.any(|bc| ops.contains(blood.Ordinal.index(bc.op))) { return true }
+    }
+    if b.defer_has_cycle(order) { return true }
+    for bb in order {
+        let bi = blood.Ordinal.index(bb)
+        match b.blocks[bi].term {
+            .Branch { cond, .. } => if !b.defer_temp_plain_bits(env, cond, mut q) { return true }
+            .Switch { on, .. } => if !b.defer_temp_plain_bits(env, on, mut q) { return true }
+            .Goto | .Unreachable | .Return => ()
+            .Fallible | .Raise | .Trap | .Open | .Nonlocal | .Interrupt => return true
+        }
+        for bp in b.blocks[bi].params {
+            if !b.defer_temp_plain_bits(env, bp.temp, mut q) { return true }
+        }
+        for oid in b.blocks[bi].ops {
+            if !b.defer_op_types_plain_bits(env, b.g.op_view(oid), mut q) { return true }
+        }
+    }
+    false
+}
 /// One copy of defer action `tpl` at `expansion`: fresh blocks, ops, use sites and the temps the
 /// action defines. Its fall-through goes on to the run's continuation; a return or failure out of
 /// it leaves from there through the scopes and handlers outside the defer, as one written there
 /// would.
-pub fn CfgBuilder.splice_defer(mut b: CfgBuilder, env: blood.Sigs, tpl: DeferTemplate, expansion: DeferExpansion) fails { blood.Unsupported } {
-    let order = b.reach_from(tpl.entry)
-    for bb in order { if b.blocks[blood.Ordinal.index(bb)].term is blood.cfg.Term.Open { fail emit_malformed() } }
+priv fn CfgBuilder.splice_defer(mut b: CfgBuilder, env: blood.Sigs, tpl: DeferTemplate, order: Vec<blood.cfg.BlockId>, expansion: DeferExpansion, mask: bool) fails { blood.Unsupported } {
     let m = emit_copy_blocks(mut b, order)?
     if expansion.exit == DeferExit.Unwinding {
         b.suppress_unwinding_copy(env, order, m)?
     }
     let saved_span = b.span
     b.span = expansion.span
-    let mask = !b.g.header.signal_safe
     let i32_ty: blood.TyId = if mask { b.unwind_i32_ty() } else { blood.Ordinal.of(0) }
     let unit_ty: blood.TyId = if mask { b.unwind_unit_ty() } else { blood.Ordinal.of(0) }
     let uw_prev: blood.cfg.TempId = if mask {

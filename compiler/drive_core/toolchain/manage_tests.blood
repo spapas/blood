@@ -186,7 +186,7 @@ test "toolchain_maybe_dispatch rejects symlinked toolchain roots before download
         host_setenv("PATH", empty_path)
 
         host_setenv("HOME", home_link_root)
-        assert toolchain_maybe_dispatch(["check"]) is Option.Some(2u8)
+        assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
         let Result.Err(root_err) = toolchain_install_inner("$home_link_root/.blood", "0.0.99", "anomalyco/blood", Option<str>.None, false, "notice\n") else {
             assert false
             return
@@ -194,12 +194,82 @@ test "toolchain_maybe_dispatch rejects symlinked toolchain roots before download
         assert root_err.contains("not a symlink")
 
         host_setenv("HOME", home_link_toolchains)
-        assert toolchain_maybe_dispatch(["check"]) is Option.Some(2u8)
+        assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
         let Result.Err(tc_err) = toolchain_install_inner("$home_link_toolchains/.blood", "0.0.99", "anomalyco/blood", Option<str>.None, false, "notice\n") else {
             assert false
             return
         }
         assert tc_err.contains("not a symlink")
+    }
+}
+
+test "toolchain_maybe_dispatch does not download without a terminal by default for check or lsp" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-noninteractive")?
+        defer tcm_rm_rf(root)
+        let home = "$root/home"
+        let spy_bin = "$root/spy-bin"
+        let marker = "$root/downloader-called"
+        let old_ws = "$root/old-ws"
+        let missing_ws = "$root/missing-ws"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(home)?
+            std.sys.Fs.make_dir_all(spy_bin)?
+            std.sys.Fs.make_dir_all(old_ws)?
+            std.sys.Fs.make_dir_all(missing_ws)?
+        }
+        tcm_write("$old_ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [] }\n")?
+        tcm_write("$missing_ws/workspace.blood", "Workspace { toolchain: \"99.99.99\", members: [] }\n")?
+        let spy_script = "#!/bin/sh\n: > '$marker'\nexit 1\n"
+        tcm_write("$spy_bin/curl", spy_script)?
+        tcm_write("$spy_bin/gh", spy_script)?
+        tcm_chmod("0755", "$spy_bin/curl")?
+        tcm_chmod("0755", "$spy_bin/gh")?
+
+        let prev_tc = tcm_env_var(TOOLCHAIN_ENV)
+        let prev_active = tcm_env_var(TOOLCHAIN_ACTIVE_ENV)
+        let prev_auto = tcm_env_var(TOOLCHAIN_AUTO_ENV)
+        let prev_offline = tcm_env_var(TOOLCHAIN_OFFLINE_ENV)
+        let prev_repo = tcm_env_var(TOOLCHAIN_REPO_ENV)
+        let prev_alias = tcm_env_var(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        let prev_home = tcm_env_var("HOME")
+        let prev_path = tcm_env_var("PATH")
+        defer {
+            tcm_restore_env(TOOLCHAIN_ENV, prev_tc)
+            tcm_restore_env(TOOLCHAIN_ACTIVE_ENV, prev_active)
+            tcm_restore_env(TOOLCHAIN_AUTO_ENV, prev_auto)
+            tcm_restore_env(TOOLCHAIN_OFFLINE_ENV, prev_offline)
+            tcm_restore_env(TOOLCHAIN_REPO_ENV, prev_repo)
+            tcm_restore_env(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, prev_alias)
+            tcm_restore_env("HOME", prev_home)
+            tcm_restore_env("PATH", prev_path)
+        }
+        host_unsetenv(TOOLCHAIN_ENV)
+        host_unsetenv(TOOLCHAIN_ACTIVE_ENV)
+        host_unsetenv(TOOLCHAIN_OFFLINE_ENV)
+        host_unsetenv(TOOLCHAIN_REPO_ENV)
+        host_unsetenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        host_setenv("HOME", home)
+        host_setenv("PATH", spy_bin)
+
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { TcmPosixCwd } { TcmPosixCwd.chdir(saved_cwd)? } } }
+
+        let toolchains_dir = "$home/.blood/toolchains"
+        for checkout in [old_ws, missing_ws] {
+            provide { TcmPosixCwd } { let _ = TcmPosixCwd.chdir(checkout)? }
+            host_unsetenv(TOOLCHAIN_AUTO_ENV)
+            assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
+            assert toolchain_maybe_dispatch(["lsp"], .NonInteractive) is .None
+            host_setenv(TOOLCHAIN_AUTO_ENV, "1")
+            assert toolchain_maybe_dispatch(["lsp"], .NonInteractive) is .None
+            assert toolchain_maybe_dispatch(["check"]) is .Some(2)
+            provide { std.sys.SystemFs } {
+                assert (try std.sys.Fs.stat(marker)).ok() is .None
+                assert (try std.sys.Fs.stat(toolchains_dir)).ok() is .None
+            }
+        }
     }
 }
 
@@ -227,16 +297,22 @@ test "toolchain_parse_sha256sums handles valid, binary mode, leading dot-slash, 
     assert toolchain_parse_sha256sums("not-a-checksum\n$h1  a.tar.gz\n", "a.tar.gz") is Result.Err { .. }
 }
 
-test "toolchain_auto_install_allowed honors BLOOD_TOOLCHAIN_AUTO, BLOOD_OFFLINE, and --offline" {
-    assert toolchain_auto_install_allowed(["check"], "", "")
-    assert toolchain_auto_install_allowed(["check", "--", "--offline"], "", "")
-    assert !toolchain_auto_install_allowed(["check"], "0", "")
-    assert !toolchain_auto_install_allowed(["check"], "off", "")
-    assert !toolchain_auto_install_allowed(["check"], "none", "")
-    assert !toolchain_auto_install_allowed(["check"], "", "1")
-    assert !toolchain_auto_install_allowed(["check"], "", "true")
-    assert !toolchain_auto_install_allowed(["--offline", "check"], "", "")
-    assert !toolchain_auto_install_allowed(["pkg", "fetch", "--offline"], "", "")
+test "toolchain_install_policy honors install mode, BLOOD_TOOLCHAIN_AUTO, and BLOOD_OFFLINE" {
+    for mode in [ToolchainInstallMode.Interactive, .NonInteractive] {
+        assert toolchain_install_policy(mode, "", "") is .Prompt
+        assert toolchain_install_policy(mode, "  ", "") is .Prompt
+        for enabled in ["1", "true", "on", "yes", "TRUE", " Yes "] {
+            assert toolchain_install_policy(mode, enabled, "") is .Auto
+        }
+        for disabled in ["0", "off", "none", "false", "no", "bogus"] {
+            assert toolchain_install_policy(mode, disabled, "") is .Deny
+        }
+        assert toolchain_install_policy(mode, "", "1") is .Deny
+        assert toolchain_install_policy(mode, "", "true") is .Deny
+        assert toolchain_install_policy(mode, "1", "1") is .Deny
+    }
+    assert toolchain_install_policy(.Deny, "", "") is .Deny
+    assert toolchain_install_policy(.Deny, "1", "") is .Deny
 
     // Archive path safety (Unix, Windows drive letters, mixed separators, traversal).
     assert toolchain_archive_member_safe("blood")
@@ -500,20 +576,6 @@ priv fn tcm_make_archive(root: str, ver: str) -> (str, str) needs { std.os.Libc 
     assert exit_code(tar_res.status) == 0u32
     let sha = tcm_sha256_file_hex(archive_path)?
     (archive_path, "$sha  $archive_name\n")
-}
-
-priv fn tcm_lock_error(lock_path: str) -> str needs { std.os.Libc } {
-    match tc_acquire_lock(lock_path.clone()) {
-        Result.Err(msg) => msg
-        Result.Ok(fd) => {
-            provide { std.sys.SystemFs } { std.sys.close_quiet(move fd) }
-            ""
-        }
-    }
-}
-
-priv fn tcm_lock_rejected(lock_path: str) -> bool needs { std.os.Libc } {
-    tcm_lock_error(lock_path) != ""
 }
 
 priv fn tcm_is_root() -> bool needs { std.os.Libc } {
@@ -958,66 +1020,6 @@ test "toolchain_use preserves exact POSIX mode bits and refuses symlinked packag
     }
 }
 
-test "tc_acquire_lock rejects directories, symlinks, and FIFOs while locking a regular file" {
-    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
-    provide { std.os.Libc } {
-        let root = std.os.temp_dir(host_temp_dir(), "tc-lock-guard")?
-        defer tcm_rm_rf(root)
-
-        let ok_path = "$root/ok.lock"
-        let Result.Ok(fd) = tc_acquire_lock(ok_path.clone()) else {
-            assert false
-            return
-        }
-        defer provide { std.sys.SystemFs } { std.sys.close_quiet(move fd) }
-        // While fd holds the exclusive lock, a second open description must see contention.
-        provide { std.sys.SystemFs } {
-            let probe: std.os.Fd = std.sys.Fs.open(ok_path.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
-            defer std.sys.Fs.close_quiet(move probe)
-            let contended: bool = try {
-                std.sys.Fs.lock(probe, std.os.FlockMode.ExclusiveNonBlocking)?
-                false
-            } catch {
-                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock
-            }
-            assert contended
-        }
-        provide { std.sys.SystemFs } {
-            assert std.sys.Fs.lstat(ok_path)?.kind is std.sys.FileKind.File
-        }
-
-        let dir_lock = "$root/dir.lock"
-        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dir_lock.clone())? }
-        assert tcm_lock_rejected(dir_lock.clone())
-        let dir_msg = tcm_lock_error(dir_lock)
-        assert dir_msg != "" && !dir_msg.contains("after 4 attempts")
-
-        let target = "$root/target.lock"
-        let link_lock = "$root/sym.lock"
-        tcm_write(target.clone(), "lock")?
-        provide { std.sys.SystemFs } { std.sys.Fs.symlink(target, link_lock.clone())? }
-        assert tcm_lock_rejected(link_lock.clone())
-        let link_msg = tcm_lock_error(link_lock)
-        assert link_msg.contains("failed to open lock") && !link_msg.contains("after 4 attempts")
-
-        let fifo_lock = "$root/fifo.lock"
-        let made = provide { std.sys.SystemProcess } {
-            let cmd = std.sys.argv_command(["mkfifo", fifo_lock.clone()])
-            try {
-                let out = std.sys.Process.run_status(cmd)?
-                exit_code(out.status) == 0u32
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-        if made {
-            assert tcm_lock_rejected(fifo_lock.clone())
-            let fifo_msg = tcm_lock_error(fifo_lock)
-            assert fifo_msg != "" && !fifo_msg.contains("after 4 attempts")
-        }
-    }
-}
-
 test "toolchain_install_from_local rejects symlinked archives and bad sums without creating toolchains dir" {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
@@ -1115,8 +1117,11 @@ test "toolchain_use chooses the manifest and updates it under the package mutati
         assert path1 == "$expected_ws/workspace.blood" && changed1
         assert pkg_workspace_decode(tcm_read(path1)?)?.toolchain == "0.0.99"
         assert tcm_read("$ws_dir/package.blood")? == "Package { name: \"ws-pkg\" }\n"
+        let ws_lock = resolve_workspace_lock_path(ws_dir, "pkg-mutation")?
+        defer { std.os.unlink(ws_lock) ?? () }
         provide { std.sys.SystemFs } {
-            assert std.sys.Fs.lstat("$ws_dir/.blood/pkg-mutation.lock")?.kind is std.sys.FileKind.File
+            assert std.sys.Fs.lstat(ws_lock)?.kind is .File
+            assert !has_dot_blood_entry(ws_dir)
         }
 
         let pkg_dir = "$root/pkg"
@@ -1129,8 +1134,29 @@ test "toolchain_use chooses the manifest and updates it under the package mutati
         }
         assert path2 == "$expected_pkg/package.blood" && changed2
         assert pkg_decode(tcm_read(path2)?)?.toolchain == "0.0.100"
+
+        // A Blood source file named workspace.blood inside a subdirectory resolves to package.blood.
+        let src_ws = "namespace solo\n\npub fn ok() -> u64 { 1 }\n"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$pkg_dir/src")? }
+        tcm_write("$pkg_dir/src/workspace.blood", src_ws)?
+        let .Ok((path2b, changed2b)) = toolchain_use("$pkg_dir/src", "0.0.101") else {
+            assert false
+            return
+        }
+        assert path2b == "$expected_pkg/package.blood" && changed2b
+        assert pkg_decode(tcm_read(path2b)?)?.toolchain == "0.0.101"
+        assert tcm_read("$pkg_dir/src/workspace.blood")? == src_ws
+        // Checkout-root workspace.blood follows the same root contract as pkg_shape/blood check:
+        // a non-Workspace file at checkout root is refused instead of silently editing package.blood.
+        tcm_write("$pkg_dir/workspace.blood", src_ws)?
+        assert toolchain_use(pkg_dir, "0.0.102") is .Err(msg) && msg.contains("workspace.blood") && msg.contains("not a valid Workspace or Package manifest")
+        assert pkg_decode(tcm_read("$pkg_dir/package.blood")?)?.toolchain == "0.0.101"
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$pkg_dir/workspace.blood")? }
+        let pkg_lock = resolve_workspace_lock_path(pkg_dir, "pkg-mutation")?
+        defer { std.os.unlink(pkg_lock) ?? () }
         provide { std.sys.SystemFs } {
-            assert std.sys.Fs.lstat("$pkg_dir/.blood/pkg-mutation.lock")?.kind is std.sys.FileKind.File
+            assert std.sys.Fs.lstat(pkg_lock)?.kind is .File
+            assert !has_dot_blood_entry(pkg_dir)
         }
 
         let sym_root = "$root/sym"
@@ -1141,12 +1167,13 @@ test "toolchain_use chooses the manifest and updates it under the package mutati
             std.sys.Fs.symlink(real_blood, "$sym_root/.blood")?
         }
         tcm_write("$sym_root/package.blood", "Package { name: \"sym\" }\n")?
-        let Result.Err(lock_err) = toolchain_use(sym_root.clone(), "0.0.99") else {
-            assert false
-            return
+        assert toolchain_use(sym_root.clone(), "0.0.99") is .Ok
+        let sym_lock = resolve_workspace_lock_path(sym_root, "pkg-mutation")?
+        defer { std.os.unlink(sym_lock) ?? () }
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat(sym_lock)?.kind is .File
+            assert std.sys.Fs.list(real_blood)?.is_empty()
         }
-        assert lock_err.contains("symlink")
-        assert tcm_read("$sym_root/package.blood")? == "Package { name: \"sym\" }\n"
     }
 }
 @derive(Copy) priv struct TcmLockState {
@@ -1342,7 +1369,7 @@ priv layer TcmLockFs: std.sys.Fs needs { std.sys.Fs, TcmLockCtrl } {
 }
 
 priv fn tcm_lock_in_error(lock_path: str) -> str needs { std.sys.Fs } {
-    match tc_acquire_lock_in(lock_path) {
+    match acquire_lock_file_in(lock_path) {
         Result.Err(msg) => msg
         Result.Ok(fd) => {
             std.sys.Fs.close_quiet(move fd)
@@ -1352,7 +1379,7 @@ priv fn tcm_lock_in_error(lock_path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn tcm_lock_in_mode_error(lock_path: str, retry_denied_on_delete_pending: bool) -> str needs { std.sys.Fs, TcmLockCtrl } {
-    match tc_acquire_lock_in_mode(lock_path, retry_denied_on_delete_pending, |ms: u64| { TcmLockCtrl.note_sleep(ms) }) {
+    match acquire_lock_file_in_mode(lock_path, retry_denied_on_delete_pending, { ms => TcmLockCtrl.note_sleep(ms) }) {
         Result.Err(msg) => msg
         Result.Ok(fd) => {
             std.sys.Fs.close_quiet(move fd)
@@ -1539,7 +1566,7 @@ test "tc_ensure_real_dir rejects dotdot and normalized symlink variants and hand
     }
 }
 
-test "tc_acquire_lock_in fast-fails permanent failures and retries post-lock races" {
+test "acquire_lock_file_in fast-fails permanent failures and retries post-lock races" {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
         let root = std.os.temp_dir(host_temp_dir(), "tc-lock-race")?
@@ -1563,7 +1590,7 @@ test "tc_acquire_lock_in fast-fails permanent failures and retries post-lock rac
 
                 // Post-lock lstat with no file id retries and succeeds once a later attempt matches.
                 TcmLockCtrl.reset(4u8, 2u64, false, false)
-                let Result.Ok(fd) = tc_acquire_lock_in(lock_path.clone()) else {
+                let .Ok(fd) = acquire_lock_file_in(lock_path.clone()) else {
                     assert false
                     return
                 }
@@ -1603,7 +1630,7 @@ test "tc_acquire_lock_in fast-fails permanent failures and retries post-lock rac
                 // after one bounded backoff sleep.
                 TcmLockCtrl.reset(4u8, 1u64, false, false)
                 TcmLockCtrl.deny_opens(2u64, 2u64)
-                let Result.Ok(fd) = tc_acquire_lock_in_mode(lock_path.clone(), true, |ms: u64| { TcmLockCtrl.note_sleep(ms) }) else {
+                let .Ok(fd) = acquire_lock_file_in_mode(lock_path.clone(), true, { ms => TcmLockCtrl.note_sleep(ms) }) else {
                     assert false
                     return
                 }
@@ -1648,7 +1675,7 @@ test "tc_acquire_lock_in fast-fails permanent failures and retries post-lock rac
     }
 }
 
-test "tc_acquire_lock_in_mode backs off on delete-pending Denied retries and succeeds past four attempts" {
+test "acquire_lock_file_in_mode backs off on delete-pending Denied retries and succeeds past four attempts" {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
         let root = std.os.temp_dir(host_temp_dir(), "tc-lock-backoff")?
@@ -1661,7 +1688,7 @@ test "tc_acquire_lock_in_mode backs off on delete-pending Denied retries and suc
                 // Delete-pending Denied on attempts 2-5 sleeps with growing backoff and succeeds on attempt 6.
                 TcmLockCtrl.reset(4u8, 1u64, false, false)
                 TcmLockCtrl.deny_opens(2u64, 5u64)
-                let ok_res = tc_acquire_lock_in_mode(lock_path.clone(), true, |ms: u64| { TcmLockCtrl.note_sleep(ms) })
+                let ok_res = acquire_lock_file_in_mode(lock_path.clone(), true, { ms => TcmLockCtrl.note_sleep(ms) })
                 match ok_res {
                     Result.Ok(fd) => provide { std.sys.SystemFs } { std.sys.Fs.close_quiet(move fd) },
                     Result.Err(_) => assert false,
@@ -2336,8 +2363,11 @@ test "toolchain_use resolves a relative workspace root from a nested subdirector
         assert changed
         assert path == "$expected_ws/package.blood"
         assert pkg_decode(tcm_read(path)?)?.toolchain == "0.0.99"
+        let expected_lock = resolve_workspace_lock_path(expected_ws, "pkg-mutation")?
+        defer { std.os.unlink(expected_lock) ?? () }
         provide { std.sys.SystemFs } {
-            assert std.sys.Fs.lstat("$expected_ws/.blood/pkg-mutation.lock")?.kind is std.sys.FileKind.File
+            assert std.sys.Fs.lstat(expected_lock)?.kind is .File
+            assert !has_dot_blood_entry(expected_ws)
         }
     }
 }

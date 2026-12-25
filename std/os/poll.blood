@@ -105,8 +105,9 @@ pub struct std.os.DarwinSigaction {
     pub flags: i32,
 }
 
-/// Linux glibc `struct sigaction` (`152` bytes, 8-aligned): `sa_handler` at 0, `sa_mask`
-/// (`128` bytes) at 8, `sa_flags` at 136, and `sa_restorer` at 144.
+/// Linux glibc and musl `struct sigaction` (`152` bytes, 8-aligned): `sa_handler` at 0, `sa_mask`
+/// (`128` bytes) at 8, `sa_flags` at 136, and `sa_restorer` at 144. Android's Bionic orders the
+/// fields differently.
 @derive(Copy)
 @repr(C)
 pub struct std.os.LinuxSigaction {
@@ -419,15 +420,20 @@ pub const std.os.SFD_CLOEXEC: i32 = std.os.O_CLOEXEC;
 pub const std.os.SFD_NONBLOCK: i32 = std.os.O_NONBLOCK;
 pub const std.os.SFD_NONBLOCK_CLOEXEC: i32 = std.os.O_CLOEXEC | std.os.O_NONBLOCK;
 
-/// An `EpollEvent.data` word is `udata` in bits 0..=31 and the descriptor in bits 32..=61 (bits
-/// 62..=63 stay zero). A tag of `2^32` or more, or a descriptor of `2^30` or more, does not fit
-/// those fields, so [[std.os.ep_tag]] answers `None` and the registration is refused with
+/// An `EpollEvent.data` word is `udata` in bits 0..=31 and the descriptor in bits 32..=61.
+/// [[std.os.ep_tag]] leaves bits 62..=63 zero; [[std.os.ep_arm_for]] records armed read and
+/// write interest there so [[std.os.epoll_wait_kevents]] routes `EPOLLHUP` and `EPOLLERR` only
+/// to armed filters (zero in both bits, as from a direct `ep_tag` + `ep_ctl` registration,
+/// delivers them on both). A tag of `2^32` or more, or a descriptor of `2^30` or more, does not
+/// fit those fields, so [[std.os.ep_tag]] answers `None` and the registration is refused with
 /// `EINVAL` rather than losing the descriptor (which used to overwrite the fd and name
 /// descriptor 0).
 pub const std.os.EP_UDATA: u64 = 4294967295;
 pub const std.os.EP_FD_LIMIT: u64 = 1073741824;
 pub const std.os.EP_FD_MASK: u64 = 1073741823;
 pub const std.os.EP_FD_SHIFT: u64 = 32;
+priv const EP_INTEREST_READ: u64 = 1 << 62
+priv const EP_INTEREST_WRITE: u64 = 1 << 63
 
 /// The `EpollEvent.data` word naming descriptor `fd` and tag `udata`; `None` when they do not
 /// fit one word (see [[std.os.EP_UDATA]]).
@@ -489,11 +495,18 @@ pub fn std.os.ep_ctl(ep: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 ne
     try { std.os.EpollSys.epoll_ctl(ep, op, fd, ev)?; 0 } catch { std.os.Errno { code } => code }
 }
 
-/// `ep_ctl` on `fd`'s entry for `arch`, naming `fd` and `udata` (`EINVAL` if tag overflows).
+/// `ep_ctl` on `fd`'s entry for `arch`, naming `fd`, `udata`, and armed read/write interest in
+/// bits 62..=63 (`EINVAL` if tag overflows).
 pub fn std.os.ep_arm_for(arch: std.os.CpuArch, ep: i32, op: i32, fd: i32, events: u32, udata: u64) -> i32 needs { std.os.EpollSys } {
     match std.os.ep_tag(fd, udata) {
-        Option.None => std.os.EINVAL,
-        Option.Some(data) => std.os.ep_ctl(ep, op, fd, std.os.ep_entry_for(arch, events, data)),
+        .None => std.os.EINVAL,
+        .Some(data) => {
+            let read_mask = std.os.EPOLLIN | std.os.EPOLLRDHUP
+            let read_bit: u64 = if (events & read_mask) != 0 { EP_INTEREST_READ } else { 0 }
+            let write_bit: u64 = if (events & std.os.EPOLLOUT) != 0 { EP_INTEREST_WRITE } else { 0 }
+            let tagged = data | read_bit | write_bit
+            std.os.ep_ctl(ep, op, fd, std.os.ep_entry_for(arch, events, tagged))
+        },
     }
 }
 
@@ -554,7 +567,8 @@ priv fn ep_update_io(arch: std.os.CpuArch, ep: i32, fd: i32, add: Option<(u32, u
             return std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(arch, 0, 0))
         }
         let rest = mask & ~std.os.EPOLLOUT
-        return std.os.ep_ctl(ep, std.os.EPOLL_CTL_MOD, fd, std.os.ep_entry_for(arch, rest, data))
+        let udata = std.os.ep_tag_udata(data)
+        return std.os.ep_arm_for(arch, ep, std.os.EPOLL_CTL_MOD, fd, rest, udata)
     }
     if add is .None { 0 } else { std.os.ENOENT }
 }
@@ -605,7 +619,9 @@ pub fn std.os.ep_kevent(ident: u64, filter: i16, flags: u16, data: i64, udata: u
 
 /// `Poll.wait` on epoll instance `ep`: applies `changes` (a failed one becomes an `EV_ERROR`
 /// event when there is room, else fails), then waits and turns each epoll event into a read
-/// and/or write event.
+/// and/or write event. `EPOLLHUP` and `EPOLLERR` emit `EV_EOF` on each filter recorded in bits
+/// 62..=63 by [[std.os.ep_arm_for]] (or on both when both bits are zero); `EPOLLRDHUP` stays
+/// read-only.
 ///
 /// One epoll entry can report a read and a write, so the wait asks for half the slots, rounded
 /// down: asking for more would take a readiness off the queue that the call has no room to
@@ -646,13 +662,25 @@ pub fn std.os.epoll_wait_kevents(ep: i32, changes: [std.os.Kevent64], mut events
             let udata: u64 = std.os.ep_tag_udata(data);
             let ident: u64 = std.os.ep_tag_fd(data).to_u64();
             let hup: u32 = std.os.EPOLLHUP | std.os.EPOLLERR;
-            let readable: u32 = std.os.EPOLLIN | std.os.EPOLLRDHUP | hup;
-            if (flags & readable) != 0 && wrote < events.len {
+            let interest = data & (EP_INTEREST_READ | EP_INTEREST_WRITE)
+            let read_hup: u32 = if interest == 0 || (interest & EP_INTEREST_READ) != 0 {
+                hup
+            } else {
+                0
+            }
+            let write_hup: u32 = if interest == 0 || (interest & EP_INTEREST_WRITE) != 0 {
+                hup
+            } else {
+                0
+            }
+            let readable = std.os.EPOLLIN | std.os.EPOLLRDHUP | read_hup
+            if (flags & readable) != 0 && wrote < events.len() {
                 let eof: u16 = if (flags & (std.os.EPOLLRDHUP | hup)) != 0 { std.os.EV_EOF } else { 0 };
                 events[wrote] = std.os.ep_kevent(ident, std.os.EVFILT_READ, eof, 0, udata);
                 wrote = wrote + 1;
             };
-            if (flags & std.os.EPOLLOUT) != 0 && wrote < events.len {
+            let writable = std.os.EPOLLOUT | write_hup
+            if (flags & writable) != 0 && wrote < events.len() {
                 let eof: u16 = if (flags & hup) != 0 { std.os.EV_EOF } else { 0 };
                 events[wrote] = std.os.ep_kevent(ident, std.os.EVFILT_WRITE, eof, 0, udata);
                 wrote = wrote + 1;

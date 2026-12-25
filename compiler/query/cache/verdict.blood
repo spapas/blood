@@ -5,10 +5,10 @@ namespace blood.query;
 // question's roots and parameters, the ban epoch and the interner prefix before a hit.
 // The file sits beside the log as HEAD and is replaced whole, never appended or synced.
 
-const SEAL_DOMAIN: str = "b2.query.seal.v32"
+pub const SEAL_DOMAIN: str = "b2.query.seal.v34"
 /// Lockstep with `SEAL_DOMAIN`: bump alongside `SEAL_DOMAIN` whenever `QueryIndex` or its payload
 /// semantics change so `selection.index` (`IndexKind.Selection`) never trails `HEAD`.
-priv const SELECTION_SEAL_DOMAIN: str = "b2.query.selection.v26"
+priv const SELECTION_SEAL_DOMAIN: str = "b2.query.selection.v28"
 priv const SEAL_COVERAGE_DOMAIN: str = "b2.query.coverage.v3"
 priv const SEAL_TRAILER: u64 = 32
 priv const SEAL_LIMIT: u64 = 4096
@@ -35,8 +35,10 @@ pub struct QueryIndex {
     pending: u64
     certified: bool
     /// True when `seed_parent` retained a `.Settled`-replayed root memo whose reads
-    /// were only validated against a dirty wave. Disables the exact-root shortcut
-    /// until a clean `.WhenClean` wave re-validates and re-seals at this pin.
+    /// were only validated against a dirty wave, or when a `.WhenClean` wave skipped
+    /// constant baking (`collect_dependencies = true`). Disables exact-root and
+    /// workspace-covered shortcuts until a clean `.WhenClean` wave re-validates and
+    /// re-seals at this pin.
     unverified_roots: bool = false
     /// True when a partial retirement (`retire_unclean_seeds`, non-transitive
     /// `retire_target_readers`, `seed_parent` target-dirty retire, or `retire_skipped`)
@@ -276,16 +278,31 @@ priv struct SealQuestion {
     priv upstream: Option<blood_core.ContentDigest>
 }
 
-/// Exact except for the unit lowering options. Matching this digest permits
-/// validation against a delta, never an answer from a different question.
+/// Identity shared across `.Selection` root sets, verified cohort rosters, and
+/// (when `close_target_key()` is present) `close_root_mode_key()` plus the
+/// `CloseTarget` fields tracked via `close_target_key()` (`options`, `exports`,
+/// `ffi_packages`, `native_callbacks`, and `state`). Keeps `triple`, `runtime`,
+/// `dev_image`, durable tier, upstream, and non-cohort parameters invariant.
+/// Matching this digest permits validation against a delta with
+/// `options_changed = true`, never a direct answer from a different question.
 priv fn shared_question(request: QueryRequest) -> blood_core.ContentDigest {
     let key = close_target_key()
-    let raw = request.parameters.get_view(key) ?? return seal_coverage(request)
-    let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return seal_coverage(request)
-    target.options = CloseOptions {}
-    let params = request.parameters.clone()
-    params.insert(key, blood_core.packed(target))
-    question_coverage(request, params)
+    let params = strip_group_parameters(request.parameters)
+    if request.parameters.get_view(key) is .Some(raw) {
+        let target = blood_core.unpacked<CloseTarget>(raw.view_of())
+            ?? return seal_coverage(request)
+        let base = CloseTarget {
+            triple: move target.triple,
+            runtime: move target.runtime,
+            dev_image: target.dev_image,
+        }
+        params.insert(key, blood_core.packed(base))
+        let _ = params.remove(close_root_mode_key())
+    }
+    question_coverage(
+        QueryRequest { scope: .Workspace([]), ..request.clone() },
+        params,
+    )
 }
 
 /// The question a seal answers: the requested roots and every pinned parameter value, never a
@@ -296,7 +313,7 @@ pub fn seal_coverage(request: QueryRequest) -> blood_core.ContentDigest {
 
 /// Question identity shared across root selections (normalizing `scope` and stripping verified
 /// content-addressed cohort-roster parameters). Two seals that agree here were computed under the
-/// same durable tier, upstream digest, non-cohort parameters, and comptime mode; their cached
+/// same durable tier, upstream digest, and non-cohort parameters; their cached
 /// product sets and exact verdicts may still differ, so each memo replays only when its own reads
 /// hold.
 priv fn facts_coverage(request: QueryRequest) -> blood_core.ContentDigest {
@@ -306,25 +323,38 @@ priv fn facts_coverage(request: QueryRequest) -> blood_core.ContentDigest {
     )
 }
 
-/// Replace `close_target_key()` in `base_params` with its bare `(triple, runtime)` `CloseTarget`,
-/// returning `(params, dev_image)` when the target actually carried extra fields or options.
+/// Replace `close_target_key()` in `base_params` with its bare `(triple, runtime)` `CloseTarget`
+/// and remove the prove-only root mode. Return `(params, dev_image)` when either change applies.
 priv fn bare_close_target_params(base_params: Map<blood_core.InputKey, Vec<u8>>) -> Option<(Map<blood_core.InputKey, Vec<u8>>, bool)> {
     let key = close_target_key()
     let raw = base_params.get_view(key) ?? return .None
     let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return .None
     let dev_image = target.dev_image
     let bare_bytes = blood_core.packed(CloseTarget { triple: move target.triple, runtime: move target.runtime })
-    if std.bytes.eq(bare_bytes.view_of(), raw.view_of()) { return .None }
+    let mode_key = close_root_mode_key()
+    if std.bytes.eq(bare_bytes.view_of(), raw.view_of()) && !base_params.contains(mode_key) {
+        return .None
+    }
     let params = base_params.clone()
     params.insert(key, move bare_bytes)
+    let _ = params.remove(mode_key)
     .Some((move params, dev_image))
 }
 
-priv fn scope_matches_workspace(cov: blood_core.ContentDigest, request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> bool {
+/// Whether a seal's coverage digest matches a workspace-wide question for `request`.
+@derive(Copy, Eq)
+priv enum WorkspaceAccessCoverage { None, All, SkipLibrary }
+
+priv fn workspace_scope_match(cov: blood_core.ContentDigest, request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> WorkspaceAccessCoverage {
     let def_q = QueryRequest { scope: .Default(request.durable.clone()), ..request.clone() }
-    if question_coverage(def_q, params) == cov { return true }
+    if question_coverage(def_q, params) == cov { return .SkipLibrary }
     let ws_q = QueryRequest { scope: .Workspace([]), ..request.clone() }
-    question_coverage(ws_q, params) == cov
+    if question_coverage(ws_q, params) == cov { return .All }
+    .None
+}
+
+priv fn scope_matches_workspace(cov: blood_core.ContentDigest, request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> bool {
+    !(workspace_scope_match(cov, request, params) is .None)
 }
 
 priv fn is_workspace_borrow_coverage(prior_cov: blood_core.ContentDigest, request: QueryRequest, options_changed: bool) -> bool {
@@ -336,13 +366,6 @@ priv fn is_workspace_borrow_coverage(prior_cov: blood_core.ContentDigest, reques
 }
 
 priv fn question_coverage(request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> blood_core.ContentDigest {
-    question_coverage_in(request, params, blood.comptime.comptime_mode_stamp())
-}
-
-/// The coverage under comptime stamp `stamp` (`comptime_mode_stamp`). The VM's `[0]` adds
-/// nothing, so default seals keep their digests; any non-VM stamp tags the body, so no exact,
-/// shared or std-proof seal answers across modes or `BLOOD_COMPTIME_OPT`.
-priv fn question_coverage_in(request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>, stamp: Vec<u8>) -> blood_core.ContentDigest {
     let parameters: Vec<SealParameter> = []
     for key in params.keys_view() {
         let .Some(raw) = params.get_cloned(key) else { continue }
@@ -353,8 +376,5 @@ priv fn question_coverage_in(request: QueryRequest, params: Map<blood_core.Input
         scope: request.scope.clone(), parameters, durable: request.durable.clone(), upstream: request.upstream
     }
     let body = blood_core.packed(question)
-    if !(stamp.len() == 1u64 && stamp[0] == 0u8) {
-        if stamp.len() == 0u64 { body.push(255u8) } else { body.append_copy(stamp) }
-    }
     blood_core.digest(SEAL_COVERAGE_DOMAIN, body.view_of())
 }

@@ -29,6 +29,16 @@ pub struct LinkSpec {
     units: Vec<NativeUnitGroup> = []
     /// Packages whose FFI symbols this link checked, including those with no C sources.
     ffi_packages: Vec<str> = []
+    /// Sorted unique `@export`/`@c_fn` C symbol names defined in FFI-reached packages when this
+    /// link carries native code (`c_sources`, `libs`, `frameworks`, or `ld_flags`). Empty when
+    /// no native code is linked.
+    pub native_callbacks: Vec<str> = []
+}
+
+/// Whether `l` links native C/ObjC sources, native libraries, frameworks, or linker flags that
+/// may reference Blood `@c_fn`/`@export` symbols directly by C name.
+pub fn LinkSpec.has_native_code(l: LinkSpec) -> bool {
+    l.c_sources.len() != 0 || l.libs.len() != 0 || l.frameworks.len() != 0 || l.ld_flags.len() != 0
 }
 
 /// One package's share of a merged native link: the `c_sources` it declares and the only
@@ -283,11 +293,13 @@ priv fn pkg_tag(tree: blood.Surface, id: blood.SurfaceExprId) -> (str, Vec<blood
 
 /// Validate that every field in `fields` is listed in `allow` and appears at most once.
 priv fn pkg_check_fields(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, want: str, allow: Vec<str>) -> Vec<blood.SurfaceExprField> fails { ManifestError } {
-    let seen = Set.new<str>()
-    for f in fields {
-        let known = for a in allow { if a == f.name { break true } } else { false }
-        if !known { fail ManifestError.UnknownField { at: tree.exprs[f.value.index()].span, tag: want.clone(), name: f.name.clone() } }
-        if !seen.insert_str_view(f.name) { fail ManifestError.DuplicateKey { at: tree.exprs[f.value.index()].span, field: want.clone(), key: f.name.clone() } }
+    try { blood.resolve.data_check_fields(tree, fields.view_of(), allow.view_of())? } catch {
+        err => match err {
+            .UnknownField { at, name } => fail .UnknownField { at, tag: want.clone(), name }
+            .DuplicateField { at, name } => fail .DuplicateKey { at, field: want.clone(), key: name }
+            .MissingField { at, .. } | .Interpolated { at } | .WrongShape { at, .. } =>
+                fail .WrongShape { at, field: want.clone(), want: "valid fields" }
+        }
     }
     fields.clone()
 }
@@ -314,24 +326,23 @@ priv fn pkg_fields(tree: blood.Surface, id: blood.SurfaceExprId, want: str, allo
 
 /// The value of one named field, or None when the manifest left it out.
 priv fn pkg_field(fields: Vec<blood.SurfaceExprField>, name: str) -> Option<blood.SurfaceExprId> {
-    for f in fields { if f.name == name { break Option<blood.SurfaceExprId>.Some(f.value) } } else { Option<blood.SurfaceExprId>.None }
+    blood.resolve.data_field(fields.view_of(), name)
 }
 
 /// The value of a field `tag` at `id` cannot do without.
 priv fn pkg_need(tree: blood.Surface, id: blood.SurfaceExprId, fields: Vec<blood.SurfaceExprField>, tag: str, name: str) -> blood.SurfaceExprId fails { ManifestError } {
-    pkg_field(fields, name) ?? fail ManifestError.MissingField { at: tree.exprs[id.index()].span, tag: tag.clone(), name: name.clone() }
+    try { blood.resolve.data_require(tree, id, fields.view_of(), name)? } catch {
+        _ => fail .MissingField { at: tree.exprs[id.index()].span, tag: tag.clone(), name: name.clone() }
+    }
 }
 
-/// A literal string, with its quotes and escapes decoded. A `$@@`-interpolated string is refused
-/// here: a manifest must be pure data, so a value can never run code.
+/// A literal string, with its quotes and escapes decoded. A raw `r"..."` string stays literal;
+/// a double-quoted `$...`-interpolated string is refused here: a manifest must be pure data, so a
+/// value can never run code.
 priv fn pkg_text(tree: blood.Surface, id: blood.SurfaceExprId, field: str) -> str fails { ManifestError } {
-    let e = tree.exprs[id.index()]
-    match e.kind {
-        blood.SurfaceExprKind.Lit { spelling } => try { blood.resolve.attr_text(spelling, e.span)? } catch {
-            _ => fail ManifestError.WrongShape { at: e.span, field: field.clone(), want: "a quoted string" }
-        },
-        blood.SurfaceExprKind.Format { .. } => fail ManifestError.Interpolated { at: e.span, field: field.clone() }
-        _ => fail ManifestError.WrongShape { at: e.span, field: field.clone(), want: "a quoted string" }
+    try { blood.resolve.data_text(tree, id)? } catch {
+        blood.resolve.DataError.Interpolated { at } => fail .Interpolated { at, field: field.clone() }
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: field.clone(), want: "a quoted string" }
     }
 }
 
@@ -343,21 +354,16 @@ priv fn pkg_text_or(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, na
 /// A `true` or `false` field, false when the manifest left it out.
 priv fn pkg_flag(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> bool fails { ManifestError } {
     let .Some(id) = pkg_field(fields, name) else { return false }
-    let e = tree.exprs[id.index()]
-    match e.kind {
-        blood.SurfaceExprKind.Lit { spelling } => if spelling == "true" { true } else if spelling == "false" { false }
-            else { fail ManifestError.WrongShape { at: e.span, field: name.clone(), want: "true or false" } },
-        _ => fail ManifestError.WrongShape { at: e.span, field: name.clone(), want: "true or false" }
+    try { blood.resolve.data_bool(tree, id)? } catch {
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: name.clone(), want: "true or false" }
     }
 }
 
 /// A list field's items; every list a manifest holds is empty when left out.
 priv fn pkg_list(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str, want: str) -> Vec<blood.SurfaceExprId> fails { ManifestError } {
     let .Some(id) = pkg_field(fields, name) else { return Vec.new<blood.SurfaceExprId>() }
-    let e = tree.exprs[id.index()]
-    match e.kind {
-        blood.SurfaceExprKind.List { items } => items.clone(),
-        _ => fail ManifestError.WrongShape { at: e.span, field: name.clone(), want: want.clone() }
+    try { blood.resolve.data_list(tree, id)? } catch {
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: name.clone(), want: want.clone() }
     }
 }
 
@@ -420,27 +426,42 @@ priv fn pkg_batch(tree: blood.Surface, id: blood.SurfaceExprId) -> Batch fails {
     }
 }
 
+/// Exact Windows GUI subsystem linker switch admitted in `ffi.windows.ld_flags` (shared with
+/// `link_proof`'s Windows `ld_flags` classifier).
+pub const WINDOWS_GUI_SUBSYSTEM_FLAG: str = "-Wl,/SUBSYSTEM:WINDOWS"
+
+/// Which loader's `-rpath` rules apply to a `Link` section or link target.
+@derive(Copy)
+pub enum RpathTarget {
+    /// Mach-O (`macos` `Link` section or Apple target): admits dyld's `@loader_path`,
+    /// `@executable_path`, and `@rpath` tokens (at most one `..` segment).
+    MachO
+    /// Any non-Mach-O section (`common`, `linux`, `windows`) or target: refuses `@`-prefixed
+    /// rpaths because GNU `ld`, `ld.lld`, and `lld-link` expand `@file` response files.
+    Other
+}
+
 /// One `Link { .. }` value, or an empty one when the field is left out.
 priv fn pkg_link(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> LinkSpec fails { ManifestError } {
     let .Some(id) = pkg_field(fields, name) else { return LinkSpec {} }
     let link = pkg_fields(tree, id, "Link", ["c_sources", "include_dirs", "c_flags", "libs", "lib_dirs", "frameworks", "ld_flags"])?
     LinkSpec {
-        c_sources: pkg_link_strs(tree, link, "c_sources")?,
-        include_dirs: pkg_link_strs(tree, link, "include_dirs")?,
-        c_flags: pkg_link_strs(tree, link, "c_flags")?,
-        libs: pkg_link_strs(tree, link, "libs")?,
-        lib_dirs: pkg_link_strs(tree, link, "lib_dirs")?,
-        frameworks: pkg_link_strs(tree, link, "frameworks")?,
-        ld_flags: pkg_link_strs(tree, link, "ld_flags")?,
+        c_sources: pkg_link_strs(tree, link, name, "c_sources")?,
+        include_dirs: pkg_link_strs(tree, link, name, "include_dirs")?,
+        c_flags: pkg_link_strs(tree, link, name, "c_flags")?,
+        libs: pkg_link_strs(tree, link, name, "libs")?,
+        lib_dirs: pkg_link_strs(tree, link, name, "lib_dirs")?,
+        frameworks: pkg_link_strs(tree, link, name, "frameworks")?,
+        ld_flags: pkg_link_strs(tree, link, name, "ld_flags")?,
     }
 }
 
-/// One `Link` list, every entry one `pkg_link_ok` accepts for `name`.
-priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> Vec<str> fails { ManifestError } {
+/// One `Link` list, every entry one `pkg_link_ok` accepts for `name` under `section`.
+priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, section: str, name: str) -> Vec<str> fails { ManifestError } {
     let out: Vec<str> = []
     for it in pkg_list(tree, fields, name, "a list of strings")? {
         let v = pkg_text(tree, it, name)?
-        if !pkg_link_ok(name, v) { fail ManifestError.UnsafeLink { at: tree.exprs[it.index()].span, field: name.clone(), text: v.clone() } }
+        if !pkg_link_ok(section, name, v) { fail ManifestError.UnsafeLink { at: tree.exprs[it.index()].span, field: name.clone(), text: v.clone() } }
         out.push(v)
     }
     out
@@ -448,18 +469,21 @@ priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, 
 
 /// What a package's `Link` may hand the build. Its sources, include and library dirs stay inside
 /// the package (`pkg_link_confined`); its flags are language, macro, warning and optimisation
-/// flags, `-I`/`-L` dirs inside it or a system tree, an `-rpath`, and the operand-free Wasm
-/// linker switches `--export-memory` and `--allow-undefined`. Nothing that runs code in `clang`
-/// or `ld` or writes or reads a file of its choosing gets through: `-Xclang`, `-fplugin`, `-load`,
-/// `-fuse-ld`, `@file`, `-MF`, `-Wl,--plugin`, `--allow-undefined-file` and every flag not listed
-/// are refused.
-priv fn pkg_link_ok(field: str, v: str) -> bool {
+/// flags, `-I`/`-L` dirs inside it or a system tree, an `-rpath` allowed for `section`, the
+/// operand-free Wasm linker switches `--export-memory` and `--allow-undefined`, and (in
+/// `windows.ld_flags` only) the exact Windows GUI subsystem switch `-Wl,/SUBSYSTEM:WINDOWS`.
+/// Nothing that runs code in `clang` or `ld` or writes or reads a file of its choosing gets
+/// through: `-Xclang`, `-fplugin`, `-load`, `-fuse-ld`, `@file`, `-MF`, `-Wl,--plugin`,
+/// `--allow-undefined-file` and every flag not listed are refused.
+priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
     if field == "c_flags" {
         c_flag_allowed(v, false)
     } else if field == "ld_flags" {
         if v == "-pthread" || v == "--export-memory" || v == "--allow-undefined" { return true }
-        if v.starts_with("-L") { return pkg_flag_dir(v[2u64..v.len]) }
-        v.starts_with("-Wl,-rpath,") && pkg_rpath_ok(v[11u64..v.len])
+        if section == "windows" && v == WINDOWS_GUI_SUBSYSTEM_FLAG { return true }
+        if v.starts_with("-L") { return pkg_flag_dir(v[2u64..v.len()]) }
+        let target: RpathTarget = if section == "macos" { .MachO } else { .Other }
+        v.starts_with("-Wl,-rpath,") && pkg_rpath_ok(v[11u64..v.len()], target)
     } else if field == "libs" || field == "frameworks" {
         !v.starts_with("-") && pkg_flag_word(v, 0)
     } else { pkg_link_confined(v) }
@@ -493,6 +517,16 @@ priv fn c_flags_refused(flags: Vec<str>) -> Option<str> {
     Option.None
 }
 
+/// Whether `p` is a non-empty slash-separated relative path with no empty, `.`, or `..` segments
+/// (which also rejects leading/trailing `/` and `//`).
+priv fn pkg_clean_rel_segments(p: str) -> bool {
+    if p == "" { return false }
+    for seg in p.split("/") {
+        if seg == "" || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
 /// A `Dep.path` that selects a package inside a fetched Git repository: relative, no `..` or
 /// `.` step, no leading `/`, no Windows drive or UNC root, no backslash or NUL, and no empty
 /// segment. It is `pkg_dep_path_confined` with the repository root as `from`, plus the stricter
@@ -502,7 +536,7 @@ priv fn c_flags_refused(flags: Vec<str>) -> Option<str> {
 pub fn pkg_git_path_confined(p: str) -> bool {
     if p == "" || path_is_abs(p) || p.contains("\\") { return false }
     for i in 0..p.len() { let b = p.byte(i); if b == 0u8 || b <= 32u8 || b == 127u8 { return false } }
-    for seg in p.split("/") { if seg == "" || seg == "." || seg == ".." { return false } }
+    if !pkg_clean_rel_segments(p) { return false }
     match pkg_dep_path_confined("", p) {
         .Some(want) => want == p,
         .None => false
@@ -510,17 +544,17 @@ pub fn pkg_git_path_confined(p: str) -> bool {
 }
 
 /// A path relative to its package that never steps out of it: no leading `/` or `~`, no `..`
-/// step, no `:` (Windows drive letters such as `C:/evil.c` or `C:rel.c`), and nothing a driver
-/// could read as a flag or a response file (`@file`, a space).
+/// step, no `:` (Windows drive letters such as `C:/evil.c` or `C:rel.c`), no `$` loader token,
+/// and nothing a driver could read as a flag or a response file (`@file`, a space).
 priv fn pkg_link_confined(p: str) -> bool {
-    if p == "" || p.starts_with("/") || p.starts_with("~") || p.starts_with("-") || p.contains("\\") || p.contains(":") || p.contains(",") || p.contains("@") || !pkg_plain_bytes(p) { return false }
+    if p == "" || p.starts_with("/") || p.starts_with("~") || p.starts_with("-") || p.contains("\\") || p.contains(":") || p.contains(",") || p.contains("@") || p.contains("$") || !pkg_plain_bytes(p) { return false }
     for seg in p.split("/") { if seg == ".." { return false } }
     true
 }
 
 /// A `-I`/`-L` dir: one inside the package, or a system header or library tree.
 priv fn pkg_flag_dir(p: str) -> bool {
-    if p.contains(":") || p.contains("@") || p.contains("\\") { return false }
+    if p.contains(":") || p.contains("@") || p.contains("$") || p.contains("\\") { return false }
     if pkg_link_confined(p) { return true }
     if p.contains("..") || p.contains(",") || !pkg_plain_bytes(p) { return false }
     pkg_system_dir(p)
@@ -534,23 +568,36 @@ priv fn pkg_system_dir(p: str) -> bool {
     false
 }
 
-/// An `-rpath` dir: one linker argument with no space or control byte, whose only `@` is the
-/// loader's own `@loader_path`, `@executable_path` or `@rpath`; any other `@word` is a file `ld`
-/// reads its arguments from. A dir off `@` is package-relative or one system tree, never an
-/// absolute path of the package's own choosing. No search dir climbs out of its tree: a bundle's
-/// `../lib` or `../Frameworks` names one sibling beside the binary, while a second `..`
-/// (`@loader_path/../../../../tmp`) is a directory the package never installed.
-priv fn pkg_rpath_ok(p: str) -> bool {
-    if p == "" || p.contains(":") || p.contains(",") || p.contains("\\") || !pkg_plain_bytes(p) { return false }
+/// Whether `p` is one of dyld's `@loader_path`, `@executable_path`, or `@rpath` tokens (bare or
+/// followed by `/...`), with no second `@` and at most one `..` segment (e.g. `../lib` or
+/// `../Frameworks`).
+pub fn rpath_is_apple_token(p: str) -> bool {
+    if !p.starts_with("@") || p[1u64..p.len()].contains("@") { return false }
     let ups: u64 = 0
     for seg in p.split("/") { if seg == ".." { ups = ups + 1u64 } }
-    if !p.starts_with("@") { return ups == 0 && !p.contains("@") && (pkg_link_confined(p) || pkg_system_dir(p)) }
-    if p[1u64..p.len()].contains("@") { return false }
     for root in ["@loader_path", "@executable_path", "@rpath"] {
         if p == root { return true }
         if p.starts_with("${root}/") { return ups <= 1u64 }
     }
     false
+}
+
+/// An `-rpath` dir: one linker argument with no space, control byte, `:`, `,`, `\`, or `$` token
+/// (including `$ORIGIN`, deferred to a follow-up). A dir without a leading `@` must be one system
+/// tree (`pkg_system_dir`), never a bare relative path (which `ld.so` resolves against the
+/// process working directory) or an arbitrary absolute path. A leading `@` is accepted only for
+/// `RpathTarget.MachO` (`macos` `Link` settings) and only for dyld's `@loader_path`,
+/// `@executable_path`, or `@rpath`; on other targets `@word` is a linker response file.
+priv fn pkg_rpath_ok(p: str, target: RpathTarget) -> bool {
+    if p == "" || p.contains(":") || p.contains(",") || p.contains("\\") || !pkg_plain_bytes(p) {
+        return false
+    }
+    if p.contains("$") { return false }
+    if !p.starts_with("@") {
+        for seg in p.split("/") { if seg == ".." { return false } }
+        return !p.contains("@") && pkg_system_dir(p)
+    }
+    target is .MachO && rpath_is_apple_token(p)
 }
 
 /// No space or control byte: a response file a driver writes splits on them.
@@ -750,8 +797,10 @@ priv fn pkg_trust(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> b
     }
 }
 
-/// A package's `src`, confined to the package's own directory: an absolute path or a `..` step
-/// would let a manifest load files, and its batch pathspecs claim them, outside the package.
+/// A package's `src`, confined to the package's own directory (via [[pkg_link_confined]], so `$`,
+/// `@`, `:`, `,`, `\`, `..`, leading `/` or `~`, spaces, and control bytes are also refused): an
+/// absolute path or a `..` step would let a manifest load files, and its batch pathspecs claim
+/// them, outside the package.
 priv fn pkg_src_text(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> str fails { ManifestError } {
     let .Some(id) = pkg_field(fields, "src") else { return "" }
     let v = pkg_text(tree, id, "src")?
@@ -1022,17 +1071,13 @@ priv fn pkg_file_bytes(path: str) -> Vec<u8> needs { std.os.Libc } fails { Works
 /// table, so one rule serves both.
 priv fn pkg_file_raw(mut disk: Disk, path: str) -> Vec<u8> needs { std.os.Libc } fails { WorkspaceFault } {
     if disk.is_system() { return pkg_file_bytes(path)? }
-    let sz = try { disk_size(mut disk, path)? } catch {
+    match try { disk_read_bounded(mut disk, path, PKG_MANIFEST_MAX_BYTES)? } catch {
         NotFound {} => fail WorkspaceFault.Missing { path: path.clone() }
         IoFailed { .. } => fail WorkspaceFault.Unreadable { path: path.clone() }
+    } {
+        .Ok { bytes } => bytes
+        .TooBig { .. } => fail .Malformed { path: path.clone(), at: "is larger than 16 MiB, and a manifest is one small file" }
     }
-    if sz > PKG_MANIFEST_MAX_BYTES { fail WorkspaceFault.Malformed { path: path.clone(), at: "is larger than 16 MiB, and a manifest is one small file" } }
-    let bytes = try { disk_read(mut disk, path)? } catch {
-        NotFound {} => fail WorkspaceFault.Missing { path: path.clone() }
-        IoFailed { .. } => fail WorkspaceFault.Unreadable { path: path.clone() }
-    }
-    if bytes.len() > PKG_MANIFEST_MAX_BYTES { fail WorkspaceFault.Malformed { path: path.clone(), at: "is larger than 16 MiB, and a manifest is one small file" } }
-    bytes
 }
 
 /// A manifest file's text: its bytes as UTF-8, and the fault when they are not there or not text.
@@ -1053,7 +1098,11 @@ pub fn pkg_error_plain(err: ManifestError) -> str {
         ManifestError.UnknownField { tag, name, .. } => "${tag} has no field '${name}'"
         ManifestError.WrongShape { field, want, .. } => "'${field}' wants ${want}"
         ManifestError.Interpolated { field, .. } => "'${field}' is one literal, not a hole"
-        ManifestError.DuplicateKey { field, key, .. } => "'${field}' names '${key}' twice"
+        ManifestError.DuplicateKey { field, key, .. } => if field == "grants" {
+            "'grants' names '${key}' twice: keep one Grant per target package (keyed by the last name in 'via'), merge caps, allow_ffi, and allow_callbacks, and root 'via' in 'deps' when used outside tests"
+        } else {
+            "'${field}' names '${key}' twice"
+        }
         ManifestError.UnknownWord { field, word, .. } => pkg_unknown_word_plain(field, word)
         ManifestError.BadNumber { field, text, .. } => "'${text}' is not a ${field} number"
         ManifestError.UnsafeLink { field, text, .. } => "'${text}' is not allowed in '${field}': a path stays inside its package, and a flag is a language, macro, warning, optimisation or system-dir flag"

@@ -91,6 +91,12 @@ effort.
 - `bjq` flushes earlier results before reporting a runtime error. If a pipe
   combines stdout and stderr, this can produce a different order from a
   block-buffered jq. Use `jq --unbuffered` for the same ordering.
+- Destructuring patterns inside `path(...)` bind variables without adding keys to
+  the tracked path, matching upstream `jqlang/jq#3602` (which fixes `jqlang/jq#3128`;
+  in jq 1.8.2, destructuring inside `path(...)` can reject non-`null` inputs with
+  `Invalid path expression`, e.g. `path(. as {("a","b"):$x} | .)`).
+- When `HOME` is set to the empty string, `bjq` skips `~/.jq` and `~/` search entries
+  instead of resolving them against the current directory.
 - Version, help, build information and some diagnostics identify `bjq`. Diagnostic
   wording can differ from the installed jq build.
 
@@ -102,7 +108,7 @@ explicitly. Check `--version` on both first, especially when a shell alias wraps
 ```sh
 blood check apps/bjq
 blood lint apps/bjq
-BLOOD_VERIFY=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test apps/bjq
+blood test apps/bjq
 blood build bjq.main -o /tmp/bjq
 /tmp/bjq --version
 "$JQ" --version

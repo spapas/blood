@@ -311,13 +311,77 @@ test "dx wiring: causal ownership diagnostics hydrate real variable names and se
         let cmib = blood.Diag { code: blood.Code.CannotMutateImmutableBorrow, site: d_ca.site, args: [blood.DiagArg.Num { n: 0 }, blood.DiagArg.Word { text: "param" }, blood.DiagArg.Num { n: 0 }] }
         let cmib_text = blood.diag.render_diag_causal_with_store(cmib, ctx_ca)
         assert cmib_text.contains("cannot mutate read parameter `buf`")
+
+        let own_hdr = """
+namespace own
+linear struct Token { id: u64 }
+struct Pair { a: Token, b: Token }
+struct Outer { inner: Pair }
+linear struct LinPair { a: Token, b: Token }
+fn consume(move t: Token) -> u64 { let Token { id } = move t; id }
+"""
+        let lo_src = "${own_hdr}fn overwrite(mut p: Pair, move s: Token) { p.a = move s }\n"
+        let (d_lo, ctx_lo) = dx_stage_and_check_diag(lo_src, "own.overwrite")?
+        assert d_lo.code is .LinearNotConsumed
+        let lo_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_lo])
+        let lo_fault = blood.diag.render_fault_with_store_context(lo_r, ctx_lo, .Tty)
+        assert lo_fault.contains("overwriting `p.a` would discard its unconsumed `linear` value")
+        assert lo_fault.contains("let old = move p.a; p.a = ...")
+        assert !lo_fault.contains("consume `p`")
+        assert !lo_fault.contains("close(move p)")
+
+        let lp_src = "${own_hdr}fn overwrite(mut p: LinPair, move s: Token) { p.a = move s }\n"
+        let (d_lp, ctx_lp) = dx_stage_and_check_diag(lp_src, "own.overwrite")?
+        assert d_lp.code is .LinearNotConsumed
+        let lp_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_lp])
+        let lp_fault = blood.diag.render_fault_with_store_context(lp_r, ctx_lp, .Tty)
+        assert lp_fault.contains("overwriting `p.a` would discard its unconsumed `linear` value")
+        assert lp_fault.contains("std.mem.replace(mut p.a, ...)")
+        assert lp_fault.contains("std.Storable")
+        assert !lp_fault.contains("let old = move p.a")
+
+        let ln_src =
+            "${own_hdr}fn overwrite(mut o: Outer, move s: Token) { o.inner.a = move s }\n"
+        let (d_ln, ctx_ln) = dx_stage_and_check_diag(ln_src, "own.overwrite")?
+        assert d_ln.code is .LinearNotConsumed
+        let ln_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_ln])
+        let ln_fault = blood.diag.render_fault_with_store_context(ln_r, ctx_ln, .Tty)
+        assert ln_fault.contains("overwriting `o.inner.a` would discard its unconsumed `linear`")
+        assert ln_fault.contains("let old = move o.inner.a; o.inner.a = ...")
+
+        let pm_fn = "fn overwrite(mut p: Pair, move rep: Pair) -> u64 {\n"
+        let pm_body = "    let a = move p.a\n    p = move rep\n    consume(move a)\n}\n"
+        let pm_src = "${own_hdr}${pm_fn}${pm_body}"
+        let (d_pm, ctx_pm) = dx_stage_and_check_diag(pm_src, "own.overwrite")?
+        assert d_pm.code is .LinearNotConsumed
+        let pm_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_pm])
+        let pm_fault = blood.diag.render_fault_with_store_context(pm_r, ctx_pm, .Tty)
+        assert pm_fault.contains("overwriting `p` would discard its remaining unconsumed `linear`")
+        assert pm_fault.contains("consume the remaining live fields or value of `p` before")
+        assert !pm_fault.contains("let old = move p")
+
+        let ll_body = """
+fn overwrite(n: u64, skip: bool) {
+    for i in 0..n {
+        let f = Token { id: i }
+        if skip { continue }
+        let _ = consume(move f)
+    }
+}
+"""
+        let (d_ll, ctx_ll) = dx_stage_and_check_diag("${own_hdr}${ll_body}", "own.overwrite")?
+        assert d_ll.code is .LinearNotConsumed
+        let ll_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_ll])
+        let ll_fault = blood.diag.render_fault_with_store_context(ll_r, ctx_ll, .Tty)
+        assert ll_fault.contains("must be consumed before scope exit")
+        assert !ll_fault.contains("overwriting `f`")
     }
 }
 
 /// One `priv fn helper` per file is legal and stays apart: the two files load together (no
 /// `duplicate_definition`), and each file's caller binds its own helper. The keys differ only in
 /// their unit, so this pins the store's `VisScope` answers, not the caller's file.
-// V1-only: K2 `qv2_wanted` does not yet support `<file>:<name>` scoped `check` targets.
+// V1-only: K2 `qv2_wanted_args` does not yet support `<file>:<name>` scoped `check` targets.
 /// A private item is file-scoped: the file that wrote it resolves it, and any other namespace is
 /// refused by name. The refusal names the symbol the caller wrote, never the store's private key.
 test "dx wiring: another namespace cannot resolve a private item, and the refusal names the bare symbol" {
@@ -508,6 +572,55 @@ test "dx wiring: query_issue_contexts hydrates deep callee-signature slot names"
         assert out.code == 1u8
         assert out.text.contains("expected `demo.Todo`, found `str`")
         assert out.text.contains("`demo.may_boom` raises `demo.Boom`")
+    }
+}
+
+test "dx wiring: type_mismatch names deep types when first or second slot hop exceeds 255" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-wide-slot")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        let types = std.text.join(["struct T$i { n: u64 }" for i in 0..300], "\n")
+        let ops = std.text.join(["    fn op$i() -> T$i" for i in 0..300], "\n")
+        let params = std.text.join(["_p$i: T$i" for i in 0..260], ", ")
+        let src = std.text.join([
+            "namespace demo",
+            types,
+            "service Wide {",
+            ops,
+            "}",
+            "fn bad_hi() -> u64 needs { Wide } { Wide.op299() }",
+            "fn bad_256() -> u64 needs { Wide } { Wide.op256() }",
+            "fn bad_lo() -> u64 needs { Wide } { Wide.op0() }",
+            "fn bad_same_fn(f: bool) -> u64 needs { Wide } {",
+            "    let x = if f { Wide.op0() } else { Wide.op256() }",
+            "    x.n",
+            "}",
+            "fn late_take(x: T298) -> u64 { x.n }",
+            "fn bad_first_hop($params) -> u64 { late_take(0) }",
+            "fn bad_both_wide($params) -> u64 needs { Wide } { late_take(Wide.op299()) }",
+        ], "\n")
+        b2b_put(root, "src/demo.blood", "$src\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id)?
+        assert out.code == 1
+        assert !out.text.contains("syntax_error")
+        assert out.text.contains("expected `u64`, found `demo.T299`")
+        assert out.text.contains("expected `u64`, found `demo.T256`")
+        assert out.text.contains("expected `u64`, found `demo.T0`")
+        assert out.text.contains("expected `demo.T0`, found `demo.T256`")
+        assert out.text.contains("expected `demo.T298`, found `u64`")
+        assert out.text.contains("expected `demo.T298`, found `demo.T299`")
+        let js = dx_k2_run(db, root, .Json, .Check { names: ["src/demo.blood"] }, id)?
+        assert js.code == 1
+        assert dx_valid_json(js.text)
+        assert js.text.contains("expected `u64`, found `demo.T299`")
+        assert js.text.contains("expected `demo.T0`, found `demo.T256`")
+        assert js.text.contains("expected `demo.T298`, found `u64`")
+        assert js.text.contains("expected `demo.T298`, found `demo.T299`")
+        assert !js.text.contains("\"kind\":\"ty\"}")
     }
 }
 

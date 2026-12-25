@@ -245,6 +245,7 @@ pub fn status(
 
     // 3 + 4. Index vs worktree + untracked/ignored scan
     if ix.is_sorted() && (options.include_untracked || options.include_ignored) {
+        let file_mode = git.internal.repo_file_mode(repo)?
         let index_mtime_s: i64 = try {
             std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
         } catch { std.sys.IoError { .. } => 0i64 }
@@ -255,8 +256,8 @@ pub fn status(
         let rel_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
         let abs_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
         scan_worktree_dir(
-            repo.root, "", ix, 0u64, ix.len(), index_mtime_s,
-            mut ig, false, options, 0u64, has_conflicts, conflict_masks,
+            repo.root, "", ix, 0, ix.len(), index_mtime_s, file_mode,
+            mut ig, false, options, 0, has_conflicts, conflict_masks,
             mut rel_buf, mut abs_scratch, mut entries, mut extra,
         )?
     } else {
@@ -311,7 +312,7 @@ priv fn load_gitignore_in(abs_dir: str, rel_dir: str, mut ig: walk.Ignore) needs
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
         std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
         std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => return,
-        std.sys.IoError { kind: std.sys.IoKind.Other { .. }, .. } => return,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return,
         _ => ?,
     }
     ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Gitignore)
@@ -440,6 +441,7 @@ priv fn scan_worktree_dir(
     lo: u64,
     hi: u64,
     index_mtime_s: i64,
+    file_mode: git.internal.FileMode,
     mut ig: walk.Ignore,
     parent_ignored: bool,
     options: Options,
@@ -461,7 +463,7 @@ priv fn scan_worktree_dir(
             emit_missing_range(ix, lo, hi, has_conflicts, conflict_masks, mut entries)
             return
         },
-        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => return,
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } => return,
         _ => ?,
     }
 
@@ -548,9 +550,9 @@ priv fn scan_worktree_dir(
                             || (options.respect_ignore && ig.ignored_bytes(rel_buf.view_of(), walk.EntryKind.Dir))
                         let child_rel: str = if rel_dir.len() == 0u64 { leaf } else { "${rel_dir}/${leaf}" }
                         scan_worktree_dir(
-                            child_abs, child_rel, ix, seg_lo, seg_hi, index_mtime_s,
-                            mut ig, dir_ignored, options, depth + 1u64, has_conflicts, conflict_masks,
-                            mut rel_buf, mut abs_scratch, mut entries, mut extra,
+                            child_abs, child_rel, ix, seg_lo, seg_hi, index_mtime_s, file_mode,
+                            mut ig, dir_ignored, options, depth + 1, has_conflicts,
+                            conflict_masks, mut rel_buf, mut abs_scratch, mut entries, mut extra,
                         )?
                     } else {
                         // Exact tracked file/symlink match: zero-alloc reusable abs_scratch!
@@ -558,8 +560,14 @@ priv fn scan_worktree_dir(
                         for k in seg_lo..seg_hi {
                             let .Some(ek) = ix.entry(k) else { continue }
                             if !ek.stage0() || ek.skip_worktree() { continue }
-                            if git.diff.check_worktree_entry_at(abs_scratch, ix, k, index_mtime_s)? is .Some(fd) {
-                                record_wt_change(fd.path, wt_state_from_delta(fd.kind), has_conflicts, conflict_masks, mut entries)
+                            let fd_opt = git.internal.check_worktree_entry_at(
+                                abs_scratch, ix, k, index_mtime_s, file_mode,
+                            )?
+                            if fd_opt is .Some(fd) {
+                                record_wt_change(
+                                    fd.path, wt_state_from_delta(fd.kind), has_conflicts,
+                                    conflict_masks, mut entries,
+                                )
                             }
                         }
                     }
@@ -570,16 +578,17 @@ priv fn scan_worktree_dir(
                     // Disk entry has no matching tracked entry at this position -> untracked / ignored (or gitlink dir)
                     handle_untracked_dirent(
                         abs_dir, rel_dir, dir_entries[di].name, dir_entries[di].kind,
-                        ix, index_mtime_s, mut ig, parent_ignored, options, depth,
-                        has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+                        ix, index_mtime_s, file_mode, mut ig, parent_ignored, options, depth,
+                        has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch,
+                        mut entries, mut extra,
                     )?
                     di += 1u64
                 },
                 .Greater => {
                     // Index entry/dir has no matching entry on disk -> Deleted (except gitlink dir which sits later)
                     handle_missing_ix_group(
-                        abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, is_win,
-                        has_conflicts, conflict_masks, mut entries,
+                        abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, file_mode,
+                        is_win, has_conflicts, conflict_masks, mut entries,
                     )?
                     ip = seg_hi
                 },
@@ -587,15 +596,16 @@ priv fn scan_worktree_dir(
         } else if di < dn {
             handle_untracked_dirent(
                 abs_dir, rel_dir, dir_entries[di].name, dir_entries[di].kind,
-                ix, index_mtime_s, mut ig, parent_ignored, options, depth,
-                has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+                ix, index_mtime_s, file_mode, mut ig, parent_ignored, options, depth,
+                has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch,
+                mut entries, mut extra,
             )?
             di += 1u64
         } else {
             let (seg_lo, seg_hi, ix_dir): (u64, u64, bool) = next_ix_seg(ix, ip, hi, plen)
             handle_missing_ix_group(
-                abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, is_win,
-                has_conflicts, conflict_masks, mut entries,
+                abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, file_mode,
+                is_win, has_conflicts, conflict_masks, mut entries,
             )?
             ip = seg_hi
         }
@@ -613,6 +623,7 @@ priv fn handle_missing_ix_group(
     ix_dir: bool,
     plen: u64,
     index_mtime_s: i64,
+    file_mode: git.internal.FileMode,
     is_win: bool,
     has_conflicts: bool,
     conflict_masks: std.Map<str, u8>,
@@ -629,8 +640,14 @@ priv fn handle_missing_ix_group(
             let raw: [u8] = ek.path(ix)
             let leaf: str = std.text.from_utf8_lossy(raw[plen..raw.len])
             let child_abs: str = join_child_abs(abs_dir, leaf, is_win)
-            if git.diff.check_worktree_entry_at(child_abs, ix, k, index_mtime_s)? is .Some(fd) {
-                record_wt_change(fd.path, wt_state_from_delta(fd.kind), has_conflicts, conflict_masks, mut entries)
+            let fd_opt = git.internal.check_worktree_entry_at(
+                child_abs, ix, k, index_mtime_s, file_mode,
+            )?
+            if fd_opt is .Some(fd) {
+                record_wt_change(
+                    fd.path, wt_state_from_delta(fd.kind), has_conflicts,
+                    conflict_masks, mut entries,
+                )
             }
         } else {
             record_wt_change(std.text.from_utf8_lossy(ek.path(ix)), WorktreeState.Deleted, has_conflicts, conflict_masks, mut entries)
@@ -646,6 +663,7 @@ priv fn handle_untracked_dirent(
     kind: std.sys.FileKind,
     ix: git.index.Index,
     index_mtime_s: i64,
+    file_mode: git.internal.FileMode,
     mut ig: walk.Ignore,
     parent_ignored: bool,
     options: Options,
@@ -689,8 +707,8 @@ priv fn handle_untracked_dirent(
                 return
             }
             scan_worktree_dir(
-                child_abs, child_rel, ix, 0u64, 0u64, index_mtime_s,
-                mut ig, dir_ignored, options, depth + 1u64, has_conflicts, conflict_masks,
+                child_abs, child_rel, ix, 0, 0, index_mtime_s, file_mode,
+                mut ig, dir_ignored, options, depth + 1, has_conflicts, conflict_masks,
                 mut rel_buf, mut abs_scratch, mut entries, mut extra,
             )?
         },
@@ -732,7 +750,7 @@ priv fn walk_untracked_fallback(
     if depth > MAX_WALK_DEPTH { return }
     let dir_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
-        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => return,
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } => return,
         std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
         _ => ?,
     }

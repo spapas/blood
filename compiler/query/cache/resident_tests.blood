@@ -1,4 +1,4 @@
-/// Tests for `ResidentState` (b51 PR-1a): in-process `Session` + `Cache` reuse across edits,
+/// Tests for `ResidentState`: in-process `Session` + `Cache` reuse across edits,
 /// replay-evidence parity against fresh cold checks (including separate-file trait impl changes
 /// and deletions), strict `view().fence() == owner()` rejection without `checkout` rollback,
 /// `.ReadOnly` `inspect_resident`, external writer invalidation (combined and decoupled), pack
@@ -698,5 +698,243 @@ test "WhenClean observe misses do not intern unseen ordinals or evict resident s
             assert ResidentState.stats(state).cache_retained == 1u64
             assert ResidentState.stats(state).cache_discarded == 0u64
         }
+    }
+}
+
+test "resident cache: zero-new-ordinal first append rebinds intern tail path and stays retained" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // 1. Direct `engine_install`: cold `.Base` -> zero-new-ordinal first `.Append`
+            //    (`tail: .None -> .Some(.Main)`) -> subsequent `.Append` with a new ordinal.
+            let pin = log_pin()?
+            let q = QueryRequest { cache_dir: "/za-cache", ..cutoff_request() }
+            std.sys.Fs.make_dir_all("/za-cache")?
+            let prod1 = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+            let probe1 = blood_core.Probe { product: prod1, domain: q.domains.check }
+            // Incompressible base payload keeps both small appends under the 50% tail budget.
+            let out1 = blood_core.Output {
+                facet: .Diagnostics,
+                answer: .Ready(std.rand.stream_bytes(7, 4_096)),
+            }
+            let c = engine_fresh(pin, q)
+            defer c.close()
+            let t1 = c.ordinals.task(prod1)?
+            let f1 = stage_blob(mut c, prod1, out1, blood_core.projection(out1), .None)?
+            replace_memo(mut c, t1, .Some(Memo {
+                probe: probe1, reads: [], peers: [], outputs: [f1],
+            }))?
+            let w1 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w1.computed.insert(prod1, [out1])
+            engine_install(mut c, q, pin.fence, mut w1)
+            assert c.stats.install_fault is .None && c.ordinals.from_ord.len() == 0
+            let dir = c.pack_dir.clone()
+            let base_intern = pack_path(dir, "intern", .None)
+            let tail_intern = pack_path(dir, "intern", .Some(.Main))
+            assert (c.image ?? fail NotFound {}).tail is .None
+            assert c.ordinals.base_path == base_intern && c.ordinals.path == base_intern
+            assert retained_seal_of(c, "/za-cache", pin.fence) is .Some
+            let ord_before = c.stats.work.staged_ordinal_bytes
+            let len_before = c.ordinals.prefix
+            let digest_before = c.ordinals.digest
+
+            let out1b = blood_core.Output { facet: .Diagnostics, answer: .Ready([2]) }
+            let f1b = stage_blob(mut c, prod1, out1b, blood_core.projection(out1b), .None)?
+            replace_memo_of(mut c, t1, prod1, .Some(Memo {
+                probe: probe1, reads: [], peers: [], outputs: [f1b],
+            }))?
+            assert c.ordinals.from_ord.len() == 0 && install_kind(c)? is .Append
+            let w2 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w2.computed.insert(prod1, [out1b])
+            engine_install(mut c, q, pin.fence, mut w2)
+            assert c.stats.install_fault is .None
+            assert (c.image ?? fail NotFound {}).tail == .Some(.Main)
+            assert c.ordinals.base_path == base_intern && c.ordinals.path == tail_intern
+            assert c.ordinals.size == 0
+            assert c.ordinals.prefix == len_before && c.ordinals.digest == digest_before
+            assert c.stats.work.staged_ordinal_bytes == ord_before
+            assert !(std.sys.Fs.exists(tail_intern)?)
+            assert retained_seal_of(c, "/za-cache", pin.fence) is .Some
+
+            // A later `.Append` that interns a new ordinal creates `intern.a` cleanly from size 0.
+            let prod2 = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Check)
+            let probe2 = blood_core.Probe { product: prod2, domain: q.domains.check }
+            let out2 = blood_core.Output { facet: .Diagnostics, answer: .Ready([3]) }
+            let t2 = c.ordinals.task(prod2)?
+            let f2 = stage_blob(mut c, prod2, out2, blood_core.projection(out2), .None)?
+            replace_memo(mut c, t2, .Some(Memo {
+                probe: probe2, reads: [], peers: [], outputs: [f2],
+            }))?
+            assert install_kind(c)? is .Append
+            let w3 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w3.computed.insert(prod2, [out2])
+            engine_install(mut c, q, pin.fence, mut w3)
+            assert c.stats.install_fault is .None
+            assert c.ordinals.path == tail_intern && c.ordinals.size > 0
+            assert c.stats.work.staged_ordinal_bytes > ord_before
+            assert std.sys.Fs.exists(tail_intern)?
+            let seal3 = retained_seal_of(c, "/za-cache", pin.fence) ?? fail NotFound {}
+            let (_, reopened) = QueryIndex.open_packs(seal3, "/za-cache")?
+            defer reopened.close()
+            assert reopened.prefix == c.ordinals.prefix && reopened.digest == c.ordinals.digest
+
+            // 2. Empty 0-ordinal `.Base` still fails `seal_shape_ok` with `.Invariant`, not
+            //    `.Damaged` from calling `open_ordinals` with length 0.
+            let q_empty = QueryRequest { cache_dir: "/za-empty", ..cutoff_request() }
+            std.sys.Fs.make_dir_all("/za-empty")?
+            let ce = engine_fresh(pin, q_empty)
+            defer ce.close()
+            let we = Wave {
+                domains: q_empty.domains, parameters: Map.new(), publication: .WhenClean,
+            }
+            engine_install(mut ce, q_empty, pin.fence, mut we)
+            assert ce.stats.install_fault is .Some(.Invariant)
+
+            // 3. End-to-end `ResidentState`: editing an unreferenced sibling on a `.Selection`
+            //    cursor performs a first `.Append` with zero new ordinals,
+            //    keeps the cache retained with zero discards, and hits on the next query.
+            res_init_store("/za-store", "/za-bg", IMAGE_WRITER, IMAGE_BRANCH)?
+            std.sys.Fs.make_dir_all("/za-sel")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let bg_q = QueryRequest {
+                cache_dir: "/za-bg", index: .BranchGreen, ..cutoff_request()
+            }
+            let o0 = resident_state_open_session(mut state, "/za-store")?
+            res_stage_files(
+                mut o0, [("main.blood", "fn a() -> u64 { 1 }\nfn unused() -> u64 { 1 }")],
+            )?
+            let cs0 = QuerySession.check_resident(mut state, move o0, bg_q)?
+            assert cs0.is_clean()
+            let a_id = res_find_def_id(mut cs0, IMAGE_WRITER, "a", 16)?
+            QuerySession.into_resident(move cs0, mut state)
+
+            let sel_q = QueryRequest {
+                cache_dir: "/za-sel",
+                index: .Selection,
+                scope: .Roots([member_product(a_id, .Check)]),
+                ..cutoff_request()
+            }
+            let o1 = resident_state_open_session(mut state, "/za-store")?
+            let cs1 = QuerySession.check_resident(mut state, move o1, sel_q)?
+            assert cs1.is_clean() && (cs1.reader.cache.image ?? fail NotFound {}).tail is .None
+            QuerySession.into_resident(move cs1, mut state)
+
+            let o2 = resident_state_open_session(mut state, "/za-store")?
+            res_stage_files(
+                mut o2, [("main.blood", "fn a() -> u64 { 1 }\nfn unused() -> u64 { 2 }")],
+            )?
+            let cs2 = QuerySession.check_resident(mut state, move o2, sel_q)?
+            assert cs2.is_clean() && cs2.result.stats.rebuilds == 0
+            assert cs2.result.stats.producers == 0
+            assert cs2.result.stats.work.staged_ordinal_bytes == 0
+            let sel_img = cs2.reader.cache.image ?? fail NotFound {}
+            assert sel_img.tail == .Some(.Main)
+            assert cs2.reader.cache.ordinals.path == pack_path(
+                cs2.reader.cache.pack_dir, "intern", .Some(.Main),
+            )
+            QuerySession.into_resident(move cs2, mut state)
+            assert resident_state_has_cache(state, "/za-sel", .Selection)
+            assert ResidentState.stats(state).cache_discarded == 0
+
+            let hits_before = ResidentState.stats(state).cache_hits
+            let o3 = resident_state_open_session(mut state, "/za-store")?
+            let cs3 = QuerySession.check_resident(mut state, move o3, sel_q)?
+            assert cs3.is_clean() && cs3.result.stats.producers == 0
+            QuerySession.into_resident(move cs3, mut state)
+            assert ResidentState.stats(state).cache_hits == hits_before + 1
+            assert ResidentState.stats(state).cache_discarded == 0
+        }
+    }
+}
+
+test "replace_memo_of keeps row memos and packed leaf bytes in ascending phase order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let pin = log_pin()?
+        let q = QueryRequest { cache_dir: "/memo-order-cache", ..cutoff_request() }
+        let def = blood_core.DefId { hi: 9, lo: 1 }
+        let p_contract = member_product(def, .Contract)
+        let p_access = member_product(def, .Access)
+        let p_check = member_product(def, .Check)
+        let pr_contract = blood_core.Probe { product: p_contract, domain: q.domains.contract }
+        let pr_access = blood_core.Probe { product: p_access, domain: q.domains.access }
+        let pr_check = blood_core.Probe { product: p_check, domain: q.domains.check }
+        let alt_domain = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"memo-order-alt-domain"),
+            ..q.domains.contract
+        }
+        let pr_contract_alt = blood_core.Probe { product: p_contract, domain: alt_domain }
+        assert pr_contract_alt != pr_contract
+
+        let cold = engine_fresh(pin, q)
+        defer cold.close()
+        let tc = cold.ordinals.task(p_contract)?
+        let ta = cold.ordinals.task(p_access)?
+        let tk = cold.ordinals.task(p_check)?
+        replace_memo_of(mut cold, tc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut cold, ta, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut cold, tk, p_check, .Some(Memo {
+            rank: 3, probe: pr_check, reads: [], peers: [], outputs: [],
+        }))?
+        assert cold.rows.len() == 1
+        let row_zero: Vec<u64> = [0]
+        let want_bytes = pack_rows_at(cold.rows.view_of(), row_zero.view_of())
+
+        // Insert out of phase order (Check, Contract, Access) and verify canonical order.
+        let warm = engine_fresh(pin, q)
+        defer warm.close()
+        let wk = warm.ordinals.task(p_check)?
+        let wc = warm.ordinals.task(p_contract)?
+        let wa = warm.ordinals.task(p_access)?
+        assert wc == tc && wa == ta && wk == tk
+        replace_memo_of(mut warm, wk, p_check, .Some(Memo {
+            rank: 3, probe: pr_check, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut warm, wc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut warm, wa, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        assert warm.rows.len() == 1 && warm.rows[0].memos.len() == 3
+        assert warm.rows[0].memos[0].probe.product.phase is .Contract
+        assert warm.rows[0].memos[1].probe.product.phase is .Access
+        assert warm.rows[0].memos[2].probe.product.phase is .Check
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) == want_bytes
+
+        // Replace the leading phase (including a domain change), then restore it.
+        replace_memo_of(mut warm, wc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract_alt, reads: [], peers: [], outputs: [],
+        }))?
+        assert warm.rows[0].memos.len() == 3
+        assert warm.rows[0].memos[0].probe == pr_contract_alt
+        assert warm.rows[0].memos[1].probe.product.phase is .Access
+        assert warm.rows[0].memos[2].probe.product.phase is .Check
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) != want_bytes
+
+        replace_memo(mut warm, wc, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) == want_bytes
+
+        // Delete the middle phase and re-insert it; order and packed bytes stay identical.
+        replace_memo_of(mut warm, wa, p_access, .None)?
+        assert warm.rows[0].memos.len() == 2
+        assert warm.rows[0].memos[0].probe.product.phase is .Contract
+        assert warm.rows[0].memos[1].probe.product.phase is .Check
+        replace_memo_of(mut warm, wa, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        let restored = pack_rows_at(warm.rows.view_of(), row_zero.view_of())
+        assert restored == want_bytes
+
+        let decoded = unpack_rows(restored.view_of(), 4096)?
+        assert decoded.len() == 1 && decoded[0].memos.len() == 3
+        assert decoded[0].memos[0].probe.product.phase is .Contract
+        assert decoded[0].memos[1].probe.product.phase is .Access
+        assert decoded[0].memos[2].probe.product.phase is .Check
     }
 }

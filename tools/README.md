@@ -12,7 +12,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`blood-swift/`](blood-swift/) | Generates Swift 6 SwiftPM packages from a Blood package's C ABI |
 | [`bsqlite-trust/`](bsqlite-trust/) | Coverage-guided libFuzzer + ASan harnesses for `pkg/bsqlite` |
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
-| [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend differential fuzzer |
+| [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
 | [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers and wrapper |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
@@ -24,7 +24,6 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 ## CI, hygiene & ratchet baselines
 
 - `kaizen-check` (`kaizen-check-test.sh`) — repository hygiene, folder-shape, silent-clone, symbol, and zero-compatibility gates
-- `lint-ratchet.sh` — compiler lint regression check
 - `ci-select-compiler-tests.sh` (`ci-select-compiler-tests-test.sh`), `ci-host-test-inputs.tsv` — scoped CI compiler test selection
 - `dual-accept-ratchet.tsv`, `folder-shape-ratchet.tsv`, `std-silent-clone-ratchet.tsv`, `symbol-ratchet.tsv` — pinned monotonic baseline tables
 - `bootstrap-members.txt` — expected compiler bootstrap package closure

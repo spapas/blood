@@ -7,6 +7,31 @@ namespace blood.ingest;
 @derive(Eq, Copy)
 pub enum CommitRule { Always, WhenClean }
 
+/// Whether staging retains per-file projection metadata for `NameProjector.new`.
+/// Normal ingest passes `.Skip` and pays zero extra work or allocation. Under `.Projection`,
+/// staging also stops early on any M1 or derive-planning fault (not only `sv3_blocks_stage`), and
+/// retained `own_pins`, `synth_parents`, and `inline_claims` cover only the current `delta` (not
+/// retained entries of an initial `NameIndex` passed to `stage_mounted`). `assumed_public` is an
+/// M2-only temporary overlay of absent public item names (skipping names or
+/// `std.test`/`std.testing` aliases already present in `NameIndex`); entries are removed right
+/// after M2 so `cand.index` stays untouched, and the
+/// returned `Candidate` must not be committed.
+@derive(Eq)
+pub enum StageMeta {
+    Skip
+    Projection { assumed_public: Vec<str> = [] }
+}
+
+/// Extra metadata retained on `Candidate` only when staged with `StageMeta.Projection`.
+priv struct ProjectionMeta {
+    /// Non-empty same-file pins for private synthetic derive companions, keyed by file path.
+    priv own_pins: Map<str, Vec<ProjectedName>>
+    /// Lineages of declarations with generated synthetic `@deriver` companions.
+    priv synth_parents: Set<Lineage>
+    /// Lineages of inline `@derive` claim markers (and 1-hop expanded leaves) on non-`Fn` items.
+    priv inline_claims: Set<Lineage>
+}
+
 /// Pure staged transaction before any store writes: canonical `moves`, deduplicated
 /// and `Kind.SlotForm`/`Kind.Text`/`Kind.SourceMap` `records`.
 pub struct Candidate {
@@ -20,6 +45,7 @@ pub struct Candidate {
     /// The load's packages.
     pkgs: Vec<blood.PkgMeta> = []
     rule: CommitRule = CommitRule.WhenClean
+    priv projection_meta: Option<ProjectionMeta> = .None
 }
 
 /// Max total source bytes for keeping M1's parsed `Surface`s alive into local M2 (zero re-parse).
@@ -32,13 +58,14 @@ pub const SV3_KEEP_SURF_PAR_MAX_BYTES: u64 = 134217728
 
 /// Bind project sources against the mounted declarations, not against a
 /// reconstruction of their source files. The worker count still belongs to the host.
-pub fn stage_mounted(delta: IngestDelta, rule: CommitRule, workers: u64, move names: NameIndex) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
-    stage_seeded(delta, rule, workers, .Some(move names))?
+/// Under `StageMeta.Projection`, metadata covers only `delta`, not retained entries of `names`.
+pub fn stage_mounted(delta: IngestDelta, rule: CommitRule, workers: u64, move names: NameIndex, meta: StageMeta = .Skip) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    stage_seeded(delta, rule, workers, .Some(move names), meta)?
 }
 
 /// K2 needs declaration spellings while M1 still has the parsed syntax.
-pub fn stage_projected(delta: IngestDelta, rule: CommitRule, workers: u64) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
-    stage_seeded(delta, rule, workers, .None)?
+pub fn stage_projected(delta: IngestDelta, rule: CommitRule, workers: u64, meta: StageMeta = .Skip) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    stage_seeded(delta, rule, workers, .None, meta)?
 }
 
 /// Report `Corrupt` before `Unsupported` whenever staged names overlap the mounted frozen library.
@@ -65,6 +92,7 @@ priv struct Sv3StageFlags {
     has_claims: bool = false
     has_dup: bool = false
     snippet_owner_touched: bool = false
+    keep_projection_meta: bool = false
 }
 
 /// Lazily populated set of file paths staged in the current `stage_seeded` call.
@@ -537,6 +565,11 @@ priv fn sv3_admit_m1(
             } else if ix.service_ops.len() > 0 {
                 let _ = ix.service_ops.remove(lin)
             }
+            if d.reserved_members.len() > 0 {
+                ix.reserved_members.insert(lin, d.reserved_members.clone())
+            } else if ix.reserved_members.len() > 0 {
+                let _ = ix.reserved_members.remove(lin)
+            }
         }
     }
     if ix.trait_outputs.len() > 0 { prune_trait_outputs(mut ix) }
@@ -746,6 +779,26 @@ priv fn sv3_finalize_index_and_digests(
     if !ix.frozen.disjoint(infos, ix) { fail blood.drive_core.Corrupt { what: "overlapping library names", at: 0 } }
 }
 
+/// Insert absent public `BindKey.Item` rows into `ix.entries` for M2 only; callers remove the
+/// returned keys in reverse order immediately after `sv3_bind_m2` to preserve `ix.entries`.
+priv fn push_assumed_public(mut ix: NameIndex, names: [str]) -> Vec<BindKey> {
+    let added: Vec<BindKey> = []
+    for full in names {
+        let (ns, short) = ing_split_qualified(full)
+        if short == "" || find_public_slot(ix, ns, short) is .Some { continue }
+        let key = BindKey.Item { scope: .Public, ns, name: short }
+        let n: u64 = 0
+        let lineage = loop {
+            let cand = BindKey.lineage(key, n)
+            if !ix.used_lineages.contains(cand) { break cand }
+            n += 1
+        }
+        ix.entries.insert(key.clone(), NameEntry { lineage, owner: sv3_origin("") })
+        added.push(move key)
+    }
+    added
+}
+
 priv fn sv3_bind_m2(
     units: UnitList,
     mut infos: Vec<M1FileInfo>,
@@ -755,21 +808,31 @@ priv fn sv3_bind_m2(
     workers: u64,
     trusts: [u8],
     keep_surfs: bool,
+    meta: StageMeta,
 ) -> Vec<ParBindOut> {
     let dot_ix = build_dot_index(ix)
     add_frozen_dots(ix, infos, mut dot_ix)
     if !keep_surfs {
         for info in mut infos { info.refs = SurfaceRefs {} }
     }
+    let hints = unbound_hints_for(infos)
     let bound = if keep_surfs {
-        frozen_m2_par_cached_list(units, infos, move cached_surfs, ix, dot_ix, own_lins, workers, trusts)
+        frozen_m2_par_cached_list(
+            units, infos, move cached_surfs, ix, dot_ix, own_lins, workers, trusts, hints,
+        )
     } else {
         let digests = fb_info_digests(infos)
-        frozen_m2_par_inner_list(units, ix, dot_ix, own_lins, fb_info_pins(infos), digests.view_of(), workers, false, trusts)
+        frozen_m2_par_inner_list(
+            units, ix, dot_ix, own_lins, fb_info_pins(infos), digests.view_of(),
+            workers, false, trusts, hints,
+        )
     }
-    for info in mut infos {
-        if keep_surfs { info.refs = SurfaceRefs {} }
-        info.own_pins = []
+    let drop_pins = meta is .Skip
+    if keep_surfs || drop_pins {
+        for info in mut infos {
+            if keep_surfs { info.refs = SurfaceRefs {} }
+            if drop_pins { info.own_pins = [] }
+        }
     }
     bound
 }
@@ -811,6 +874,36 @@ priv fn sv3_fold_and_stage_records(
         sv3_recompute_all_owner_homes(mut ix, pkgs)
     }
     let synth_empty = synth_plan_is_empty(synth)
+    let synth_parents: Set<Lineage> = Set.new()
+    let inline_claims: Set<Lineage> = Set.new()
+    if flags.keep_projection_meta {
+        for i in 0..infos.len() {
+            let lins = own_lins[i]
+            let non_fn: Set<u32> = Set.new()
+            for d in infos[i].decls {
+                if d.claim is .None && d.is_non_fn && sv3_decl_lineage(lins, d.item_idx) != zero_lineage() {
+                    let _ = non_fn.insert(d.item_idx)
+                }
+            }
+            if non_fn.len() == 0 { continue }
+            for d in infos[i].decls {
+                let .Some(ClaimHead { owner: .Inline { item }, .. }) = d.claim else { continue }
+                if !non_fn.contains(item) { continue }
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin != zero_lineage() { let _ = inline_claims.insert(lin) }
+            }
+        }
+        if !synth_empty {
+            for c in synth.companions {
+                if c.parent_lin != zero_lineage() { let _ = synth_parents.insert(c.parent_lin) }
+            }
+            for ex in synth.expanded {
+                if ex.lineage != zero_lineage() && inline_claims.contains(ex.source_lin) {
+                    let _ = inline_claims.insert(ex.lineage)
+                }
+            }
+        }
+    }
     let owner_homes = sv3_fold_projections(mut infos, ix, pkgs, own_lins, !need_recompute)
     let extra_projections: Map<str, ItemProjection> = if synth_empty { Map.new() } else {
         sv3_fold_synth_projections(mut synth, infos, ix, pkgs)
@@ -825,6 +918,19 @@ priv fn sv3_fold_and_stage_records(
             }
         }
     }
+    let projection_meta: Option<ProjectionMeta> = if flags.keep_projection_meta {
+        let own_pins: Map<str, Vec<ProjectedName>> = Map.new()
+        for info in mut infos {
+            if info.own_pins.len() > 0 {
+                let file_path = UnitOrigin.path(info.origin)
+                let pins = std.mem.replace(mut info.own_pins, [])
+                if file_path != "" { own_pins.insert(file_path, move pins) }
+            }
+        }
+        .Some(ProjectionMeta { own_pins, synth_parents, inline_claims })
+    } else {
+        .None
+    }
     let cand = stage_records(move infos, move bound, move move_list, move faults, rule, move pkgs, true, workers)
     if !has_duplicate_declaration(cand.faults) && extra_projections.len() > 0 {
         for i in 0..extra_projections.len() {
@@ -833,13 +939,14 @@ priv fn sv3_fold_and_stage_records(
     }
     cand.index = move ix
     cand.diff = move diff
+    cand.projection_meta = move projection_meta
     cand
 }
 
-priv fn stage_seeded(delta: IngestDelta, rule: CommitRule, workers: u64, move initial: Option<NameIndex>) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+priv fn stage_seeded(delta: IngestDelta, rule: CommitRule, workers: u64, move initial: Option<NameIndex>, meta: StageMeta) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
     let op_order = stage_v3_affected_ops(delta)
     let units = UnitList.Ops { ops: delta.ops.view_of(), order: op_order.view_of() }
-    let flags = Sv3StageFlags { keep_surfs: sv3_keep_surfs(units, workers, op_order.len()) }
+    let flags = Sv3StageFlags { keep_surfs: sv3_keep_surfs(units, workers, op_order.len()), keep_projection_meta: meta is .Projection }
     let base_ix = sv3_seed_base_index(move initial)
     let need = M1Needs { project: true, lazy_meta: flags.keep_surfs || base_ix.frozen.members.slots.len() > 0 }
     let (infos, cached_surfs) = frozen_m1_par_inner_list(units, workers, need, flags.keep_surfs)
@@ -880,7 +987,7 @@ priv fn stage_seeded(delta: IngestDelta, rule: CommitRule, workers: u64, move in
         rem.before_trait_outputs, mut staged, mut stale_std_shadows, flags,
     )?
     // No partial winner: a second owner would change the meaning of unedited callers.
-    if sv3_blocks_stage(faults) {
+    if sv3_blocks_stage(faults) || (flags.keep_projection_meta && faults.len() > 0) {
         return sv3_dup_candidate(move ix, move diff, move faults, move pkgs)
     }
 
@@ -889,7 +996,15 @@ priv fn stage_seeded(delta: IngestDelta, rule: CommitRule, workers: u64, move in
         derived.synth, derived.children, derived.expand_memo, stale_std_shadows,
         pkgs, mut move_list, mut staged, flags, workers,
     )?
-    let bound = sv3_bind_m2(units, mut infos, move cached_surfs, ix, own_lins, workers, trusts, flags.keep_surfs)
+    let assumed_keys: Vec<BindKey> = match meta {
+        .Projection { assumed_public } if assumed_public.len() > 0 => push_assumed_public(mut ix, assumed_public.view_of())
+        .Projection | .Skip => []
+    }
+    let bound = sv3_bind_m2(units, mut infos, move cached_surfs, ix, own_lins, workers, trusts, flags.keep_surfs, meta)
+    loop {
+        let key = assumed_keys.pop() ?? break
+        let _ = ix.entries.remove(key)
+    }
     sv3_fold_and_stage_records(
         move ix, move diff, move infos, move bound, move move_list, move faults,
         rule, move pkgs, own_lins, move derived.synth, rem.prior_owners, workers, flags,
@@ -984,7 +1099,7 @@ priv fn sv3_stage_file(
         if it.anchor is Option.Some(anc) { anchors.push(anc) }
         let sf_key = it.sf_key
         let sf_payload = it.sf_payload
-        let facts = MoveFacts { tag: it.form_meta.tag, slot: it.key.impl_slot() }
+        let facts = canonical_move_facts(it.form_meta.tag, it.key.impl_slot())
         let text_opt: Option<blood.Hash> = if it.has_text {
             let text_key = it.text_key
             sv3_push_rec(mut recs, mut seen, move Record { kind: Kind.Text, key: text_key, payload: it.text_payload })

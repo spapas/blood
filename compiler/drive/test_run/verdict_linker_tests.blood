@@ -1,0 +1,485 @@
+/// Regression tests for ELF `ld.lld` identity in test verdict contexts and cache bypasses for
+/// `BLOOD_QUERY_V2_COLD=1`, `BLOOD_BUDGET_AUDIT`, and `BLOOD_VERIFY_INCREMENTAL=1`.
+namespace blood.drive
+
+priv fn write_exec_file(path: str, body: str) needs { std.os.Libc, std.sys.Fs } fails {
+    std.sys.IoError, std.os.Errno
+} {
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    kv_make_exec(path)?
+}
+
+/// Saves and clears linker/target env knobs beyond `isolate_incremental_env`, plus any caller-given
+/// `extra` keys (such as `PATH` and `BLOOD_CC` in fake-driver unit tests).
+priv fn isolate_linker_extra_env(extra: [str]) -> Vec<(str, Option<str>)> needs { std.os.Libc } {
+    let keys: Vec<str> = [
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "BLOOD_NATIVE_TARGET", "BLOOD_LD",
+        "BLOOD_USE_MOLD", "BLOOD_DIRECT_LD", "BLOOD_TEST_VM", "BLOOD_TEST_COHORT",
+        "CCC_OVERRIDE_OPTIONS", "CLANG_CONFIG_PATH", "CLANG_NO_DEFAULT_CONFIG",
+        "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    ]
+    for k in extra { keys.push(k.clone()) }
+    let saved = bp_save_env(keys)
+    for k in keys { bp_unsetenv(k) }
+    saved
+}
+
+test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and fail-closed gates" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "verdict-elf-lld")?
+        defer { std.os.remove_all(dir) ?? () }
+        let bin = "$dir/bin"
+        let alt = "$dir/alt"
+        let cp = "$dir/cp"
+        let cache = "$dir/cache"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(alt)?
+        std.sys.Fs.make_dir_all(cp)?
+        std.os.mkdir(cache, 0o700)?
+        let saved_inc = isolate_incremental_env(cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_extra = isolate_linker_extra_env([
+            "PATH", "BLOOD_CC", "BLOOD_TEST_CC", "BLOOD_LIBLLVM", "XDG_CACHE_HOME", "HOME",
+        ])
+        defer { bp_restore_env(saved_extra) }
+
+        // Fake Clang answering `-print-prog-name=<name>` from `COMPILER_PATH` first, then `bin`.
+        let fake_clang = "$bin/clang"
+        let fake_lld = "$bin/ld.lld"
+        let q_bin = mtb_sh_quote(bin)
+        let q_fake_lld = mtb_sh_quote(fake_lld)
+        let clang_script = "#!/bin/sh\nname=ld.lld\nfor a in \"$$@\"; do\n  case \"$$a\" in -print-prog-name=*) name=\"$${a#-print-prog-name=}\" ;; esac\ndone\nif [ -n \"$${COMPILER_PATH:-}\" ] && [ -x \"$$COMPILER_PATH/$$name\" ]; then\n  printf '%s\\n' \"$$COMPILER_PATH/$$name\"\n  exit 0\nfi\nif [ -x $q_bin/\"$$name\" ]; then\n  printf '%s\\n' $q_bin/\"$$name\"\n  exit 0\nfi\nprintf '%s\\n' $q_fake_lld\n"
+        write_exec_file(fake_clang, clang_script)?
+        let lld_v1 = "#!/bin/sh\n# lld-v1\n"
+        let lld_v2 = "#!/bin/sh\n# lld-v2\n"
+        write_exec_file(fake_lld, lld_v1)?
+        // Provide a sibling `ld.lld-23` so unpinned empty-`COMPILER_PATH` and `COMPILER_PATH=:`
+        // stay on `.Versioned { ver: 23 }` instead of picking a host keg `.At` path.
+        write_exec_file("$bin/ld.lld-23", "#!/bin/sh\n# lld-23\n")?
+
+        let fake_ll = "$dir/libLLVM.so"
+        std.sys.Fs.write(fake_ll, std.bytes.of_str("libllvm-fixed\n"))?
+        blood.drive_core.host_setenv("HOME", "$dir/absent-home")
+        blood.drive_core.host_setenv("PATH", bin)
+        blood.drive_core.host_setenv("BLOOD_CC", fake_clang)
+        blood.drive_core.host_setenv("BLOOD_TEST_CC", "libllvm")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", fake_ll)
+
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(93), "")?
+        let lib_hash = kv_hash("std")
+        let target = blood.drive_core.host_target_triple()
+        let policy = blood.runner.TestPolicy {}
+        assert blood.drive_core.toolchain_cache_dir() == "$cache/toolchain"
+
+        // Baseline (pinned sibling `.At`; read-only memo gating on a settled binary is checked in
+        // the end-to-end test below because freshly created fixtures are not memo-eligible).
+        let h_base = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+
+        // Same-length in-place edit of sibling `ld.lld` moves the context.
+        write_exec_file(fake_lld, lld_v2)?
+        let h_v2 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_v2 != h_base
+
+        // Symlink retarget to identical bytes at a new canonical path moves the context.
+        let alt_lld = "$alt/ld.lld"
+        write_exec_file(alt_lld, lld_v2)?
+        std.os.unlink(fake_lld)?
+        kf_make_symlink(alt_lld, fake_lld)?
+        let h_sym = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_sym != h_v2 && h_sym != h_base
+
+        // Empty (0-byte) `ld.lld` fails closed on ELF, while non-ELF targets skip ELF resolution.
+        std.os.unlink(fake_lld)?
+        write_exec_file(fake_lld, "")?
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        assert k2_verdict_context_with(id, lib_hash, "aarch64-apple-darwin", policy, false, false) is .Some
+
+        // Restoring `ld.lld` bytes restores the baseline context.
+        write_exec_file(fake_lld, lld_v1)?
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) == .Some(h_base)
+
+        // `COMPILER_PATH` kept constant while dropping, editing, and removing `ld.lld`.
+        blood.drive_core.host_setenv("COMPILER_PATH", cp)
+        let h_cp_empty = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_cp_empty != h_base
+        let cp_lld = "$cp/ld.lld"
+        write_exec_file(cp_lld, "#!/bin/sh\n# cp-v1\n")?
+        let h_cp_v1 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_cp_v1 != h_cp_empty
+        write_exec_file(cp_lld, "#!/bin/sh\n# cp-v2\n")?
+        let h_cp_v2 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_cp_v2 != h_cp_v1 && h_cp_v2 != h_cp_empty
+
+        // Unpinned choices fail closed for `musl` (driver prepends `-B` / `--sysroot`) and for
+        // `BLOOD_DEV_BACKEND=x64` direct runs on `x86_64-unknown-linux-gnu` (provider link omits
+        // `--target=`). Pinned `.At` stays cacheable for non-direct `musl` and direct `gnu`, while
+        // direct `x64` `musl` still fails closed because `x64_lld_choice_with` hardcodes
+        // `LINUX_X64` (checked after clearing `COMPILER_PATH` below).
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .None
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .None
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+
+        // Wrapper disagreeing with `COMPILER_PATH/ld.lld` or reporting an active default config
+        // file fails closed.
+        let disagree_cc = "$bin/disagree-clang"
+        write_exec_file(disagree_cc, "#!/bin/sh\nprintf '%s\\n' $q_fake_lld\n")?
+        blood.drive_core.host_setenv("BLOOD_CC", disagree_cc)
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        let cfg_cc = "$bin/cfg-clang"
+        let q_cp_lld = mtb_sh_quote(cp_lld)
+        write_exec_file(cfg_cc, "#!/bin/sh\nprintf 'Configuration file: /etc/clang.cfg\\n' >&2\nprintf '%s\\n' $q_cp_lld\n")?
+        blood.drive_core.host_setenv("BLOOD_CC", cfg_cc)
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        blood.drive_core.host_setenv("BLOOD_CC", fake_clang)
+
+        // Opaque `COMPILER_PATH` segments fail closed.
+        for opaque in [":", ":$cp", "$cp::"] {
+            blood.drive_core.host_setenv("COMPILER_PATH", opaque)
+            assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        }
+
+        // Removing `COMPILER_PATH/ld.lld` restores `h_cp_empty`.
+        blood.drive_core.host_setenv("COMPILER_PATH", cp)
+        std.os.unlink(cp_lld)?
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) == .Some(h_cp_empty)
+        bp_unsetenv("COMPILER_PATH")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .Some
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .Some
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, true, false) is .None
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+
+        // Non-Clang driver spelling and symlink to a non-Clang canonical target fail closed.
+        let fake_gcc = "$bin/gcc"
+        write_exec_file(fake_gcc, "#!/bin/sh\n# gcc\n")?
+        blood.drive_core.host_setenv("BLOOD_CC", fake_gcc)
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        let wrap_dir = "$dir/wrap"
+        std.sys.Fs.make_dir_all(wrap_dir)?
+        kf_make_symlink(fake_gcc, "$wrap_dir/clang")?
+        blood.drive_core.host_setenv("BLOOD_CC", "$wrap_dir/clang")
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        blood.drive_core.host_setenv("BLOOD_CC", fake_clang)
+
+        // `LINK_TARGET_OVERRIDE_ENV` fails closed on ELF (not on non-ELF).
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        assert k2_verdict_context_with(id, lib_hash, "aarch64-apple-darwin", policy, false, false) is .Some
+        bp_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+
+        // Unparseable target triple fails closed instead of falling back to a default target.
+        assert k2_verdict_context_with(id, lib_hash, "not-a-valid-target-triple", policy, false, false) is .None
+    }
+}
+
+test "verdict cache: dropping or editing COMPILER_PATH/ld.lld invalidates k2-runs and k2-verdicts" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "verdict-cp-lld-e2e")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cp = "$dir/cp"
+        let cache = "$dir/cache"
+        let db = "$dir/db"
+        let app = "$dir/app"
+        std.sys.Fs.make_dir_all(cp)?
+        std.os.mkdir(cache, 0o700)?
+        std.sys.Fs.make_dir_all(app)?
+        let saved_inc = isolate_incremental_env(cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_extra = isolate_linker_extra_env([])
+        defer { bp_restore_env(saved_extra) }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("COMPILER_PATH", cp)
+        assert blood.drive_core.toolchain_cache_dir() == "$cache/toolchain"
+
+        let host_target = blood.drive_core.physical_host_target()
+        let raw_cc = blood.drive_core.cc_program_for(host_target)
+        let memo_dir = "$cache/toolchain/k2-cc"
+        let base_ld = observe_elf_linker(host_target, raw_cc, .ReadOnly) ?? fail NotFound {}
+        assert !(std.sys.Fs.exists(memo_dir) ?? true)
+        let st_ld = std.os.lstat(base_ld.resolved)?
+        if k2_cc_generation_reusable(k2_cc_generation(st_ld)) {
+            let _ = observe_elf_linker(host_target, raw_cc, .ReadWrite) ?? fail NotFound {}
+            assert std.sys.Fs.exists(memo_dir)?
+        }
+        // Keep the selected `ld.lld*` spelling (not `resolved`, which may be multicall `lld`).
+        let q_real_lld = mtb_sh_quote(base_ld.program)
+
+        kf_seed_std(dir)?
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$app/t_tests.blood", std.bytes.of_str("namespace app\ntest \"p\" { assert 1u64 + 1u64 == 2u64 }\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest {}
+        let r1 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert r1.ok && !r1.replayed && r1.executed == 1 && r1.cached == 0
+        let r2 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert r2.ok && r2.replayed && r2.executed == 0 && r2.cached == 1
+
+        // Dropping a failing linker into the unchanged `COMPILER_PATH` must miss both `k2-runs`
+        // and `k2-verdicts` (both remain on disk in `db`).
+        let shadow_name = if base_ld.choice is .Default {
+            let leaf = (try std.path.file_name_in(.Posix, base_ld.program)).ok() ?? "ld"
+            let pfx = "${host_target.triple()}-"
+            if leaf.starts_with(pfx) { leaf[pfx.len()..leaf.len()].clone() } else { leaf }
+        } else { "ld.lld" }
+        let cp_lld = "$cp/$shadow_name"
+        write_exec_file(cp_lld, "#!/bin/sh\necho FAKE_LD_91 >&2\nexit 91\n")?
+        let r3 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert !r3.ok && !r3.replayed && r3.cached == 0 && r3.refused == 1
+        assert r3.choices.len() == 1
+        assert r3.choices[0].refusal is .Some(w) && w.contains("FAKE_LD_91")
+
+        // Replacing it with a passing wrapper records a new pass; editing that wrapper in place to
+        // fail again must miss both caches.
+        write_exec_file(cp_lld, "#!/bin/sh\n# pass\nexec $q_real_lld \"$$@\"\n")?
+        let r4 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert r4.ok && !r4.replayed && r4.executed == 1 && r4.cached == 0
+        let r5 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert r5.ok && r5.replayed && r5.executed == 0 && r5.cached == 1
+
+        write_exec_file(cp_lld, "#!/bin/sh\necho FAKE_LD_92 >&2\nexit 92\n")?
+        let r6 = kv_remembered_db(mut disk, dir, db, app, req)?
+        assert !r6.ok && !r6.replayed && r6.cached == 0 && r6.refused == 1
+        assert r6.choices.len() == 1
+        assert r6.choices[0].refusal is .Some(w) && w.contains("FAKE_LD_92")
+    }
+}
+
+test "verdict cache: BLOOD_QUERY_V2_COLD=1, BLOOD_BUDGET_AUDIT, and BLOOD_VERIFY_INCREMENTAL=1 bypass verdicts and run replay" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "verdict-cold-audit")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = "$dir/cache"
+        std.os.mkdir(cache, 0o700)?
+        let saved_inc = isolate_incremental_env(cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_extra = isolate_linker_extra_env([])
+        defer { bp_restore_env(saved_extra) }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+        let lib_hash = kv_hash("std")
+        let target = blood.drive_core.host_target_triple()
+        let policy = blood.runner.TestPolicy {}
+        let req = TestRequest {}
+        let req_native = TestRequest { engine: .Native }
+        let req_list = TestRequest { list: true }
+
+        // 1. Policy gates: `BLOOD_QUERY_V2_COLD=1`, non-empty `BLOOD_BUDGET_AUDIT`, and
+        //    `BLOOD_VERIFY_INCREMENTAL=1` return `.Off` (even for non-default requests that
+        //    normally get `.RevokeOnly`) and disable `k2_run_request`. The two emit-time knobs
+        //    leave `k2_list_request` enabled (no emit).
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        assert k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req, true), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req_native, false), req_native, id, lib_hash, target, policy, false) is .Off
+        assert !k2_run_request(kv_inv(dir, req, false), req)
+        assert !k2_list_request(kv_inv(dir, req_list, false), req_list)
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+
+        let audit = "$dir/audit.tsv"
+        blood.drive_core.host_setenv("BLOOD_BUDGET_AUDIT", audit)
+        assert k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req, true), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req_native, false), req_native, id, lib_hash, target, policy, false) is .Off
+        assert !k2_run_request(kv_inv(dir, req, false), req)
+        assert k2_list_request(kv_inv(dir, req_list, false), req_list)
+        bp_unsetenv("BLOOD_BUDGET_AUDIT")
+
+        blood.drive_core.host_setenv(blood.emit.VERIFY_INCREMENTAL_ENV, "1")
+        assert k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req, true), req, id, lib_hash, target, policy, false) is .Off
+        assert k2_verdicts_for(kv_inv(dir, req_native, false), req_native, id, lib_hash, target, policy, false) is .Off
+        assert !k2_run_request(kv_inv(dir, req, false), req)
+        assert k2_list_request(kv_inv(dir, req_list, false), req_list)
+        blood.drive_core.host_setenv(blood.emit.VERIFY_INCREMENTAL_ENV, "0")
+        assert k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, false) is .On(s) && s.access is .ReadWrite
+        assert k2_run_request(kv_inv(dir, req, false), req)
+        bp_unsetenv(blood.emit.VERIFY_INCREMENTAL_ENV)
+
+        // `BLOOD_NO_VERDICT_CACHE=1` keeps `.WriteOnly` / `.RevokeOnly`.
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        assert k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, false) is .On(s) && s.access is .WriteOnly
+        assert k2_verdicts_for(kv_inv(dir, req_native, false), req_native, id, lib_hash, target, policy, false) is .On(s) && s.access is .RevokeOnly
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+
+        // 2. Repeated `BLOOD_QUERY_V2_COLD=1` runs never read or populate `k2-verdicts` or
+        //    `k2-runs`, on either a fresh or an already-warm store.
+        kf_seed_std(dir)?
+        let app = "$dir/app"
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write(
+            "$app/t_tests.blood",
+            std.bytes.of_str("namespace app\n@budget(max_heap_allocs: 0)\n@inline(never) pub fn step(x: u64) -> u64 { x + 1 }\ntest \"p\" { assert step(1) == 2 }\n"),
+        )?
+        let disk = blood.drive_core.system_disk()
+        let db_cold = "$dir/db-cold"
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        for _ in 0..2 {
+            let rc = kv_remembered_db(mut disk, dir, db_cold, app, req)?
+            assert rc.ok && !rc.replayed && rc.executed == 1 && rc.cached == 0
+        }
+        assert !(std.sys.Fs.exists("$db_cold/k2-verdicts") ?? true)
+        assert !(std.sys.Fs.exists("$db_cold/k2-runs") ?? true)
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+
+        // 3. Warm store: `BLOOD_QUERY_V2_COLD=1`, `BLOOD_BUDGET_AUDIT`, and `BLOOD_VERIFY_INCREMENTAL=1` bypass `k2-runs` and
+        //    `k2-verdicts`, and deleting the TSV then re-running with the same `BLOOD_BUDGET_AUDIT`
+        //    path re-enters emit and writes the TSV again (pin LLVM so `emit_maybe_budget_audit`
+        //    runs directly).
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        let db_warm = "$dir/db-warm"
+        let w1 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert w1.ok && !w1.replayed && w1.executed == 1 && w1.cached == 0
+        let w2 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert w2.ok && w2.replayed && w2.executed == 0 && w2.cached == 1
+        assert !(std.sys.Fs.exists(audit) ?? true)
+
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        for _ in 0..2 {
+            let wc = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+            assert wc.ok && !wc.replayed && wc.executed == 1 && wc.cached == 0
+        }
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+
+        blood.drive_core.host_setenv("BLOOD_BUDGET_AUDIT", audit)
+        let a1 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert a1.ok && !a1.replayed && a1.executed == 1 && a1.cached == 0
+        assert std.sys.Fs.read_text(audit)?.contains("SUMMARY")
+        std.sys.Fs.remove(audit)?
+        let a2 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert a2.ok && !a2.replayed && a2.executed == 1 && a2.cached == 0
+        assert std.sys.Fs.read_text(audit)?.contains("SUMMARY")
+        bp_unsetenv("BLOOD_BUDGET_AUDIT")
+
+        blood.drive_core.host_setenv(blood.emit.VERIFY_INCREMENTAL_ENV, "1")
+        let v1 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert v1.ok && !v1.replayed && v1.executed == 1 && v1.cached == 0
+        blood.drive_core.host_setenv(blood.emit.VERIFY_INCREMENTAL_ENV, "0")
+        let v0 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert v0.ok && v0.replayed && v0.executed == 0 && v0.cached == 1
+        bp_unsetenv(blood.emit.VERIFY_INCREMENTAL_ENV)
+
+        // The plain warm store remains intact and still replays after all bypassed runs.
+        let w3 = kv_remembered_db(mut disk, dir, db_warm, app, req)?
+        assert w3.ok && w3.replayed && w3.executed == 0 && w3.cached == 1
+    }
+}
+
+test "verdict context: default ELF linker on LinkLld.Absent, fail-closed gates, and mold skip" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let host_target = blood.drive_core.physical_host_target()
+        if host_target.is_musl() { return }
+        let dir = std.os.temp_dir(sse_tmp(), "verdict-elf-default-ld")?
+        defer { std.os.remove_all(dir) ?? () }
+        let bin = "$dir/bin"
+        let cp = "$dir/cp"
+        let cache = "$dir/cache"
+        for d in [bin.clone(), cp.clone(), "$dir/t1", "$dir/t2"] { std.sys.Fs.make_dir_all(d)? }
+        std.os.mkdir(cache, 0o700)?
+        let saved_inc = isolate_incremental_env(cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_extra = isolate_linker_extra_env([
+            "PATH", "BLOOD_CC", "BLOOD_TEST_CC", "BLOOD_LIBLLVM", "XDG_CACHE_HOME", "HOME",
+            "BLOOD_NO_LLD", "BLOOD_EMIT_RELOCS",
+            "VLT_ABSENT_CFG", "VLT_ABSENT_IGNORE_CP", "VLT_ABSENT_RACE_LLD",
+        ])
+        defer { bp_restore_env(saved_extra) }
+
+        let v1 = "#!/bin/sh\n# default-ld-v1\nexit 0\n"
+        let v2 = "#!/bin/sh\n# default-ld-v2\nexit 0\n"
+        write_exec_file("$dir/t1/ld", v1)?
+        write_exec_file("$dir/t2/ld", v2)?
+        let ld_link = "$bin/ld"
+        kf_make_symlink("$dir/t1/ld", ld_link)?
+        // Major 99 skips installed versioned `ld.lld` kegs; stale `ld.lld -> ld.lld-18` also vetoes
+        // an unversioned `/usr/bin/ld.lld` so `resolve_elf_lld` selects `.Absent`.
+        write_exec_file("$bin/ld.lld-18", "#!/bin/sh\nexit 0\n")?
+        kf_make_symlink("ld.lld-18", "$bin/ld.lld")?
+        let fake_clang = "$bin/clang-99"
+        let q_ld = mtb_sh_quote(ld_link)
+        let q_race = mtb_sh_quote("$bin/ld.lld-99")
+        let script = "#!/bin/sh\nif [ \"$${VLT_ABSENT_CFG:-0}\" = 1 ]; then printf 'Configuration file: /etc/clang.cfg\\n' >&2; fi\nif [ \"$${VLT_ABSENT_RACE_LLD:-0}\" = 1 ]; then printf '#!/bin/sh\\nexit 0\\n' > $q_race && PATH=/usr/bin:/bin chmod +x $q_race; fi\nld=$q_ld\nif [ \"$${VLT_ABSENT_IGNORE_CP:-0}\" != 1 ] && [ -n \"$${COMPILER_PATH:-}\" ] && [ -x \"$$COMPILER_PATH/ld\" ]; then ld=\"$$COMPILER_PATH/ld\"; fi\nprintf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"/dev/null\"\\n' \"$$ld\" >&2\nexit 0\n"
+        write_exec_file(fake_clang, script)?
+
+        let fake_ll = "$dir/libLLVM.so"
+        std.sys.Fs.write(fake_ll, std.bytes.of_str("libllvm-fixed\n"))?
+        blood.drive_core.host_setenv("HOME", "$dir/absent-home")
+        blood.drive_core.host_setenv("PATH", bin)
+        blood.drive_core.host_setenv("BLOOD_CC", fake_clang)
+        blood.drive_core.host_setenv("BLOOD_TEST_CC", "libllvm")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", fake_ll)
+
+        let target = host_target.triple()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
+        let lib_hash = kv_hash("std")
+        let policy = blood.runner.TestPolicy {}
+
+        // `.Absent` maps to `.Default`, preserves selected + canonical paths, and stays read-only.
+        let obs = observe_elf_linker(host_target, fake_clang, .ReadOnly) ?? fail NotFound {}
+        assert obs.choice is .Default && obs.program == ld_link
+        assert obs.resolved == std.sys.Fs.resolve("$dir/t1/ld")?
+        assert !(std.sys.Fs.exists("$cache/toolchain/k2-cc") ?? true)
+
+        let h1 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) == .Some(h1)
+        // Default Linux auto backend is LLVM, so `direct = true` stays cacheable without `ld.lld`.
+        assert k2_verdict_context_with(id, lib_hash, target, policy, true, false) is .Some
+
+        // Same-length in-place edit and identical-byte symlink retarget both move the context.
+        write_exec_file("$dir/t1/ld", v2)?
+        let h2 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h2 != h1
+        std.os.unlink(ld_link)?
+        kf_make_symlink("$dir/t2/ld", ld_link)?
+        let h3 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h3 != h2 && h3 != h1
+
+        // Empty (0-byte) default linker fails closed.
+        write_exec_file("$dir/t2/ld", "")?
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        write_exec_file("$dir/t2/ld", v2)?
+
+        // `COMPILER_PATH` shadowing moves the context; mismatch and opaque entries fail closed.
+        blood.drive_core.host_setenv("COMPILER_PATH", cp)
+        let h_cp0 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        write_exec_file("$cp/ld", "#!/bin/sh\n# cp-ld-v1\n")?
+        let h_cp1 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        assert h_cp1 != h_cp0
+        blood.drive_core.host_setenv("VLT_ABSENT_IGNORE_CP", "1")
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        bp_unsetenv("VLT_ABSENT_IGNORE_CP")
+        blood.drive_core.host_setenv("COMPILER_PATH", ":")
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        bp_unsetenv("COMPILER_PATH")
+
+        // Active config file, unpinned `musl`, and explicit direct `x64` all fail closed.
+        blood.drive_core.host_setenv("VLT_ABSENT_CFG", "1")
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+        bp_unsetenv("VLT_ABSENT_CFG")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .None
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .None
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+
+        // `.Default` never uses direct-ld `mold`, so unused `mold` edits are ignored; a concurrent
+        // `ld.lld-99` appearing between `observe_elf_linker` and the `mold` check fails closed.
+        let mold = "$bin/mold"
+        write_exec_file(mold, v1)?
+        blood.drive_core.host_setenv("BLOOD_USE_MOLD", "1")
+        blood.drive_core.host_setenv("BLOOD_DIRECT_LD", "1")
+        assert !blood.drive_core.elf_mold_host_toolchain_ready(host_target, fake_clang)
+        let hm1 = k2_verdict_context_with(id, lib_hash, target, policy, false, false) ?? fail NotFound {}
+        write_exec_file(mold, v2)?
+        assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) == .Some(hm1)
+        if host_target.env() is compiler.ParsedEnv.Gnu {
+            blood.drive_core.host_setenv("VLT_ABSENT_RACE_LLD", "1")
+            assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
+            assert blood.drive_core.elf_mold_host_toolchain_ready(host_target, fake_clang)
+        }
+    }
+}

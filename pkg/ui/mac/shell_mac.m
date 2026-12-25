@@ -34,6 +34,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +48,7 @@
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
-#define MAX_HOTKEYS 32
+#define HOTKEYS_INIT_CAP 32u
 #define UI_OVERLAY_INLINE_CAP 32u
 // Max lead accepted from CADisplayLink.targetTimestamp ahead of mach_absolute_time (covers 24-120 Hz
 // displays with triple buffering while rejecting stale or bogus post-sleep/mock timestamps).
@@ -102,6 +104,8 @@ typedef struct MacShell {
     bool               ignores_mouse;
     bool               activating;
     bool               tabbed;
+    bool               unified_toolbar;
+    bool               entering_fullscreen;
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -112,6 +116,8 @@ typedef struct MacShell {
     // NSWindow.delegate does not own it: this field does, until blood_ui_close.
     UiWinDelegate     *delegate;
     NSWindow          *window;
+    // Host-owned empty unified toolbar detached across native full screen (main thread only).
+    NSToolbar         *fullscreen_toolbar;
     NSVisualEffectView *vibrancy;
     NSView            *content_bg;
     NSView            *metal_view;
@@ -127,9 +133,13 @@ typedef struct MacShell {
     bool               overlay_hits_explicit;
     // Main-thread-only: true while pointer hover last routed to a hosted sibling (latches one leave event).
     bool               pointer_on_sibling;
-    // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
+    // Drag owner latched at Left/Right/OtherMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
     uint8_t            left_drag_owner;
+    uint8_t            right_drag_owner;
+    uint8_t            middle_drag_owner;
     NSView            *left_drag_sibling;
+    NSView            *right_drag_sibling;
+    NSView            *middle_drag_sibling;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -181,7 +191,8 @@ typedef struct MacShell {
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
     _Atomic uint32_t   hotkey_sig;
-    HotkeySlot         hotkeys[MAX_HOTKEYS];
+    HotkeySlot        *hotkeys;
+    size_t             hotkeys_cap;
 
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
@@ -224,6 +235,8 @@ static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
+_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
+_Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "UI_BUTTON_* range");
 
 static void finish_close_shell(MacShell *s);
 
@@ -950,8 +963,8 @@ static void set_display_link_active(MacShell *s, bool active) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-static int hotkey_slot(const MacShell *s, uint32_t id) {
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used && s->hotkeys[i].id == id) return i;
+static ptrdiff_t hotkey_slot(const MacShell *s, uint32_t id) {
+    for (size_t i = 0; i < s->hotkeys_cap; i++) if (s->hotkeys[i].used && s->hotkeys[i].id == id) return (ptrdiff_t)i;
     return -1;
 }
 
@@ -1180,7 +1193,11 @@ static inline double shell_overlay_edge_eps(double ui_sc) {
 
 static inline void shell_clear_pointer_latch(MacShell *s) {
     s->left_drag_owner = 0u;
+    s->right_drag_owner = 0u;
+    s->middle_drag_owner = 0u;
     s->left_drag_sibling = nil;
+    s->right_drag_sibling = nil;
+    s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
 }
 
@@ -1358,9 +1375,63 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
     NSTrackingArea *_trackingArea;
 }
 @property (nonatomic, assign) uint64_t shellHandle;
+- (void)pushNonPanelMouseDown:(NSEvent *)e button:(uint32_t)button;
+@end
+
+@interface UiMetalView () <NSUserInterfaceValidations>
 @end
 
 static uint32_t translate_mods(NSEventModifierFlags flags);
+
+// Maps standard Edit menu responder actions to the EV_KEY chords Blood handles for keyboard
+// shortcuts (shared by action dispatch and NSUserInterfaceValidations).
+static bool ui_edit_action_key(SEL action, uint32_t *mods_out, int32_t *ch_out, int32_t *kc_out) {
+    uint32_t mods = UI_MOD_CMD;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (action == @selector(undo:))           { ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(redo:))      { mods = UI_MOD_CMD | UI_MOD_SHIFT; ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(cut:))       { ch = 'x'; kc = kVK_ANSI_X; }
+    else if (action == @selector(copy:))      { ch = 'c'; kc = kVK_ANSI_C; }
+    else if (action == @selector(paste:))     { ch = 'v'; kc = kVK_ANSI_V; }
+    else if (action == @selector(selectAll:)) { ch = 'a'; kc = kVK_ANSI_A; }
+    else return false;
+    if (mods_out) *mods_out = mods;
+    if (ch_out) *ch_out = ch;
+    if (kc_out) *kc_out = kc;
+    return true;
+}
+
+// Reject nil-target AppKit fallback from a different key window (e.g. a sheet or floating panel)
+// onto a background main window; allow hidden/windowless calls when no window is key or attached.
+static bool edit_action_targets_view(NSView *view) {
+    NSWindow *win = view.window;
+    NSWindow *kw = NSApp ? [NSApp keyWindow] : nil;
+    return !kw || !win || kw == win;
+}
+
+static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+    if (!edit_action_targets_view(view)) return;
+    uint32_t mods = 0u;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (!ui_edit_action_key(action, &mods, &ch, &kc)) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, handle);
+        if (!s || ui_shell_core_is_closing(&s->core)) return;
+        HostEvent ev = {
+            .kind = UI_INBOX_EV_KEY,
+            .mods = mods,
+            .a = ch,
+            .b = kc,
+            .t_ns = shell_now_ns(s),
+        };
+        bool pushed = inbox_push(s, ev);
+        wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
+    }
+    if (wake) post_wakeup_event();
+}
 
 @implementation UiMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -1386,7 +1457,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 }
 #endif
 
-- (void)mouseDown:(NSEvent *)e {
+- (void)pushNonPanelMouseDown:(NSEvent *)e button:(uint32_t)button {
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && !s->is_panel) {
@@ -1395,14 +1466,25 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
             NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
             inbox_push(s, (HostEvent){
                 .kind = 4u,
-                .mods = translate_mods(e.modifierFlags),
+                .mods = translate_mods(e.modifierFlags) | (button << UI_BUTTON_SHIFT),
                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                 .t_ns = shell_now_ns(s),
             });
         }
     }
+}
+- (void)mouseDown:(NSEvent *)e {
+    [self pushNonPanelMouseDown:e button:UI_BUTTON_LEFT];
     [super mouseDown:e];
+}
+- (void)rightMouseDown:(NSEvent *)e {
+    [self pushNonPanelMouseDown:e button:UI_BUTTON_RIGHT];
+    [super rightMouseDown:e];
+}
+- (void)otherMouseDown:(NSEvent *)e {
+    if (e.buttonNumber == 2) [self pushNonPanelMouseDown:e button:UI_BUTTON_MIDDLE];
+    [super otherMouseDown:e];
 }
 
 - (void)updateTrackingAreas {
@@ -1423,7 +1505,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)e;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
-    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+    if (s->left_drag_owner != 0u || s->right_drag_owner != 0u || s->middle_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 7u) != 0u) return;
     inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
     post_wakeup_event();
 }
@@ -1809,6 +1891,25 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)point;
     return NSNotFound;
 }
+
+// --- Standard Edit menu actions (keyboard Cmd chords skip g_edit_menu in menu_bar_perform_key) ---
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    SEL action = item ? item.action : NULL;
+    if (!action) return NO;
+    if (ui_edit_action_key(action, NULL, NULL, NULL)) {
+        if (!edit_action_targets_view(self)) return NO;
+        BORROW_SHELL(s, self.shellHandle);
+        return (s != NULL && !ui_shell_core_is_closing(&s->core)) ? YES : NO;
+    }
+    return [self respondsToSelector:action];
+}
+
+- (void)undo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)redo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)cut:(id)sender       { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)copy:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)paste:(id)sender     { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)selectAll:(id)sender { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
 @end
 
 typedef struct {
@@ -1863,6 +1964,8 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 @end
 
 @implementation UiAppDelegate
@@ -1877,6 +1980,24 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 - (void)cmdQuit:(id)sender {
     (void)sender;
     (void)fan_out_quit_app();
+}
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    // AppKit's default kAEQuitApplication handler calls terminate:, which turns
+    // applicationShouldTerminate:'s NSTerminateCancel into userCanceledErr (-128) even when
+    // Blood proceeds to exit. Deliver EV_QUIT(UI_QUIT_APP) directly and leave the reply at noErr;
+    // because the host has no async quit-reply callback, a quit later declined by the app also
+    // answers noErr.
+    // Skip fan_out_quit_app() when no live windowed shell is open so an open headless shell does
+    // not latch a pending event that makes blood_ui_wait return before the deferred terminate:.
+    if (!any_live_windowed_shell() || fan_out_quit_app() == 0u) {
+        // Defer terminate: until after this handler returns so the noErr reply is sent first.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+    }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
@@ -1903,6 +2024,54 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 }
 @end
 
+static bool shell_set_window_toolbar_preserving_frame(MacShell *s, NSWindow *target, NSToolbar *toolbar) {
+    NSRect frame = target.frame;
+    bool prev_prog = s->resizing_programmatic;
+    s->resizing_programmatic = true;
+    target.toolbar = toolbar;
+    bool restored_frame = false;
+    if (s->window == target && !ui_shell_core_is_closing(&s->core) && !NSEqualRects(target.frame, frame)) {
+        [target setFrame:frame display:NO];
+        restored_frame = true;
+    }
+    s->resizing_programmatic = prev_prog;
+    return restored_frame;
+}
+
+// Detach the host's own empty unified toolbar for native full screen so AppKit does not display
+// an empty overlay toolbar bar across the top of the window when the menu bar is revealed.
+static bool shell_stash_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || !s->unified_toolbar || s->fullscreen_toolbar) return false;
+    NSToolbar *toolbar = target.toolbar;
+    if (!toolbar || toolbar.delegate != nil || toolbar.items.count != 0) return false;
+    if (![toolbar.identifier isEqualToString:@"blood.unified"]) return false;
+    s->fullscreen_toolbar = toolbar;
+    bool restored_frame = shell_set_window_toolbar_preserving_frame(s, target, nil);
+    if (s->window == target && target.toolbar != nil) {
+        s->fullscreen_toolbar = nil;
+    }
+    return restored_frame;
+}
+
+static bool shell_restore_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || !s->fullscreen_toolbar) return false;
+    NSToolbar *saved = s->fullscreen_toolbar;
+    s->fullscreen_toolbar = nil;
+    if (target.toolbar != nil) return false;
+    return shell_set_window_toolbar_preserving_frame(s, target, saved);
+}
+
+// Reconcile toolbar attachment against AppKit's live full-screen bit once not mid-enter, covering
+// native tabbed windows (NSWindowTabGroup) and direct restores that skip willEnter/didExit.
+static bool shell_sync_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || s->entering_fullscreen) return false;
+    if (!s->unified_toolbar && !s->fullscreen_toolbar) return false;
+    if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+        return shell_stash_fullscreen_toolbar(s, target);
+    }
+    return shell_restore_fullscreen_toolbar(s, target);
+}
+
 static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *window, NSNotificationName name) {
     NSWindow *target = window;
     if (!target || !name) return;
@@ -1916,8 +2085,10 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             s->in_live_resize = false;
         }
         s->sync_next_present = true;
+        s->entering_fullscreen = false;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) == 0) {
             s->shadow_dirty = true;
+            (void)shell_restore_fullscreen_toolbar(s, target);
         }
         should_wake = !s->headless;
     }
@@ -1935,6 +2106,45 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 @end
 
 @implementation UiWinDelegate
+- (void)windowWillEnterFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = true;
+            wake = shell_stash_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = false;
+            wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
+- (void)windowDidExitFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = false;
+            wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
     notify_fullscreen_transition_failed(
         self.shellHandle, window, @UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
@@ -1952,9 +2162,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            s->left_drag_owner = 0u;
-            s->left_drag_sibling = nil;
-            s->pointer_on_sibling = false;
+            shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
@@ -1972,6 +2180,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         if (s) {
             have = true;
             tabbed = s->tabbed;
+            (void)shell_sync_fullscreen_toolbar(s, s->window);
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2058,6 +2267,8 @@ static void detach_appkit(MacShell *s) {
     if (s->delegate) s->delegate.shellHandle = 0uLL;
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
+    s->fullscreen_toolbar = nil;
+    s->entering_fullscreen = false;
     if (s->window) {
         if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
         s->window.delegate = nil;
@@ -2070,6 +2281,8 @@ static void detach_appkit(MacShell *s) {
     if (s->metal) ui_metal_set_overlay_layer(s->metal, NULL);
     s->overlay_metal_view = nil;
     s->left_drag_sibling = nil;
+    s->right_drag_sibling = nil;
+    s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -2209,6 +2422,12 @@ static void ensure_app_initialized(NSString *title) {
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, title);
     [NSApp finishLaunching];
+    // Install after finishLaunching so AppKit does not replace it with its default quit handler.
+    [[NSAppleEventManager sharedAppleEventManager]
+        setEventHandler:g_app_delegate
+            andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
+          forEventClass:kCoreEventClass
+             andEventID:kAEQuitApplication];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
     if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
@@ -2294,6 +2513,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
     }
     s->tabbed = base_kind == UI_WINDOW_STANDARD && (kind & UI_WINDOW_TABBED) != 0 && !s->headless;
+    s->unified_toolbar = unified_toolbar && !s->is_panel;
     if (s->headless_daemon) {
         s->max_frames = 0;
     } else if (s->headless && !s->custom_headless) {
@@ -2553,12 +2773,10 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || light > 1uLL) return 0;
     s->theme_light = (light != 0uLL);
+    s->glass.appearance = s->theme_light ? GlassAppearance_Light : GlassAppearance_Dark;
     if (s->headless || !s->window) return 1;
-    bool glass_active = clamp01(s->glass.glass_opacity) > 0.002 || clamp01(s->glass.frost_opacity) > 0.002;
-    if (!glass_active) {
-        @autoreleasepool {
-            if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
-        }
+    @autoreleasepool {
+        if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
     }
     return 1;
 }
@@ -2672,7 +2890,7 @@ static uint64_t headless_next_event(MacShell *s, HostEvent *ev_buf) {
         case 6: ev.kind = 7u; ev.mods = 1u | 8u; ev.a = 'f'; break;
         case 7: ev.kind = 1u;
             // The first registered hotkey fires once, as Carbon would deliver it.
-            for (int i = 0; i < MAX_HOTKEYS; i++) {
+            for (size_t i = 0; i < s->hotkeys_cap; i++) {
                 if (s->hotkeys[i].used) { ev.kind = UI_EV_HOTKEY; ev.a = (int32_t)s->hotkeys[i].id; break; }
             }
             break;
@@ -2923,20 +3141,45 @@ static uint64_t blood_ui_poll_impl(
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
                     bool has_sibling = shell_has_sibling_above_metal(dst);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
-                    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
+                    bool is_middle_ev = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
+                        && e.buttonNumber == 2;
+                    bool is_btn_drag = (t == NSEventTypeLeftMouseDragged || t == NSEventTypeRightMouseDragged
+                        || (is_middle_ev && t == NSEventTypeOtherMouseDragged));
+                    bool is_btn_down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown
+                        || (is_middle_ev && t == NSEventTypeOtherMouseDown));
+                    bool is_btn_up = (t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp
+                        || (is_middle_ev && t == NSEventTypeOtherMouseUp));
+                    bool is_extra_mouse = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
+                        && !is_middle_ev;
+                    if (t == NSEventTypeMouseMoved || is_btn_drag) {
+                        uint8_t *owner_ptr = NULL;
+                        NSView *__strong *sib_ptr = NULL;
                         if (t == NSEventTypeMouseMoved) {
                             dst->left_drag_owner = 0u;
+                            dst->right_drag_owner = 0u;
+                            dst->middle_drag_owner = 0u;
                             dst->left_drag_sibling = nil;
+                            dst->right_drag_sibling = nil;
+                            dst->middle_drag_sibling = nil;
+                        } else if (t == NSEventTypeLeftMouseDragged) {
+                            owner_ptr = &dst->left_drag_owner;
+                            sib_ptr = &dst->left_drag_sibling;
+                        } else if (t == NSEventTypeRightMouseDragged) {
+                            owner_ptr = &dst->right_drag_owner;
+                            sib_ptr = &dst->right_drag_sibling;
+                        } else {
+                            owner_ptr = &dst->middle_drag_owner;
+                            sib_ptr = &dst->middle_drag_sibling;
                         }
                         bool send_to_sibling = false;
                         bool hit_checked = false;
                         NSView *hit_v = nil;
-                        if (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner != 0u) {
-                            // Route drags by the owner latched at LeftMouseDown so drags crossing the
+                        if (is_btn_drag && *owner_ptr != 0u) {
+                            // Route drags by the owner latched at MouseDown so drags crossing the
                             // Blood / hosted-NSView boundary never stall or get hijacked mid-gesture.
-                            NSView *drag_sib = (dst->left_drag_owner == 2u && has_sibling)
-                                ? hosted_sibling_root(dst, dst->left_drag_sibling) : nil;
-                            if (dst->left_drag_owner == 2u && drag_sib == nil) dst->left_drag_sibling = nil;
+                            NSView *drag_sib = (*owner_ptr == 2u && has_sibling)
+                                ? hosted_sibling_root(dst, *sib_ptr) : nil;
+                            if (*owner_ptr == 2u && drag_sib == nil) *sib_ptr = nil;
                             send_to_sibling = (drag_sib != nil)
                                 && !shell_overlay_blocks_view(dst, overlay_active, drag_sib);
                         } else if (overlay_active || has_sibling) {
@@ -2955,17 +3198,23 @@ static uint64_t blood_ui_poll_impl(
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
                         } else {
-                            bool sibling_drag = (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner == 2u);
+                            bool sibling_drag = is_btn_drag && *owner_ptr == 2u;
                             if (!hit_checked && overlay_active) hit_v = shell_hit_view(dst, e.locationInWindow);
                             bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 3u,
+                                    .mods = translate_mods(e.modifierFlags),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
                             }
-                            // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
-                            // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
-                            // rects stay live without leaking through an active overlay.
+                            // Forward standard-window motion to AppKit (matching mouseDown/Up) so
+                            // native resize-edge tracking, titlebar hover, and cursor rects stay live
+                            // without leaking through an active overlay.
                             if (!dst->is_panel && !over_overlay && !sibling_drag) {
                                 end_shell_borrow(dst);
                                 dst = NULL;
@@ -2974,22 +3223,28 @@ static uint64_t blood_ui_poll_impl(
                                 tl_live_poll.in_appkit_send = false;
                             }
                         }
-                    } else if (t == NSEventTypeLeftMouseDown) {
+                    } else if (is_btn_down) {
+                        uint32_t btn = (t == NSEventTypeLeftMouseDown) ? UI_BUTTON_LEFT
+                            : (t == NSEventTypeRightMouseDown ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+                        uint8_t *owner_ptr = (btn == UI_BUTTON_LEFT) ? &dst->left_drag_owner
+                            : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_owner : &dst->middle_drag_owner);
+                        NSView *__strong *sib_ptr = (btn == UI_BUTTON_LEFT) ? &dst->left_drag_sibling
+                            : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_sibling : &dst->middle_drag_sibling);
                         NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
                         bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
                         if (over_overlay) {
-                            dst->left_drag_owner = 1u;
-                            dst->left_drag_sibling = nil;
+                            *owner_ptr = 1u;
+                            *sib_ptr = nil;
                             dst->pointer_on_sibling = false;
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
                             if (dst->metal_view) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             NSWindow *win = dst->window;
                             NSView *mv = dst->metal_view;
-                            bool need_key = !dst->is_panel && win && !win.isKeyWindow;
+                            bool need_key = !dst->is_panel && btn == UI_BUTTON_LEFT && win && !win.isKeyWindow;
                             bool need_resign = win && mv && win.firstResponder != mv
                                 && [win.firstResponder isKindOfClass:[NSView class]]
                                 && hosted_sibling_for_view(dst, (NSView *)win.firstResponder);
@@ -3004,15 +3259,15 @@ static uint64_t blood_ui_poll_impl(
                         } else {
                             NSView *sib_root = has_sibling ? hosted_sibling_root(dst, hit_v) : nil;
                             bool hit_sibling = sib_root != nil;
-                            dst->left_drag_owner = hit_sibling ? 2u : 1u;
-                            dst->left_drag_sibling = sib_root;
-                            // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:] so resize-edge
-                            // drags and traffic-light clicks (which AppKit tracks modally without calling
+                            *owner_ptr = hit_sibling ? 2u : 1u;
+                            *sib_ptr = sib_root;
+                            // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:]/-rightMouseDown:/-otherMouseDown:
+                            // so resize-edge drags and traffic-light clicks (which AppKit tracks modally without calling
                             // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox.
                             if (dst->is_panel && !hit_sibling && dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             end_shell_borrow(dst);
                             dst = NULL;
@@ -3020,10 +3275,16 @@ static uint64_t blood_ui_poll_impl(
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
                         }
-                    } else if (t == NSEventTypeLeftMouseUp) {
-                        uint8_t drag_owner = dst->left_drag_owner;
-                        dst->left_drag_owner = 0u;
-                        dst->left_drag_sibling = nil;
+                    } else if (is_btn_up) {
+                        uint32_t btn = (t == NSEventTypeLeftMouseUp) ? UI_BUTTON_LEFT
+                            : (t == NSEventTypeRightMouseUp ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+                        uint8_t *owner_ptr = (btn == UI_BUTTON_LEFT) ? &dst->left_drag_owner
+                            : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_owner : &dst->middle_drag_owner);
+                        NSView *__strong *sib_ptr = (btn == UI_BUTTON_LEFT) ? &dst->left_drag_sibling
+                            : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_sibling : &dst->middle_drag_sibling);
+                        uint8_t drag_owner = *owner_ptr;
+                        *owner_ptr = 0u;
+                        *sib_ptr = nil;
                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
                         if (drag_owner == 2u) {
                             // Always finish a hosted-sibling drag in AppKit so the sibling never stays stuck pressed.
@@ -3037,9 +3298,12 @@ static uint64_t blood_ui_poll_impl(
                             // drag that ended somewhere else.
                             if (dst->metal_view) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 5u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 5u, .mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                                 if (!NSPointInRect(pt, dst->metal_view.bounds)) {
-                                    inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                                    if (dst->left_drag_owner == 0u && dst->right_drag_owner == 0u && dst->middle_drag_owner == 0u
+                                        && ([NSEvent pressedMouseButtons] & 7u) == 0u) {
+                                        inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                                    }
                                 } else {
                                     dst->pointer_on_sibling = false;
                                 }
@@ -3051,6 +3315,15 @@ static uint64_t blood_ui_poll_impl(
                                 [NSApp sendEvent:e];
                                 tl_live_poll.in_appkit_send = false;
                             }
+                        }
+                    } else if (is_extra_mouse) {
+                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
+                        if (!over_overlay) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeScrollWheel) {
                         if (has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) {
@@ -3065,7 +3338,13 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 3u,
+                                    .mods = translate_mods(e.modifierFlags),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
@@ -3077,15 +3356,6 @@ static uint64_t blood_ui_poll_impl(
                                 .b = (int32_t)lround(e.scrollingDeltaY * unit),
                                 .t_ns = ts,
                             });
-                        }
-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
-                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (!over_overlay) {
-                            end_shell_borrow(dst);
-                            dst = NULL;
-                            tl_live_poll.in_appkit_send = true;
-                            [NSApp sendEvent:e];
-                            tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
@@ -3504,11 +3774,46 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
 }
 
 static uint64_t unregister_hotkey_shell(MacShell *s, uint32_t id) {
-    int i = hotkey_slot(s, id);
+    ptrdiff_t i = hotkey_slot(s, id);
     if (i < 0) return 0;
     if (s->hotkeys[i].ref) UnregisterEventHotKey(s->hotkeys[i].ref);
     s->hotkeys[i] = (HotkeySlot){ 0 };
     return 1;
+}
+
+static void clear_hotkeys_shell(MacShell *s) {
+    for (size_t i = 0; i < s->hotkeys_cap; i++) {
+        if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
+    }
+    if (s->hotkey_handler) {
+        RemoveEventHandler(s->hotkey_handler);
+        s->hotkey_handler = NULL;
+    }
+    free(s->hotkeys);
+    s->hotkeys = NULL;
+    s->hotkeys_cap = 0u;
+}
+
+static ptrdiff_t reserve_hotkey_slot(MacShell *s) {
+    _Static_assert(HOTKEYS_INIT_CAP > 0u
+                   && (size_t)HOTKEYS_INIT_CAP <= (size_t)PTRDIFF_MAX
+                   && (size_t)HOTKEYS_INIT_CAP <= SIZE_MAX / sizeof(HotkeySlot),
+                   "HOTKEYS_INIT_CAP must fit in ptrdiff_t and size_t");
+    for (size_t i = 0; i < s->hotkeys_cap; i++) {
+        if (!s->hotkeys[i].used) return (ptrdiff_t)i;
+    }
+    if (s->hotkeys_cap > (size_t)PTRDIFF_MAX / 2u
+        || s->hotkeys_cap > (SIZE_MAX / sizeof(HotkeySlot)) / 2u) {
+        return -1;
+    }
+    size_t new_cap = (s->hotkeys_cap == 0u) ? (size_t)HOTKEYS_INIT_CAP : s->hotkeys_cap * 2u;
+    HotkeySlot *grown = realloc(s->hotkeys, new_cap * sizeof(HotkeySlot));
+    if (!grown) return -1;
+    memset(grown + s->hotkeys_cap, 0, (new_cap - s->hotkeys_cap) * sizeof(HotkeySlot));
+    ptrdiff_t idx = (ptrdiff_t)s->hotkeys_cap;
+    s->hotkeys = grown;
+    s->hotkeys_cap = new_cap;
+    return idx;
 }
 
 uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
@@ -3521,8 +3826,7 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     BORROW_SHELL(s, host);
     if (!s || id > UINT32_MAX || key_code > UINT32_MAX) return 0;
     (void)unregister_hotkey_shell(s, (uint32_t)id);
-    int free_i = -1;
-    for (int i = 0; i < MAX_HOTKEYS && free_i < 0; i++) if (!s->hotkeys[i].used) free_i = i;
+    ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0;
     EventHotKeyRef ref = NULL;
     if (!s->headless) {
@@ -4806,11 +5110,7 @@ static void finish_close_shell(MacShell *s) {
     ui_metal_set_shader_ready_cb(s->metal, NULL, NULL);
     ui_metal_set_post_pass(s->metal, NULL, NULL);
     ui_metal_set_overlay_layer(s->metal, NULL);
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
-    if (s->hotkey_handler) {
-        RemoveEventHandler(s->hotkey_handler);
-        s->hotkey_handler = NULL;
-    }
+    clear_hotkeys_shell(s);
     if (!s->headless) {
         @autoreleasepool {
             detach_appkit(s);
@@ -4820,6 +5120,11 @@ static void finish_close_shell(MacShell *s) {
     ui_mac_a11y_destroy(s->a11y);
     s->a11y = NULL;
     pthread_mutex_unlock(&s->a11y_mu);
+    if (s->fullscreen_toolbar) {
+        @autoreleasepool {
+            s->fullscreen_toolbar = nil;
+        }
+    }
     ui_metal_destroy(s->metal);
     s->metal = NULL;
     free(s->overlay_hits_heap);
@@ -4865,11 +5170,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     unwatch_all_fds_for_host(host);
     if (s->metal) ui_metal_set_post_pass(s->metal, NULL, NULL);
-    for (int i = 0; i < MAX_HOTKEYS; i++) if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
-    if (s->hotkey_handler) {
-        RemoveEventHandler(s->hotkey_handler);
-        s->hotkey_handler = NULL;
-    }
+    clear_hotkeys_shell(s);
     bool focused = true;
     if (!s->headless && s->window) {
         @autoreleasepool {
@@ -4901,6 +5202,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_blocking = 0u;
     s->overlay_hits_explicit = false;
     s->left_drag_owner = 0u;
+    s->right_drag_owner = 0u;
+    s->middle_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
     s->ime_preedit_len = 0u;
@@ -4934,6 +5237,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     @autoreleasepool {
         if (!s->headless) {
             s->left_drag_sibling = nil;
+            s->right_drag_sibling = nil;
+            s->middle_drag_sibling = nil;
             if (s->window) {
                 pthread_mutex_lock(&s->a11y_mu);
                 if (s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);

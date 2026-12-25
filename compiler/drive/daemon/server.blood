@@ -1,4 +1,4 @@
-/// Resident `blood daemon` server loop (UDS and `--stdio`) built on `DaemonState` (`b51` PR-2a).
+/// Resident `blood daemon` server loop (UDS and `--stdio`) built on `DaemonState`.
 ///
 /// Serves one request at a time against a resident `DaemonState` and stamp-validated `QueryStd` so
 /// `HEAD` is never half-published on client `BrokenPipe` and concurrent clients serialize cleanly.
@@ -39,6 +39,7 @@ priv struct DaemonServer {
     cache_cap_bytes: u64 = DAEMON_DEFAULT_CACHE_CAP_BYTES
     max_rss_bytes: u64 = DAEMON_DEFAULT_MAX_RSS_BYTES
     pressure_stage: u8 = 0u8
+    priv store_leases: Vec<(str, blood.drive_core.WorkspaceStore.Lease)> = []
 }
 
 priv fn daemon_server_new(identity: blood.emit.BinaryIdentity, max_rss_bytes: u64) -> DaemonServer {
@@ -52,8 +53,43 @@ priv fn daemon_server_new(identity: blood.emit.BinaryIdentity, max_rss_bytes: u6
     }
 }
 
-priv fn daemon_server_close(mut srv: DaemonServer) {
+priv fn daemon_release_all_leases(mut srv: DaemonServer) needs { std.os.Libc } {
+    let held = std.mem.replace<Vec<(str, blood.drive_core.WorkspaceStore.Lease)>>(mut srv.store_leases, [])
+    for (_, lease) in move held {
+        blood.drive_core.WorkspaceStore.Lease.release(move lease)
+    }
+}
+
+/// Retains `next` for `db` while `srv.state` keeps a slot for `db`, replacing any prior lease for
+/// `db` and releasing leases for slots evicted by `MAX_DAEMON_SLOTS`.
+priv fn daemon_sync_store_lease(
+    mut srv: DaemonServer,
+    db: str,
+    move next: Option<blood.drive_core.WorkspaceStore.Lease>,
+) needs { std.os.Libc } {
+    let prev = std.mem.replace<Vec<(str, blood.drive_core.WorkspaceStore.Lease)>>(mut srv.store_leases, [])
+    let kept: Vec<(str, blood.drive_core.WorkspaceStore.Lease)> = []
+    let has_next = next is .Some
+    for (k_db, lease) in move prev {
+        if (has_next && k_db == db) || !daemon_state_has_db(srv.state, k_db) {
+            blood.drive_core.WorkspaceStore.Lease.release(move lease)
+        } else {
+            kept.push((move k_db, move lease))
+        }
+    }
+    if move next is .Some(lease) {
+        if daemon_state_has_db(srv.state, db) {
+            kept.push((db.clone(), move lease))
+        } else {
+            blood.drive_core.WorkspaceStore.Lease.release(move lease)
+        }
+    }
+    srv.store_leases = move kept
+}
+
+priv fn daemon_server_close(mut srv: DaemonServer) needs { std.os.Libc } {
     daemon_state_close(mut srv.state)
+    daemon_release_all_leases(mut srv)
     srv.std_loaded = false
     srv.std_dir = .None
     srv.std_stamp = ""
@@ -79,7 +115,7 @@ priv fn daemon_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
 /// Applies the three-step RSS-pressure ladder (`b51` §5) against `rss_bytes`, resetting
 /// `pressure_stage` once RSS drops back below `max_rss_bytes`. Returns `true` when the server
 /// should retire and exit gracefully after handling the current request.
-priv fn daemon_apply_rss_pressure(mut srv: DaemonServer, rss_bytes: u64) -> bool {
+priv fn daemon_apply_rss_pressure(mut srv: DaemonServer, rss_bytes: u64) -> bool needs { std.os.Libc } {
     if srv.max_rss_bytes == 0u64 { return false }
     if rss_bytes <= srv.max_rss_bytes {
         srv.pressure_stage = 0u8
@@ -94,6 +130,7 @@ priv fn daemon_apply_rss_pressure(mut srv: DaemonServer, rss_bytes: u64) -> bool
     }
     if srv.pressure_stage == 1u8 {
         daemon_state_release_caches(mut srv.state)
+        daemon_sync_store_lease(mut srv, "", .None)
         srv.pressure_stage = 2u8
         return false
     }
@@ -139,8 +176,8 @@ priv fn daemon_std_stamp(dir_opt: Option<str>) -> str needs { std.os.Libc } {
     }
 }
 
-priv fn daemon_ensure_std(mut srv: DaemonServer, mut disk: blood.drive_core.Disk, db: str) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
-    let dir_opt = resolve_std_store(mut disk, db)?
+priv fn daemon_ensure_std(mut srv: DaemonServer, mut disk: blood.drive_core.Disk, db: str, checkout_root: str) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let dir_opt = resolve_std_store(mut disk, db, checkout_root)?
     let stamp = daemon_std_stamp(dir_opt)
     if srv.std_loaded && daemon_opt_str_eq(srv.std_dir, dir_opt) && srv.std_stamp == stamp {
         return
@@ -196,24 +233,45 @@ priv fn daemon_run_invocation(
     }
     defer { if !daemon_chdir(orig_cwd) { let _ = daemon_chdir("/") } }
 
-    if inv.db.len() == 0u64 {
+    // Ignore client-supplied `default_db` for implicit invocations and resolve server-side from
+    // `cwd` and `inv.slot` after `daemon_chdir(cwd)`.
+    if !inv.db_explicit { inv.db = "" }
+    if inv.db_explicit && inv.db.len() == 0 {
         return .Error { message: "daemon run request has empty root or db path" }
     }
     let disk = blood.drive_core.system_disk()
-    // Run project and symlinked-`.blood/` refusals on raw `inv.db` (after `daemon_chdir(cwd)`)
-    // before resolving, so `.blood/link/../store` or a symlinked `.blood` cannot be masked.
-    if cli_no_project_refusal(mut disk, inv.db.clone(), inv.argv.clone(), inv.format, false) is .Some(refusal) {
-        return .Ran { code: refusal.code, text: refusal.text, warnings: [], to_stdout: inv.format is .Json }
-    }
-    if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
-        return .Ran { code: refusal.code, text: refusal.text, warnings: [], to_stdout: inv.format is .Json }
-    }
-    // Canonicalize `root` and `inv.db` via `std.sys.Fs.resolve` (expanding symlinks before
+    // Canonicalize `root` (and `inv.db` below) via `std.sys.Fs.resolve` (expanding symlinks before
     // folding `..`) so `symlink/..` and `missing/..` never collapse lexically to the wrong store
     // and distinct checkouts never share a `DaemonState` slot or `ResidentState` key.
-    let .Some(abs_root) = (provide { std.sys.SystemFs } { daemon_resolve_path(root) }) else {
+    let .Some(abs_req_root) = (provide { std.sys.SystemFs } { daemon_resolve_path(root) }) else {
         return .Error { message: "daemon cannot resolve checkout root '$root'" }
     }
+    // For implicit invocations, discover and verify the execution root from `cwd` before calling
+    // `cli_resolve_invocation_db` so a mismatched request root never creates a slot.
+    let abs_root = if !inv.db_explicit {
+        let launch_dir = blood.drive_core.call_cwd() ?? "."
+        let .Some(discovered) = cli_invocation_checkout_root(mut disk, inv, .None, launch_dir) else {
+            let refusal = render_no_project(launch_dir, inv.format)
+            return daemon_ran_reply(move refusal, [], inv.format)
+        }
+        let .Some(abs_discovered) = (provide { std.sys.SystemFs } { daemon_resolve_path(discovered) }) else {
+            return .Error { message: "daemon cannot resolve checkout root '$discovered'" }
+        }
+        if abs_req_root != abs_discovered {
+            return .Error { message: "daemon run request root does not match workspace discovered from cwd" }
+        }
+        abs_discovered
+    } else {
+        abs_req_root
+    }
+    let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, .ReadWrite, .Require, .Collect, .Some(abs_root.clone()))
+    let (resolved, req_lease) = match move opened_db {
+        .Ok(pair) => move pair
+        .Err(refusal) => return daemon_ran_reply(move refusal, [], inv.format)
+    }
+    defer release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut req_lease, .None))
+    inv.db = resolved.db
+    let store_warning = resolved.warning
     let .Some(abs_db) = (provide { std.sys.SystemFs } { daemon_resolve_path(inv.db) }) else {
         return .Error { message: "daemon cannot resolve db path '${inv.db}'" }
     }
@@ -229,14 +287,24 @@ priv fn daemon_run_invocation(
             }
             Result.Err { error } => {
                 let refusal = cli_usage_refusal(error, inv.format)
-                return .Ran { code: refusal.code, text: refusal.text, warnings: [], to_stdout: inv.format is .Json }
+                return daemon_ran_reply(move refusal, [], inv.format)
             }
         }
     }
-    let prof = blood.drive_core.RunProfile.off()
+    let t_start = blood.drive_core.clock_now_ns()
+    let prof = if inv.cmd is .Build && inv.format is .Tty {
+        blood.drive_core.RunProfile.with_sink(.Telemetry)
+    } else {
+        blood.drive_core.RunProfile.off()
+    }
     let warnings: Vec<str> = []
+    if store_warning is .Some(msg) { warnings.push(msg) }
     let rendered = try {
-        daemon_ensure_std(mut srv, mut disk, inv.db)?
+        {
+            let std_span = blood.drive_core.start_span(mut prof, .Discover)
+            defer { let _ = blood.drive_core.finish_span(mut prof, std_span) }
+            daemon_ensure_std(mut srv, mut disk, inv.db, abs_root)?
+        }
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
             let slot: Option<DaemonState> = .Some(std.mem.replace<DaemonState>(mut srv.state, DaemonState {}))
             defer {
@@ -244,7 +312,8 @@ priv fn daemon_run_invocation(
                 if move back is .Some(d) { srv.state = move d }
             }
             let emit_retention = daemon_emit_retention(srv.max_rss_bytes, srv.pressure_stage)
-            qv2_run_with_warnings(mut slot, inv.clone(), abs_root, mut srv.std_lib, srv.identity, mut prof, Qv2RunOpts { build_resolved, emit_retention }, mut warnings)?
+            let ignored_cc: Option<ObservedBuildCc> = .None
+            qv2_run_with_warnings(mut slot, inv.clone(), abs_root, mut srv.std_lib, srv.identity, mut prof, Qv2RunOpts { build_resolved, emit_retention }, mut warnings, mut ignored_cc)?
         }
     } catch {
         blood.drive_core.BackingRefused { dir, fault } => {
@@ -258,11 +327,21 @@ priv fn daemon_run_invocation(
             blood.diag.render_store_error(.Io { path, code }, inv.format)
         }
     }
+    let handoff = std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut req_lease, .None)
+    daemon_sync_store_lease(mut srv, inv.db, move handoff)
+    let timed = attach_elapsed_and_stages(move rendered, prof, t_start)
+    daemon_ran_reply(move timed, move warnings, inv.format)
+}
+
+priv fn daemon_ran_reply(move rendered: blood.diag.Rendered, move warnings: Vec<str>, fmt: blood.diag.RenderFormat) -> DaemonReply {
+    let to_stdout = rendered.code == 0u8 || (fmt is .Json)
     .Ran {
         code: rendered.code,
         warnings,
         text: rendered.text,
-        to_stdout: rendered.code == 0u8 || (inv.format is .Json),
+        to_stdout,
+        doc: rendered.doc,
+        compact_text: rendered.compact_text,
     }
 }
 

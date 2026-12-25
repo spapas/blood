@@ -186,3 +186,186 @@ priv fn loops_fx_origin(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<u32>
     }
     Option.None
 }
+
+priv const LOOP_FAIL_PRELUDE: str = """
+namespace probe
+struct E {}
+struct F {}
+fn step() -> u64 fails { E } { fail E {} }
+fn both(c: bool) fails { E, F } { if c { fail E {} } else { fail F {} } }
+"""
+
+test "a loop exiting only via fail or failure propagate seals and runs" {
+    let stateful = """
+pub fn f() -> u64 fails { E } {
+    loop (i: u64 = 0) {
+        if i > 5 { fail E {} }
+        continue(i + 1)
+    }
+}
+"""
+    let outer_try = """
+pub fn f(c: bool) -> u64 {
+    try {
+        if c { fail E {} }
+        loop { fail E {} }
+    } catch { E {} => 42 }
+}
+"""
+    let pass_on = """
+pub fn f() -> u64 fails { E } {
+    loop { try { both(true)? } catch { F {} => (), _ => ? } }
+}
+"""
+    let reraise = """
+pub fn f(c: bool) -> u64 fails { E } {
+    loop { if c { try { fail E {} } catch { E {} => fail E {} } } }
+}
+"""
+    let ok_cases: Vec<str> = [
+        "pub fn f() -> u64 fails { E } { loop { fail E {} } }",
+        "pub fn f(c: bool) -> u64 fails { E } { loop { if c { fail E {} } } }",
+        "pub fn f() -> u64 fails { E } { loop { let _ = step()? } }",
+        stateful,
+        outer_try,
+        pass_on,
+        reraise,
+        "pub fn f() -> u64 fails { E } { loop { loop { fail E {} } } }",
+    ]
+    for body in ok_cases {
+        let _ = seal_check_last("${LOOP_FAIL_PRELUDE}${body}")?
+    }
+    let run_src = """
+${LOOP_FAIL_PRELUDE}
+fn entry() -> u64 {
+    let a: u64 = try { loop { fail E {} } } catch { E {} => 10 }
+    let b: u64 = try { loop { let _ = step()? } } catch { E {} => 20 }
+    let c: u64 = try {
+        loop (i: u64 = 0) {
+            if i > 5 { fail E {} }
+            continue(i + 1)
+        }
+    } catch { E {} => 30 }
+    let d: u64 = try {
+        if false { fail E {} }
+        loop { fail E {} }
+    } catch { E {} => 7 }
+    a + b + c + d
+}
+"""
+    assert check_k2_run([], run_src, "probe.entry", 200000)? == 67
+}
+
+test "a failure caught or defaulted inside a loop does not supply a loop exit" {
+    let nested_caught = """
+pub fn f(c: bool) -> u64 {
+    try {
+        if c { fail E {} }
+        loop { try { fail E {} } catch { E {} => () } }
+    } catch { E {} => 1 }
+}
+"""
+    let inf_cases: Vec<str> = [
+        "pub fn f() -> u64 { loop { try { fail E {} } catch { E {} => () } } }",
+        nested_caught,
+        "pub fn f() -> u64 { loop { let _ = step() ?? 0 } }",
+    ]
+    for body in inf_cases {
+        let rejected = try {
+            let _ = seal_check_last("${LOOP_FAIL_PRELUDE}${body}")?
+            false
+        } catch {
+            blood.Rejected { diags } => diags.len() == 1
+                && diags[0].code is .InfiniteLoopWithoutType
+            _ => ?
+        }
+        assert rejected
+    }
+    let unhandled = try {
+        let _ = seal_check_last("${LOOP_FAIL_PRELUDE}pub fn f() -> u64 { loop { fail E {} } }")?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .UnhandledFailure
+        _ => ?
+    }
+    assert unhandled
+}
+
+test "recover_after_reject restores raises for a rejected statement containing fail" {
+    let err_sig = fx_sig([], blood.SigNode.Struct {
+        origin: blood.NominalOrigin { a: 91, b: 1 },
+        fields: [],
+        ownership: blood.DeclOwnership.Copy,
+    })
+    let env = fx_env([
+        std.meta.ExprNode.Block { stmts: [fx_e(1)], has_tail: true, tail: fx_e(5) },
+        std.meta.ExprNode.Block { stmts: [fx_e(2)], has_tail: true, tail: fx_e(4) },
+        std.meta.ExprNode.Fail { value: fx_e(3) },
+        std.meta.ExprNode.StructInit { ty: std.meta.Def { id: 0 }, type_args: [], fields: [] },
+        std.meta.ExprNode.If { cond: fx_e(6), then_branch: fx_e(5), else_branch: fx_e(5) },
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Str { value: "bad" },
+    ], fx_sig([], blood.SigNode.Test { params: [] }))
+    env.d.slots = [fx_slot(0)]
+    env.d.refs = [blood.DefRef.External { slot: 0 }]
+    let sigs = blood.Sigs.empty()
+    let _ = blood.Sigs.push_instance(mut sigs, fx_hash(0), err_sig, [])
+    sigs.slot = [0]
+    let full = Env { sigs, ..env }
+    for in_try in [false, true] {
+        let s = fx_state(full)
+        if in_try { s.tries.push(TryFrame { raised: [] }) }
+        let rejected = try {
+            let _ = expr(full, mut s, loops_fx_root())?
+            false
+        } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .TypeMismatch
+            _ => ?
+        }
+        assert rejected
+        assert s.raises == 0
+        if in_try {
+            assert s.tries.len() == 1
+            assert s.tries[0].raises == 0
+        }
+    }
+}
+
+test "a loop exiting only via a deferred dot call under ? counts as an exit" {
+    let valid = "loop { let x = make_any(); let n = x.load()?; consume(x) }"
+    assert ob_deferred_code(") -> u64 fails { Oops }", valid) == "ok"
+    let c = ob_deferred_probe(") -> u64 fails { Oops }", valid)?
+    let fallible = [
+        1u8 for block in c.cfg.blocks.rows
+        if block.term is blood.cfg.Term.Fallible { failures, .. } && failures.len() == 1
+    ]
+    assert fallible.len() == 1
+    assert ob_deferred_code(") -> u64", valid) == blood.Code.UnhandledFailure.name()
+    let infallible = "loop { let x = make_any(); let n = x.get()?; consume(x) }"
+    assert ob_deferred_code(") -> u64 fails { Oops }", infallible) == blood.Code.DotCall.name()
+    let defaulted = "loop { let x = make_any(); let n = x.load() ?? 0u64; consume(x) }"
+    assert ob_deferred_code(") -> u64 fails { Oops }", defaulted) == blood.Code.DotCall.name()
+    let inner_try = """
+loop {
+    let x = make_any()
+    let n = try { let a = x.load()?; let b = poke()?; a + b } catch { Oops { .. } => 0u64 }
+    consume(x)
+}
+"""
+    let inner_code = try { let _ = dt_try_probe(") -> u64", inner_try)?; "ok" } catch {
+        blood.Rejected { diags } => if diags.len() == 1 { diags[0].code.name() } else { "many" }
+        _ => ?
+    }
+    assert inner_code == blood.Code.InfiniteLoopWithoutType.name()
+    let outer_try = """
+try {
+    let p = poke()?
+    loop { let x = make_any(); let n = x.load()?; consume(x) }
+} catch { Oops { .. } => 0u64 }
+"""
+    let outer_code = try { let _ = dt_try_probe(") -> u64", outer_try)?; "ok" } catch {
+        blood.Rejected { diags } => if diags.len() == 1 { diags[0].code.name() } else { "many" }
+        _ => ?
+    }
+    assert outer_code == blood.Code.DotCall.name()
+}

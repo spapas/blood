@@ -281,7 +281,7 @@ priv fn lit_may_match(lit: std.meta.Literal, text: str) -> bool {
         std.meta.Literal.Unit => text == "()"
         std.meta.Literal.Bool { value } => if value { text == "true" } else { text == "false" }
         std.meta.Literal.Str { .. } => text.len >= 2u64 && b0 == '"'
-        std.meta.Literal.Char { code } => code >= 128u32 && code <= 0x10ffffu32 && !(code >= 0xd800u32 && code <= 0xdfffu32) && text.len >= 7u64 && b0 == '\''
+        .Char(code) => code >= 128 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) && text.len() >= 8 && b0 == '\''
         _ => b0 != '"' && text != "()" && text != "true" && text != "false"
     }
 }
@@ -331,7 +331,7 @@ priv fn pat_node_may_match(p: Pattern, id: PatId, fd: FindDef, depth: u64, mut b
                 }
             } else { false }
         }
-        Pat.Call { targets, member, args, recv_dot } => {
+        .Call { targets, member, args, recv_dot, .. } => {
             let .Some((fixed, has_rest)) = pat_args_arity(p, args) else { return false }
             def_has_call_candidate(fd, targets, member, recv_dot, fixed, has_rest) && pat_args_may_match(p, args, fd, depth + 1u64, mut budget)
         }
@@ -446,6 +446,13 @@ priv fn scan_with_rows(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<V
         let found: Vec<Hit> = hits_mode(p, s, mode)
         if found.len() == 0 { continue }
         let d = scope.defs[row]
+        let check_quote = mode is .Rewrite && def_has_quote(d.def)
+        let check_lit_span = mode is .Rewrite && d.spans.len() > 0u64
+        let body: view str = if build_vals || check_lit_span || check_quote { item_body_view(d.source, d.prefix) } else { "" }
+        if check_quote {
+            found = filter_quote_hits(d, body, move found)
+            if found.len() == 0 { continue }
+        }
         let printed = blood.Printed { text: "", spans: [] }
         let printed_ready = false
         if eager_print && !ensure_printed(scope, p, d, s, mut cache, mut printed_ready, mut printed) {
@@ -457,8 +464,6 @@ priv fn scan_with_rows(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<V
         let lit_cache: Map<(u64, u64, u8), bool> = Map.new()
         let synth_inc_ready = false
         let synth_inc: Set<u64> = Set.new<u64>()
-        let check_lit_span = mode is ScanMode.Rewrite && d.spans.len() > 0u64
-        let body: view str = if build_vals || check_lit_span { item_body_view(d.source, d.prefix) } else { "" }
         let unsupported = false
         for h in move found {
             if check_lit_span && h.first == h.last && h.first < d.def.exprs.len() {
@@ -468,22 +473,14 @@ priv fn scan_with_rows(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<V
                             if !is_standalone_literal_cached(body, lit, llo, lhi, mut lit_cache) { continue }
                         }
                         .None => {
-                            if h.first < d.spans.len() && d.spans[h.first].len == 0u32 {
-                                if lit is std.meta.Literal.Unit { continue }
-                                if is_int_one(lit) {
-                                    if !synth_inc_ready {
-                                        synth_inc = collect_synthetic_inclusive_nodes(d.def.exprs, d.spans, body)
-                                        synth_inc_ready = true
-                                    }
-                                    if synth_inc.contains(h.first) { continue }
-                                }
+                            if h.first < d.spans.len() && d.spans[h.first].len == 0u32 && lit is std.meta.Literal.Unit {
+                                continue
                             }
                         }
                     }
                 }
-                if d.def.exprs[h.first] is std.meta.ExprNode.Binary { op: std.meta.BinOp.Add, rhs, .. }
-                    && rhs.id < d.spans.len() && d.spans[rhs.id].len == 0u32 && rhs.id < d.def.exprs.len()
-                    && d.def.exprs[rhs.id] is std.meta.ExprNode.Lit { lit } && is_int_one(lit) {
+                if d.def.exprs[h.first] is std.meta.ExprNode.Call { args, type_args, has_member: false, .. }
+                    && args.len() == 1u64 && type_args.len() == 0u64 {
                     if !synth_inc_ready {
                         synth_inc = collect_synthetic_inclusive_nodes(d.def.exprs, d.spans, body)
                         synth_inc_ready = true
@@ -522,16 +519,62 @@ priv fn scan_with_rows(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<V
     (out, read, skipped)
 }
 
-/// Indices of synthetic `1` literals and their synthetic `Add` parents inserted by
-/// `inclusive_upper_bound` (`end + 1`) for `..=` slice bounds. `inclusive_upper_bound` gives the
-/// synthetic `Add` the written bound's span and emits the `1` with a zero-width span;
-/// `fb_expr_spans_into` and `resolve_find_fn` normalize every zero-width span to
-/// `ExprSpan { rel_lo: 0, len: 0 }`, so the `1` is identified as the RHS of a `ByteSlice` end
-/// `Add` whose RHS span is empty. When the written bound is a grouping block (`s[0..={ 1 }]`),
-/// `resolve/expr.blood` unwraps the block to its tail expression, so `lhs` spans only `1` inside
-/// `psp` (`{ 1 }`); accept a strictly contained `lhs` only when the slice header truly ends in
-/// `..=` (`trailing_range_kind`), keeping genuinely unmapped half-open RHS literals
-/// (`s[0..{ 1 } + 1]`, `a + 1`) failing.
+priv fn def_has_quote(d: blood.Def) -> bool {
+    for ex in d.exprs {
+        if is_quote_expr(ex) { return true }
+    }
+    false
+}
+
+/// Drop rewrite hits inside, equal to, or straddling any `quote` expression, keeping outer hits
+/// whose span strictly contains the quote (including a shared edge such as `quote { .. }.m()`).
+/// `OuterSlot.in_quote` covers strict quote-subtree descendants, single-node quote roots are
+/// dropped directly, and quote source spans cover
+/// `quote_lower`-hoisted generator steps (such as type-splice `Let.value`s); when any
+/// `ExprNode.Quote` lacks a span, or a hit lacks a span in a definition with a spanned quote, fail
+/// closed because hoisted-step provenance cannot be proved from `Def` alone.
+priv fn filter_quote_hits(d: FindDef, body: str, move found: Vec<Hit>) -> Vec<Hit> {
+    let quote_spans: Vec<(u64, u64)> = []
+    for i in 0..d.def.exprs.len() {
+        if is_quote_expr(d.def.exprs[i]) {
+            match span_of(d.spans, i, i) {
+                .Some(qsp) => quote_spans.push(qsp)
+                .None => if d.def.exprs[i] is .Quote { return [] }
+            }
+        }
+    }
+    let slots = build_outer_ctx(d.def, d.spans, d.open.view_of(), body)
+    let out: Vec<Hit> = []
+    for h in move found {
+        let is_quote_root = h.first == h.last && h.first < d.def.exprs.len() && is_quote_expr(d.def.exprs[h.first])
+        if is_quote_root
+            || (h.first < slots.len() && slots[h.first].in_quote)
+            || (h.last < slots.len() && slots[h.last].in_quote)
+        {
+            continue
+        }
+        let in_span = if quote_spans.len() > 0 {
+            match span_of(d.spans, h.first, h.last) {
+                .Some((hlo, hhi)) => for (qlo, qhi) in quote_spans {
+                    let encloses = hlo <= qlo && qhi <= hhi && (hlo < qlo || qhi < hhi)
+                    if hlo < qhi && qlo < hhi && !encloses { break true }
+                } else { false }
+                .None => true
+            }
+        } else {
+            false
+        }
+        if !in_span { out.push(move h) }
+    }
+    out
+}
+
+/// Indices of synthetic 1-arg `std.iter.inclusive_bound` wrapper calls inserted by
+/// `inclusive_for_bound` for `..=` slice bounds. The wrapper shares the written bound's span; when
+/// the written bound is a grouping block (`s[0..={ 1 }]`), `resolve/expr.blood` unwraps the block
+/// to its tail expression, so the argument spans only `1` inside `psp` (`{ 1 }`). Accept a strictly
+/// contained argument only when the slice header truly ends in `..=` (`trailing_range_kind`),
+/// keeping real half-open call bounds (`s[0..f(1)]`) intact.
 priv fn collect_synthetic_inclusive_nodes(
     exprs: Vec<std.meta.ExprNode>,
     spans: Vec<blood.ingest.ExprSpan>,
@@ -542,17 +585,17 @@ priv fn collect_synthetic_inclusive_nodes(
         if exprs[i] is std.meta.ExprNode.ByteSlice { base, start, end } {
             let p = end.id
             if p >= exprs.len() || p >= spans.len() { continue }
-            if exprs[p] is std.meta.ExprNode.Binary { op: std.meta.BinOp.Add, lhs, rhs } {
-                if rhs.id >= exprs.len() || rhs.id >= spans.len() || lhs.id >= spans.len() { continue }
-                if spans[rhs.id].len != 0u32 { continue }
-                if !(exprs[rhs.id] is std.meta.ExprNode.Lit { lit } && is_int_one(lit)) { continue }
+            if exprs[p] is std.meta.ExprNode.Call { args, type_args, has_member: false, .. } {
+                if args.len() != 1u64 || type_args.len() != 0u64 { continue }
+                let arg = args[0u64].value.id
+                if arg >= spans.len() { continue }
                 let psp = spans[p]
-                let lsp = spans[lhs.id]
-                if psp.len == 0u32 || lsp.len == 0u32 { continue }
-                let same = psp.rel_lo == lsp.rel_lo && psp.len == lsp.len
+                let asp = spans[arg]
+                if psp.len == 0u32 || asp.len == 0u32 { continue }
+                let same = psp.rel_lo == asp.rel_lo && psp.len == asp.len
                 let contained_inclusive = if !same
-                    && lsp.rel_lo >= psp.rel_lo
-                    && lsp.rel_lo.to_u64() + lsp.len.to_u64() <= psp.rel_lo.to_u64() + psp.len.to_u64()
+                    && asp.rel_lo >= psp.rel_lo
+                    && asp.rel_lo.to_u64() + asp.len.to_u64() <= psp.rel_lo.to_u64() + psp.len.to_u64()
                     && i < spans.len()
                     && spans[i].len > 0u32
                 {
@@ -569,7 +612,7 @@ priv fn collect_synthetic_inclusive_nodes(
                 } else {
                     false
                 }
-                if same || contained_inclusive { let _ = out.insert(rhs.id); let _ = out.insert(p) }
+                if same || contained_inclusive { let _ = out.insert(p) }
             }
         }
     }

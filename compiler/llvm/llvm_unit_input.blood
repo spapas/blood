@@ -202,6 +202,8 @@ pub struct UnitInput {
     pub nominal_hashes_verified: bool = false,
     /// Quoted-definition lineages keyed by unit-local def slot for host-direct `BirOp.QuoteDef`.
     pub quotes: Vec<UnitQuote> = [],
+    /// Optional shard-level `PCLMULQDQ` twin plan for x86-64 probe targets.
+    pub clmul: ClmulUnitPlan = ClmulUnitPlan {},
 }
 pub fn unit_locate_mode(input: UnitInput) -> LocateMode {
     match input.locate { LocateMode.Off => if input.located { LocateMode.Lines } else { LocateMode.Off }, m => m }
@@ -392,12 +394,12 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
     }
     let seen_k = check_unit_consts(input, n_tys, fail_by_sym, mut seen_syms, mut has_derived)?
     let seen_q = check_unit_quotes(input, Option.Some(self_def), n_callees, seen_c, seen_k)?
-    check_unit_rt_decls_set(input, seen_syms, mut has_derived)?
+    let alt_emit = check_unit_rt_decls_set(input, seen_syms, mut has_derived)?
     // Because `sym_ident` is injective on valid `@`-prefixed `fn_sym`s and all 5 derived prefixes
     // are disjoint, a derived symbol can only collide when some claimed/fail/rt symbol carries one
     // of those prefixes; check the full derived set whenever that occurs.
     if has_derived {
-        for i: u64 in 0..input.rt_decls.len() { seen_syms.insert(input.rt_decls[i].sym.clone()); () }
+        insert_rt_decl_syms_into(input.rt_decls, move alt_emit, mut seen_syms)
         claim_fn_derived_syms(mut seen_syms, input.self_sym.fn_sym.raw)?
         for i: u64 in 0..n_callees { claim_fn_derived_syms(mut seen_syms, input.callees[i].syms.fn_sym.raw)? }
     }
@@ -410,6 +412,26 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
     check_unit_leaves(input, self_def, n_tys, seen_c, seen_k, seen_q, mut enum_rows, const_bufs)?
 }
 
+/// Validates `layout_fault` across every `@repr(C, nopad)` struct reachable from `input.function`
+/// (and `input.consts`) under `input.target`. Returns without building a `BirModule` when no struct
+/// in `input.structs` is `@repr(C, nopad)`.
+pub fn check_unit_input_nopad_layouts(input: UnitInput) fails { BodyGap } {
+    let any = for s in input.structs {
+        if s.repr is .C { nopad: true } { break true }
+    } else { false }
+    if !any { return }
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
+    let m = nominal_unit_module(input.types, input.structs, input.enums, 1)
+    let memo = abi_memo_for(m, target)
+    memo.checked_struct_repr = .Yes
+    memo.nopad_struct_repr = .Yes
+    let roots: Vec<u32> = []
+    let scratch: Vec<OpOperand> = []
+    collect_fn_root_types_into(input.function, mut scratch, mut roots)
+    for c in input.consts { roots.push(c.ty) }
+    check_reachable_struct_layouts(m, mut memo, roots, [], .NopadOnly)?
+}
+
 pub fn callee_stub_fn(c: UnitCallee) -> BirFunction {
     let np = c.params.len()
     let params: Vec<BirParam> = Vec.with_capacity(np)
@@ -418,6 +440,43 @@ pub fn callee_stub_fn(c: UnitCallee) -> BirFunction {
         [BirBlock { id: 0, label: "", insts: [], term: BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, origin: Option.None }, loop_origin: Option.None }]
     } else { Vec.new() }
     BirFunction { counted: Option.None, def: c.def, always_inline: false, cold: c.cold, budget: Option.None, overflow: Option.None, params, return_type: c.return_type, slots: Vec.new(), reg_types: Vec.new(), blocks, uses_arena: false, fails: c.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new() }
+}
+
+/// First core signature mismatch between a `UnitCallee` record and a `BirFunction` body.
+///
+/// Covers `def`, `return_type`, parameter count, parameter types and conventions, and `fails`
+/// presence and `def` id. Callers that also require full `fails` enum-shape equality,
+/// `caller_site`, or `cold` check those separately.
+@derive(Copy, Eq)
+pub enum UnitCallee.SignatureMismatch {
+    Def
+    ReturnType
+    ParamCount
+    ParamType { index: u64 }
+    ParamConvention { index: u64 }
+    FailsDef
+    BodyFailsOnly
+    CalleeFailsOnly
+}
+
+/// Compare `body`'s core signature against `callee`, returning the first mismatch in order:
+/// `def`, `return_type`, parameter count, each parameter's type then convention, and `fails`.
+pub fn UnitCallee.signature_mismatch(callee: UnitCallee, body: BirFunction) -> Option<UnitCallee.SignatureMismatch> {
+    if body.def != callee.def { return .Some(.Def) }
+    if body.return_type != callee.return_type { return .Some(.ReturnType) }
+    if body.params.len() != callee.params.len() { return .Some(.ParamCount) }
+    for index in 0..body.params.len() {
+        if body.params[index].ty != callee.params[index].ty { return .Some(.ParamType(index)) }
+        if body.params[index].convention != callee.params[index].convention {
+            return .Some(.ParamConvention(index))
+        }
+    }
+    match (body.fails, callee.fails) {
+        (.None, .None) => .None
+        (.Some(bfen), .Some(cfen)) => if bfen.def == cfen.def { .None } else { .Some(.FailsDef) }
+        (.Some, .None) => .Some(.BodyFailsOnly)
+        (.None, .Some) => .Some(.CalleeFailsOnly)
+    }
 }
 
 pub fn bump_max_def(mut cur: u64, d: u32) { if d.to_u64() + 1 > cur { cur = d.to_u64() + 1 } }
@@ -651,21 +710,6 @@ priv fn seed_verified_nominal_layouts(mut es: EmitSyms, input: UnitInput) {
     es.nominal_layouts_ready = true
 }
 
-/// `build_emit_syms` for a shard batch: every record of the batch's callee table (a unit's own
-/// function is one of them), and no result enum tag until a unit names its own
-/// (`settle_batch_results`).
-priv fn build_batch_emit_syms(input: UnitInput, callees: Vec<UnitCallee>) -> EmitSyms {
-    let es = emit_syms_with_capacity("", callees.len(), input.consts.len())
-    for c in callees {
-        insert_fn_emit_syms(mut es, c.def, c.syms)
-        if c.fails is Option.Some(fen) && c.syms.fail_exit_sym is Option.Some(fe) {
-            let _ = upsert_fail_exit_emit_sym(mut es, fen.def, fe.raw)
-        }
-    }
-    push_unit_table_syms(mut es, input)
-    es
-}
-
 /// The consts' symbols, texts, literals and baked buffers, and the nominals' labels.
 priv fn push_unit_table_syms(mut es: EmitSyms, input: UnitInput) {
     for (id, name) in input.debug_labels { es.debug_labels.insert(id, name.clone()) }
@@ -693,28 +737,23 @@ priv fn push_unit_table_syms(mut es: EmitSyms, input: UnitInput) {
     }
 }
 
+/// Pack a baked constant blob, its side rows, and its static strings into a `ConstUnitInput`.
 pub fn pack_baked_const_unit(
     target: str, sym: UnitSym, ty: u32, types: Vec<BirTypeNode>,
     structs: Vec<UnitStructDef>, enums: Vec<UnitEnumDef>, align: u64,
     baker: ConstBaker, packed: ConstBlob,
 ) -> ConstUnitInput {
-    ConstUnitInput { types: types.clone(), structs: structs.clone(), enums: enums.clone(), ..pack_batch_const_unit(target, sym, ty, align, baker.globals, baker.strings, packed) }
-}
-
-/// `pack_baked_const_unit` for a const of a shard batch (`unit_const_rows_in_batch`): its type
-/// indexes the batch's own tables, so it carries none.
-pub fn pack_batch_const_unit(target: str, sym: UnitSym, ty: u32, align: u64, globals: ConstGlobals, strings: StaticStrings, packed: ConstBlob) -> ConstUnitInput {
     let (bytes, ptrs): (Vec<u8>, Vec<ConstPtr>) = copy_const_blob(packed)
     let side: Vec<ConstSideRow> = Vec.new()
-    for row in globals.rows {
+    for row in baker.globals.rows {
         let (ssym, srow): (str, ConstSide) = row
         side.push(match srow {
             ConstSide.Cell { blob, align: row_align } => const_side_row(ssym, ConstSideKind.Cell, 0, blob, row_align)
             ConstSide.Hdr { len, blob, align: row_align } => const_side_row(ssym, ConstSideKind.Hdr, len, blob, row_align)
         })
     }
-    let strs = [ConstStr { sym: strings.syms[i].clone(), text: strings.texts[i].clone() } for i in 0..strings.texts.len()]
-    ConstUnitInput { target: target.clone(), sym: sym.clone(), zeroed: false, ty, types: [], structs: [], enums: [], align, bytes, ptrs, side, strings: strs }
+    let strs = [ConstStr { sym: baker.strings.syms[i].clone(), text: baker.strings.texts[i].clone() } for i in 0..baker.strings.texts.len()]
+    ConstUnitInput { target: target.clone(), sym: sym.clone(), zeroed: false, ty, types: types.clone(), structs: structs.clone(), enums: enums.clone(), align, bytes, ptrs, side, strings: strs }
 }
 
 priv fn copy_const_blob(blob: ConstBlob) -> (Vec<u8>, Vec<ConstPtr>) {

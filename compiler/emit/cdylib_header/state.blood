@@ -51,11 +51,18 @@ priv struct HdrEmitState {
     priv used_c_names: Set<str>
     priv opaque_decls: Vec<str>
     priv opaque_done: Set<str>
+    /// Subset of `opaque_done` emitted by [[hdr_register_lh_forward]] for active or deferred
+    /// emittable nominals whose full definition follows in this header.
+    priv forward_done: Set<str> = Set.new()
+    /// Subset of `opaque_done` emitted as `typedef struct/union Target Alias;` for cyclic
+    /// `@repr(transparent)` wrappers; [[hdr_emit_struct]] emits only their static asserts.
+    priv opaque_alias_done: Set<str> = Set.new()
     priv cfn_used: bool = false
     /// Typed `std.ffi.CFn<F>` typedefs: (C signature key, typedef name), in first-use order.
     priv cfn_defs: Vec<(str, str)> = []
     priv f16_used: bool = false
     priv f16_byval_used: bool = false
+    priv align_used: bool = false
     priv f16_defs: Set<str> = Set.new()
     priv simd_defs: Vec<HdrSimdDef>
     priv simd_done: Set<str>
@@ -67,6 +74,9 @@ priv struct HdrEmitState {
     priv deferred_defs: Vec<(blood.link.LayoutId, u32)> = []
     priv deferred_lh: Set<blood.link.LayoutId> = Set.new()
     priv draining_deferred: bool = false
+    /// While emitting a `.Wrapped` handle's pointer typedef, defer forwardable record pointees so
+    /// indirect `Ptr<Wrapper>` back-edges cannot forward-declare the wrapper as a `struct`.
+    priv defer_record_pointees: bool = false
     priv nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>
 }
 
@@ -114,10 +124,12 @@ priv fn hdr_is_simd_helper(name: str) -> bool {
     true
 }
 
-/// Whether `name` is a built-in typedef or guard macro emitted by [[cdylib_emit_header_with]].
+/// Whether `name` is a built-in typedef, helper macro, or guard macro emitted by
+/// [[cdylib_emit_header_with]].
 priv fn hdr_is_builtin_helper(name: str) -> bool {
     match name {
-        "blood_cfn_t" | "blood_f16" | "blood_f16_defined" | "blood_f16_abi_checked" => true
+        "blood_cfn_t" | "blood_f16" | "blood_f16_defined" | "blood_f16_abi_checked"
+        | "BLOOD_ALIGN" | "blood_align_defined" => true
         _ => hdr_is_simd_helper(name)
     }
 }
@@ -193,6 +205,88 @@ priv fn hdr_register_lh_opaque(mut hs: HdrEmitState, lh: blood.link.LayoutId) ->
     cn
 }
 
+/// If `def` is a `@repr(transparent)` wrapper chain (without explicit `@align`) ending at a C
+/// `struct`, `union`, or payload-carrying tagged `enum`, return that target's record kind and `def`
+/// id. Requires a fresh `hs.memo` (see `hdr_ensure_memo`). Delegates unwrapping to
+/// [[compiler.bir_unwrap_transparent_record]] so C aliases stay locked to AAPCS64.
+priv fn hdr_transparent_record_def(hs: HdrEmitState, def: u32) -> Option<(CRecordKind, u32)> {
+    let .Some(target) = compiler.bir_unwrap_transparent_record(hs.st.module, hs.memo, def) else { return .None }
+    if target == def { return .None }
+    if compiler.memo_struct_row(hs.memo, target) is .Some(tat) {
+        let repr = hs.st.module.structs[tat.to_u64()].repr
+        if repr is .C { return .Some((.Struct, target)) }
+        if repr is .Union { return .Some((.Union, target)) }
+        return .None
+    }
+    if compiler.memo_enum_row(hs.memo, target) is .Some(eat) {
+        let e = hs.st.module.enums[eat.to_u64()]
+        if e.repr is .Tag && compiler.bir_enum_has_payload(e) { return .Some((.Struct, target)) }
+    }
+    .None
+}
+
+/// Whether `def` can be forward-declared via [[hdr_register_lh_forward]] without changing its
+/// emitted C representation (a `@repr(C)` struct/union, a payload-carrying tagged enum, or an
+/// unaligned `@repr(transparent)` wrapper chain over one of those).
+priv fn hdr_is_forwardable_record(mut hs: HdrEmitState, def: u32) -> bool {
+    if compiler.struct_at(hs.st.module, def) is .Some(at) {
+        let s = hs.st.module.structs[at.to_u64()]
+        if s.repr is .C || s.repr is .Union { return true }
+        if s.repr is .Transparent {
+            // Transparent array wrappers always emit a 1-field C `struct` (never a typedef).
+            if compiler.bir_transparent_single_field(hs.st.module, s) is .Some(fty) {
+                if fty.to_u64() < hs.st.module.types.len()
+                    && hs.st.module.types[fty.to_u64()] is .Array
+                {
+                    return true
+                }
+            }
+            hdr_ensure_memo(mut hs)
+            return hdr_transparent_record_def(hs, def) is .Some((_, target))
+                && hs.st.row_layouts.get_cloned(target) is .Some
+        }
+        return false
+    }
+    if compiler.enum_at(hs.st.module, def) is .Some(at) {
+        let e = hs.st.module.enums[at.to_u64()]
+        return e.repr is .Tag && compiler.bir_enum_has_payload(e)
+    }
+    false
+}
+
+/// Forward-declare an active or deferred emittable nominal `lh` (already interned in `hs.st`). A
+/// `@repr(transparent)` wrapper over a C record aliases the target's `struct`/`union` name
+/// (`typedef struct A B;`) instead of creating a distinct `struct B`, preserving unadjusted
+/// alignment on AAPCS64 Linux/Android.
+priv fn hdr_register_lh_forward(mut hs: HdrEmitState, lh: blood.link.LayoutId) -> str {
+    let cn = hdr_assign_lh_name(mut hs, lh)
+    if hs.opaque_done.contains(cn) { return cn }
+    let def_opt = hs.st.layout_rows.get_cloned(lh)
+    // Record by-value f16 before any cyclic CFn typedef references `cn` while it is still active.
+    if def_opt is .Some(def) && hdr_def_has_f16(hs.st.module, def) {
+        let _ = hs.f16_defs.insert_str_view(cn)
+    }
+    if def_opt is .Some(def)
+        && compiler.struct_at(hs.st.module, def) is .Some(at)
+        && hs.st.module.structs[at.to_u64()].repr is .Transparent
+    {
+        hdr_ensure_memo(mut hs)
+        if hdr_transparent_record_def(hs, def) is .Some((kind, target))
+            && hs.st.row_layouts.get_cloned(target) is .Some(target_lh)
+        {
+            let target_cn = hdr_assign_lh_name(mut hs, target_lh)
+            let _ = hs.opaque_done.insert_str_view(cn)
+            let _ = hs.forward_done.insert_str_view(cn)
+            let _ = hs.opaque_alias_done.insert_str_view(cn)
+            hs.opaque_decls.push("typedef ${hdr_record_kw(kind)} $target_cn $cn;")
+            return cn
+        }
+    }
+    hdr_register_opaque_kind(mut hs, cn, hdr_lh_record_kind(hs, lh))
+    let _ = hs.forward_done.insert_str_view(cn)
+    cn
+}
+
 priv fn hdr_use_scalar(mut hs: HdrEmitState, s: compiler.BirScalar) -> str {
     if s is compiler.BirScalar.F16 { hs.f16_used = true }
     hdr_scalar_c(s)
@@ -213,6 +307,25 @@ priv fn hdr_ty_has_f16_in(m: compiler.BirModule, ty: u32, mut seen: Set<u32>) ->
         }
         _ => false
     }
+}
+
+/// Whether nominal `def` contains an `f16` scalar or SIMD lane by value.
+priv fn hdr_def_has_f16(m: compiler.BirModule, def: u32) -> bool {
+    let seen = Set.new<u32>()
+    if compiler.struct_at(m, def) is .Some(at) {
+        for f in m.structs[at.to_u64()].fields {
+            if hdr_ty_has_f16_in(m, f.ty, mut seen) { return true }
+        }
+        return false
+    }
+    if compiler.enum_at(m, def) is .Some(at) {
+        for v in m.enums[at.to_u64()].variants {
+            for f in v.fields {
+                if hdr_ty_has_f16_in(m, f.ty, mut seen) { return true }
+            }
+        }
+    }
+    false
 }
 
 priv fn hdr_register_cfn(mut hs: HdrEmitState) -> str {
@@ -240,6 +353,40 @@ priv fn hdr_cfn_tag(c: str) -> str {
     if end == 0u64 { "t" } else if end == s.len() { s } else { s[0u64..end].clone() }
 }
 
+/// Whether `hdr_cfn_slot` must fall back to `blood_cfn_t` after `hdr_sig_pointer_type` returned
+/// `None` for a zero-arg named `foreign_transparent_handle` (after `SigNode.Refined` unwrapping).
+/// On 32-bit targets this blocks `hdr_sig_pointee`'s 8-byte `uint64_t` data-pointee spelling; on
+/// 64-bit targets it blocks cyclic or absent `.Wrapped` handles from being forward-declared as
+/// `struct` (which degrades their pointer typedef to a 1-field struct and, via `forward_done`,
+/// emits a typed `CFn` taking that struct), while keeping present `.Direct` handles on
+/// `hdr_try_handle_c_type`.
+priv fn hdr_cfn_skip_handle_pointee(
+    hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId,
+) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, args } = types.nodes[ti] else { return false }
+    if args.len() != 0 { return false }
+    let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return false }
+    if target.to_u64() >= hs.sigs.sig_count() { return false }
+    if !blood.check.foreign_transparent_handle(hs.sigs, target) {
+        // On 32-bit targets, `hdr_try_handle_c_type` also spells default-repr 1-variant `u64`
+        // enum handles as 8-byte `uint64_t` (data-pointee width), not a 4-byte callback handle.
+        return hs.is_p32
+            && hs.sigs.sig_view(target.to_u64()).node is blood.SigNode.Enum {
+                repr: blood.EnumRepr.Default, ..
+            }
+    }
+    if hs.is_p32 { return true }
+    // `hdr_sig_pointer_type` already interned any present `foreign_transparent_handle` nominal.
+    let .Some(lh) = hs.lh_by_row.get_cloned(target) else { return true }
+    if !hs.nominals.contains(lh) || hs.visiting_lh.contains(lh) || hs.deferred_lh.contains(lh) {
+        return true
+    }
+    let .Some(def_id) = hs.st.layout_rows.get_cloned(lh) else { return true }
+    !(compiler.classify_transparent_handle(hs.st.module, def_id) is .Direct)
+}
+
 /// One parameter or return slot of a typed `CFn<F>`, spelled as C sees it, or `None` when C11
 /// cannot name it by value (a slice, `str`, an opaque Blood struct), which keeps the untyped
 /// `blood_cfn_t` for the whole pointer.
@@ -251,6 +398,9 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
     if !(node is blood.TyNode.Bool || node is blood.TyNode.Int { .. } || node is blood.TyNode.Float { .. } || node is blood.TyNode.Named { .. }) { return .None }
     if node is blood.TyNode.Named { slot, args } && args.len() == 0u64 {
         if blood.row_from(hs.sigs, row, slot) is .Some(target) && target.to_u64() < hs.sigs.sig_count() {
+            if hdr_sig_refined_base(hs.sigs, target) is .Some((base, rtypes)) {
+                return self(mut hs, target, rtypes, base, depth + 1, is_ret)?
+            }
             // A target-sized integer crosses a call narrowed to its C width on every target.
             if blood.check.foreign_target_int(hs.sigs, target) is .Some((kind, signed)) {
                 return .Some(hdr_target_int_c(hs.target, kind, signed))
@@ -259,6 +409,9 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
     }
     if hdr_sig_pointer_type(mut hs, row, types, ty, depth)? is .Some((base, dims)) {
         return if dims.len() == 0u64 { .Some(base) } else { .None }
+    }
+    if hdr_cfn_skip_handle_pointee(hs, row, types, ty) {
+        return .None
     }
     if !is_ret && node is blood.TyNode.Named { slot, args } {
         if args.len() != 0u64 { return .None }
@@ -272,8 +425,13 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
     }
     match hdr_sig_pointee(mut hs, row, types, ty, depth)? {
         .Some((base, dims)) if dims.len() == 0u64 && base != "void" => {
-            // An opaque forward declaration names a type C cannot pass by value.
-            if hs.opaque_done.contains(base) { .None } else { .Some(base) }
+            // Only genuinely opaque forward declarations stay incomplete; cycle-breaking forwards
+            // in `forward_done` are completed later in this header and work in fn-ptr typedefs.
+            if hs.opaque_done.contains(base) && !hs.forward_done.contains(base) {
+                .None
+            } else {
+                .Some(base)
+            }
         }
         _ => .None
     }
@@ -340,7 +498,15 @@ priv fn hdr_register_simd(mut hs: HdrEmitState, lane: compiler.BirScalar, width:
 /// C spelling (`"uint64_t"` on 32-bit, `"const char *"` for `std.ffi.CStr`, else `"$cname *"`).
 priv fn hdr_try_handle_c_type(mut hs: HdrEmitState, ty: u32, def: u32, lh: blood.link.LayoutId) -> Option<str> {
     let is_handle: bool = match hs.st.module.types[ty.to_u64()] {
-        compiler.BirTypeNode.Struct { .. } => compiler.is_transparent_u64_struct(hs.st.module, ty)
+        .Struct => {
+            match compiler.classify_transparent_handle(hs.st.module, def) {
+                .Direct => true
+                // On 32-bit targets, slices and pointees keep 8-byte Blood cells; on 64-bit,
+                // wrapped handles emit their own pointer typedef via hdr_emit_struct.
+                .Wrapped => hs.is_p32
+                .Missing | .NotHandle => false
+            }
+        }
         compiler.BirTypeNode.Enum { .. } => compiler.enum_at(hs.st.module, def) is .Some(at)
             && hdr_is_enum_handle(hs.st.module, hs.st.module.enums[at.to_u64()])
         _ => false
@@ -356,35 +522,38 @@ priv fn hdr_try_handle_c_type(mut hs: HdrEmitState, ty: u32, def: u32, lh: blood
 }
 
 /// Whether a BIR type can be emitted by value inside a C11 struct or enum definition on `target`.
-priv fn hdr_bir_ty_c_emittable(m: compiler.BirModule, target: compiler.LlvmTarget, ty: u32, depth: u32) -> bool {
+/// Counts one depth step per nominal or array hop to match `compiler/codegen/export.blood`'s
+/// `EXPORT_FLAT_DEPTH` (16); `max_ok` memoizes the deepest passing depth per nominal `def`.
+priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, ty: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
     if depth >= 16u32 || ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
         compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Simd { .. } => true
-        compiler.BirTypeNode.Array { elem, len } => len > 0u32 && self(m, target, elem, depth + 1u32)
-        compiler.BirTypeNode.Struct { def } => compiler.is_transparent_u64_struct(m, ty) || hdr_nominal_c_emittable(m, target, def, depth + 1u32)
+        .Array { elem, len } => len > 0u32 && self(m, target, elem, depth + 1u32, mut max_ok)
+        .Struct { def } => compiler.is_transparent_u64_struct(m, ty) || hdr_nominal_c_emittable_in(m, target, def, depth + 1u32, mut max_ok)
         compiler.BirTypeNode.Enum { def } => (compiler.enum_at(m, def) is .Some(at) && hdr_is_enum_handle(m, m.enums[at.to_u64()]))
-            || hdr_nominal_c_emittable(m, target, def, depth + 1u32)
+            || hdr_nominal_c_emittable_in(m, target, def, depth + 1u32, mut max_ok)
         _ => false
     }
 }
 
-/// Whether nominal `def` has a valid non-empty, non-recursive C11 value layout. Non-C Blood types
-/// (opaque structs holding `Vec`/`str`, linear records, empty structs, recursive value structs)
-/// return `false` so `std.ffi.Ptr<T>` emits an opaque forward declaration instead of failing.
-priv fn hdr_nominal_c_emittable(m: compiler.BirModule, target: compiler.LlvmTarget, def: u32, depth: u32) -> bool {
-    if depth >= 16u32 { return false }
+priv fn hdr_nominal_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, def: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
+    if depth > 16u32 { return false }
+    if depth >= 1u32 && max_ok.get_cloned(def) is .Some(ok_d) && depth <= ok_d { return true }
     if compiler.struct_at(m, def) is .Some(at) {
         let s = m.structs[at.to_u64()]
         if s.repr is compiler.BirRepr.TargetInt { kind, .. } { return compiler.c_target_int_bits(target, kind) == 64u64 }
         if s.linear || s.fields.len() == 0u64 { return false }
         if s.repr is compiler.BirRepr.Transparent {
             let Option.Some(fty) = compiler.bir_transparent_single_field(m, s) else { return false }
-            return hdr_bir_ty_c_emittable(m, target, fty, depth + 1u32)
+            if !hdr_bir_ty_c_emittable_in(m, target, fty, depth, mut max_ok) { return false }
+            if depth >= 1u32 { max_ok.insert(def, depth) }
+            return true
         }
         if !(s.repr is compiler.BirRepr.C || s.repr is compiler.BirRepr.Union) { return false }
         for f in s.fields {
-            if !hdr_bir_ty_c_emittable(m, target, f.ty, depth + 1u32) { return false }
+            if !hdr_bir_ty_c_emittable_in(m, target, f.ty, depth, mut max_ok) { return false }
         }
+        if depth >= 1u32 { max_ok.insert(def, depth) }
         return true
     }
     if compiler.enum_at(m, def) is .Some(at) {
@@ -392,17 +561,26 @@ priv fn hdr_nominal_c_emittable(m: compiler.BirModule, target: compiler.LlvmTarg
         if e.group.len() != 0u64 || e.linear || !(e.repr is compiler.BirRepr.Tag) || e.variants.len() == 0u64 || compiler.bir_overaligned_fieldless_enum(e) { return false }
         for v in e.variants {
             for f in v.fields {
-                if !hdr_bir_ty_c_emittable(m, target, f.ty, depth + 1u32) { return false }
+                if !hdr_bir_ty_c_emittable_in(m, target, f.ty, depth, mut max_ok) { return false }
             }
         }
+        if depth >= 1u32 { max_ok.insert(def, depth) }
         return true
     }
     false
 }
 
+/// Whether nominal `def` has a valid non-empty, non-recursive C11 value layout. Non-C Blood types
+/// (opaque structs holding `Vec`/`str`, linear records, empty structs, recursive value structs)
+/// return `false` so `std.ffi.Ptr<T>` emits an opaque forward declaration instead of failing.
+priv fn hdr_nominal_c_emittable(m: compiler.BirModule, target: compiler.LlvmTarget, def: u32, depth: u32) -> bool {
+    let max_ok = Map.new<u32, u32>()
+    hdr_nominal_c_emittable_in(m, target, def, depth, mut max_ok)
+}
+
 /// Whether `ty` embeds any nominal currently in `hs.visiting_lh` by value (through structs,
-/// unions, tagged enums, and fixed arrays, stopping at pointer/handle wrappers, target-sized ints,
-/// and already-emitted types).
+/// unions, tagged enums, and fixed arrays, stopping at direct pointer/handle wrappers,
+/// target-sized ints, and already-emitted types).
 priv fn hdr_ty_reaches_visiting(hs: HdrEmitState, ty: u32, mut seen: Set<u32>) -> bool {
     let cur = ty
     let steps: u64 = 0u64
@@ -419,7 +597,7 @@ priv fn hdr_ty_reaches_visiting(hs: HdrEmitState, ty: u32, mut seen: Set<u32>) -
     }
     match hs.st.module.types[cur.to_u64()] {
         compiler.BirTypeNode.Struct { def } => {
-            if compiler.is_transparent_u64_struct(hs.st.module, cur) { return false }
+            if compiler.classify_transparent_handle(hs.st.module, def) is .Direct { return false }
             hdr_def_reaches_visiting(hs, def, mut seen)
         }
         compiler.BirTypeNode.Enum { def } => {

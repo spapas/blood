@@ -1,5 +1,5 @@
 /// Cached test-target selection (`k2_select_cached`) and workspace runtime checks.
-namespace blood.drive;
+namespace blood.drive
 
 priv fn k2_mark_member_kind(
     mut owner: blood.store_v2.Session,
@@ -69,10 +69,14 @@ priv fn k2_verify_ws_runtime(
     let rows: Vec<blood.query.RuntimeRoot> = Vec.with_capacity(runtime.wanted.len())
     let ids = Set.with_capacity<blood_core.DefId>(runtime.wanted.len())
     for e in entries {
+        if e.name.pkg != "std" { continue }
         let name = blood.declared_join(e.name.ns, e.name.label)
-        if !runtime.wanted.contains(name) { continue }
-        rows.push(blood.query.RuntimeRoot { id: e.id, name })
-        let _ = ids.insert(e.id)
+        if runtime.wanted.contains(name) {
+            rows.push(blood.query.RuntimeRoot { id: e.id, name })
+            let _ = ids.insert(e.id)
+        } else if blood.link.rt_is_prop_helper(name) {
+            let _ = ids.insert(e.id)
+        }
     }
     rows.sort_by_key(|r: blood.query.RuntimeRoot| -> str { r.name.clone() })
     for i in 1..rows.len() {
@@ -80,6 +84,14 @@ priv fn k2_verify_ws_runtime(
     }
     if blood_core.packed(rows) != runtime.expected { return .None }
     .Some((move rows, move ids))
+}
+
+priv fn k2_def_id_set_eq(a: Set<blood_core.DefId>, b: Set<blood_core.DefId>) -> bool {
+    if a.len() != b.len() { return false }
+    for id in a.items_view() {
+        if !b.contains(id) { return false }
+    }
+    true
 }
 
 /// Tag only the members the proof actually reached. The catalog is no
@@ -165,7 +177,8 @@ priv fn k2_graph_dirty_project_from_ws_cache(
     let base_entries = qv2_entries(mut base) ?? return .None
     let now_entries = qv2_entries(mut owner) ?? return .None
     let (_, rt_ids) = k2_verify_ws_runtime(runtime, base_entries) ?? return .None
-    if k2_verify_ws_runtime(runtime, now_entries) is .None { return .None }
+    let (_, now_rt_ids) = k2_verify_ws_runtime(runtime, now_entries) ?? return .None
+    if !k2_def_id_set_eq(rt_ids, now_rt_ids) { return .None }
     let delta = blood.query.cached_reach_project_delta(
         mut base, mut owner, q, base_entries, now_entries, k2_reach_seeds(ask), rt_ids
     ) ?? return .None
@@ -263,7 +276,8 @@ fn k2_graph_dirty_from_ws_cache(
     let base_entries = qv2_entries(mut base) ?? return .None
     let now_entries = qv2_entries(mut owner) ?? return .None
     let (base_rt_rows, rt_ids) = k2_verify_ws_runtime(runtime, base_entries) ?? return .None
-    if k2_verify_ws_runtime(runtime, now_entries) is .None { return .None }
+    let (_, now_rt_ids) = k2_verify_ws_runtime(runtime, now_entries) ?? return .None
+    if !k2_def_id_set_eq(rt_ids, now_rt_ids) { return .None }
     let seal_raw = blood_core.packed(seal)
     let seal_digest = blood_core.digest("b2.drive.reach.ws-seal.v1", seal_raw.view_of())
     let ws_base_key = k2_ws_base_key(base_pin, q, seal_digest)
@@ -300,7 +314,7 @@ fn k2_graph_dirty_from_ws_cache(
 /// helpers do not need the inverse graph. Uncached callers keep the pure `Fs`-only signature.
 priv fn k2_ensure_selection_current(owner: blood.store_v2.Session, fence: blood_core.PublishFence) needs { std.sys.Fs } fails { HostRefusal } {
     if fence != owner.view().fence() || !(owner.current_on_disk() ?? false) {
-        fail HostRefusal { text: "superseded K2 test selection" }
+        fail HostRefusal { text: K2_SUPERSEDED_SELECTION_MSG }
     }
 }
 
@@ -328,19 +342,31 @@ priv fn k2_select_retired(owner: blood.store_v2.Session, mut prior: Option<blood
     change
 }
 
-fn k2_select(mut owner: blood.store_v2.Session, move prior: Option<blood.store_v2.Session>, decls: Vec<V2Decl>, q: blood.query.QueryRequest, req: TestRequest, args: Vec<K2TargetArg>, dir: str, was_cold: bool) -> K2Selection needs { std.sys.Fs } fails { HostRefusal } {
+priv fn k2_select(mut owner: blood.store_v2.Session, move prior: Option<blood.store_v2.Session>, decls: Vec<V2Decl>, q: blood.query.QueryRequest, req: TestRequest, args: Vec<K2TargetArg>, dir: str, was_cold: bool, projection: CheckoutProjection = .Complete) -> K2Selection needs { std.sys.Fs } fails { HostRefusal } {
     let rq = k2_reach_request(q)
     let capture = K2TestCapture { fence: owner.view().fence(), target: k2_query_target_triple(q) }
     let roots = k2_roots(mut owner, decls, req.cases)?
-    if k2_filter_local(roots, req, args) is .Some(ask) {
+    if projection is .Complete && k2_filter_local(roots, req, args) is .Some(ask) {
         k2_load_candidate_meta(mut owner, mut roots, capture, K2Change {}, req, ask)?
         k2_ensure_selection_current(owner, capture.fence)?
         return K2Selection { plan: k2_plan(capture, roots, req, K2Change {}, ask), roots, query: q.clone(), request: req.clone() }
     }
-    let change = k2_select_retired(owner, mut prior, rq, roots, req, args, capture.fence, was_cold)?
-    let ask = k2_targets(roots, req, args, change)
+    let change = try { k2_select_retired(owner, mut prior, rq, roots, req, args, capture.fence, was_cold)? } catch {
+        err => {
+            if projection is .Projected(text) { fail HostRefusal { text: text.clone() } }
+            fail err
+        }
+    }
+    let resolution: K2Resolution = if projection is .Complete { .PathsOrNames } else { .PathsOnly }
+    let ask = k2_targets(roots, req, args, change, resolution)
+    // A projected checkout can answer only direct path selections. Neither a name
+    // lookup nor a reverse walk (including retired seeds) is complete without every
+    // member. Apply this before filters can turn a missing caller into a local hit.
+    if projection is .Projected(text) && (ask.refused.len() != 0 || k2_needs_callers(ask)) {
+        fail HostRefusal { text: text.clone() }
+    }
     let reach = K2ReachWork.Direct
-    if ask.named.len() != 0 || ask.files.len() != 0 {
+    if k2_needs_callers(ask) {
         let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
         let has_prior_diff = prior is .Some(base) && base.view().fence() != capture.fence
         let now = k2_graph_with(mut owner, entries.view_of(), rq, dir, has_prior_diff)?
@@ -349,7 +375,8 @@ fn k2_select(mut owner: blood.store_v2.Session, move prior: Option<blood.store_v
             let old_dir = "$dir/before"
             std.sys.Fs.make_dir_all(old_dir) ?? fail HostRefusal { text: "cannot stage old K2 graph" }
             reach = .Computed(2)
-            .Some(k2_graph(mut base, rq, old_dir)?)
+            let prior_q = k2_prior_reach_override(base, rq) ?? rq.clone()
+            .Some(k2_graph(mut base, prior_q, old_dir)?)
         } else { .None }
         let pair = k2_reach_finish(owner, .Off, blood_core.ContentDigest.zero(), req, K2ReachGraphs { before, now, work: reach, persist: false }, mut capture)
         change.before = move pair.before
@@ -430,26 +457,42 @@ fn k2_reach_from_base(
     K2ReachGraphs { before: .Some(move before), now, work }
 }
 
-fn k2_dirty_reach(
-    mut owner: blood.store_v2.Session, mut base: blood.store_v2.Session, q: blood.query.QueryRequest,
-    ask: K2Targets, dir: str, store: K2ReachCache, order: K2DirtyOrder, scoped: blood_core.ContentDigest
+priv fn k2_dirty_reach(
+    mut owner: blood.store_v2.Session, mut base: blood.store_v2.Session,
+    q: blood.query.QueryRequest, prior_override: Option<blood.query.QueryRequest>,
+    ask: K2Targets, dir: str, store: K2ReachCache, order: K2DirtyOrder,
+    scoped: blood_core.ContentDigest,
 ) -> K2ReachGraphs needs { std.sys.Fs, std.sys.Process } fails { HostRefusal } {
     let pin = blood.query.CacheStamp.of(base)
-    if k2_base_read(store, k2_base_key(base, q)) is .Some(saved) && saved.pin == pin {
-        let before = k2_graph_from_base(saved, q)?
-        return k2_reach_from_base(mut owner, q, dir, store, move before, .Some(move saved), true)?
+    let same_env = prior_override is .None
+    let prior_q = if prior_override is .Some(pq) { pq.clone() } else { q.clone() }
+    if k2_base_read(store, k2_base_key(base, prior_q)) is .Some(saved) && saved.pin == pin {
+        let before = k2_graph_from_base(saved, prior_q)?
+        let inc: Option<K2BaseGraph> = if same_env { .Some(move saved) } else { .None }
+        return k2_reach_from_base(mut owner, q, dir, store, move before, inc, true)?
     }
-    if order is .ProjectThenScoped &&
-        k2_graph_dirty_project_from_ws_cache(mut base, mut owner, q, ask)? is .Some((before, now, checks)) {
-        return K2ReachGraphs { before: .Some(move before), now, work: .Incremental(checks), source: .Project }
+    if same_env && order is .ProjectThenScoped {
+        let hit = k2_graph_dirty_project_from_ws_cache(mut base, mut owner, q, ask)?
+        if hit is .Some((before, now, checks)) {
+            return K2ReachGraphs {
+                before: .Some(move before), now, work: .Incremental(checks), source: .Project,
+            }
+        }
     }
-    if k2_graph_dirty_from_ws_cache(mut base, mut owner, q, ask, store)? is .Some((before, now, checks)) {
-        return K2ReachGraphs { before: .Some(move before), now, work: .Incremental(checks), source: .Scoped(scoped) }
+    if same_env {
+        let hit = k2_graph_dirty_from_ws_cache(mut base, mut owner, q, ask, store)?
+        if hit is .Some((before, now, checks)) {
+            return K2ReachGraphs {
+                before: .Some(move before), now, work: .Incremental(checks),
+                source: .Scoped(scoped),
+            }
+        }
     }
     let old_dir = "$dir/before"
     std.sys.Fs.make_dir_all(old_dir) ?? fail HostRefusal { text: "cannot stage old K2 graph" }
-    let (before, saved, head_hit) = k2_graph_accepted(mut base, q, old_dir, store)?
-    k2_reach_from_base(mut owner, q, dir, store, move before, saved, head_hit)?
+    let (before, saved, head_hit) = k2_graph_accepted(mut base, prior_q, old_dir, store)?
+    let inc: Option<K2BaseGraph> = if same_env { move saved } else { .None }
+    k2_reach_from_base(mut owner, q, dir, store, move before, inc, head_hit)?
 }
 
 priv fn k2_in_cone(by_id: Map<blood_core.DefId, u32>, cone_pos: [u32], id: blood_core.DefId) -> bool {
@@ -524,6 +567,7 @@ priv fn k2_closed_cone(
     let wanted_rt_ns = Set.with_capacity<str>(rt_cap)
     k2_add_rt_names(rt, mut wanted_rt, mut wanted_rt_ns)
     k2_add_rt_names(rtp, mut wanted_rt, mut wanted_rt_ns)
+    let _ = wanted_rt_ns.insert("std.rt")
     let by_id = Map.with_capacity<blood_core.DefId, u32>(n)
     let rt_ids = Set.with_capacity<blood_core.DefId>(rt_cap)
     let proj_n: u64 = 0u64
@@ -532,11 +576,13 @@ priv fn k2_closed_cone(
         let e = entries[i]
         by_id.insert(e.id, i.to_u32())
         if e.id.hi != blood.query.LIBRARY_WRITER { proj_n += 1u64 }
-        if wanted_rt_ns.contains(e.name.ns) {
+        if e.name.pkg == "std" && wanted_rt_ns.contains(e.name.ns) {
             let full = blood.declared_join(e.name.ns, e.name.label)
-            if wanted_rt.contains(full) {
+            if wanted_rt.contains(full) && is_trusted_std_runtime_form(mut owner, e.name, e.id) {
                 let _ = rt_ids.insert(e.id)
                 target.runtime.push(blood.query.RuntimeRoot { id: e.id, name: full })
+            } else if blood.link.rt_is_prop_helper(full) {
+                let _ = rt_ids.insert(e.id)
             }
         }
     }
@@ -616,7 +662,9 @@ priv fn k2_closed_cone(
         if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { return .Rejected }
         if shadow is .RejectPrelude && (prelude.get_view(e.name.label) is .Some(_)) { return .Rejected }
         let body = (try k2_form(mut owner, e.id)).ok() ?? return .Rejected
-        let (exp, tag_opt, is_derive) = blood.query.reach_member_exposure(mut owner, fence, e, body)
+        let (exp, tag_opt, is_derive, _) = blood.query.reach_member_exposure(
+            mut owner, fence, e.name, body,
+        )
         let .Some(tag) = tag_opt else { return .Rejected }
         match exp {
             .Open => return .Rejected
@@ -815,7 +863,7 @@ priv fn k2_cone_run_private(
 /// .None`); otherwise it returns `.Rejected`. On that store it recovers the exact reverse closure
 /// of `ask.named ∪ ask.files` without checking the entire workspace whenever the syntactic
 /// reverse-slot cone is provably closed against implicit incoming edges:
-/// - no runtime root (`rt_roots` / `rt_print_roots`) enters the cone;
+/// - no runtime root (`rt_roots` / `rt_print_roots` / `RT_PROP_HELPERS`) enters the cone;
 /// - every cone member is `.Closed` or `.Owner { id }` under `reach_member_exposure` (rejecting
 ///   traits, trait helpers/ops, services, layers, bundles, ambient `std` hooks, exported fns/consts,
 ///   builtin companions, blanket/non-nominal impls, and any deriver whose owning trait enters the cone);
@@ -929,7 +977,7 @@ priv fn k2_library_pkgs(
 /// True when `id`'s stored form is absent or carries the `.Std` realm byte (fail closed).
 priv fn k2_is_std_realm(mut owner: blood.store_v2.Session, id: blood_core.DefId) -> bool needs { std.sys.Fs } {
     let .Some(body) = (try k2_form(mut owner, id)).ok() else { return true }
-    body.form.len() == 0 || (body.form[0] & 127u8) == blood.realm_byte(.Std)
+    body.form.len() == 0 || (body.form[0] & blood.query.FORM_REALM_MASK) == blood.realm_byte(.Std)
 }
 
 /// True when every reported gap names a non-library project member, treating any `.Std`-realm
@@ -1221,12 +1269,19 @@ priv fn k2_dirty_cone_offers_stable(
                 if prelude.get_view(ne.name.label) is .Some(_) { return false }
                 let n_body = (try k2_form(mut owner, id)).ok() ?? return false
                 let (_, nb) = (try blood.store_v2.form_buckets(n_body.form.view_of())).ok() ?? return false
-                if nb.len() != 0 { return false }
+                let name_bucket: Option<blood_core.ContentDigest> = if nb.len() != 0 {
+                    let m = (try blood.query.decode_form(ne.name.clone(), n_body)).ok() ?? return false
+                    if blood.query.has_dispatch_bucket(ne.name, m.visibility, nb.view_of()) { return false }
+                    blood.query.member_name_bucket(ne.name, m.visibility)
+                } else {
+                    .None
+                }
                 if !lookup_keys_ready {
                     for r in before_lookups { let _ = lookup_keys.insert(r.key) }
                     lookup_keys_ready = true
                 }
                 if lookup_keys.contains(blood.store_v2.candidate(ne.name)) { return false }
+                if name_bucket is .Some(b) && nb.contains(b) && lookup_keys.contains(blood.store_v2.bucket_key(b)) { return false }
             }
         }
     }
@@ -1280,20 +1335,23 @@ priv fn k2_dirty_scoped_clean(
 /// library / `.Std` entries appended as extra `.Check` roots. Never cached.
 priv fn k2_dirty_scoped_gapped(
     mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session,
-    entries: [blood_core.DefEntry], q: blood.query.QueryRequest, ask: K2Targets,
-    dir: str, before_gaps: [K2Notice], now_gaps: [K2Notice]
+    entries: [blood_core.DefEntry], q: blood.query.QueryRequest,
+    prior_q: blood.query.QueryRequest, ask: K2Targets,
+    dir: str, before_gaps: [K2Notice], now_gaps: [K2Notice],
 ) -> Option<(K2Graph, K2Graph, u64, u64)> needs { std.sys.Fs } fails { HostRefusal } {
     let base_entries = (try qv2_entries(mut base)).ok() ?? return .None
     let upstream_ok = if q.upstream is .Some { q.durable.len() != 0 } else { q.durable.len() == 0 }
     if !upstream_ok ||
-        !k2_owner_gaps_all_project(mut base, base_entries.view_of(), q, before_gaps) ||
+        !k2_owner_gaps_all_project(mut base, base_entries.view_of(), prior_q, before_gaps) ||
         !k2_owner_gaps_all_project(mut owner, entries, q, now_gaps) { return .None }
     if q.upstream is .Some {
         if !k2_mounted_libraries_same(mut base, base_entries.view_of(), mut owner, entries, q) { return .None }
     }
     // ScanAll: StdPrefix immutability is not verified here (k2_cone_run_private runs with std_proofs = .None).
     let std_mode: K2ConeStd = .ScanAll
-    let base_cone = match move k2_closed_cone(mut base, base_entries.view_of(), q, ask, std_mode, .Wide, .RejectPrelude)? {
+    let base_cone = match move k2_closed_cone(
+        mut base, base_entries.view_of(), prior_q, ask, std_mode, .Wide, .RejectPrelude,
+    )? {
         .Ready(cone) => cone
         .TooWide | .Rejected => return .None
     }
@@ -1308,23 +1366,32 @@ priv fn k2_dirty_scoped_gapped(
         mut base, mut owner, base_entries.view_of(), entries, now_cone.by_id,
         now_cone.cone_ids.view_of(), before_cone_ids, no_lookups, false, std_mode
     ) { return .None }
-    let base_extra = k2_extra_local_lib_checks(mut base, base_entries.view_of(), q, base_cone.by_id, base_cone.cone_pos.view_of(), .Prior, std_mode)
+    let base_extra = k2_extra_local_lib_checks(
+        mut base, base_entries.view_of(), prior_q, base_cone.by_id,
+        base_cone.cone_pos.view_of(), .Prior, std_mode,
+    )
     let now_extra = k2_extra_local_lib_checks(mut owner, entries, q, now_cone.by_id, now_cone.cone_pos.view_of(), .Current, std_mode)
-    let .Some((scoped_before, base_checks)) = k2_cone_run_private(mut base, move base_cone, q, "$dir/scoped-before", std_mode, .None, base_extra.view_of())? else { return .None }
+    let .Some((scoped_before, base_checks)) = k2_cone_run_private(
+        mut base, move base_cone, prior_q, "$dir/scoped-before", std_mode, .None,
+        base_extra.view_of(),
+    )? else { return .None }
     let .Some((scoped_now, now_checks)) = k2_cone_run_private(mut owner, move now_cone, q, "$dir/scoped-now", std_mode, .None, now_extra.view_of())? else { return .None }
     .Some((move scoped_before, move scoped_now, base_checks, now_checks))
 }
 
-fn k2_reach_compute(
+priv fn k2_reach_compute(
     mut owner: blood.store_v2.Session, move entries: Vec<blood_core.DefEntry>,
     move prior: Option<blood.store_v2.Session>, q: blood.query.QueryRequest,
+    prior_override: Option<blood.query.QueryRequest>,
     ask: K2Targets, dir: str, store: K2ReachCache, route: K2ReachRoute,
-    move std_proofs: Option<blood.query.StdSource>, was_cold: bool
+    move std_proofs: Option<blood.query.StdSource>, was_cold: bool,
 ) -> K2ReachGraphs needs { std.sys.Fs, std.sys.Process } fails { HostRefusal } {
     match route {
         .Dirty { scoped, order } => {
             let .Some(base) = move prior else { fail HostRefusal { text: "missing prior K2 owner" } }
-            let graphs = k2_dirty_reach(mut owner, mut base, q, ask, dir, store, order, scoped)?
+            let graphs = k2_dirty_reach(
+                mut owner, mut base, q, prior_override, ask, dir, store, order, scoped,
+            )?
             if !graphs.now.untracked && !(q.mode is .Cold) && q.proofs is .None {
                 if graphs.before is .Some(before) && !before.untracked && (graphs.now.gaps.len() != 0 || before.gaps.len() != 0) {
                     if before.gaps.len() == 0 {
@@ -1339,9 +1406,12 @@ fn k2_reach_compute(
                             }
                         }
                     } else {
+                        let prior_q = if prior_override is .Some(pq) { pq.clone() } else {
+                            q.clone()
+                        }
                         let attempt = k2_dirty_scoped_gapped(
-                            mut base, mut owner, entries.view_of(), q, ask, dir,
-                            before.gaps.view_of(), graphs.now.gaps.view_of()
+                            mut base, mut owner, entries.view_of(), q, prior_q, ask, dir,
+                            before.gaps.view_of(), graphs.now.gaps.view_of(),
                         )?
                         if attempt is .Some((scoped_before, scoped_now, base_checks, now_checks)) {
                             return K2ReachGraphs {
@@ -1469,15 +1539,24 @@ fn k2_select_cached(
     times.push(("retired", std.rt.monotonic_ns() - t0))
     let ask = k2_targets(roots, req, args, change)
     let reach = K2ReachWork.Direct
-    if ask.named.len() != 0 || ask.files.len() != 0 {
-        let key = k2_reach_key(owner, prior, rq)
+    if k2_needs_callers(ask) {
+        let prior_override: Option<blood.query.QueryRequest> =
+            if prior is .Some(base) && base.view().fence() != capture.fence {
+                k2_prior_reach_override(base, rq)
+            } else { .None }
+        let prior_env: Option<blood_core.ContentDigest> =
+            if prior_override is .Some(pq) { .Some(k2_reach_env_key(pq)) } else { .None }
+        let key = k2_reach_key(owner, prior, rq, prior_env)
         times.push(("key", std.rt.monotonic_ns() - t0))
         let route = k2_reach_route(owner, prior, capture.fence, rq, ask, key, was_cold)
         let pair = if k2_reach_replay(cache, key, route) is .Some(saved) {
             reach = .Replayed
             move saved
         } else {
-            let graphs = k2_reach_compute(mut owner, move entries, move prior, rq, ask, dir, cache, route, move std_proofs, was_cold)?
+            let graphs = k2_reach_compute(
+                mut owner, move entries, move prior, rq, prior_override, ask, dir, cache,
+                route, move std_proofs, was_cold,
+            )?
             reach = graphs.work
             k2_reach_finish(owner, cache, key, req, move graphs, mut capture)
         }

@@ -1,4 +1,4 @@
-namespace blood.store_v2;
+namespace blood.store_v2
 
 // Ported from the verified K2 kernel (`src/checkpoint.blood` and
 // `src/pack_index.blood` @ 7eec383).
@@ -7,8 +7,21 @@ namespace blood.store_v2;
 /// for the layout version and the low word for a never-reused incarnation.
 pub const BASE_FORMAT: u64 = 0x4b32570500000000
 
+/// Envelope domain tag for a compacted checkpoint's leading `Base` header record.
+priv const BASE_HEADER_DOMAIN: str = "k2.base.header.v1"
+
+/// Highest valid checkpoint incarnation identifier (`BASE_FORMAT + u32.MAX`).
+priv const MAX_BASE_FORMAT: u64 = BASE_FORMAT + std.u32.MAX.to_u64()
+
+/// The strictly newer checkpoint incarnation following `format`, or `.None`
+/// once the 32-bit incarnation counter is exhausted.
+priv fn next_incarnation(format: u64) -> Option<u64> {
+    if !valid_format(format) || format == MAX_BASE_FORMAT { return .None }
+    .Some(if format == WAL_FORMAT { BASE_FORMAT + 1 } else { format + 1 })
+}
+
 pub fn valid_format(format: u64) -> bool {
-    format == WAL_FORMAT || (format > BASE_FORMAT && format - BASE_FORMAT <= std.u32.MAX.to_u64())
+    format == WAL_FORMAT || (format > BASE_FORMAT && format <= MAX_BASE_FORMAT)
 }
 
 pub fn layout(prior: Option<Anchor>) -> u64 {
@@ -19,6 +32,25 @@ pub fn layout(prior: Option<Anchor>) -> u64 {
 pub fn part_path(dir: str, format: u64, name: str) -> str {
     if format == WAL_FORMAT { return "$dir/$name" }
     "$dir/$name.${format - BASE_FORMAT}"
+}
+
+/// Fail `DiskFault.Superseded` when `dir` is non-empty and `HEAD` rotated to
+/// another incarnation (compaction or stale-backing reset).
+priv fn require_incarnation(
+    dir: str,
+    format: u64,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if dir != "" && disk_anchor(dir)?.format != format { fail DiskFault.Superseded }
+}
+
+/// Fail `DiskFault.Superseded` when `HEAD` rotated to another incarnation
+/// (compaction or stale-backing reset); otherwise fail `DiskFault.Corrupt`.
+priv fn corrupt_or_superseded(
+    dir: str,
+    format: u64,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    require_incarnation(dir, format)?
+    fail DiskFault.Corrupt
 }
 
 /// A descriptor opened before unlink still addresses the pinned bytes.
@@ -32,7 +64,7 @@ pub fn read_part(dir: str, format: u64, name: str) -> std.os.Fd needs { std.sys.
         _ => ?
     }
     let Option.Some(fd) = opened else {
-        if disk_anchor(dir)?.format != format { fail DiskFault.Superseded }
+        corrupt_or_superseded(dir, format)?
         fail DiskFault.Corrupt
     }
     fd
@@ -86,7 +118,7 @@ priv fn session_should_compact(s: Session, adding: u64) -> bool {
     // Never bypass the first publish's backing-pin installation at gen 0, and
     // never overflow the 32-bit checkpoint incarnation or ticket-ledger limits.
     if s.anchor.fence.generation.value == 0 { return false }
-    if s.anchor.format == BASE_FORMAT + std.u32.MAX.to_u64() { return false }
+    if s.anchor.format == MAX_BASE_FORMAT { return false }
     if s.anchor.serial >= MAX_OBJECT / 32 { return false }
     let frames = session_tail_frames(s) + adding
     match compact_frame_gate(s.base is .Some(_), frames) {
@@ -167,9 +199,11 @@ pub fn scratch_capacity(size: u64) -> u64 {
 /// Stream a replacement pack directly into `fd` (byte-identical to the legacy
 /// contiguous layout: sorted 128-object blocks + `IndexTree`, history `IndexTree`,
 /// then the 32-byte-per-publication ticket ledger).
-priv fn stream_replacement(store: Store, owner: Anchor, ledger: std.bytes.Bytes, fd: std.os.Fd, mut cuts: Cuts) -> (Replacement, u64) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
-    if ledger.len() > MAX_OBJECT || owner.format == BASE_FORMAT + std.u32.MAX.to_u64() { fail DiskFault.Limit }
-    let format = if owner.format == WAL_FORMAT { BASE_FORMAT + 1 } else { owner.format + 1 }
+priv fn stream_replacement(
+    store: Store, owner: Anchor, ledger: std.bytes.Bytes, fd: std.os.Fd, mut cuts: Cuts,
+) -> (Replacement, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if ledger.len() > MAX_OBJECT { fail DiskFault.Limit }
+    let .Some(format) = next_incarnation(owner.format) else { fail DiskFault.Limit }
     let rows = store.history()
     let sink = pack_sink_new()
     let objects = stream_pack_base(mut sink, fd, store.pages)?
@@ -183,7 +217,7 @@ priv fn stream_replacement(store: Store, owner: Anchor, ledger: std.bytes.Bytes,
         format, serial: owner.serial, fence: owner.fence, writer: store.writer, issued: store.issued,
         count: rows.len(), tip: store.head(), last: rows[rows.len() - 1], objects, history, tickets
     }
-    let header = envelope("k2.base.header.v1", blood_core.packed(base))
+    let header = envelope(BASE_HEADER_DOMAIN, blood_core.packed(base))
     let anchor = base_anchor(base, header)?
     (Replacement { base, anchor, header }, sink.max_buf)
 }
@@ -204,13 +238,14 @@ priv fn admit_genesis(mut dest: Forest, raw: [u8]) fails { DiskFault } {
 /// memory: exactly one HEAD rename decides both effects, even for a lost ack.
 /// On `gen > 0`, `live.audit` attaches `$dir/backing` into `Forest.backing` so
 /// pinned bytes remain external and are never copied into `objects.<inc>`.
-priv fn stage_checkpoint(s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts) -> StagedCheckpoint needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn stage_checkpoint(
+    s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts,
+) -> StagedCheckpoint needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let lock = lock_owner(s.dir, .Shared, outer)?
     defer std.sys.close_quiet(move lock)
     let prior = disk_anchor(s.dir)?
     if prior != s.anchor { fail DiskFault.Superseded }
-    if prior.format == BASE_FORMAT + std.u32.MAX.to_u64() { fail DiskFault.Limit }
-    let format = if prior.format == WAL_FORMAT { BASE_FORMAT + 1 } else { prior.format + 1 }
+    let .Some(format) = next_incarnation(prior.format) else { fail DiskFault.Limit }
     let ledger = std.bytes.Bytes.new()
     let live = session_at(s.dir, prior, false, mut ledger)?
     live.audit()?
@@ -228,12 +263,26 @@ priv fn stage_checkpoint(s: Session, publish: bool, outer: Option<std.sys.FileId
     }
     if live.current() != s.current() || live.store.fence() != s.view().fence() || live.store.history().len() != session_revision_count(s) { fail DiskFault.Corrupt }
     if ledger.len() > MAX_OBJECT { fail DiskFault.Limit }
-    let (fd, tmp_obj) = open_exclusive_temp(part_path(s.dir, format, "objects"))?
+    write_staged_replacement(s.dir, live.store, owner, ledger, format, mut cuts)?
+}
+
+/// Stream a replacement checkpoint pack for `format` into an exclusive sibling
+/// temp file, sync it at `cuts.mode`, and close it before returning. Cleans up
+/// the temp file on any failure before returning.
+priv fn write_staged_replacement(
+    dir: str,
+    store: Store,
+    owner: Anchor,
+    ledger: std.bytes.Bytes,
+    format: u64,
+    mut cuts: Cuts,
+) -> StagedCheckpoint needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (fd, tmp_obj) = open_exclusive_temp(part_path(dir, format, "objects"))?
     errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
     let (meta, peak_buf) = {
         errdefer std.sys.close_quiet(move fd)
         cuts.edge()?
-        let out = stream_replacement(live.store, owner, ledger, fd, mut cuts)?
+        let out = stream_replacement(store, owner, ledger, fd, mut cuts)?
         std.sys.Fs.sync(fd, cuts.mode)?
         cuts.edge()?
         out
@@ -322,7 +371,7 @@ priv fn stream_pack_base(mut sink: PackSink, fd: std.os.Fd, f: Forest) -> IndexT
     stream_finish_tree(mut sink, fd, move leaves)?
 }
 
-fn valid_page(p: IndexPage, end: u64) -> bool {
+priv fn valid_page(p: IndexPage, end: u64) -> bool {
     let x = p.index
     !(digest_order(p.first, p.last) is .Greater) && p.start <= x.at && x.at <= end && x.len > 0 && x.len <= 32_768 && x.len <= end - x.at
 }
@@ -358,14 +407,16 @@ priv fn check_children(entries: [IndexPage], p: IndexPage) fails { DiskFault } {
     }
 }
 
-fn children(fd: std.os.Fd, p: IndexPage, mut reads: Reads) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn children(
+    fd: std.os.Fd, p: IndexPage, mut reads: Reads,
+) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let raw = read_checked(fd, p.index, mut reads)?
     let entries = blood_core.unpacked<Vec<IndexPage>>(raw) ?? fail DiskFault.Corrupt
     check_children(entries.view_of(), p)?
     entries
 }
 
-fn find_child(nodes: [IndexPage], h: blood_core.ContentDigest) -> Option<IndexPage> {
+priv fn find_child(nodes: [IndexPage], h: blood_core.ContentDigest) -> Option<IndexPage> {
     let lo = 0u64
     let hi = nodes.len()
     while lo < hi {

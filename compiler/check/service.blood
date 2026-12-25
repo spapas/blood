@@ -12,16 +12,25 @@ pub fn provided_services(env: Env, p: blood.SlotPath, at: blood.Site) -> Vec<blo
     provided_services_sig(env, nominal_sig_view(env, p, at)?, p, at)?
 }
 
+/// Services a provider makes visible: all exports for a bare name or bundle
+/// member, only the named service for a checked `S = L` pin.
+pub enum ProvideExposure {
+    All
+    Only(blood.SlotPath)
+}
+
 /// One slot in the provider stack. A pin narrows lookup, while construction,
 /// evidence and capability charges still belong to the entire layer.
 pub struct Provided {
     pub path: blood.SlotPath
-    pub only: Option<blood.SlotPath> = .None
+    pub exposure: ProvideExposure = .All
 }
 
 priv fn provided_entry_services(env: Env, entry: Provided, at: blood.Site) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
-    if entry.only is .Some(svc) { return [svc.clone()] }
-    provided_services(env, entry.path, at)?
+    match entry.exposure {
+        .All => provided_services(env, entry.path, at)?
+        .Only(svc) => [svc.clone()]
+    }
 }
 
 /// Find the innermost provider before `upto`. A layer's own needs search below its slot.
@@ -338,7 +347,9 @@ priv fn provide_visit_ix(ps: Vec<Provided>, deps: Vec<Vec<u64>>, i: u64, mut pat
 }
 
 pub fn service_evidence(env: Env, mut s: State, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, at: blood.Site) -> blood.EvidenceId fails { blood.Rejected, blood.Unsupported } {
-    service_evidence_via(env, mut s, provided, upto, service, .None, at)?
+    let ev = service_evidence_via(env, mut s, provided, upto, service, .None, at)?
+    call_record_deferred_non_blood_one(env, mut s, provided, upto, service, at)?
+    ev
 }
 
 /// `service_evidence`, for a need of layer `via` when one asked: a member it reaches that the
@@ -393,6 +404,35 @@ priv fn layer_shareable_service(ctx: Env, services: Vec<blood.SlotPath>) -> Opti
     .None
 }
 
+/// Fix clause for `layer_shareable_refused` when a layer state slot is not both `Shareable` and
+/// `Portable`. Borrowed views and slices stay non-`Portable` inside `Mutex<T>` or `Atomic<T>`, so
+/// suggest an owned type instead.
+priv fn layer_shareable_state_fix(types: blood.Types, ty: blood.TyId) -> str {
+    let i = blood.Ordinal.index(ty)
+    if i < types.nodes.len() {
+        let slice_fix = "use an owned `Vec<T>` instead of a borrowed slice"
+        match types.nodes[i] {
+            .View => {
+                let inner = blood.Ordinal.index(blood.ty_strip_view(types, ty))
+                if inner < types.nodes.len() {
+                    match types.nodes[inner] {
+                        .Str => return "use an owned `str` instead of `view str`",
+                        .Slice => return slice_fix,
+                        _ => {}
+                    }
+                }
+                return "use an owned `Shareable` and `Portable` value instead of a `view`"
+            }
+            .Slice => return slice_fix,
+            .Mut => {
+                return "use an owned `Shareable` and `Portable` value instead of a `mut` borrow"
+            }
+            _ => {}
+        }
+    }
+    "hold it in a `Mutex<T>` or an `Atomic<T>`"
+}
+
 /// A layer of a `shareable service` may run its ops on many workers at once, so the definition
 /// keeps what `blood.own`'s worker check (`layer_thread_local`, `sg_needs_unshared`) would ask at
 /// each fork: every `let` field is `Shareable` and `Portable` (a `CancelToken` is the first but
@@ -415,7 +455,13 @@ priv fn layer_shareable_refused(ctx: Env, services: Vec<blood.SlotPath>, needs: 
             } else { true }
             if !ok || !bound_ok {
                 let field = f.name.clone()
-                fail reject(at, blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "this layer implements $shown, whose ops parallel workers may call at once, but its state `$field` is not `Shareable` and `Portable`: hold it in a `Mutex<T>` or an `Atomic<T>`, or drop `shareable` from the service" }])
+                let fix = layer_shareable_state_fix(ctx.own.types, f.ty)
+                let text = std.text.join([
+                    "this layer implements $shown, whose ops parallel workers may call at once,",
+                    "but its state `$field` is not `Shareable` and `Portable`:",
+                    "$fix, or drop `shareable` from the service",
+                ], " ")
+                fail reject(at, blood.Code.LayerServiceMismatch, [.Word { text }])
             }
         }
     }
@@ -540,20 +586,32 @@ pub fn impl_need_evidence(env: Env, mut s: State, imp: blood.SlotPath, sig: bloo
     if wanted.len() == 0 { return [] }
     // A closure body that holds no ambient needs says so on its body, whichever request reached here.
     let reach = Wiring { in_plain_fn: w.in_plain_fn || (s.cur.to_u64() < s.bodies.len() && s.bodies[s.cur.to_u64()].no_ambient), ..w.clone() }
+    let track_blocked = s.elab.blocked.len() != 0 && w.provided.len() != 0
+    let roots: Vec<blood.SlotPath> = Vec.with_capacity(if track_blocked { wanted.len() } else { 0 })
     let out: Vec<blood.EvidenceId> = []
     for p in wanted {
         let q = need_path(env, imp, p, at)?
+        if track_blocked { roots.push(q.clone()) }
         let is_blood = blood_service(env, q, at)?
         let id: Option<blood.EvidenceId> = try {
-            if is_blood { Option.Some(service_evidence(env, mut s, w.provided, w.provided.len(), q, at)?) } else {
+            if is_blood { .Some(service_evidence_via(env, mut s, w.provided, w.provided.len(), q, .None, at)?) } else {
                 reach_require(env, s, reach, q, at)?
-                Option<blood.EvidenceId>.None
+                .None
             }
         } catch {
             blood.Rejected { diags } => fail impl_need_rejected(env, imp, sig, q, diags, at)?
             _ => ?
         }
-        if id is Option.Some(value) { out.push(value) }
+        if id is .Some(value) { out.push(value) }
+    }
+    if roots.len() != 0 {
+        let work: Vec<(u64, blood.SlotPath, Option<u64>, u64)> = Vec.with_capacity(roots.len())
+        for ri in 0..roots.len() {
+            work.push((w.provided.len(), roots[ri].clone(), .None, ri))
+        }
+        if call_record_deferred_non_blood_work(env, mut s, w.provided, w.provided.len(), mut work, w.in_region, at)? is .Some(hit) {
+            fail impl_need_rejected(env, imp, sig, roots[hit.0], hit.1, at)?
+        }
     }
     out
 }
@@ -636,9 +694,108 @@ pub fn call_needs(env: Env, mut s: State, r: Request, t: Target, needs: Vec<bloo
     let at = site(r.expr)
     let w = NeedsWiring {}
     for q in blood_needs(env, t.path, needs, at)? {
-        w.evidence.push(service_evidence(env, mut s, r.provided, r.provided.len(), q, at)?)
+        w.evidence.push(service_evidence_via(env, mut s, r.provided, r.provided.len(), q, .None, at)?)
         collect_evidence_state_args(env, mut s, r, r.provided, r.provided.len(), q, r.expr, mut w.args)?
     }
+    call_record_deferred_non_blood(env, mut s, r.provided, t.path, needs, r.in_region, at)?
     w
+}
+
+/// Enforces lazy-bundle `ReachBlock` attainment and `Access`-time recording for deferred wiring's
+/// direct and layer-transitive non-evidence `needs` (`extern service` and 0-op marker services),
+/// which `call_needs`, `service_evidence_via`, and `assert_record_provider` filter out through
+/// `blood_needs`.
+priv fn call_record_deferred_non_blood(env: Env, mut s: State, provided: Vec<Provided>, owner: blood.SlotPath, needs: Vec<blood.SlotPath>, in_region: bool, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if s.elab.blocked.len() == 0 || provided.len() == 0 || needs.len() == 0 { return }
+    let work: Vec<(u64, blood.SlotPath, Option<u64>, u64)> = Vec.with_capacity(needs.len())
+    for p in needs {
+        work.push((provided.len(), need_path(env, owner, p, at)?, .None, 0u64))
+    }
+    if call_record_deferred_non_blood_work(env, mut s, provided, provided.len(), mut work, in_region, at)? is .Some(hit) {
+        fail blood.Rejected { diags: hit.1 }
+    }
+}
+
+/// Single-service entry point for `call_record_deferred_non_blood_work`: walks an already-rebased
+/// `service` within `provided[0..upto]` (used by `service_evidence` and `assert_wired`).
+priv fn call_record_deferred_non_blood_one(env: Env, mut s: State, provided: Vec<Provided>, upto: u64, service: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if s.elab.blocked.len() == 0 || provided.len() == 0 || upto == 0 { return }
+    if upto > provided.len() { fail missing(at, .Malformed) }
+    let work: Vec<(u64, blood.SlotPath, Option<u64>, u64)> = [(upto, service.clone(), .None, 0u64)]
+    if call_record_deferred_non_blood_work(env, mut s, provided, upto, mut work, false, at)? is .Some(hit) {
+        fail blood.Rejected { diags: hit.1 }
+    }
+}
+
+/// Shared BFS over `(upto, service, via_idx, root)` entries. Callers guard on non-empty
+/// `s.elab.blocked` and `provided` and pass `root_upto <= provided.len()` (with every initial
+/// entry's `upto <= root_upto`). Evidence-bearing layer needs search strictly below their consumer
+/// (`0..i`, matching `service_evidence_via` and `provide_order_indices`); non-evidence needs are
+/// not topologically ordered by `provide_order_indices`, so they keep `0..root_upto` and visit
+/// every matching provider without expanding its own `needs` (matching eager `provide_demanded` /
+/// `provide_bundle_member_demanded`). Both scans respect `Provided.exposure` via
+/// `provider_index` / `provided_entry_services`. Returns the originating `root` index and
+/// diagnostics on the first `ReachBlock` rejection so `impl_need_evidence` can wrap it with
+/// `impl_need_rejected`.
+priv fn call_record_deferred_non_blood_work(env: Env, mut s: State, provided: Vec<Provided>, root_upto: u64, mut work: Vec<(u64, blood.SlotPath, Option<u64>, u64)>, in_region: bool, at: blood.Site) -> Option<(u64, Vec<blood.Diag>)> fails { blood.Unsupported } {
+    // BFS so direct `needs` (`via = None`) and shallower transitive paths settle before deeper ones.
+    let seen_blood: Vec<bool> = Vec.filled(provided.len(), false)
+    let seen_non_blood: Vec<bool> = Vec.filled(provided.len(), false)
+    let head: u64 = 0
+    loop {
+        if head >= work.len() { break }
+        let upto = work[head].0
+        let via_idx = work[head].2
+        let root = work[head].3
+        let sig = nominal_sig_view(env, work[head].1, at)?
+        // Matches `reach_require` so an `in_region` block without a pushed `Arena` provider
+        // (`provide/region.blood`) never falls through to an outer bundle.
+        if in_region && via_idx is .None && provide_is_arena_sig(sig) {
+            head += 1
+            continue
+        }
+        // Match eager `provide_mark_ev_rows` -> `provide_mark_non_blood` /
+        // `provide_bundle_member_demanded`: check every matching provider in `0..upto`, stop at
+        // non-evidence services after recording them, and track blood/non-blood visits separately
+        // so a marker edge to a multi-service layer cannot suppress a later evidence expansion.
+        if !sig.takes_evidence() {
+            for k in 0..upto {
+                let i = upto - 1 - k
+                if seen_non_blood[i] { continue }
+                if !effect_contains(env, provided_entry_services(env, provided[i], at)?, work[head].1, at)? { continue }
+                seen_non_blood[i] = true
+                try {
+                    service_reach_attained_via(env, mut s, provided, i, via_idx, at)?
+                } catch {
+                    blood.Rejected { diags } => return .Some((root, diags))
+                    _ => ?
+                }
+            }
+            head += 1
+            continue
+        }
+        let found = provider_index(env, provided, upto, work[head].1, at)?
+        head += 1
+        let .Some(i) = found else { continue }
+        if seen_blood[i] { continue }
+        seen_blood[i] = true
+        let layer = provided[i].path
+        if nominal_sig_view(env, layer, at)?.node is .Layer { needs: lneeds, .. } {
+            for lp in lneeds {
+                let lq = need_path(env, layer, lp, at)?
+                let next_upto = if blood_service(env, lq, at)? { i } else { root_upto }
+                work.push((next_upto, lq, .Some(i), root))
+            }
+        }
+    }
+    .None
+}
+
+priv fn service_reach_attained_via(env: Env, mut s: State, provided: Vec<Provided>, i: u64, via_idx: Option<u64>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let via: Option<blood.SlotPath> = match via_idx {
+        .Some(vi) => .Some(provided[vi].path.clone())
+        .None => .None
+    }
+    reach_attained_record(env, mut s, provided, i, via, at)?
 }
 

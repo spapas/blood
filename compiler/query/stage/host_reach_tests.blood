@@ -656,7 +656,7 @@ test "host_reach: FactsSig.host_reach and op_host_reach hash into sig_hash and r
     c.op_host_reach = [0u32, blood.Cap.Fs.bit()]
     c.hash = blood.own.sig_hash(c)
     assert !b.hash.eq(c.hash)
-    assert blood.FACTS_SIG_DOMAIN == "b2.facts-sig.v13"
+    assert blood.FACTS_SIG_DOMAIN == "b2.facts-sig.v15"
     let raw = blood_core.packed(c.clone())
     let back = decode_answer<blood.FactsSig>(raw.view_of())?
     assert back.host_reach == blood.Cap.Fs.bit() && back.op_host_reach == [0u32, blood.Cap.Fs.bit()] && back.hash.eq(c.hash)
@@ -1852,7 +1852,7 @@ pub fn main() -> u64 {
 
 test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boundaries without duplicating them" {
     assert RT_PROCESS_BOUNDARY_SYMS.len() == RT_PROCESS_BOUNDARIES.len()
-    assert RT_PROCESS_BOUNDARIES.len() == 10u64
+    assert RT_PROCESS_BOUNDARIES.len() == 14
     for i in 0..RT_PROCESS_BOUNDARIES.len() {
         let entry = RT_PROCESS_BOUNDARIES[i]
         let label = entry.label
@@ -1868,9 +1868,22 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
     assert !is_rt_vm_safe_process_boundary(compiler.symbol_hash(compiler.public_symbol("std.rt.str_reserve")))
     assert is_rt_process_boundary(blood.link.UnitId.Symbol { sym: compiler.symbol_hash(compiler.public_symbol("std.rt.str_with_capacity")) })
     assert is_rt_process_boundary(blood.link.UnitId.Symbol { sym: compiler.symbol_hash(compiler.public_symbol("std.rt.str_reserve")) })
-    for label in ["rt_alloc", "rt_free", "pool_block_hint", "pool_yield_now", "lockdep_dispatch", "enter_blocking", "exit_blocking", "det_sched_dispatch"] {
-        assert is_rt_vm_safe_process_boundary(compiler.symbol_hash(compiler.public_symbol("std.rt.${label}")))
+    for label in [
+        "rt_alloc", "rt_free", "pool_block_hint", "pool_yield_now",
+        "lockdep_dispatch", "enter_blocking", "exit_blocking", "det_sched_dispatch",
+        "ScratchU64.new", "ScratchU64.wipe", "ScratchU32.new", "ScratchU32.wipe",
+    ] {
+        let sym = compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
+        assert is_rt_vm_safe_process_boundary(sym)
     }
+    for label in ["ScratchU64.new", "ScratchU64.wipe", "ScratchU32.new", "ScratchU32.wipe"] {
+        let sym = compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
+        let spoof = compiler.symbol_hash(compiler.public_symbol("user:std.rt.${label}"))
+        assert is_rt_scratch_boundary(.Symbol { sym })
+        assert !is_rt_scratch_boundary(.Symbol { sym: spoof })
+    }
+    let rt_alloc_sym = compiler.symbol_hash(compiler.public_symbol("std.rt.rt_alloc"))
+    assert !is_rt_scratch_boundary(.Symbol { sym: rt_alloc_sym })
     assert !rt_host_reach_only_boundary_label("str_char") && rt_host_reach_boundary_label("str_char")
     assert !rt_host_reach_only_boundary_label("buf_copy_val_aligned") && rt_host_reach_boundary_label("buf_copy_val_aligned")
     assert rt_host_reach_only_boundary_label("cell_alloc_aligned") && rt_host_reach_boundary_label("cell_alloc_aligned")
@@ -2149,12 +2162,62 @@ pub fn ReadMap.close(move m: ReadMap) {
     "${hr_std_src()}\n${tail}"
 }
 
+test "host_reach: std.sys batch runners mask Linux @indirect reach while actions_dir stays gated" {
+    let ffi = blood.Cap.Ffi.bit()
+    let runners = ["std.sys.run_batch", "std.sys.run_bytes_batch",
+        "std.sys.run_capture_batch", "std.sys.run_argvs"]
+    let std_src = """
+namespace std.sys
+@target(os: "linux") priv shareable extern service Chdir { @indirect fn add(p: u64) -> u64 }
+pub shareable extern service ProcSys { fn ping() -> u64 = "hr_proc_ping" }
+pub shareable service Process default SystemProcess { fn pid() -> u64 }
+pub layer SystemProcess: Process { fn pid() -> u64 { provide { ProcSys } { ProcSys.ping() } } }
+pub fn actions_dir() -> u64 needs { ProcSys } { provide { Chdir } { Chdir.add(0u64) } }
+namespace std
+priv fn batch_run() -> u64 { provide { std.sys.ProcSys } { std.sys.actions_dir() } }
+"""
+    let roots: Vec<str> = ["app.LP", "app.main"]
+    for nm in runners {
+        assert std_cap_host_reach_boundary(nm)
+        std_src.push("\npub fn $nm() -> u64 needs { std.sys.Process } { batch_run() }")
+        roots.push(nm.clone())
+    }
+    assert !std_cap_host_reach_boundary("std.sys.actions_dir")
+    let head = "namespace app\npub service S { fn run() -> u64 }\n"
+    let ok_src = std.text.join([head.clone(),
+        "pub layer LP: S needs { std.sys.Process } { fn run() -> u64 {",
+        "std.sys.run_batch() + std.sys.run_bytes_batch() +",
+        "std.sys.run_capture_batch() + std.sys.run_argvs() } }",
+        "pub fn main() -> u64 needs { std.sys.Process } { provide { LP } { S.run() } }"], "\n")
+    let bad_src = std.text.join([head,
+        "pub layer Raw: S needs { std.sys.ProcSys } { fn run() -> u64 { std.sys.actions_dir() } }",
+        "pub fn main() -> u64 { provide { std.sys.ProcSys } { provide { Raw } { S.run() } } }"],
+        "\n")
+    let triple = "x86_64-unknown-linux-gnu"
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs, std.sys.Process.Test } {
+        let (cs, by) = hr_check_full("batch-ok", .Std, blood.Cap.Process.bit(), false, 1,
+            std_src, ok_src, triple, roots)?
+        defer cs.close()
+        assert cs.is_clean()
+        for nm in runners { assert hr_reach(mut cs, by, nm)? == 0 }
+        assert hr_reach(mut cs, by, "app.LP")? == 0
+        let (bad, bad_by) = hr_check_full("batch-raw", .Std, ffi, true, 1, std_src, bad_src,
+            triple, ["std.sys.actions_dir", "app.Raw", "app.main"])?
+        defer bad.close()
+        assert hr_reach(mut bad, bad_by, "std.sys.actions_dir")? == (ffi | blood.Cap.Unsafe.bit())
+        assert hr_rejected_wiring_access(bad, "app.main")?
+    } }
+}
+
 test "host_reach: external packages are checked against real std host reach (b2983)" {
     // Sealed-witness and allocator boundary entries; the raw bridge stays unmasked.
     assert std_cap_host_reach_boundary("std.ReadMap.close")
     assert std_cap_host_reach_boundary("std.ReadMap.advise")
     assert !std_cap_host_reach_boundary("std.rt.read_map_advise_raw")
     assert std_cap_host_reach_boundary("std.mem.trim_heap")
+    assert std_cap_host_reach_boundary("std.sys.Thread.join")
+    assert !std_cap_host_reach_boundary("std.sys.Thread.spawn")
+    assert !std_cap_host_reach_boundary("std.sys.Thread.is_finished")
 
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {

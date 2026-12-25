@@ -426,6 +426,12 @@ priv fn Parser.close_scope(mut p: Parser) {
 
 /// `{ stmts }` as a BLOCK statement.
 pub fn Parser.parse_block(mut p: Parser) -> u32 fails { Error } {
+    let log = SwizzleLog {}
+    parse_block_with(mut p, mut log)?
+}
+
+/// Parses a braced block while appending any multi-component swizzle rewrites to `log`.
+priv fn parse_block_with(mut p: Parser, mut log: SwizzleLog) -> u32 fails { Error } {
     p.enter()?
     let line: u64 = p.line()
     p.expect("{")?
@@ -433,7 +439,7 @@ pub fn Parser.parse_block(mut p: Parser) -> u32 fails { Error } {
     let items: Vec<u32> = []
     while !p.accept("}") {
         if p.peek().kind == T_EOF { fail serr("unclosed `{`", line) }
-        let s: u32 = p.parse_stmt()?
+        let s: u32 = p.parse_stmt(mut log)?
         if s != NONE { items.push(s) }
     }
     p.close_scope()
@@ -481,24 +487,34 @@ priv const ASSIGN_PLAIN: u32 = 255
 priv const ASSIGN_CODES: [u32; 11] = [ASSIGN_PLAIN, B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_AND, B_OR, B_XOR, B_SHL, B_SHR]
 
 /// An assignment, `x++`, or a call statement (no trailing `;`).
-priv fn Parser.parse_simple(mut p: Parser) -> u32 fails { Error } {
+/// Returns the statement id and, for a multi-component swizzle write, its index in `log.writes`.
+priv fn Parser.parse_simple(
+    mut p: Parser,
+    mut log: SwizzleLog,
+) -> (u32, Option<u32>) fails { Error } {
     let line: u64 = p.line()
-    if p.is("let") || p.is("var") || p.is("const") { return p.parse_decl()? }
+    if p.is("let") || p.is("var") || p.is("const") { return (p.parse_decl()?, .None) }
     let t: Tok = p.peek()
     if t.kind != T_IDENT { fail serr("expected a statement, found `${p.text(t)}`", line) }
     let t1: Tok = p.peek_at(1)
     if t1.kind == T_PUNCT && t1.b - t1.a == 1 && p.src.byte(t1.a) == '(' {
         let e: u32 = p.parse_expr()?
-        return p.push_st(st(S_EXPR, e, 0, 0, line))
+        return (p.push_st(st(S_EXPR, e, 0, 0, line)), .None)
     }
     let name: str = p.text(t)
     p.pos += 1
-    let .Some(bi) = p.lookup(name) else { fail serr("cannot assign to `$name` (not a local variable)", line) }
-    if !p.scope[bi].mutable { fail serr("cannot assign to `$name` (only `var` is mutable)", line) }
+    let .Some(bi) = p.lookup(name) else {
+        fail serr("cannot assign to `$name` (not a local variable)", line)
+    }
+    if !p.scope[bi].mutable {
+        fail serr("cannot assign to `$name` (only `var` is mutable)", line)
+    }
     let slot: u32 = p.scope[bi].slot
     let mask: u32 = 0
     let lanes: u32 = 0
+    let swz_tok: Tok = t
     if p.accept(".") {
+        swz_tok = p.peek()
         let s: str = p.ident()?
         mask = swizzle(s)
         if mask == NONE { fail serr("`.$s` is not a swizzle", line) }
@@ -506,12 +522,15 @@ priv fn Parser.parse_simple(mut p: Parser) -> u32 fails { Error } {
         let seen: u32 = 0
         for i in 0..lanes {
             let bit: u32 = 1u32 << ((mask >> (i * 2)) & 3)
-            if (seen & bit) != 0 { fail serr("`.$s` repeats a swizzle component in assignment", line) }
+            if (seen & bit) != 0 {
+                fail serr("`.$s` repeats a swizzle component in assignment", line)
+            }
             seen = seen | bit
         }
     }
     if p.is("++") || p.is("--") {
-        let minus: bool = p.is("--")
+        let op_tok: Tok = p.peek()
+        let minus = p.is("--")
         p.pos += 1
         let one: Ex = ex(E_LIT, 0, 0, 0, line)
         one.lit = vabs_i(1i64)
@@ -519,24 +538,45 @@ priv fn Parser.parse_simple(mut p: Parser) -> u32 fails { Error } {
         let s: St = st(S_ASSIGN, slot, e, mask, line)
         s.n = lanes
         s.ty = if minus { B_SUB.to_u8() } else { B_ADD.to_u8() }
-        return p.push_st(s)
+        let write: Option<u32> = if lanes >= 2 {
+            .Some(push_swizzle_write(mut log, SwizzleWrite {
+                var_a: t.a.to_u32(), var_b: t.b.to_u32(),
+                swz_a: swz_tok.a.to_u32(), swz_b: swz_tok.b.to_u32(),
+                op_a: op_tok.a.to_u32(), op_b: op_tok.b.to_u32(),
+                rhs_end: p.peek().a.to_u32(),
+                kind: if minus { .Dec } else { .Inc },
+            }))
+        } else { .None }
+        return (p.push_st(s), write)
     }
-    let found: Option<u64> = for i in 0..ASSIGN_OPS.len() { if p.is(ASSIGN_OPS[i]) { break .Some(i) } } else { .None }
+    let found: Option<u64> = for i in 0..ASSIGN_OPS.len() {
+        if p.is(ASSIGN_OPS[i]) { break .Some(i) }
+    } else { .None }
     let .Some(oi) = found else {
         fail serr("expected an assignment after `$name`", line)
     }
+    let op_tok: Tok = p.peek()
     p.pos += 1
     let e: u32 = p.parse_expr()?
     let s: St = st(S_ASSIGN, slot, e, mask, line)
     s.n = lanes
     s.ty = ASSIGN_CODES[oi].to_u8()
-    p.push_st(s)
+    let write: Option<u32> = if lanes >= 2 {
+        .Some(push_swizzle_write(mut log, SwizzleWrite {
+            var_a: t.a.to_u32(), var_b: t.b.to_u32(),
+            swz_a: swz_tok.a.to_u32(), swz_b: swz_tok.b.to_u32(),
+            op_a: op_tok.a.to_u32(), op_b: op_tok.b.to_u32(),
+            rhs_end: p.peek().a.to_u32(),
+            kind: .Assign,
+        }))
+    } else { .None }
+    (p.push_st(s), write)
 }
 
-priv fn Parser.parse_stmt(mut p: Parser) -> u32 fails { Error } {
+priv fn Parser.parse_stmt(mut p: Parser, mut log: SwizzleLog) -> u32 fails { Error } {
     let line: u64 = p.line()
     if p.accept(";") { return NONE }
-    if p.is("{") { return p.parse_block()? }
+    if p.is("{") { return parse_block_with(mut p, mut log)? }
     if p.accept("return") {
         if p.accept(";") { return p.push_st(st(S_RETURN, NONE, 0, 0, line)) }
         let e: u32 = p.parse_expr()?
@@ -551,43 +591,86 @@ priv fn Parser.parse_stmt(mut p: Parser) -> u32 fails { Error } {
         p.expect(";")?
         return p.push_st(st(S_CONTINUE, 0, 0, 0, line))
     }
-    if p.accept("if") { return p.parse_if(line)? }
-    if p.accept("for") { return p.parse_for(line)? }
+    if p.accept("if") { return p.parse_if(line, mut log)? }
+    if p.accept("for") { return p.parse_for(line, mut log)? }
     if p.accept("while") {
         let cond: u32 = p.parse_expr()?
-        let body: u32 = p.parse_block()?
+        let body: u32 = parse_block_with(mut p, mut log)?
         return p.push_st(st(S_LOOP, cond, body, NONE, line))
     }
     if p.accept("loop") {
-        let body: u32 = p.parse_block()?
+        let body: u32 = parse_block_with(mut p, mut log)?
         return p.push_st(st(S_LOOP, NONE, body, NONE, line))
     }
-    let s: u32 = p.parse_simple()?
+    let (s, write) = p.parse_simple(mut log)?
     p.expect(";")?
+    if write is .Some(wi) {
+        log.edits.push(.Stmt { end: p.toks[p.pos - 1].b.to_u32(), write: wi })
+    }
     s
 }
 
 /// `for (init; cond; update) body` as a block of the init and a LOOP.
-priv fn Parser.parse_for(mut p: Parser, line: u64) -> u32 fails { Error } {
+priv fn Parser.parse_for(mut p: Parser, line: u64, mut log: SwizzleLog) -> u32 fails { Error } {
+    let for_a = p.toks[p.pos - 1].a.to_u32()
     p.expect("(")?
     p.open_scope()
     let init: u32 = NONE
+    let init_kind: ForInit = .Absent
+    let init_semi = p.peek().a.to_u32()
     if !p.accept(";") {
-        init = p.parse_simple()?
+        let init_a = p.peek().a.to_u32()
+        let (st_id, write) = p.parse_simple(mut log)?
+        init = st_id
         p.expect(";")?
+        init_semi = p.toks[p.pos - 1].a.to_u32()
+        init_kind = match write {
+            .Some(wi) => .Swizzle(wi),
+            .None => .Raw(ByteSpan { a: init_a, b: init_semi }),
+        }
     }
     let cond: u32 = NONE
+    let cond_span: Option<ByteSpan> = .None
+    let cond_semi = p.peek().a.to_u32()
     if !p.accept(";") {
+        let cond_a = p.peek().a.to_u32()
         cond = p.parse_expr()?
         p.expect(";")?
+        cond_semi = p.toks[p.pos - 1].a.to_u32()
+        cond_span = .Some(ByteSpan { a: cond_a, b: cond_semi })
     }
     let upd: u32 = NONE
+    let upd_write: Option<u32> = .None
     if !p.accept(")") {
-        if p.is("let") || p.is("var") || p.is("const") { fail serr("declaration is not allowed in `for` update", p.line()) }
-        upd = p.parse_simple()?
+        if p.is("let") || p.is("var") || p.is("const") {
+            fail serr("declaration is not allowed in `for` update", p.line())
+        }
+        let (st_id, write) = p.parse_simple(mut log)?
+        upd = st_id
+        upd_write = write
         p.expect(")")?
     }
-    let body: u32 = p.parse_block()?
+    if upd_write is .Some {
+        log.edits.push(.ForHead {
+            for_a,
+            init: init_kind,
+            init_semi,
+            cond: cond_span,
+            cond_semi,
+            body_open_end: p.peek().b.to_u32(),
+        })
+    } else if init_kind is .Swizzle(wi) {
+        log.edits.push(.ForInit { for_a, write: wi })
+    }
+    let body: u32 = parse_block_with(mut p, mut log)?
+    if upd_write is .Some(wi) {
+        log.edits.push(.ForClose {
+            brace_a: p.toks[p.pos - 1].a.to_u32(),
+            scope: if init_kind is .Raw { .Wrapped } else { .Bare },
+            cond: cond_span,
+            update: wi,
+        })
+    }
     p.close_scope()
     let lp: u32 = p.push_st(st(S_LOOP, cond, body, upd, line))
     let items: Vec<u32> = []
@@ -596,19 +679,19 @@ priv fn Parser.parse_for(mut p: Parser, line: u64) -> u32 fails { Error } {
     p.block_of(items, line)
 }
 
-priv fn Parser.parse_if(mut p: Parser, line: u64) -> u32 fails { Error } {
+priv fn Parser.parse_if(mut p: Parser, line: u64, mut log: SwizzleLog) -> u32 fails { Error } {
     p.enter()?
     let cond: u32 = p.parse_expr()?
-    let then_b: u32 = p.parse_block()?
+    let then_b: u32 = parse_block_with(mut p, mut log)?
     let else_b: u32 = NONE
     if p.accept("else") {
         if p.is("if") {
             let l2: u64 = p.line()
             p.pos += 1
-            let nested: u32 = p.parse_if(l2)?
+            let nested: u32 = p.parse_if(l2, mut log)?
             else_b = p.block_of([nested], l2)
         } else {
-            else_b = p.parse_block()?
+            else_b = parse_block_with(mut p, mut log)?
         }
     }
     p.depth -= 1

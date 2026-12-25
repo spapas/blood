@@ -352,6 +352,52 @@ priv fn try_enum_fractional_multiples(
     return nfa_to_byte_dfa(nfa_m, root_m, false, 0u32, NO_BOUND)
 }
 
+/// Append an optional zero-only fractional suffix to an integer `ByteDfa` (capped at six
+/// trailing zeros in XGrammar, unbounded in LLGuidance and RFC 8259).
+priv fn append_zero_frac_suffix(move dfa: ByteDfa, dialect: u32) -> Option<ByteDfa> {
+    let n_old = dfa.num_states.to_u64()
+    if n_old == 0 || dfa.uses_utf8_transducer || dfa.has_char_bounds { return .None }
+    if dfa.trans.len() != n_old * 256 || dfa.accept.len() != n_old { return .None }
+    let xgr = dialect == DIALECT_XGRAMMAR
+    let max_zeros: u64 = if xgr { 6 } else { 1 }
+    let extra = 1 + max_zeros
+    if n_old > MAX_DFA_STATES - extra { return .None }
+    let c_dot: u8 = '.'
+    let c_zero: u8 = '0'
+    let b_dot = c_dot.to_u64()
+    let b_zero = c_zero.to_u64()
+    let dot_st = n_old.to_u16()
+    let has_acc = false
+    for s in 0..n_old {
+        if (dfa.accept[s] & 1) != 0 {
+            if dfa.trans[s * 256 + b_dot] != DFA_DEAD { return .None }
+            dfa.trans[s * 256 + b_dot] = dot_st
+            has_acc = true
+        }
+    }
+    if !has_acc { return .None }
+    dfa.trans.reserve(extra * 256)
+    dfa.accept.reserve(extra)
+    for _ in 0..extra * 256 { dfa.trans.push(DFA_DEAD) }
+    dfa.accept.push(0)
+    let first_z = n_old + 1
+    dfa.trans[n_old * 256 + b_zero] = first_z.to_u16()
+    if xgr {
+        for k in 0..max_zeros {
+            let st = first_z + k
+            dfa.accept.push(1)
+            if k + 1 < max_zeros {
+                dfa.trans[st * 256 + b_zero] = (st + 1).to_u16()
+            }
+        }
+    } else {
+        dfa.accept.push(1)
+        dfa.trans[first_z * 256 + b_zero] = first_z.to_u16()
+    }
+    dfa.num_states = (n_old + extra).to_u16()
+    .Some(dfa)
+}
+
 /// Compile `type: "number"` with `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`.
 priv fn compile_num_constraints_dfa(
     has_lo: bool,
@@ -379,9 +425,9 @@ priv fn compile_num_constraints_dfa(
         if c > 0i32 || (c == 0i32 && (!inc_lo || !inc_hi)) { return .None };
     };
 
-    // `multipleOf`: integer steps reuse the integer compiler, a small bounded range enumerates its
-    // multiples, and everything else (fractional steps, unbounded or wide ranges) becomes the exact
-    // `M / 10^d` product DFA below.
+    // `multipleOf`: integer steps reuse the integer compiler plus an optional zero-only fraction,
+    // a small bounded range enumerates its multiples, and everything else (fractional steps,
+    // unbounded or wide ranges) becomes the exact `M / 10^d` product DFA below.
     if has_mult {
         let .Some(m_dec) = parse_raw_decimal(mult_raw) else { return .None };
         if m_dec.neg || (m_dec.int_val == 0u64 && m_dec.frac.len() == 0u64) { return .None };
@@ -401,7 +447,10 @@ priv fn compile_num_constraints_dfa(
                 if !inc_hi && base == (0i64 - 0x7fff_ffff_ffff_ffffi64) { return .None };
                 ihi = if inc_hi { base } else { base - 1i64 };
             };
-            return compile_int_constraints_dfa(has_lo, ilo, has_hi, ihi, true, m_dec.int_val, dialect)
+            let .Some(idfa) = compile_int_constraints_dfa(
+                has_lo, ilo, has_hi, ihi, true, m_dec.int_val, dialect,
+            ) else { return .None }
+            return append_zero_frac_suffix(move idfa, dialect)
         };
         // Enumerate the multiples directly when a bounded range holds at most 256 of them.
         if has_lo && has_hi {
@@ -429,8 +478,12 @@ priv fn compile_num_constraints_dfa(
     let total_dfa_opt: Option<ByteDfa> = .None;
 
     // 1. Non-negative part (`x >= 0`)
-    let hi_is_zero_excl: bool = has_hi && !inc_hi && hi_dec.int_val == 0u64 && hi_dec.frac.len() == 0u64;
-    if !has_hi || (!hi_dec.neg && !hi_is_zero_excl) {
+    let hi_is_zero_excl = has_hi && !inc_hi && hi_dec.int_val == 0 && hi_dec.frac.len() == 0
+    let lo_is_zero_inc = has_lo && inc_lo && lo_dec.int_val == 0 && lo_dec.frac.len() == 0
+    let zero_in_lo = !has_lo || lo_dec.neg || lo_is_zero_inc
+    let zero_in_hi = !has_hi || (!hi_dec.neg && !hi_is_zero_excl)
+    let allow_neg_zero = dialect != DIALECT_XGRAMMAR && zero_in_lo && zero_in_hi
+    if zero_in_hi {
         let nn_use_lo: bool = has_lo && !lo_dec.neg;
         let nn_ai: u64 = if nn_use_lo { lo_dec.int_val } else { 0u64 };
         let nn_af: [u8] = if nn_use_lo { lo_dec.frac.view_of() } else { b"" };
@@ -447,12 +500,12 @@ priv fn compile_num_constraints_dfa(
         total_dfa_opt = .Some(nn_dfa);
     };
 
-    // 2. Negative part (`x < 0` -> `'-'` + positive magnitude in `[mag_lo, mag_hi]`)
-    if !has_lo || lo_dec.neg {
-        let neg_has_min_mag: bool = has_hi && hi_dec.neg;
-        let min_mag_i: u64 = if neg_has_min_mag { hi_dec.int_val } else { 0u64 };
-        let min_mag_f: [u8] = if neg_has_min_mag { hi_dec.frac.view_of() } else { b"" };
-        let min_mag_inc: bool = if neg_has_min_mag { inc_hi } else { false }; // exclude `-0` unless allowed!
+    // 2. Negative part (`x < 0` -> `'-'` + magnitude; include `-0(.0+)?` when `allow_neg_zero`)
+    if !has_lo || lo_dec.neg || allow_neg_zero {
+        let neg_has_min_mag = has_hi && hi_dec.neg
+        let min_mag_i: u64 = if neg_has_min_mag { hi_dec.int_val } else { 0 }
+        let min_mag_f: [u8] = if neg_has_min_mag { hi_dec.frac.view_of() } else { b"" }
+        let min_mag_inc = if neg_has_min_mag { inc_hi } else { allow_neg_zero }
 
         let neg_res: DfaProduct = if has_lo {
             build_nonneg_dec_interval(dialect, true, min_mag_i, min_mag_f, min_mag_inc, true, lo_dec.int_val, lo_dec.frac.view_of(), inc_lo)

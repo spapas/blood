@@ -10,6 +10,12 @@ priv const SERVER_MAX_QUEUED_ACTIONS: u64 = 64;
 priv const SERVER_MAX_QUEUED_BYTES: u64 = 8_388_608;
 priv const SERVER_RECV_MAX_MESSAGES: u64 = 64;
 priv const SERVER_RECV_MIN_BYTES: u64 = 16_777_216;
+priv const SERVER_RECV_MULTIPLIER: u64 = 4
+
+/// Per-feed decoded-byte queue budget for a call: `max(16 MiB, 4 * max_recv)`.
+priv fn server_recv_max_bytes(max_recv: u64) -> u64 {
+    std.num.max(SERVER_RECV_MIN_BYTES, max_recv.saturating_mul(SERVER_RECV_MULTIPLIER))
+}
 
 /// One queued response activity inside a call, applied to the H2Socket in order.
 pub enum ServerAction {
@@ -345,7 +351,7 @@ pub fn ServerCall.clear_actions(mut c: ServerCall) {
 /// Decodes one request DATA fragment with a 64-message and decoded-byte per-feed queue budget.
 /// The byte budget is `max(16 MiB, 4 * max_recv_message_bytes)`.
 pub fn ServerCall.feed_deframer(mut c: ServerCall, bytes: [u8], mut out: Vec<Vec<u8>>) fails { Status } {
-    let max_bytes = std.num.max<u64>(SERVER_RECV_MIN_BYTES, c.limits.max_recv_message_bytes.saturating_mul(4u64))
+    let max_bytes = server_recv_max_bytes(c.limits.max_recv_message_bytes)
     let queue_exceeded: bool = false
     deframer_feed_bounded(
         mut c.deframer, bytes, mut out, true,
@@ -397,6 +403,7 @@ pub struct ServerConnection<H: ServerHandler> {
     priv call_index: Map<u32, u64>
     priv limits: EnvelopeLimits
     priv closed: bool
+    priv conn_failed: bool
     priv active_deadlines: u64
     // Lazy lower bound on all `.Some` deadlines currently stored in `calls`
     // (`std.u64.MAX` when `active_deadlines == 0`); exact whenever `earliest_exact` is true.
@@ -422,6 +429,7 @@ pub fn ServerConnection.new_with_limits<H: ServerHandler>(
         call_index: Map.new(),
         limits,
         closed: false,
+        conn_failed: false,
         active_deadlines: 0,
         earliest_deadline: std.u64.MAX,
         earliest_exact: true,
@@ -439,8 +447,8 @@ pub fn ServerConnection.is_closed<H: ServerHandler>(c: ServerConnection<H>) -> b
 /// once on this explicit close path too.
 pub fn ServerConnection.close<H: ServerHandler>(move c: ServerConnection<H>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let ServerConnection { socket, handler, calls, call_index, limits, closed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids } = move c
-    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids }
+    let ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids } = move c
+    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids }
     conn.disconnect()
     let ServerConnection { socket, .. } = move conn
     http.H2Socket.close(move socket)
@@ -617,6 +625,8 @@ priv trait ServerResponseSink {
     fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code);
     fn queued_out(sink: Self, stream: u32) -> u64;
     fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause);
+    fn mark_conn_failed(mut sink: Self);
+    fn is_conn_failed(sink: Self) -> bool;
 }
 
 /// Outcome of applying one queued response message action.
@@ -651,9 +661,44 @@ impl<H: ServerHandler> ServerResponseSink for ServerConnection<H> {
     fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause) {
         sink.notify_cancel(mut call, cause)
     }
+    fn mark_conn_failed(mut sink: Self) {
+        sink.conn_failed = true
+    }
+    fn is_conn_failed(sink: Self) -> bool {
+        sink.conn_failed
+    }
+}
+
+/// Records a connection-level (`stream == 0`) send error on `sink` and returns true when terminal.
+@inline(always)
+priv fn server_note_send_error<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    err: http.H2Error,
+) -> bool {
+    if err.stream == 0 {
+        sink.mark_conn_failed()
+        return true
+    }
+    false
+}
+
+/// Handles a failed `send_continue` after `handler.start` accepted an open request.
+priv fn server_handle_continue_error<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    err: http.H2Error,
+) {
+    if server_note_send_error<S>(mut sink, err) { return }
+    sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+    call.clear_actions()
+    call.finish(server_h2_status(err))
 }
 
 priv fn server_maybe_reset_early<S: ServerResponseSink + ?Discard>(mut sink: S, mut call: ServerCall) {
+    if sink.is_conn_failed() {
+        if call.outgoing_closed { call.mark_request_closed() }
+        return
+    }
     if call.outgoing_closed && call.request_open && sink.queued_out(call.stream) == 0 {
         let sid: u32 = call.stream
         sink.reset_stream(sid, http.H2Code.NoError)
@@ -685,14 +730,14 @@ priv fn server_send_status_block<S: ServerResponseSink + ?Discard>(
     let sent: bool = try {
         if headers_sent { sink.send_trailers(sid, move fields)? } else { sink.send_headers(sid, move fields, true)? }
         true
-    } catch { http.H2Error { .. } => false }
-    if sent { return true }
+    } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+    if sent || sink.is_conn_failed() { return sent }
     let minimal: Vec<http.H2Field> = if headers_sent { response_trailers(fallback, Metadata.new()) } else { trailers_only_headers(fallback, Metadata.new()) }
     let fallback_sent: bool = try {
         if headers_sent { sink.send_trailers(sid, move minimal)? } else { sink.send_headers(sid, move minimal, true)? }
         true
-    } catch { http.H2Error { .. } => false }
-    if !fallback_sent { sink.reset_stream(sid, http.H2Code.Internal) }
+    } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+    if !fallback_sent && !sink.is_conn_failed() { sink.reset_stream(sid, http.H2Code.Internal) }
     fallback_sent
 }
 
@@ -776,8 +821,11 @@ priv fn server_apply_message_deferred<S: ServerResponseSink + ?Discard>(
         let _ = call.begin_headers()
         let sid: u32 = call.id()
         let head: Vec<http.H2Field> = response_headers(call.response_encoding(), Metadata.new())
-        let sent: bool = try { sink.send_headers(sid, move head, false)?; true } catch { http.H2Error { .. } => false }
+        let sent: bool = try { sink.send_headers(sid, move head, false)?; true } catch {
+            err => { let _ = server_note_send_error<S>(mut sink, err); false },
+        }
         if !sent {
+            if sink.is_conn_failed() { return ActionStep.Stopped }
             sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
             let request: RequestState = if call.is_request_open() { .Open } else { .HalfClosed }
             server_send_early_error<S>(mut sink, sid,
@@ -792,7 +840,8 @@ priv fn server_apply_message_deferred<S: ServerResponseSink + ?Discard>(
         let sid_fast: u32 = call.id()
         let direct: bool = try {
             sink.send_grpc_data_direct(sid_fast, payload.view_of())?
-        } catch { http.H2Error { .. } => false }
+        } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+        if sink.is_conn_failed() { return ActionStep.Stopped }
         if direct { return ActionStep.Continue }
     }
     let framed: Option<Vec<u8>> = try {
@@ -812,8 +861,10 @@ priv fn server_apply_message_deferred<S: ServerResponseSink + ?Discard>(
     } catch { err => .Some(err) }
     match move send_error {
         .Some(err) => {
-            sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
-            failed_status = .Some(server_h2_status(err))
+            if !server_note_send_error<S>(mut sink, err) {
+                sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+                failed_status = .Some(server_h2_status(err))
+            }
             ActionStep.Stopped
         },
         .None => ActionStep.Continue,
@@ -843,6 +894,7 @@ priv fn server_apply_call_actions<S: ServerResponseSink + ?Discard>(
     mut call: ServerCall,
     move reuse: Vec<ServerAction>,
 ) {
+    if sink.is_conn_failed() { return }
     if server_call_actions_len(call) == 0u64 {
         server_maybe_reset_early<S>(mut sink, mut call)
         return
@@ -890,14 +942,19 @@ priv fn server_apply_call_actions<S: ServerResponseSink + ?Discard>(
                 let _ = call.begin_headers()
                 let sid: u32 = call.id()
                 let fields: Vec<http.H2Field> = response_headers(call.response_encoding(), move metadata)
-                let sent: bool = try { sink.send_headers(sid, move fields, false)?; true } catch { http.H2Error { .. } => false }
+                let sent: bool = try { sink.send_headers(sid, move fields, false)?; true } catch {
+                    err => { let _ = server_note_send_error<S>(mut sink, err); false },
+                }
                 if !sent {
-                    sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
-                    let request: RequestState = if call.is_request_open() { .Open } else { .HalfClosed }
-                    server_send_early_error<S>(mut sink, sid,
-                        Status.internal("response metadata could not be sent"), request)
-                    call.mark_request_closed()
-                    call.mark_outgoing_closed()
+                    if !sink.is_conn_failed() {
+                        sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+                        let request: RequestState =
+                            if call.is_request_open() { .Open } else { .HalfClosed }
+                        server_send_early_error<S>(mut sink, sid,
+                            Status.internal("response metadata could not be sent"), request)
+                        call.mark_request_closed()
+                        call.mark_outgoing_closed()
+                    }
                     stopped = true
                 }
             },
@@ -933,8 +990,13 @@ priv fn server_apply_call_actions<S: ServerResponseSink + ?Discard>(
                             let sid: u32 = call.id()
                             let direct: bool = try {
                                 sink.send_grpc_ok_direct(sid, payload.view_of())?
-                            } catch { http.H2Error { .. } => false }
-                            if direct {
+                            } catch {
+                                err => { let _ = server_note_send_error<S>(mut sink, err); false },
+                            }
+                            if sink.is_conn_failed() {
+                                stopped = true
+                                done = true
+                            } else if direct {
                                 let _ = call.begin_headers()
                                 call.mark_outgoing_closed()
                                 stopped = true
@@ -970,7 +1032,7 @@ priv fn server_apply_call_actions<S: ServerResponseSink + ?Discard>(
         },
         .None => (),
     }
-    if failed_status is .Some {
+    if failed_status is .Some && !sink.is_conn_failed() {
         server_flush_message_failure<S>(mut sink, mut call, mut failed_status, .None)
     }
     server_maybe_reset_early<S>(mut sink, mut call)
@@ -1033,8 +1095,13 @@ priv fn ServerConnection.on_headers<H: ServerHandler>(
     } catch {
         status => call.finish(status)
     }
+    if !end_stream && !call.is_closed() && c.socket.expects_continue(stream) {
+        try { c.socket.send_continue(stream)? } catch {
+            err => server_handle_continue_error<ServerConnection<H>>(mut c, mut call, err),
+        }
+    }
     c.apply_call_actions(mut call)
-    if end_stream && !call.outgoing_closed {
+    if end_stream && !call.outgoing_closed && !c.conn_failed {
         try {
             c.handler.half_close(mut call)?
         } catch {
@@ -1179,11 +1246,14 @@ priv fn ServerConnection.expire_due<H: ServerHandler>(
             c.notify_cancel(mut call, CancelCause.DeadlineExceeded)
             c.apply_call_actions(mut call)
             c.retire_call(call)
+            if c.conn_failed { break }
         }
-        c.earliest_deadline = next_min
-        c.earliest_exact = true
+        if !c.conn_failed {
+            c.earliest_deadline = next_min
+            c.earliest_exact = true
+        }
     }
-    if c.early_pending > 0 { c.cleanup_early_responses() }
+    if !c.conn_failed && c.early_pending > 0 { c.cleanup_early_responses() }
 }
 
 priv fn ServerConnection.disconnect<H: ServerHandler>(mut c: ServerConnection<H>) {
@@ -1207,6 +1277,18 @@ priv fn ServerConnection.disconnect<H: ServerHandler>(mut c: ServerConnection<H>
     c.early_pending = 0
     c.early_ids.clear()
     c.mark_closed()
+}
+
+/// Best-effort flush of a queued terminal GOAWAY, then disconnect all live calls.
+priv fn ServerConnection.finish_conn_failure<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let flush_dl: u64 = if deadline <= now { now.saturating_add(1_000_000) } else { deadline }
+    match (try c.socket.flush(flush_dl)) {
+        .Ok(_) | .Err(_) => c.disconnect(),
+    }
 }
 
 priv fn ServerConnection.handle_event<H: ServerHandler>(
@@ -1256,6 +1338,10 @@ pub fn ServerConnection.poll<H: ServerHandler>(
     } else if c.early_pending > 0 {
         c.cleanup_early_responses()
     }
+    if c.conn_failed {
+        c.finish_conn_failure(wait_until)
+        return
+    }
     if c.closed { return }
     let planned: u64 = if c.active_deadlines > 0 {
         server_poll_deadline<H>(mut c, wait_until, now)
@@ -1275,6 +1361,7 @@ pub fn ServerConnection.poll<H: ServerHandler>(
                 } else if c.early_pending > 0 {
                     c.cleanup_early_responses()
                 }
+                if c.conn_failed { c.finish_conn_failure(deadline) }
                 return
             }
             Option.None
@@ -1296,8 +1383,16 @@ pub fn ServerConnection.poll<H: ServerHandler>(
             } else if c.early_pending > 0 {
                 c.cleanup_early_responses()
             }
+            if c.conn_failed {
+                c.finish_conn_failure(deadline)
+                return
+            }
             if c.closed { return }
             c.handle_event(move event)
+            if c.conn_failed {
+                c.finish_conn_failure(deadline)
+                return
+            }
         },
         .Progress => (),
         .Timeout => (),
@@ -1312,6 +1407,7 @@ pub fn ServerConnection.poll<H: ServerHandler>(
     } else if c.early_pending > 0 {
         c.cleanup_early_responses()
     }
+    if c.conn_failed { c.finish_conn_failure(deadline) }
 }
 
 // Namespace-visible forwarders for sibling white-box tests (private inherent methods are file-scoped).

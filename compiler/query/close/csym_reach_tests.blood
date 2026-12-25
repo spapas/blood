@@ -611,10 +611,20 @@ test "Reach budget boundary and branching polymorphic recursion refusal under st
     r.add(u0)?
     assert r.overflow is .None && r.seen.len() == 2 && r.units.len() == 2
     r.add(u2)?
-    assert r.overflow is .Some(o2) && o2.id == u2.id && o2.key == u2.key && r.seen.len() == 2 && r.units.len() == 2
+    let .Some(.Budget { call: o2, budget: b2 }) = r.overflow else { fail NotFound {} }
+    assert b2 == 2
+    assert o2.id == u2.id
+    assert o2.key == u2.key
+    assert r.seen.len() == 2
+    assert r.units.len() == 2
     let r0 = Reach { budget: 0 }
     r0.add(u0)?
-    assert r0.overflow is .Some(o0) && o0.id == u0.id && o0.key == u0.key && r0.seen.len() == 0 && r0.units.len() == 0
+    let .Some(.Budget { call: o0, budget: b0 }) = r0.overflow else { fail NotFound {} }
+    assert b0 == 0
+    assert o0.id == u0.id
+    assert o0.key == u0.key
+    assert r0.seen.len() == 0
+    assert r0.units.len() == 0
 
     // (b) End-to-end branching polymorphic recursion is refused under `budget = 64` at workers=1 and workers=2.
     let poly_src = "namespace poly;\npub struct Wrap<T> { value: T }\npub fn branch<T>(n: u64) -> u64 {\n    if n == 0u64 { 0u64 } else { branch<Wrap<T>>(n - 1u64) + branch<(T, u8)>(n - 1u64) }\n}\npub fn entry() -> u64 { branch<u8>(30u64) }\n"
@@ -698,7 +708,7 @@ test "Reach budget boundary and branching polymorphic recursion refusal under st
         }
     }
 
-    // (e) `close_walk_with_predecoded_budget` fails `InstBudgetExceeded` and restores consumed `PredecodedUnit` slots.
+    // (e) `close_walk_with_predecoded_budget` fails `InstLimit.Budget`, restoring `PredecodedUnit`.
     let pid0 = blood_core.DefId { hi: 81, lo: 10 }
     let pid1 = blood_core.DefId { hi: 81, lo: 11 }
     let pk0 = DevKey { id: pid0 }
@@ -722,7 +732,151 @@ test "Reach budget boundary and branching polymorphic recursion refusal under st
         blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
         blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
         blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
-        InstBudgetExceeded { call, budget } => call.id == close_identity(pid1) && budget == 1
+        InstLimit.Budget { call, budget } => call.id == close_identity(pid1) && budget == 1
+        InstLimit.ProviderCycle => false
     }
     assert hit_over && pre.slots[0] is .Some
+}
+
+priv fn seed_c_export_bucket(mut rec: WaveRecorder, name: str, ids: Vec<blood_core.DefId>) {
+    let key = CandidateBucket.CExport(name.clone()).key()
+    rec.inputs.insert(key, blood.store_v2.InputValue {
+        bytes: .Some(blood_core.packed(ids)), stability: .Sealed,
+    })
+}
+
+priv fn seed_c_export_binding(mut rec: WaveRecorder, id: blood_core.DefId, pkg: str, label: str) {
+    let name = blood.store_v2.named(pkg, pkg, label)
+    rec.inputs.insert(blood.store_v2.member(id, .Binding), blood.store_v2.InputValue {
+        bytes: .Some(blood_core.packed(name)), stability: .Sealed,
+    })
+}
+
+priv fn contract_sig_selector(id: blood_core.DefId) -> blood_core.Selector {
+    .Output(output_key(member_product(id, .Contract), .Signature))
+}
+
+test "close_c_symbol_resolve batches c_export_active misses without probing shadowed candidates" {
+    let (fence, probe) = spine_probe()
+
+    // 1. Held signature misses batch across distinct symbols together with known-uncarried
+    // binding misses, without probing a shadowed rejected candidate or binding a missed bucket.
+    let h1 = blood_core.DefId { hi: 91, lo: 1 }
+    let h1_shadow = blood_core.DefId { hi: 91, lo: 2 }
+    let h2 = blood_core.DefId { hi: 91, lo: 3 }
+    let u1 = blood_core.DefId { hi: 91, lo: 4 }
+    let rec1 = WaveRecorder { at: fence.head, product: probe.product }
+    seed_c_export_bucket(mut rec1, "a_held", [h1, h1_shadow])
+    seed_c_export_bucket(mut rec1, "b_held", [h2])
+    seed_c_export_bucket(mut rec1, "c_uncarried", [u1])
+    rec1.outputs.insert(
+        output_key(member_product(h1_shadow, .Contract), .Signature),
+        .Some(.Rejected([9])),
+    )
+    let held1 = Set.new<blood_core.DefId>()
+    let _ = held1.insert(h1)
+    let _ = held1.insert(h1_shadow)
+    let _ = held1.insert(h2)
+    let r1 = try close_c_symbol_resolve(
+        mut rec1, held1, Set.new(), ["a_held", "b_held", "c_uncarried"], false, Set.new(),
+    )
+    assert r1 is .Err(.Need(p1)) && p1 == member_product(h1, .Contract)
+    assert !rec1.invalid
+    let h1_shadow_sel = contract_sig_selector(h1_shadow)
+    assert !rec1.reads.any({ rd => rd.selector == h1_shadow_sel })
+    assert rec1.demands == [
+        contract_sig_selector(h1),
+        contract_sig_selector(h2),
+        .Input(blood.store_v2.member(u1, .Binding)),
+    ]
+
+    // 2. Held-only misses with empty `bind_ids` still fail instead of returning `[]`.
+    let rec2 = WaveRecorder { at: fence.head, product: probe.product }
+    seed_c_export_bucket(mut rec2, "a_held", [h1])
+    seed_c_export_bucket(mut rec2, "b_held", [h2])
+    let r2 = try close_c_symbol_resolve(
+        mut rec2, held1, Set.new(), ["a_held", "b_held"], false, Set.new(),
+    )
+    assert r2 is .Err(.Need(p2)) && p2 == member_product(h1, .Contract)
+    assert rec2.demands == [contract_sig_selector(h1), contract_sig_selector(h2)]
+
+    // 3. Admitted uncarried signature misses batch across distinct symbols, skip inactive
+    // earlier candidates and unadmitted root packages, and never probe a shadowed candidate.
+    let ua1 = blood_core.DefId { hi: 92, lo: 1 }
+    let ua1_shadow = blood_core.DefId { hi: 92, lo: 2 }
+    let ub1 = blood_core.DefId { hi: 92, lo: 3 }
+    let uc_off = blood_core.DefId { hi: 92, lo: 4 }
+    let uc_on = blood_core.DefId { hi: 92, lo: 5 }
+    let u_foreign = blood_core.DefId { hi: 92, lo: 6 }
+    let rec3 = WaveRecorder { at: fence.head, product: probe.product }
+    seed_c_export_bucket(mut rec3, "u_a", [ua1, ua1_shadow])
+    seed_c_export_bucket(mut rec3, "u_b", [ub1])
+    seed_c_export_bucket(mut rec3, "u_c", [uc_off, uc_on])
+    seed_c_export_bucket(mut rec3, "u_d", [u_foreign])
+    seed_c_export_binding(mut rec3, ua1, "app", "ua1")
+    seed_c_export_binding(mut rec3, ua1_shadow, "app", "ua1_shadow")
+    seed_c_export_binding(mut rec3, ub1, "app", "ub1")
+    seed_c_export_binding(mut rec3, uc_off, "app", "uc_off")
+    seed_c_export_binding(mut rec3, uc_on, "app", "uc_on")
+    seed_c_export_binding(mut rec3, u_foreign, "other", "u_foreign")
+    rec3.inputs.insert(pkg_meta_key("other"), blood.store_v2.InputValue {
+        bytes: .Some(blood_core.packed(csr_pkg("other", true))), stability: .Sealed,
+    })
+    let host = HostTriple.from_triple("x86_64-unknown-linux-gnu") ?? fail NotFound {}
+    rec3.inputs.insert(host_triple_key(), blood.store_v2.InputValue {
+        bytes: .Some(blood_core.packed(host)), stability: .Sealed,
+    })
+    let off_row = spine_row(as_lineage(uc_off), .Test([]))
+    let off_facts = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: [] }
+    for out in sig_outputs(move off_row, move off_facts, false, 0) {
+        rec3.outputs.insert(
+            output_key(member_product(uc_off, .Contract), out.facet), .Some(out.answer.clone()),
+        )
+    }
+    rec3.outputs.insert(
+        output_key(member_product(ua1_shadow, .Contract), .Signature),
+        .Some(.Rejected([9])),
+    )
+    let held_pkgs = Set.new<str>()
+    let _ = held_pkgs.insert("app")
+    let addrs3: Vec<str> = ["u_a", "u_b", "u_c", "u_d"]
+    let r3 = try close_c_symbol_resolve(
+        mut rec3, Set.new(), held_pkgs, addrs3, false, Set.new(),
+    )
+    assert r3 is .Err(.Need(p3)) && p3 == member_product(ua1, .Contract)
+    assert !rec3.invalid
+    let shadow_sel = contract_sig_selector(ua1_shadow)
+    assert !rec3.reads.any({ rd => rd.selector == shadow_sel })
+    assert rec3.demands == [
+        contract_sig_selector(ua1), contract_sig_selector(ub1), contract_sig_selector(uc_on),
+    ]
+
+    // Supplying the 3 batched signatures resolves cleanly in one retry with no shadowed read.
+    WaveRecorder.retry(mut rec3)
+    spine_signature(mut rec3, ua1, [])
+    spine_signature(mut rec3, ub1, [])
+    spine_signature(mut rec3, uc_on, [])
+    let hits = close_c_symbol_resolve(
+        mut rec3, Set.new(), held_pkgs, addrs3, false, Set.new(),
+    )?
+    assert rec3.demands.len() == 0 && !rec3.invalid
+    assert hits.len() == 3
+    assert hits[0].id == ua1 && hits[1].id == ub1 && hits[2].id == uc_on
+    assert !rec3.reads.any({ rd => rd.selector == shadow_sel })
+
+    // 4. Corrupt signature propagates `.Inconsistent` immediately without demanding later buckets.
+    let rec4 = WaveRecorder { at: fence.head, product: probe.product }
+    seed_c_export_bucket(mut rec4, "u_a", [ua1])
+    seed_c_export_bucket(mut rec4, "u_b", [ub1])
+    seed_c_export_binding(mut rec4, ua1, "app", "ua1")
+    seed_c_export_binding(mut rec4, ub1, "app", "ub1")
+    rec4.outputs.insert(
+        output_key(member_product(ua1, .Contract), .Signature),
+        .Some(.Ready([0])),
+    )
+    let r4 = try close_c_symbol_resolve(
+        mut rec4, Set.new(), held_pkgs, ["u_a", "u_b"], false, Set.new(),
+    )
+    assert r4 is .Err(.Inconsistent)
+    assert rec4.demands.len() == 0
 }

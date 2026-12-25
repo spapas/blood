@@ -43,6 +43,7 @@ struct BuildFast {
     objs: Vec<str>
     env: blood_core.ContentDigest
     link: blood.Hash
+    priv c_driver_id: str
 }
 
 /// A finished host executable answers one exact capture, even when the
@@ -102,7 +103,9 @@ struct BuildClosure {
     files: Option<Vec<BuildClosureFile>>
     /// Service definitions present in `prog.sigs` (checked against `apple_objc` on snapshot advance).
     services: Vec<blood_core.DefId> = []
-    /// `emit_program_unwinds(prog)` recorded when `installed` was built.
+    /// Signature-derived `apple_objc` bit (`emit_sigs_bind_objc(prog.sigs)`) recorded when
+    /// `installed` was built; direct-`provide` unit calls ride `defs` (and `files` on borrowed
+    /// evaluations).
     apple_objc: bool = false
 }
 
@@ -181,9 +184,64 @@ struct BuildProduct {
     native_proof: Option<BuildNativeProofMemo> = .None
     /// Build warnings persisted for replay on receipt hits.
     warnings: Vec<str> = []
+    /// Whether [[build_product_link]] records the compiler and link-driver identity.
+    /// `pub` so cross-namespace `BuildProduct` literals (e.g. `compiler/emit/dev_x64_tests.blood`)
+    /// stay valid via the default; `CcCapture` and `ObservedBuildCc` remain `priv`.
+    pub cc_capture: CcCapture = .Off
+    /// Compiler and link-driver identity observed during [[build_product_link]].
+    pub observed_cc: Option<ObservedBuildCc> = .None
 }
 
-const BUILD_PRODUCT_TAG: str = "b2.drive.artifact.v14"
+/// Whether [[build_product_link]] records the compiler and link-driver identity.
+@derive(Copy, Eq)
+priv enum CcCapture { Off, Record }
+
+/// Matched `PATH` entry, canonicalized executable path, and content digest of a compiler driver.
+/// Keeping both `matched` and `resolved` binds `$0`-sensitive wrappers or symlinks in distinct
+/// `PATH` directories as well as symlink retargeting to identical bytes elsewhere.
+@derive(Eq, bind.Pack)
+priv struct ObservedLinkDriver {
+    priv matched: str
+    priv resolved: str
+    priv digest: blood.Hash
+}
+
+/// Compiler and link-driver identity observed during one build (for both Clang and `libLLVM`).
+@derive(Eq, bind.Pack)
+priv struct ObservedBuildCc {
+    priv cc_path: str
+    priv cc: blood.emit.CcIdentity
+    priv link_driver: ObservedLinkDriver
+}
+
+/// Resolve and hash the `cc_path` driver used to compile and link.
+/// Callers invoke this only on unfrozen, cache-enabled runs so memo writes stay gated.
+priv fn observe_link_driver(cc_path: str) -> Option<ObservedLinkDriver> needs { std.os.Libc } {
+    let style = blood.drive_core.host_path_style()
+    let extra = if style is .Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
+    let pathext = if style is .Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
+    let matched = blood.drive_core.host_tool_find_in_path_with(
+        cc_path, blood.drive_core.env_text("PATH"), pathext, extra, style,
+    ) ?? return .None
+    let resolved = k2_resolve_cc_path(matched) ?? return .None
+    let digest = k2_cc_digest_with(resolved, true) ?? return .None
+    .Some(ObservedLinkDriver { matched, resolved, digest })
+}
+
+/// Finalize the observed compiler identity after [[build_product_link]], requiring the `cc_path`
+/// driver to resolve to the same matched path, canonical path, and digest before and after linking.
+priv fn finish_observed_cc(
+    cc_path: str,
+    cc: blood.emit.CcIdentity,
+    link_before: Option<ObservedLinkDriver>,
+) -> Option<ObservedBuildCc> needs { std.os.Libc } {
+    let before = link_before ?? return .None
+    let after = observe_link_driver(cc_path) ?? return .None
+    if before != after { return .None }
+    .Some(ObservedBuildCc { cc_path: cc_path.clone(), cc: cc.clone(), link_driver: after })
+}
+
+const BUILD_PRODUCT_TAG: str = "blood.drive.artifact.v15"
 
 /// The environment the preprocessor reads while it picks headers. The link-side proof binds the
 /// tools, the link environment and the deployment targets; a fast hit binds these as well.
@@ -201,8 +259,8 @@ const BUILD_FAST_ENV: [str; 11] = [
     "TZ",
 ]
 
-/// Canonical `BLOOD_*` environment knobs whose values affect host build outputs.
-const BUILD_PRODUCT_ENV_KNOBS: [str; 32] = [
+/// Canonical `BLOOD_*` and host environment knobs whose values affect host build outputs.
+priv const BUILD_PRODUCT_ENV_KNOBS: [str; 40] = [
     "BLOOD_CC",
     "BLOOD_LD",
     "BLOOD_KEEP_SYMS",
@@ -235,10 +293,30 @@ const BUILD_PRODUCT_ENV_KNOBS: [str; 32] = [
     "TZ",
     "COMPILER_PATH",
     "GCC_EXEC_PREFIX",
+    "INCLUDE",
+    "ZERO_AR_DATE",
+    "ANDROID_NDK_HOME",
+    "ANDROID_NDK_ROOT",
+    "NDK_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "CLANG_NO_DEFAULT_CONFIG",
 ]
 
 fn build_product_kind_ok(kind: blood.drive_core.LinkKind) -> bool {
     kind is .Executable | .CDylib | .Dylib | .StaticLib
+}
+
+/// Whether environment knobs require running emit instead of reusing or saving a cached build
+/// artifact (verification modes including `BLOOD_VERIFY_INCREMENTAL`, staging/freshness flags, or
+/// emit-time side-effect outputs such as `BLOOD_DEV_STATS` and `BLOOD_BUDGET_AUDIT`).
+priv fn build_cache_env_bypassed() -> bool needs { std.os.Libc } {
+    !(blood.drive_core.VerifyMode.from_env() is .Remember) ||
+        blood.emit.emit_receipt_verify_enabled() ||
+        blood.drive_core.env_is_one("BLOOD_KEEP_STAGE") ||
+        blood.drive_core.env_is_one("BLOOD_DEV_FRESH") ||
+        blood.drive_core.env_text("BLOOD_DEV_STATS") != "" ||
+        blood.drive_core.env_text("BLOOD_BUDGET_AUDIT") != ""
 }
 
 fn build_product_file(dir: str, slot: blood_core.ContentDigest) -> CheckoutFile {
@@ -266,8 +344,7 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     // A C header rides a native link only: [[build_product_header]] stamps it beside the library.
     if emit_header is .Some(_) && parsed_t.is_wasm() { return .None }
     if host_t.is_apple() && blood.drive_core.env_text("TOOLCHAINS") != "" { return .None }
-    if !(blood.drive_core.VerifyMode.from_env() is .Remember) { return .None }
-    if blood.drive_core.env_is_one("BLOOD_KEEP_STAGE") || blood.drive_core.env_is_one("BLOOD_DEV_FRESH") || blood.drive_core.env_text("BLOOD_DEV_STATS") != "" { return .None }
+    if build_cache_env_bypassed() { return .None }
     let cwd = blood.drive_core.call_cwd() ?? return .None
     let root_key = checkout_dir_key(disk, root) ?? root
     let slot_bytes: Vec<u8> = []
@@ -329,13 +406,17 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     bind.Pack.pack(lib.rows_digest, mut raw.items)
     bind.Pack.pack(lib.pack_digest, mut raw.items)
     for knob in BUILD_PRODUCT_ENV_KNOBS {
-        if knob == "SOURCE_DATE_EPOCH" || knob == "TZ" {
+        if knob == "SOURCE_DATE_EPOCH" || knob == "TZ" || knob == "ZERO_AR_DATE" {
             let set: u8 = if provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(knob) } is .Some(_) { 1 } else { 0 }
             bind.Pack.pack(set, mut raw.items)
         }
+        if knob == "CLANG_NO_DEFAULT_CONFIG" {
+            let disabled: u8 = if blood.drive_core.clang_default_config_disabled() { 1 } else { 0 }
+            bind.Pack.pack(disabled, mut raw.items)
+        }
         bind.Pack.pack(blood.drive_core.env_text(knob), mut raw.items)
     }
-    .Some((slot, blood_core.digest("b2.drive.artifact-base.v2", raw)))
+    .Some((slot, blood_core.digest("blood.drive.artifact-base.v4", raw)))
 }
 
 /// Bind the whole capture, including presentations and package policy. The
@@ -366,7 +447,7 @@ fn build_product_recipe(spec: blood.emit.NativeLinkSpec, cc_path: str, cc: blood
     bind.Pack.pack(kind, mut bytes.items)
     bind.Pack.pack(blood.emit.obj_receipt_purpose_tag(purpose), mut bytes.items)
     bind.Pack.pack(spec, mut bytes.items)
-    blood_core.digest("b2.drive.artifact-recipe.v3", bytes)
+    blood_core.digest("blood.drive.artifact-recipe.v4", bytes)
 }
 
 fn build_product_resolve(spec: blood.emit.NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, target: str, dir: str, cc_path: str, cc: blood.emit.CcIdentity, mut disk: blood.drive_core.Disk) -> BuildProbe needs { std.os.Libc } {

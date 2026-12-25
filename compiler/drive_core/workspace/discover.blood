@@ -67,8 +67,8 @@ priv fn pkg_merge_root_grants(ws_grants: Vec<Grant>, pkg_grants: Vec<Grant>) -> 
 priv fn pkg_shape(mut disk: Disk, root: str) -> PkgShape needs { std.os.Libc } fails { WorkspaceFault } {
     let pkg_path = join_root_rel(root, "package.blood")
     let ws_path = join_root_rel(root, "workspace.blood")
-    let own_root: bool = pkg_has_file(mut disk, pkg_path)?
-    let vouched: bool = pkg_has_file(mut disk, ws_path)?
+    let own_root: bool = pkg_has_root_manifest(mut disk, pkg_path)?
+    let vouched: bool = pkg_has_root_manifest(mut disk, ws_path)?
     let wildcard_dirs: Vec<str> = []
     let dirs: Vec<str> = []
     let grants: Vec<Grant> = []
@@ -229,6 +229,14 @@ priv struct PkgFoundChecked {
     priv found: Vec<PkgFound>,
     priv root_pkg: Option<PackageManifest>,
     priv root_grants: Vec<Grant>,
+    priv package_cache: Option<str> = .None,
+    priv lock: Option<PackageLock> = .None,
+}
+
+priv fn pkg_check_local_src_root(dir: str, src: str) fails { WorkspaceFault } {
+    if pkg_member_cache(pkg_src(dir, src)) {
+        fail .Malformed { path: pkg_manifest_name(dir), at: "src '$src' enters reserved .blood directory" }
+    }
 }
 
 /// Validate the checkout's local packages before consulting any lock or cache. A root
@@ -241,6 +249,8 @@ priv fn pkg_local_packages_checked(mut disk: Disk, clean: str, shape: PkgShape, 
     let extra_root: Option<PackageManifest> = if shape.root && (listed_root is Option.None) {
         Option.Some(pkg_read_package(mut disk, join_root_rel(clean, "package.blood"))?)
     } else { Option.None }
+    for f in found { pkg_check_local_src_root(f.dir, f.manifest.src)? }
+    if extra_root is .Some(rp) { pkg_check_local_src_root(".", rp.src)? }
     pkg_check_vouched_toolchain(shape.vouched, clean, found, extra_root)?
     let root_pkg: Option<PackageManifest> = match listed_root {
         Option.Some(i) => Option.Some(found[i].manifest.clone()),
@@ -267,23 +277,109 @@ pub fn pkg_workspace_grant(mut disk: Disk, root: str) -> PackageManifest needs {
     grant
 }
 
+/// Which manifest dependency list `pkg_external_dep_owner` scans in a pass.
+@derive(Copy)
+priv enum DepSection {
+    Prod
+    Test
+}
+
+/// Local package directory and name that declared an unlocked external dependency.
+priv struct ExternalDepOwner {
+    priv dir: str
+    priv pkg: str
+}
+
+/// Return the owner when `deps` contains an external `Dep` named `dep_name`.
+priv fn pkg_external_dep_in_deps(
+    dir: str,
+    pkg: str,
+    deps: [DepSpec],
+    dep_name: str,
+) -> Option<ExternalDepOwner> {
+    for d in deps {
+        if d.source.is_external() && d.name == dep_name {
+            return .Some(ExternalDepOwner { dir: dir.clone(), pkg: pkg.clone() })
+        }
+    }
+    .None
+}
+
+/// Return the owner when `section` of `manifest` declares an external `Dep` named `dep_name`.
+priv fn pkg_external_dep_in_manifest(
+    dir: str,
+    manifest: PackageManifest,
+    section: DepSection,
+    dep_name: str,
+) -> Option<ExternalDepOwner> {
+    match section {
+        .Prod => pkg_external_dep_in_deps(dir, manifest.name, manifest.deps.view_of(), dep_name)
+        .Test => pkg_external_dep_in_deps(
+            dir,
+            manifest.name,
+            manifest.test_deps.view_of(),
+            dep_name,
+        )
+    }
+}
+
+/// First local package declaring external `dep_name` in `manifest_build_workspace_grant` and
+/// `pkg_all_grant` order: effective root then non-root members, `deps` before `test_deps`.
+/// Callers pass `root_pkg` as the effective root (listed `.` member or unlisted root manifest).
+priv fn pkg_external_dep_owner(
+    found: [PkgFound],
+    root_pkg: Option<PackageManifest>,
+    dep_name: str,
+) -> Option<ExternalDepOwner> {
+    for section in [DepSection.Prod, .Test] {
+        if root_pkg is .Some(rp) {
+            if pkg_external_dep_in_manifest(".", rp, section, dep_name) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+        for f in found {
+            if pkg_at_root(f.dir) { continue }
+            if pkg_external_dep_in_manifest(f.dir, f.manifest, section, dep_name) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+    .None
+}
+
 /// Every member package of the checkout at `clean`, its manifest read, in load order.
-priv fn pkg_found_checked(mut disk: Disk, clean: str, shape: PkgShape, check_ws_deps: bool, check_ws_test_deps: bool) -> PkgFoundChecked needs { std.os.Libc } fails { WorkspaceFault } {
+priv fn pkg_found_checked(mut disk: Disk, clean: str, shape: PkgShape, check_ws_deps: bool, check_ws_test_deps: bool, access: blood.host.CacheAccess = .ReadWrite) -> PkgFoundChecked needs { std.os.Libc } fails { WorkspaceFault } {
     let local = pkg_local_packages_checked(mut disk, clean, shape, check_ws_deps, check_ws_test_deps)?
     let found = move local.found
     let grant = move local.grant
     let root_pkg = move local.root_pkg
     let root_grants = move local.root_grants
-    if pkg_lock_check(mut disk, clean, grant)? is Option.Some(lock) {
-        let checked = pkg_check_cached(mut disk, clean, grant, lock)?
+    let package_cache: Option<str> = .None
+    let lock_snap: Option<PackageLock> = .None
+    if pkg_lock_check(mut disk, clean, grant)? is .Some(lock) {
+        let all_local = manifest_all_local(found, root_pkg)
+        let (checked, cache) = pkg_check_cached_mode(
+            mut disk, clean, grant, lock, .None, access, all_local,
+        )?
         found.append_move(move checked)
+        package_cache = cache
+        lock_snap = .Some(move lock)
     } else {
+        // Gate on the merged grant so discovery stays fail-closed for any dep section.
         let all_grant = pkg_all_grant(grant)
         for d in all_grant.deps {
-            if d.source.is_external() { fail WorkspaceFault.Malformed { path: "package.lock", at: "external dependency needs blood pkg lock" } }
+            if !d.source.is_external() { continue }
+            let at = match pkg_external_dep_owner(found.view_of(), root_pkg, d.name) {
+                .Some(owner) => {
+                    let who = "package '${owner.pkg}' (${pkg_manifest_name(owner.dir)})"
+                    "external dependency '${d.name}' in $who needs blood pkg lock"
+                }
+                .None => "external dependency '${d.name}' needs blood pkg lock"
+            }
+            fail .Malformed { path: "package.lock", at }
         }
     }
-    PkgFoundChecked { found, root_pkg, root_grants }
+    PkgFoundChecked { found, root_pkg, root_grants, package_cache, lock: lock_snap }
 }
 
 /// Every member package of the checkout at `clean`, its manifest read, in load order, with every
@@ -400,7 +496,7 @@ pub fn pkg_validate_lock(root: PackageManifest, lock: PackageLock) -> () needs {
     let test_root = pkg_root_for(root, true)
     for g in test_root.grants {
         if g.via.len() >= 2 && all_prod_names.contains_str(g.via[g.via.len() - 1]) {
-            fail ManifestError.LockRefused { dep: g.via[g.via.len() - 1].clone(), what: "a direct dependency's authority stays on its Dep edge, not a grant" }
+            fail ManifestError.LockRefused { dep: g.via[g.via.len() - 1].clone(), what: direct_grant_refusal(g) }
         }
     }
     if test_root.deps.len() == 0 && test_root.grants.len() == 0 && test_deps.len() == 0 { return }
@@ -439,37 +535,74 @@ priv fn pkg_lock_check(mut disk: Disk, clean: str, pkg: PackageManifest) -> Opti
     Option<PackageLock>.Some(lock)
 }
 
-/// The load purpose a checkout's own package table asks for: a root `.Compiler` package is the
-/// toolchain itself, and the compiler ships the test/sim/perf harness its `test`, `sim`, `bench`
-/// and `profile` verbs run on, so its checkout loads that harness. Any other checkout (a user's
-/// program, the standard library alone) is an ordinary build.
-pub fn pkg_checkout_purpose(meta: Vec<blood.PkgMeta>) -> LoadPurpose {
+/// `Tool` for a root `.Compiler` package, `Test` otherwise; backs
+/// [[DiscoveryPurpose.CheckoutWithTests]].
+priv fn pkg_checkout_test_purpose(meta: Vec<blood.PkgMeta>) -> LoadPurpose {
     for m in meta {
-        if m.is_root && m.trust is blood.PackageTrust.Compiler { return LoadPurpose.Tool }
+        if m.is_root && m.trust is .Compiler { return .Tool }
     }
-    LoadPurpose.Ordinary
+    .Test
 }
 
-/// Resolve `mode` against `meta`: `.Checkout` uses [[pkg_checkout_purpose]], `.CheckoutWithTests`
-/// upgrades `Ordinary` to `Test` while keeping a `.Compiler` root `Tool`, and `.Exact` pins the
-/// requested purpose verbatim.
+/// Resolve `mode` against `meta` (see [[DiscoveryPurpose]]).
 priv fn pkg_resolve_purpose(meta: Vec<blood.PkgMeta>, mode: DiscoveryPurpose) -> LoadPurpose {
     match mode {
-        DiscoveryPurpose.Checkout => pkg_checkout_purpose(meta),
-        DiscoveryPurpose.CheckoutWithTests => {
-            let base = pkg_checkout_purpose(meta)
-            if load_purpose_takes_tests(base) { base } else { LoadPurpose.Test }
-        }
-        DiscoveryPurpose.Exact(purpose) => purpose,
+        .Checkout => .Ordinary,
+        .CheckoutWithTests => pkg_checkout_test_purpose(meta),
+        .Exact(purpose) => purpose,
     }
+}
+
+/// Result of enumerating local workspace source files without consulting `package.lock`, cache,
+/// or network, reusing `pkg_walk_names`, `pkg_plan`, and `manifest_files_into` (`.Tool`).
+pub struct LocalSources {
+    pub files: Vec<str>
+    pub unnameable: Vec<str>
+    pub walk_dirs: Vec<str>
+}
+
+/// Enumerate every local workspace source file under `root` (including test batches) without
+/// consulting `package.lock` or external dependencies, failing closed on unreadable directories
+/// and skipping root `target/` and nested `.git` subtrees.
+pub fn pkg_local_sources(mut disk: Disk, root: str) -> LocalSources
+    needs { std.os.Libc } fails { WorkspaceFault }
+{
+    let clean = pkg_clean(root)
+    let shape = pkg_shape(mut disk, clean)?
+    let (found, _) = pkg_local_packages(mut disk, clean, shape)?
+    let claims = Claims { owners: Map.new<str, str>() }
+    let selected: Vec<ManifestFile> = []
+    let unnameable: Vec<str> = []
+    let walk_dirs: Vec<str> = []
+    for f in found {
+        let src = pkg_src(f.dir, f.manifest.src)
+        let (paths, unnamed, visited, nested_ws) =
+            pkg_walk_names(mut disk, clean, src, f.dir, .Checkout, .Strict)?
+        // `visited` is empty iff `PkgListMode.Strict` excluded `src` itself (`target/` or `.git`).
+        if visited.len() == 0 { continue }
+        append_local_walk_dirs_into(mut disk, clean, src, visited.view_of(), nested_ws.view_of(), mut walk_dirs)?
+        let plan = pkg_plan(f, pkg_spec_base(clean, shape.vouched, f.dir), paths.view_of())
+        unnameable.append_move(pkg_unnameable_kept(plan, unnamed, .Tool))
+        try {
+            manifest_files_into(plan, paths, .Tool, mut claims, mut selected)?
+        } catch {
+            err => fail pkg_refusal_to_workspace_fault(err, pkg_manifest_name(f.dir))
+        }
+    }
+    pkg_check_selected_paths(selected)?
+    let files: Vec<str> = [mf.path.clone() for mf in selected]
+    files.sort()
+    unnameable.sort()
+    walk_dirs.sort()
+    LocalSources { files, unnameable, walk_dirs }
 }
 
 /// Read `<root>/workspace.blood`, every member's `package.blood` and the root `package.blood`,
 /// walk each package's modules, and return the workspace's modules in load order. The walk and
 /// every presence test read `disk`, so a system checkout and a `Mem` tree load one graph. A
 /// checkout's `package.lock` is gated against the root package, or against every member's declared
-/// edges when no member owns the root. The purpose is the checkout's own ([[pkg_checkout_purpose]]);
-/// a caller that knows what it is loading asks [[pkg_discover_for]] instead.
+/// edges when no member owns the root. Uses [[DiscoveryPurpose.Checkout]]; callers that want tests
+/// or an explicit purpose use [[pkg_discover_with]] or [[pkg_discover_for]].
 pub fn pkg_discover(mut disk: Disk, root: str) -> PkgProgram needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
     pkg_discover_purpose(mut disk, root, DiscoveryPurpose.Checkout, [])?
 }
@@ -495,14 +628,70 @@ pub fn pkg_discover_for(mut disk: Disk, root: str, purpose: LoadPurpose) -> PkgP
     pkg_discover_purpose(mut disk, root, DiscoveryPurpose.Exact(purpose), [])?
 }
 
+/// Result of strict, read-only tool discovery, pairing the discovered program with the exact
+/// validated `package.lock` snapshot read during discovery (if any).
+pub struct ToolDiscovery {
+    pub program: PkgProgram
+    pub lock: Option<PackageLock>
+    /// Local source directories visited by the strict walk, excluding nested workspace/package
+    /// roots (matching `pkg_local_sources.walk_dirs`).
+    pub local_walk_dirs: Vec<str>
+}
+
+priv fn append_local_walk_dirs_into(
+    mut disk: Disk,
+    clean: str,
+    src: str,
+    visited: [str],
+    nested_ws: [str],
+    mut out: Vec<str>,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    let nested_ws_dirs = Set.new<str>()
+    let suffix = "/workspace.blood"
+    for ws_path in nested_ws {
+        if ws_path.ends_with(suffix) {
+            let _ = nested_ws_dirs.insert_str_view(ws_path[0..ws_path.len() - suffix.len()])
+        }
+    }
+    for dir in visited {
+        if dir != src {
+            if nested_ws_dirs.contains(dir) { continue }
+            if pkg_is_nested_manifest(mut disk, clean, dir)? { continue }
+        }
+        out.push(dir.clone())
+    }
+}
+
+/// Discover the checkout under `LoadPurpose.Tool` using the same strict local walk as
+/// `pkg_local_sources` (pruning `target/` and nested `.git` trees) and read-only package-cache
+/// access so callers such as `blood rewrite` never write cache summaries or reopen `package.lock`.
+pub fn pkg_discover_tool(mut disk: Disk, root: str) -> ToolDiscovery needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
+    let (program, lock, local_walk_dirs) = discover_program(mut disk, root, .Exact(.Tool), [], .Strict, .ReadOnly)?
+    ToolDiscovery { program, lock, local_walk_dirs }
+}
+
 /// `pkg_discover`'s one walk under `mode`.
 priv fn pkg_discover_purpose(mut disk: Disk, root: str, mode: DiscoveryPurpose, overlays: [str]) -> PkgProgram needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
+    let (program, _, _) = discover_program(mut disk, root, mode, overlays, .Lenient, .ReadWrite)?
+    program
+}
+
+priv fn discover_program(
+    mut disk: Disk,
+    root: str,
+    mode: DiscoveryPurpose,
+    overlays: [str],
+    list_mode: PkgListMode,
+    access: blood.host.CacheAccess,
+) -> (PkgProgram, Option<PackageLock>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
     let clean = pkg_clean(root)
     let shape = pkg_shape(mut disk, clean)?
-    let checked = pkg_found_checked(mut disk, clean, shape, true, false)?
+    let checked = pkg_found_checked(mut disk, clean, shape, true, false, access)?
     let found = move checked.found
     let root_pkg: Option<PackageManifest> = move checked.root_pkg
     let root_grants = move checked.root_grants
+    let package_cache = move checked.package_cache
+    let lock = move checked.lock
     let pkgs = pkg_table(found, shape.vouched, root_pkg, root_grants, mode)?
     let purpose: LoadPurpose = pkg_resolve_purpose(pkgs, mode)
     if load_purpose_takes_tests(purpose) {
@@ -512,18 +701,64 @@ priv fn pkg_discover_purpose(mut disk: Disk, root: str, mode: DiscoveryPurpose, 
         }
         pkg_check_workspace_test_deps(found, rtd)?
     }
+    // Retain the resolved edges while the manifests are in hand. Package IDs survive
+    // mounting a standard library, which shifts the package table's indices.
+    let dependencies: Vec<(blood.PackageId, blood.PackageId)> = []
+    for i in 0..found.len() {
+        let f = found[i]
+        for d in f.manifest.deps {
+            if pkg_dep_index(found, f.dir, d) is .Some(j) { dependencies.push((pkgs[i].id, pkgs[j].id)) }
+        }
+        if !pkgs[i].is_external && load_purpose_takes_tests(purpose) {
+            for d in f.manifest.test_deps {
+                if pkg_dep_index(found, f.dir, d) is .Some(j) { dependencies.push((pkgs[i].id, pkgs[j].id)) }
+            }
+        }
+    }
     let names = Map.with_capacity<blood.PackageId, str>(pkgs.len())
     for i in 0..pkgs.len() { names.insert(pkgs[i].id, found[i].manifest.name.clone()) }
     let files: Vec<ManifestFile> = []
     let local_claims = Claims { owners: Map.new<str, str>() }
     let unnameable: Vec<str> = []
     let walk_dirs: Vec<str> = []
+    let local_walk_dirs: Vec<str> = []
+    let nested_manifests: Vec<str> = []
     let external: Vec<ManifestFile> = []
     for f in found {
-        let src = pkg_src(f.dir, f.manifest.src)
-        let (paths, unnamed, visited) = pkg_walk_names(mut disk, clean, src, f.dir)?
-        walk_dirs.append_move(move visited)
         let is_external: bool = pkg_external_dir(f.dir)
+        let src = pkg_src(f.dir, f.manifest.src)
+        let (paths, unnamed, visited, nested_ws) = if disk.is_system() && is_external {
+            let .Some(cache) = package_cache else {
+                fail .Malformed { path: f.dir.clone(), at: "missing resolved package cache" }
+            }
+            let tree = pkg_external_tree_dir(cache, f.dir)?
+            let ext_src = pkg_src(".", f.manifest.src)
+            let (raw_paths, raw_unnamed, raw_visited, raw_nested) = pkg_walk_names(mut disk, tree, ext_src, ".", .ExternalTree)?
+            let nested = pkg_prefix_external_paths(f.dir, move raw_nested)
+            if pkg_is_regular_workspace_manifest(mut disk, join_root_rel(tree, "workspace.blood")) {
+                pkg_append_unique_dirs(mut nested, ["${f.dir}/workspace.blood"])
+            }
+            (
+                pkg_prefix_external_paths(f.dir, move raw_paths),
+                pkg_prefix_external_paths(f.dir, move raw_unnamed),
+                pkg_prefix_external_paths(f.dir, move raw_visited),
+                nested,
+            )
+        } else {
+            pkg_walk_names(mut disk, clean, src, f.dir, .Checkout, list_mode)?
+        }
+        if !is_external && list_mode is .Strict {
+            if visited.len() == 0 { continue }
+            append_local_walk_dirs_into(mut disk, clean, src, visited.view_of(), nested_ws.view_of(), mut local_walk_dirs)?
+        }
+        walk_dirs.append_move(move visited)
+        pkg_append_unique_dirs(mut nested_manifests, move nested_ws)
+        if !(disk.is_system() && is_external) && !pkg_at_root(f.dir) {
+            let pkg_base = pkg_fold_dir(f.dir)
+            if pkg_base != "" && src != pkg_base && pkg_is_nested_workspace(mut disk, clean, pkg_base) {
+                pkg_append_unique_dirs(mut nested_manifests, ["$pkg_base/workspace.blood"])
+            }
+        }
         if !is_external && overlays.len() > 0u64 {
             pkg_merge_virtual_paths(mut disk, clean, src, overlays, mut paths)?
         }
@@ -541,5 +776,8 @@ priv fn pkg_discover_purpose(mut disk: Disk, root: str, mode: DiscoveryPurpose, 
     files.append_move(move external)
     pkg_check_selected_paths(files)?
     unnameable.sort()
-    PkgProgram { root: root_pkg, files, purpose, pkgs, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs }
+    nested_manifests.sort()
+    local_walk_dirs.sort()
+    let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, package_cache }
+    (program, lock, local_walk_dirs)
 }

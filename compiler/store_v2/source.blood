@@ -1,4 +1,4 @@
-namespace blood.store_v2;
+namespace blood.store_v2
 
 /// A cold page is a host demand, never an absence. Only an answered miss is absent.
 pub fn source_fault(d: Demand) -> blood_core.SourceFault {
@@ -27,13 +27,13 @@ priv const CANDIDATE_BUCKET_TAG: blood_core.ContentDigest = blood_core.ContentDi
 }
 
 @inline
-fn pack_def_id(id: blood_core.DefId, mut dst: [u8]) -> u64 {
+priv fn pack_def_id(id: blood_core.DefId, mut dst: [u8]) -> u64 {
     let n = bind.put_u64_varint(mut dst, 0, id.hi)
     n + bind.put_u64_varint(mut dst, n, id.lo)
 }
 
 @inline
-fn pack_digest(h: blood_core.ContentDigest, mut dst: [u8]) -> u64 {
+priv fn pack_digest(h: blood_core.ContentDigest, mut dst: [u8]) -> u64 {
     let n = bind.put_u64_varint(mut dst, 0, h.a)
     n += bind.put_u64_varint(mut dst, n, h.b)
     n += bind.put_u64_varint(mut dst, n, h.c)
@@ -45,9 +45,89 @@ pub fn membership(assets: bool) -> blood_core.InputKey {
     blood_core.InputKey { subject: .Root(root), kind: .Membership }
 }
 
+/// Collect deduplicated non-zero child digests from one level of resident, canonical directory
+/// pages via [[patch_dir_page]], preserving first-seen order. Uses [[std.BTreeSet]] rather than an
+/// unseeded `Set` because link digests are not yet verified against child blobs, keeping the walk
+/// pure without hash-collision amplification. Zero nodes in `level` have no children; a zero child
+/// link is damage. Missing pages fail with their [[Demand]]; non-canonical non-zero directory
+/// pages fail `Demand { address: node, damaged: true }`.
+priv fn canonical_level_children(f: Forest, level: [blood_core.ContentDigest]) -> Vec<blood_core.ContentDigest> fails { Demand } {
+    let seen: std.BTreeSet<blood_core.ContentDigest> = std.BTreeSet.new()
+    let next: Vec<blood_core.ContentDigest> = []
+    for node in level {
+        let links = patch_dir_page(f, node)?
+        for link in links.view_of() {
+            if seen.insert(link.address) { next.push(link.address) }
+        }
+    }
+    next
+}
+
+/// Decode every non-zero definition form blob digest from one resident, canonical `definitions`
+/// leaf, returning the exact [[Demand]] (missing leaf address vs damaged or non-canonical payload
+/// on `leaf`) on failure so the parallel worker path preserves failure fidelity.
+priv fn leaf_definition_blobs(f: Forest, leaf: blood_core.ContentDigest) -> Result<Vec<blood_core.ContentDigest>, Demand> {
+    let cells = match (try patch_leaf_page(f, leaf)) {
+        .Ok(c) => c
+        .Err(d) => return .Err(d)
+    }
+    let out: Vec<blood_core.ContentDigest> = Vec.with_capacity(cells.len())
+    for cell in cells.view_of() {
+        let h = blood_core.unpacked<blood_core.ContentHash>(cell.value) ?? return .Err(Demand { address: leaf, damaged: true })
+        if !h.blob.is_zero() { out.push(h.blob) }
+    }
+    .Ok(move out)
+}
+
+/// Package-private helper collecting every non-zero definition form blob digest directly from
+/// `s.image.definitions` without diffing `bindings`, unpacking `DefName` strings, or sorting
+/// `DefEntry` rows. Validates every traversed non-zero directory page via
+/// [[canonical_level_children]] and every leaf via [[patch_leaf_page]], deduplicating child and
+/// leaf digests per level so shared DAG nodes are decoded once. Missing pages surface their exact
+/// `Demand { address }`; malformed or non-canonical pages surface
+/// `Demand { address, damaged: true }`.
+priv fn forest_definition_blobs(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.ContentDigest> fails { Demand } {
+    let root = s.image.definitions
+    if root.is_zero() { return [] }
+    let level: Vec<blood_core.ContentDigest> = [root]
+    for _ in 0..TREE_DEPTH {
+        level = canonical_level_children(f, level.view_of())?
+    }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    if width > 1 && level.len() >= 32 {
+        let parts: Vec<Result<Vec<blood_core.ContentDigest>, Demand>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(level.view_of(), 8) { leaf => leaf_definition_blobs(f, leaf) }
+        }
+        let total = 0u64
+        for part in parts.view_of() {
+            match part {
+                .Ok(vs) => { total += vs.len() }
+                .Err(d) => fail d
+            }
+        }
+        let blobs: Vec<blood_core.ContentDigest> = Vec.with_capacity(total)
+        for part in move parts {
+            match move part {
+                .Ok(vs) => blobs.append_move(move vs)
+                .Err(d) => fail d
+            }
+        }
+        return move blobs
+    }
+    let blobs: Vec<blood_core.ContentDigest> = []
+    for leaf in level.view_of() {
+        match leaf_definition_blobs(f, leaf) {
+            .Ok(vs) => blobs.append_move(move vs)
+            .Err(d) => fail d
+        }
+    }
+    move blobs
+}
+
 pub fn Forest.entries(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.DefEntry> fails { Demand } {
-    let content = Map.new<blood_core.DefId, blood_core.ContentHash>()
-    for d in f.diff(blood_core.ContentDigest.zero(), s.image.definitions)? {
+    let defs = f.diff(blood_core.ContentDigest.zero(), s.image.definitions)?
+    let content = Map.with_capacity<blood_core.DefId, blood_core.ContentHash>(defs.len())
+    for d in move defs {
         let .Some(raw) = d.new else { fail damaged() }
         content.insert(unpack<blood_core.DefId>(d.key)?, unpack<blood_core.ContentHash>(raw)?)
     }
@@ -140,16 +220,24 @@ pub fn Forest.read(f: Forest, s: blood_core.Snapshot, key: blood_core.InputKey) 
             let klen = pack_def_id(id, mut buf)
             let k = buf[0..klen]
             if key.kind is .Binding {
-                let .Some(leaf) = f.route_leaf(.Bindings, s.image.bindings, route(k))? else { return absent }
+                let rk = route(k)
+                let br = s.image.bindings
+                let .Some(leaf) = f.route_leaf(.Bindings, br, rk)? else { return absent }
                 let raw = f.bytes(leaf)?
-                let .Some((start, end)) = leaf_range(raw, k) ?? fail damaged() else { return absent }
-                return blood_core.Input { bytes: .Some(raw[start..end]), stability: .Sealed }
+                let .Some((lo, hi)) = forest_slot_range(f, .Bindings, br, rk, raw, k)? else {
+                    return absent
+                }
+                return blood_core.Input { bytes: .Some(raw[lo..hi]), stability: .Sealed }
             }
             if !(key.kind is .Form) { fail blood_core.SourceFault.Unavailable }
-            let .Some(leaf) = f.route_leaf(.Definitions, s.image.definitions, route(k))? else { return absent }
+            let rk = route(k)
+            let dr = s.image.definitions
+            let .Some(leaf) = f.route_leaf(.Definitions, dr, rk)? else { return absent }
             let raw = f.bytes(leaf)?
-            let .Some((start, end)) = leaf_range(raw, k) ?? fail damaged() else { return absent }
-            let h = unpack<blood_core.ContentHash>(raw[start..end])?
+            let .Some((lo, hi)) = forest_slot_range(f, .Definitions, dr, rk, raw, k)? else {
+                return absent
+            }
+            let h = unpack<blood_core.ContentHash>(raw[lo..hi])?
             return blood_core.Input { bytes: .Some(f.bytes(h.blob)?), stability: .Sealed }
         }
         .Asset(h) => {
@@ -157,10 +245,14 @@ pub fn Forest.read(f: Forest, s: blood_core.Snapshot, key: blood_core.InputKey) 
             let buf: [u8; 40] = [0u8; 40]
             let klen = pack_digest(h, mut buf)
             let k = buf[0..klen]
-            let .Some(leaf) = f.route_leaf(.Assets, s.image.assets, route(k))? else { return absent }
+            let rk = route(k)
+            let ar = s.image.assets
+            let .Some(leaf) = f.route_leaf(.Assets, ar, rk)? else { return absent }
             let raw = f.bytes(leaf)?
-            let .Some((start, end)) = leaf_range(raw, k) ?? fail damaged() else { return absent }
-            let row = unpack<blood_core.AssetEntry>(raw[start..end])?
+            let .Some((lo, hi)) = forest_slot_range(f, .Assets, ar, rk, raw, k)? else {
+                return absent
+            }
+            let row = unpack<blood_core.AssetEntry>(raw[lo..hi])?
             let addr = if key.kind is .AssetBytes { row.blob } else { blood_core.blob_id(blood_core.packed(row.spec)) }
             return blood_core.Input { bytes: .Some(f.bytes(addr)?), stability: row.spec.stability }
         }
@@ -177,10 +269,13 @@ pub fn Forest.read(f: Forest, s: blood_core.Snapshot, key: blood_core.InputKey) 
             let buf: [u8; 40] = [0u8; 40]
             let klen = pack_digest(h, mut buf)
             let k = buf[0..klen]
-            let .Some(leaf) = f.route_leaf(slot, root, route(k))? else { return absent }
+            let rk = route(k)
+            let .Some(leaf) = f.route_leaf(slot, root, rk)? else { return absent }
             let raw = f.bytes(leaf)?
-            let .Some((start, end)) = leaf_range(raw, k) ?? fail damaged() else { return absent }
-            return blood_core.Input { bytes: .Some(raw[start..end]), stability: .Sealed }
+            let .Some((lo, hi)) = forest_slot_range(f, slot, root, rk, raw, k)? else {
+                return absent
+            }
+            return blood_core.Input { bytes: .Some(raw[lo..hi]), stability: .Sealed }
         }
         .Root(_) => {
             let ix = f.indexes(s)?

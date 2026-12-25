@@ -418,7 +418,7 @@ test "sg_join: folds Deref and slice cycles while preserving handles, caps depth
     assert rj.reads[0] == [blood.ParamPath { input: 0, steps: cut.clone() }]
     assert rj.origins[0] == [[blood.ParamPath { input: 0, steps: cut.clone() }]]
     assert rj.result_origins[0].len() == 1 && rj.result_origins[0][0].out_steps == cut
-    assert rj.result_origins[0][0].sources == [blood.OriginSource.Storage { input: 0, steps: cut.clone() }]
+    assert rj.result_origins[0][0].sources == [.Storage { input: 0, steps: cut.clone() }, .Held { input: 0, steps: cut.clone() }]
     assert rj.escapes.len() == 1 && rj.escapes[0].into_steps == [sw_f(0), sw_e(), sw_d()]
     assert rj.escapes[0].sources == [blood.OriginSource.Held { input: 0, steps: cut }]
     let rj2 = sg_join(g_ret, env_sl, rj, rn, false, true, mut ws_r)
@@ -1225,6 +1225,87 @@ test "sg_join: escape collapse and per-bucket source cap are order-, batch-, and
     flow_path_add_bit(dcw, mut cur_syn.origins, h_out, l_ho)
     flow_store_backing_at(pcw.cfg, dcw, loans, mut cur_syn, vh_p, [1u64 << l_val], true, FrameStoreKind.EscapeDeposit)
     assert own_bit(flow_path_words(dcw, cur_syn.origins, out_p, true), 0, l_val)
+}
+
+test "widening and collapsing Storage emits companion Held" {
+    let collapsed: Vec<blood.OriginSource> = [.Storage { input: 0, steps: [sw_f(1)] }]
+    sg_collapse_sources(mut collapsed)
+    assert collapsed == [
+        .Storage { input: 0, steps: [] },
+        .Held { input: 0, steps: [] },
+    ]
+    let root_only: Vec<blood.OriginSource> = [.Storage { input: 0, steps: [] }]
+    sg_collapse_sources(mut root_only)
+    assert root_only == [.Storage { input: 0, steps: [] }]
+
+    // Per-bucket cap collapse emits the root's companion Held while leaving other buckets exact.
+    let over_bucket: Vec<blood.OriginSource> = []
+    for k in 0..=MAX_VIEW_PATHS {
+        over_bucket.push(.Storage { input: 0, steps: [sw_f(k.to_u32())] })
+    }
+    over_bucket.push(.Storage { input: 1, steps: [sw_f(0)] })
+    let over_flow = sg_collapse_sources_capped(mut over_bucket)
+    assert !over_flow
+    assert over_bucket.len() == 3
+    assert over_bucket.contains(.Storage { input: 0, steps: [] })
+    assert over_bucket.contains(.Held { input: 0, steps: [] })
+    assert over_bucket.contains(.Storage { input: 1, steps: [sw_f(0)] })
+    assert !over_bucket.contains(.Held { input: 1, steps: [] })
+    assert !over_bucket.contains(.Held { input: 1, steps: [sw_f(0)] })
+
+    // The companion Held root is one more distinct bucket, pushing a full Storage range over cap.
+    let full_storage: Vec<blood.OriginSource> = []
+    for k in 0..=MAX_VIEW_PATHS {
+        full_storage.push(.Storage { input: 0, steps: [sw_f(k.to_u32())] })
+    }
+    for k in 1..MAX_VIEW_PATHS {
+        full_storage.push(.Storage { input: k.to_u32(), steps: [sw_f(0)] })
+    }
+    assert sg_collapse_sources_capped(mut full_storage)
+
+    // Widening a recursive Storage path emits both the shortened Storage and its Held companion;
+    // an already-exact path emits no Held.
+    let rec_src = "struct Node { next: [Node], s: [u64] }\nfn find(mut n: Node, d: u64) -> [u64] { if d == 0 { n.next[0].s } else { find(mut n.next[0], d - 1) } }\n"
+    let rp = compile_probe_closed("${STRICT_STD}${P0_STD}${rec_src}", ".find")?
+    let memo_w = type_memo_new()
+    let deep_srcs: Vec<blood.OriginSource> = [.Storage { input: 0, steps: [sw_f(0), sw_e(), sw_f(0), sw_e(), sw_f(1)] }]
+    let (widened_srcs, widened) = sg_widen_sources(rp.cfg, rp.env, mut memo_w, deep_srcs, 300)
+    assert widened
+    assert widened_srcs.len() == 2
+    assert widened_srcs.contains(.Storage { input: 0, steps: [sw_f(0), sw_e()] })
+    assert widened_srcs.contains(.Held { input: 0, steps: [sw_f(0), sw_e()] })
+    let memo_exact = type_memo_new()
+    let exact_srcs: Vec<blood.OriginSource> = [.Storage { input: 0, steps: [sw_f(0), sw_e()] }]
+    let (still_exact, exact_widened) = sg_widen_sources(rp.cfg, rp.env, mut memo_exact, exact_srcs, 300)
+    assert !exact_widened
+    assert still_exact == [.Storage { input: 0, steps: [sw_f(0), sw_e()] }]
+
+    // Closed SCC widening on `rec_src` emits the shortened `Held` prefix (not only `.s`).
+    let rec_sig = sw_solve_sig(rec_src, ".find")?
+    assert rec_sig.result_origins[0].len() == 1
+    assert rec_sig.result_origins[0][0].sources == [
+        .Storage { input: 0, steps: [sw_f(0), sw_e()] },
+        .Held { input: 0, steps: [sw_f(0), sw_e()] },
+    ]
+
+    // Isolate `sg_widen_sources_in` on a single deep `Storage` path (so `sg_canonicalize_storage`
+    // cannot mask a missing companion `Held` via a shorter sibling), and verify the widened
+    // signature keeps an inner read-only slice visible end to end.
+    let scc_src = "struct NodeV { next: std.Vec<NodeV>, s: [u64] }\nfn find(mut n: NodeV, d: u64) -> [u64] { if d == 0 { n.next.items[0].s } else { find(mut n.next.items[0], d - 1) } }\nfn bad(r: [u64], mut m1: [u64], mut m2: [u64]) { let leaf = NodeV { next: std.Vec.new<NodeV>(), s: r }; let lv = std.Vec.new<NodeV>(); std.Vec.push<NodeV>(mut lv, move leaf); let mid = NodeV { next: move lv, s: m1 }; let mv = std.Vec.new<NodeV>(); std.Vec.push<NodeV>(mut mv, move mid); let root = NodeV { next: move mv, s: m2 }; let w = find(mut root, 1); w[0] = 99 }\nfn ok(mut m0: [u64], mut m1: [u64], mut m2: [u64]) { let leaf = NodeV { next: std.Vec.new<NodeV>(), s: m0 }; let lv = std.Vec.new<NodeV>(); std.Vec.push<NodeV>(mut lv, move leaf); let mid = NodeV { next: move lv, s: m1 }; let mv = std.Vec.new<NodeV>(); std.Vec.push<NodeV>(mut mv, move mid); let root = NodeV { next: move mv, s: m2 }; let w = find(mut root, 1); w[0] = 99 }\n"
+    let fp = compile_probe_closed("${STRICT_STD}${P0_STD}${scc_src}", ".find")?
+    let memo_v = type_memo_new()
+    let (ws_v, widened_v) = sg_widen_sources(fp.cfg, fp.env, mut memo_v, [.Storage { input: 0, steps: [sw_f(0), sw_f(0), sw_e(), sw_f(0), sw_f(0), sw_e(), sw_f(1)] }], 300)
+    assert widened_v
+    assert ws_v == [
+        .Storage { input: 0, steps: [sw_f(0), sw_f(0), sw_e()] },
+        .Held { input: 0, steps: [sw_f(0), sw_f(0), sw_e()] },
+    ]
+    let sig_w = empty_sig(2)
+    sig_w.result_origins[0] = [blood.ResultOrigin { out_steps: [], kind: .Mut, sources: ws_v }]
+    assert sw_check_with_sig(scc_src, sig_w, ".bad")? == "cannot_mutate_immutable_borrow"
+    assert sw_check_with_sig(scc_src, sig_w, ".ok")? == "accepted"
+    assert sw_call_with_sig(scc_src, ".find", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert sw_call_with_sig(scc_src, ".find", ".ok")? == "accepted"
 }
 
 test "R4 P0-1/P0-2: synth_trunc expands folded lenders and 1-Element paths past recursive-nominal cuts" {
@@ -4160,4 +4241,158 @@ test "p5d sg_join_can_skip_inactive and flow_record_call_effects reads_done dedu
     assert cs.transient.contains(0u32) && !cs.transient.contains(1u32)
     assert !cs.transient.contains(2u32) && !cs.transient.contains(3u32) && !cs.transient.contains(4u32)
     assert cs.hash.eq(sig_hash(cs))
+}
+
+test "recursive delegating provide is rejected while bounded and replacing provides pass" {
+    let hdr = """
+namespace app
+trait Marker {}
+service Io { fn put(x: u64) }
+service Other { fn ping(x: u64) }
+layer Io.Live: Io { fn put(x: u64) { let _ = x } }
+layer Io.Alt: Io { fn put(x: u64) { let _ = x } }
+layer Io.Wrap(tag: u64): Io needs { Io } { fn put(x: u64) { Io.put(x + tag) } }
+layer Io.Plain: Io needs { Io } { fn put(x: u64) { Io.put(x + 1) } }
+layer Io.FromOther: Io needs { Other } { fn put(x: u64) { Other.ping(x) } }
+fn leaf(x: u64) needs { Io } { Io.put(x) }
+fn run(f: () -> ()) { f() }
+"""
+    let direct = """
+fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Wrap(n) } { rec(n - 1) } } }
+"""
+    let plain = "fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Plain } { rec(n - 1) } } }"
+    let gen = """
+fn rec<T: Marker, U>(n: u64, x: T, y: U) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { rec<T, U>(n - 1, x, y) } }
+}
+"""
+    let clos = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { run({ => rec(n - 1) }) } }
+}
+"""
+    let replace = "fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Alt } { rec(n - 1) } } }"
+    let fresh = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Live, Io.Wrap(n) } { rec(n - 1) } }
+}
+"""
+    let acyclic = """
+fn rec(n: u64) needs { Io, Other } {
+    if n > 0 { provide { Io.FromOther } { rec(n - 1) } }
+}
+"""
+    let outer = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { leaf(n) }; rec(n - 1) }
+}
+"""
+    for src in [direct, plain, gen, clos] {
+        assert sw_scc("${hdr}${src}", ".rec")? == "provider_cycle"
+    }
+    for src in [replace, fresh, acyclic, outer] {
+        assert sw_scc("${hdr}${src}", ".rec")? == "accepted"
+    }
+}
+
+test "wrapped evidence walk stays linear on a shared diamond DAG" {
+    let evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+    ]
+    for i in 2..42 {
+        let inner: Vec<blood.EvidenceId> = [blood.Ordinal.of(i - 1), blood.Ordinal.of(i - 2)]
+        evs.push(.Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner })
+    }
+    let scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(evs, 41, 0, mut scratch)
+    assert scratch.cache.len() == 40
+    for i in 2..42 { collect_wrapped_bounds(evs, i, 0, mut scratch) }
+    assert scratch.cache.len() == 40
+    let .Some(hits) = scratch.cache.get_view(41) else { assert false; return }
+    assert hits.len() == 2
+    // Shortest path wins even when a deeper branch appears in an earlier child slot.
+    let short_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl { slot: blood.SlotPath { slots: [2] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl {
+            slot: blood.SlotPath { slots: [3] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(3)],
+        },
+    ]
+    let short_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(short_evs, 4, 0, mut short_scratch)
+    if short_scratch.cache.get_view(4) is .Some(short_hits) {
+        let view = short_hits.view_of()
+        assert view.len() == 1
+        assert view[0].dist == 2
+        assert view[0].parent == 3
+    } else {
+        assert false
+    }
+    // Malformed cyclic tables terminate without poisoning `cache` for cycle-dependent nodes.
+    let cyc_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+        .Impl {
+            slot: blood.SlotPath { slots: [0] },
+            args: [],
+            inner: [blood.Ordinal.of(3), blood.Ordinal.of(0)],
+        },
+        .Impl {
+            slot: blood.SlotPath { slots: [1] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(1)],
+        },
+    ]
+    let cyc_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(cyc_evs, 2, 0, mut cyc_scratch)
+    assert !cyc_scratch.cache.contains(2)
+    assert !cyc_scratch.cache.contains(3)
+    if cyc_scratch.cycle_done.get_view(2) is .Some(cyc_a) {
+        assert cyc_a.len() == 2
+    } else {
+        assert false
+    }
+    collect_wrapped_bounds(cyc_evs, 3, 0, mut cyc_scratch)
+    if cyc_scratch.cycle_done.get_view(3) is .Some(cyc_b) {
+        assert cyc_b.len() == 2
+    } else {
+        assert false
+    }
+    // Equal-distance ties preserve earlier child order (matching BFS), and changing `src_generics`
+    // invalidates the memoized entries.
+    let tie_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+        .Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl { slot: blood.SlotPath { slots: [2] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl {
+            slot: blood.SlotPath { slots: [3] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(3), blood.Ordinal.of(4)],
+        },
+    ]
+    let tie_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(tie_evs, 5, 0, mut tie_scratch)
+    if tie_scratch.cache.get_view(5) is .Some(tie_hits) {
+        let view = tie_hits.view_of()
+        assert view.len() == 2
+        assert view[0].need == 1
+        assert view[0].parent == 2
+        assert view[1].need == 0
+        assert view[1].parent == 3
+    } else {
+        assert false
+    }
+    collect_wrapped_bounds(tie_evs, 3, 1, mut tie_scratch)
+    if tie_scratch.cache.get_view(3) is .Some(shifted) {
+        assert shifted.len() == 0
+    } else {
+        assert false
+    }
 }

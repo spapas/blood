@@ -1224,6 +1224,8 @@ test "codesign signs ad hoc and verifies every field" {
     assert signed.signature.pages == 1
     assert signed.signature.datasize == 20 + 88 + 17 + 32
     assert signed.image.len() == 0x480 + signed.signature.datasize
+    let flags_off: u64 = 0x480 + CS_SUPERBLOB_HEADER_LEN + CS_CD_FLAGS_OFF
+    assert u32_be(signed.image.view_of(), flags_off) == .Some(CS_ADHOC | CS_LINKER_SIGNED)
     let verified: VerifiedSignature = verify_adhoc(signed.image.view_of()) ?? (fail TestError.Bad)
     assert verified.identifier == "com.example.tool"
     assert verified.pages == 1
@@ -1879,8 +1881,16 @@ test "x86 scanner counts a truncated prefix as undecodable" {
     let scan: IsaScan = scan_x86_64(b"\xc5")
     assert scan.hits.len() == 0
     assert scan.undecodable == 1
+    assert !is_baseline_compatible(scan)
     let evex: IsaScan = scan_x86_64(b"\x62\xf1")
+    assert evex.hits.len() == 0
     assert evex.undecodable == 1
+    assert !is_baseline_compatible(evex)
+    let mixed = scan_x86_64(b"\x90\xc5")
+    assert mixed.instructions == 1
+    assert mixed.hits.len() == 0
+    assert mixed.undecodable == 1
+    assert !is_baseline_compatible(mixed)
 }
 
 /// In 64-bit mode a VEX prefix with `~R`/`~X` at zero names r8..15 and ymm8..15, so those forms are
@@ -2528,6 +2538,73 @@ test "x86 scanner classifies prefix-dependent SSE3 two-byte opcodes" {
     assert decode_instruction(b"\xf2\x0f\x7c", 0).len == 0
     let trunc: IsaScan = scan_x86_64(b"\xf2\x0f\x7c")
     assert trunc.instructions == 0 && trunc.undecodable == 3 && trunc.hits.len() == 0
+    assert !is_baseline_compatible(trunc)
+}
+
+/// SSE4a `EXTRQ`/`INSERTQ` on `66`/`F2 0F 78` carry two `imm8` operands, `66`/`F2 0F 79` are
+/// register-only without immediates, and both report `LegacyExt` while `NP`/`F3` and memory
+/// ModRM forms stay 0-immediate.
+test "x86 scanner decodes SSE4a EXTRQ and INSERTQ lengths and flags LegacyExt" {
+    // 66 0F 78 C0 04 02 = extrq $2, $4, %xmm0 (6 bytes).
+    let extrq_immediate = decode_instruction(b"\x66\x0f\x78\xc0\x04\x02", 0)
+    assert extrq_immediate.len == 6
+    assert extrq_immediate.kind is .Some(.LegacyExt)
+    assert extrq_immediate.opcode == 0x78
+
+    // F2 0F 78 C1 04 02 = insertq $2, $4, %xmm1, %xmm0 (6 bytes); F2 overrides 66.
+    let insertq_immediate = decode_instruction(b"\xf2\x0f\x78\xc1\x04\x02", 0)
+    assert insertq_immediate.len == 6
+    assert insertq_immediate.kind is .Some(.LegacyExt)
+    assert insertq_immediate.opcode == 0x78
+    let insertq_66_f2 = decode_instruction(b"\x66\xf2\x0f\x78\xc1\x04\x02", 0)
+    assert insertq_66_f2.len == 7
+    assert insertq_66_f2.kind is .Some(.LegacyExt)
+
+    // Register-only 0F 79 forms take no immediates.
+    let extrq_register = decode_instruction(b"\x66\x0f\x79\xc1", 0)
+    assert extrq_register.len == 4
+    assert extrq_register.kind is .Some(.LegacyExt)
+    assert extrq_register.opcode == 0x79
+    let insertq_register = decode_instruction(b"\xf2\x0f\x79\xc1", 0)
+    assert insertq_register.len == 4
+    assert insertq_register.kind is .Some(.LegacyExt)
+    assert insertq_register.opcode == 0x79
+
+    // Trailing imm8 bytes must not be decoded as a separate VEX opcode or swallow a following ret.
+    let with_vex_immediate = scan_x86_64(b"\x66\x0f\x78\xc0\xc5\xf8\xc3")
+    assert with_vex_immediate.instructions == 2
+    assert with_vex_immediate.undecodable == 0
+    assert with_vex_immediate.hits.len() == 1
+    assert with_vex_immediate.hits[0].kind is .LegacyExt
+    assert !is_baseline_compatible(with_vex_immediate)
+
+    // Truncated EXTRQ/INSERTQ (missing one or both imm8 bytes) are undecodable and not baseline.
+    assert decode_instruction(b"\x66\x0f\x78\xc0", 0).len == 0
+    assert decode_instruction(b"\x66\x0f\x78\xc0\x04", 0).len == 0
+    assert decode_instruction(b"\xf2\x0f\x78\xc1\x04", 0).len == 0
+    let truncated_extrq = scan_x86_64(b"\x66\x0f\x78\xc0")
+    assert truncated_extrq.undecodable == 1
+    assert !is_baseline_compatible(truncated_extrq)
+    let truncated_insertq = scan_x86_64(b"\xf2\x0f\x78\xc1\x04")
+    assert truncated_insertq.undecodable == 2
+    assert !is_baseline_compatible(truncated_insertq)
+
+    // NP (VMREAD/VMWRITE), F3 (including F3 overriding 66), and memory ModRM stay 0-immediate.
+    let vmread = decode_instruction(b"\x0f\x78\xc0", 0)
+    assert vmread.len == 3
+    assert vmread.kind is .None
+    let vmwrite = decode_instruction(b"\x0f\x79\xc0", 0)
+    assert vmwrite.len == 3
+    assert vmwrite.kind is .None
+    let f3_override = decode_instruction(b"\x66\xf3\x0f\x78\xc0", 0)
+    assert f3_override.len == 5
+    assert f3_override.kind is .None
+    let memory_form = decode_instruction(b"\x66\x0f\x78\x00\x04\x02", 0)
+    assert memory_form.len == 4
+    assert memory_form.kind is .None
+    let memory_form_79 = decode_instruction(b"\x66\x0f\x79\x00", 0)
+    assert memory_form_79.len == 4
+    assert memory_form_79.kind is .None
 }
 
 /// PE RVAs use virtual_size (falling back to raw size only when it is zero), so a section's
@@ -3028,8 +3105,6 @@ test "codesign accepts trailing NUL padding and rejects non-NUL or invalid Super
     set_u32_le(mut padded, sig_cmd + LINKEDIT_DATA_DATASIZE_OFF, datasize.to_u32())
     let linkedit_size: u64 = dataoff + datasize - 0x400
     set_u64_le(mut padded, linkedit_cmd + SEGMENT64_FILESIZE_OFF, linkedit_size)
-    // Match Apple `ld` (`CS_LINKER_SIGNED | CS_ADHOC`).
-    set_u32_be(mut padded, cd + CS_CD_FLAGS_OFF, 0x0002_0002u32)
     refresh_fixture_page0(mut padded, dataoff, slot)
     let verified: VerifiedSignature = verify_adhoc(padded.view_of()) ?? (fail TestError.Bad)
     assert verified.dataoff == dataoff

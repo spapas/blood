@@ -413,6 +413,18 @@ pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
     }
 }
 
+/// Whether two [[RetAbi]] values agree across linked units: `Sret` carries each unit's own `ty`
+/// id, so structurally equal aggregates over non-deduping nodes (`View`, `Mut`, `Fn`, `Closure`)
+/// compare via [[same_bir_ty]] alongside `(size, align)` while register variants compare by value.
+pub fn ret_abi_matches(m: BirModule, a: RetAbi, b: RetAbi) -> bool {
+    match a {
+        .Sret { ty: at, size: asz, align: aal } =>
+            b is .Sret { ty: bt, size: bsz, align: bal } && asz == bsz && aal == bal && same_bir_ty(m, at, bt)
+        .Coerced => b is .Coerced
+        .Scalar { value: av } => b is .Scalar { value: bv } && av == bv
+    }
+}
+
 /// The `{ i64, .. }` words — or bare scalar for a single-field scalar newtype — a plain or
 /// single-field `@repr(transparent)` aggregate passes and returns in under `fastcc`, in place of
 /// `%__sret` and a moved pointer: a struct with no `@align` (and `Default` repr, or single-field
@@ -551,90 +563,286 @@ pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
     RetAbi.Sret { ty, size: sa.size, align: sa.align }
 }
 
-/// Outcome of one [[compiler.interior_mut_walk]] or [[compiler.type_carries_pointer_walk]] step:
-/// - `Clean`: reaches no `@interior_mut` or fail-closed row and did not touch any `seen` node, so
-///   the type is safe to cache as `MemoCell.No` immediately.
+/// Outcome of one [[compiler.type_pred_walk]] step:
+/// - `Clean`: reaches no witness or fail-closed row and did not touch any `seen` node, so the type
+///   is safe to cache as `MemoCell.No` immediately.
 /// - `Defer`: found no witness, but hit a `seen` node (an active ancestor or an earlier deferred
 ///   node), so the answer may still turn `true` once a later field of that cycle is visited; only
 ///   the root call flushes `seen` to `MemoCell.No` if the whole walk ends without `Yes`.
-/// - `Yes`: reaches an `@interior_mut` or fail-closed row; cached as `MemoCell.Yes` immediately.
+/// - `Yes`: reaches a witness or fail-closed row; cached as `MemoCell.Yes` immediately.
 @derive(Copy)
 priv enum InteriorMutWalk { Clean, Defer, Yes }
 
-@inline priv fn interior_mut_leaf(t: BirTypeNode) -> Option<bool> {
+/// Fail-closed existential predicate over `BirTypeNode` shared by `interior_mut`,
+/// `inline_interior_mut_*`, and `ty_carries_ptr` / `type_carries_pointer`.
+@derive(Copy, Eq)
+priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr }
+
+/// How [[compiler.type_pred_walk]] interacts with per-type `MemoCell` caches.
+@derive(Copy, Eq)
+priv enum PredCacheMode {
+    /// Read cached answers from `memo` without writing.
+    Read,
+    /// Read only cached `No` from `memo` (non-empty caller `seen` may block a cached `Yes`).
+    ReadNoOnly,
+    /// Read and write the swapped-out `PredState.cache` (`memo.has_mut` or `memo.carries_ptr`).
+    Write,
+}
+
+/// Visited-set and optional swapped-out cache state for [[compiler.type_pred_walk]].
+/// `use_scratch` reuses a swapped-out `memo.val_parent` (always reset to `u32.MAX` before swapping
+/// back); otherwise `ids` + `spill` provide a local lazy `SpillU32Set` overlay.
+priv struct PredState {
+    priv ids: Vec<u32> = [],
+    priv spill: SpillU32Set = SpillU32Set {},
+    priv scratch: LazyBuf<u32> = LazyBuf.new(),
+    priv cache: LazyBuf<MemoCell> = LazyBuf.new(),
+    priv mode: PredCacheMode = .Read,
+    priv use_scratch: bool = false,
+}
+
+/// Immediate answer for leaves, indirections, and (for `InlineMut`) zero-length arrays, or
+/// `Option.None` for nodes that must descend into children. Exhaustive over `BirTypeNode`.
+@inline priv fn type_pred_leaf(t: BirTypeNode, pred: TypePred) -> Option<bool> {
     match t {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } => Option.Some(false)
-        BirTypeNode.RuntimeCell { .. } => Option.Some(true)
-        _ => Option.None
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
+        | BirTypeNode.Simd { .. } => .Some(false)
+        BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } =>
+            .Some(pred is .CarriesPtr)
+        BirTypeNode.RuntimeCell { .. } => match pred {
+            .InlineMut(cells) => .Some(cells is InlineRuntimeCell.Include)
+            .InteriorMut | .CarriesPtr => .Some(true)
+        }
+        // A `Mut` borrow is the address of the `T` it lends, so it is a pointer for any `T`.
+        BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
+        | BirTypeNode.Mut { .. } => match pred {
+            .InteriorMut => .None
+            .InlineMut(_) => .Some(false)
+            .CarriesPtr => .Some(true)
+        }
+        BirTypeNode.Array { len: 0u32, .. } =>
+            if pred is .InlineMut(_) { .Some(false) } else { .None }
+        BirTypeNode.Array { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Struct { .. }
+        | BirTypeNode.Enum { .. } => .None
     }
 }
 
-@inline priv fn interior_mut_known(m: BirModule, memo: AbiMemo, ty: u32) -> Option<bool> {
+@inline priv fn type_pred_memo_get(memo: AbiMemo, slot: u64, pred: TypePred) -> Option<bool> {
+    match pred {
+        .InteriorMut => memo_get(memo.has_mut, slot)
+        .CarriesPtr => memo_get(memo.carries_ptr, slot)
+        .InlineMut(cells) => {
+            if inline_mut_get(memo, slot, cells) is .Some(v) { return .Some(v) }
+            if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
+        }
+    }
+}
+
+/// Known `pred` answer for `ty` without descending into uncached aggregates; out-of-range type ids
+/// fail closed (`true`).
+@inline priv fn type_pred_known(
+    m: BirModule, memo: AbiMemo, ty: u32, pred: TypePred,
+) -> Option<bool> {
     let slot = ty.to_u64()
-    if slot >= m.types.len() { return Option.Some(true) }
-    if interior_mut_leaf(m.types[slot]) is Option.Some(v) { return Option.Some(v) }
-    memo_get(memo.has_mut, slot)
+    if slot >= m.types.len() { return .Some(true) }
+    if type_pred_leaf(m.types[slot], pred) is .Some(v) { return .Some(v) }
+    type_pred_memo_get(memo, slot, pred)
 }
 
 /// Left-to-right 1-level check; stops at the first uncached child (`Option.None`) so the full
 /// DFS still caches earlier clean subtrees beside a later cached-dirty sibling.
-priv fn interior_mut_flat(m: BirModule, memo: AbiMemo, slot: u64) -> Option<bool> {
+priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -> Option<bool> {
+    if type_pred_leaf(m.types[slot], pred) is .Some(v) { return .Some(v) }
     match m.types[slot] {
-        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
-            Option.None => Option.Some(true)
-            Option.Some(row) => if m.structs[row.to_u64()].interior_mut {
-                Option.Some(true)
-            } else {
-                for f in m.structs[row.to_u64()].fields {
-                    match interior_mut_known(m, memo, f.ty) {
-                        Option.Some(true) => break Option.Some(true)
-                        Option.Some(false) => ()
-                        Option.None => break Option.None
-                    }
-                } else { Option.Some(false) }
+        BirTypeNode.Struct { def } => {
+            let row = memo_struct_row(memo, def) ?? return .Some(true)
+            let s = m.structs[row.to_u64()]
+            if !(pred is .CarriesPtr) && s.interior_mut { return .Some(true) }
+            for f in s.fields {
+                let k = type_pred_known(m, memo, f.ty, pred)
+                if !(k is .Some(false)) { return k }
             }
+            .Some(false)
         }
-        BirTypeNode.Tuple { items } => for t in items {
-            match interior_mut_known(m, memo, t) {
-                Option.Some(true) => break Option.Some(true)
-                Option.Some(false) => ()
-                Option.None => break Option.None
-            }
-        } else { Option.Some(false) }
-        BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
-        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } => interior_mut_known(m, memo, elem)
-        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
-            Option.None => Option.Some(true)
-            Option.Some(row) => if m.enums[row.to_u64()].variants.len() == 0 { Option.Some(false) } else {
-                let out: Option<bool> = Option.Some(false)
-                for v in m.enums[row.to_u64()].variants {
-                    for f in v.fields {
-                        match interior_mut_known(m, memo, f.ty) {
-                            Option.Some(false) => ()
-                            other => { out = other; break }
-                        }
-                    }
-                    if !(out is Option.Some(false)) { break }
+        BirTypeNode.Enum { def } => {
+            let row = memo_enum_row(memo, def) ?? return .Some(true)
+            let e = m.enums[row.to_u64()]
+            if e.variants.len() == 0 { return .Some(false) }
+            if (pred is .CarriesPtr) && has_cells(e, m) { return .Some(true) }
+            for i in 0..e.variants.len() {
+                if (pred is .InlineMut(_)) && is_cell(e, m, i.to_u32()) { continue }
+                for f in e.variants[i].fields {
+                    let k = type_pred_known(m, memo, f.ty, pred)
+                    if !(k is .Some(false)) { return k }
                 }
-                out
             }
+            .Some(false)
         }
-        _ => Option.None
+        BirTypeNode.Tuple { items } => {
+            for t in items {
+                let k = type_pred_known(m, memo, t, pred)
+                if !(k is .Some(false)) { return k }
+            }
+            .Some(false)
+        }
+        BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
+        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } =>
+            type_pred_known(m, memo, elem, pred)
+        // Handled by `type_pred_leaf` above.
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
+        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
+        | BirTypeNode.RuntimeCell { .. } => .None
     }
 }
 
-@inline priv fn interior_mut_push_seen(mut memo: AbiMemo, mut seen: Vec<u32>, ty: u32, slot: u64) {
-    seen.push(ty)
-    LazyBuf.set(mut memo.val_parent, slot, 1u32)
+@inline priv fn pred_seen_has(mut st: PredState, ty: u32, slot: u64) -> bool {
+    if !st.use_scratch { return spill_u32_has(st.ids, mut st.spill, ty) }
+    if slot < LazyBuf.len(st.scratch) {
+        LazyBuf.get(st.scratch, slot) != std.u32.MAX
+    } else {
+        has_index(st.ids, ty)
+    }
 }
 
-priv fn interior_mut_clear_seen(mut memo: AbiMemo, seen: Vec<u32>) {
-    for vi in 0..seen.len() { LazyBuf.set(mut memo.val_parent, seen.items.get(vi).to_u64(), std.u32.MAX) }
+@inline priv fn pred_seen_push(mut st: PredState, nt: u64, ty: u32, slot: u64) {
+    if !st.use_scratch { spill_u32_push(mut st.ids, mut st.spill, ty); return }
+    if LazyBuf.len(st.scratch) == 0u64 && st.ids.len() >= SPILL_U32_MIN {
+        LazyBuf.ensure(mut st.scratch, nt, std.u32.MAX)
+        for vi in 0..st.ids.len() {
+            LazyBuf.set(mut st.scratch, st.ids.items.get(vi).to_u64(), 1u32)
+        }
+    }
+    st.ids.push(ty)
+    LazyBuf.set(mut st.scratch, slot, 1u32)
 }
 
-priv fn interior_mut_record(mut memo: AbiMemo, slot: u64, yes: bool) {
-    LazyBuf.set(mut memo.has_mut, slot, memo_cell(yes))
+priv fn pred_seen_clear_scratch(mut st: PredState) {
+    if LazyBuf.len(st.scratch) == 0u64 { return }
+    for vi in 0..st.ids.len() {
+        LazyBuf.set(mut st.scratch, st.ids.items.get(vi).to_u64(), std.u32.MAX)
+    }
+}
+
+priv fn pred_flush_no(mut st: PredState) {
+    for vi in 0..st.ids.len() {
+        LazyBuf.set(mut st.cache, st.ids.items.get(vi).to_u64(), MemoCell.No)
+    }
+}
+
+priv fn type_pred_walk_fields(
+    m: BirModule, memo: AbiMemo, fields: Vec<BirField>, pred: TypePred, mut st: PredState,
+) -> InteriorMutWalk {
+    let out = InteriorMutWalk.Clean
+    for f in fields {
+        match type_pred_walk(m, memo, f.ty, pred, mut st) {
+            .Yes => return .Yes
+            .Defer => out = .Defer
+            .Clean => ()
+        }
+    }
+    out
+}
+
+/// Cycle-sound 3-state DFS for `pred`. Checks OOB, `type_pred_leaf`, and cached `MemoCell`s before
+/// touching `st`'s visited set; writes intermediate `Yes`/`No` cells only when `st.mode is .Write`.
+/// Infallible so callers swapping `memo` buffers into `st` always swap them back.
+priv fn type_pred_walk(
+    m: BirModule, memo: AbiMemo, ty: u32, pred: TypePred, mut st: PredState,
+) -> InteriorMutWalk {
+    let nt = m.types.len()
+    let slot = ty.to_u64()
+    if slot >= nt { return .Yes }
+    if type_pred_leaf(m.types[slot], pred) is .Some(v) { return if v { .Yes } else { .Clean } }
+    let cached = if st.mode is .Write { memo_get(st.cache, slot) }
+        else { type_pred_memo_get(memo, slot, pred) }
+    match cached {
+        .Some(false) => return .Clean
+        .Some(true) => if !(st.mode is .ReadNoOnly) { return .Yes }
+        .None => ()
+    }
+    if pred_seen_has(mut st, ty, slot) { return .Defer }
+    let mark = st.ids.len()
+    let res: InteriorMutWalk = match m.types[slot] {
+        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
+            .None => .Yes
+            .Some(row) => {
+                let s = m.structs[row.to_u64()]
+                if !(pred is .CarriesPtr) && s.interior_mut { .Yes }
+                else if s.fields.len() == 0 { .Clean }
+                else {
+                    pred_seen_push(mut st, nt, ty, slot)
+                    type_pred_walk_fields(m, memo, s.fields, pred, mut st)
+                }
+            }
+        }
+        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
+            .None => .Yes
+            .Some(row) => {
+                let e = m.enums[row.to_u64()]
+                if e.variants.len() == 0 { .Clean }
+                // A recursive variant is a headerless, uniquely owned heap cell
+                // (`@__blood_cell_alloc`), so the value is one pointer wide whatever its leaf
+                // fields hold: `enum List { Nil, Cons(u64, List) }` carries a heap pointer though
+                // every reachable field is a scalar. Answering by fields alone would miss that
+                // pointer and let a caller mark a borrowed cell view `noalias`.
+                else if (pred is .CarriesPtr) && has_cells(e, m) { .Yes }
+                else {
+                    pred_seen_push(mut st, nt, ty, slot)
+                    let out = InteriorMutWalk.Clean
+                    for i in 0..e.variants.len() {
+                        if (pred is .InlineMut(_)) && is_cell(e, m, i.to_u32()) { continue }
+                        match type_pred_walk_fields(m, memo, e.variants[i].fields, pred, mut st) {
+                            .Yes => { out = .Yes; break }
+                            .Defer => out = .Defer
+                            .Clean => ()
+                        }
+                    }
+                    out
+                }
+            }
+        }
+        BirTypeNode.Tuple { items } => if items.len() == 0 { .Clean } else {
+            pred_seen_push(mut st, nt, ty, slot)
+            let out = InteriorMutWalk.Clean
+            for t in items {
+                match type_pred_walk(m, memo, t, pred, mut st) {
+                    .Yes => { out = .Yes; break }
+                    .Defer => out = .Defer
+                    .Clean => ()
+                }
+            }
+            out
+        }
+        BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
+        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } => {
+            pred_seen_push(mut st, nt, ty, slot)
+            type_pred_walk(m, memo, elem, pred, mut st)
+        }
+        // Handled by `type_pred_leaf` above.
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
+        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
+        | BirTypeNode.RuntimeCell { .. } => .Clean
+    }
+    if st.mode is .Write {
+        match res {
+            .Yes => LazyBuf.set(mut st.cache, slot, MemoCell.Yes)
+            .Clean => if slot < LazyBuf.len(st.cache) {
+                LazyBuf.set(mut st.cache, slot, MemoCell.No)
+                if st.use_scratch && st.ids.len() == mark + 1 {
+                    let _ = st.ids.pop() ?? 0u32
+                    LazyBuf.set(mut st.scratch, slot, std.u32.MAX)
+                }
+            }
+            .Defer => ()
+        }
+    }
+    res
+}
+
+@inline priv fn type_pred_probe(m: BirModule, memo: AbiMemo, ty: u32, pred: TypePred) -> bool {
+    if type_pred_known(m, memo, ty, pred) is .Some(v) { return v }
+    let st = PredState {}
+    type_pred_walk(m, memo, ty, pred, mut st) is .Yes
 }
 
 /// True iff `ty` is an `@interior_mut` struct or transitively contains one (`Atomic`, `Mutex`,
@@ -645,13 +853,7 @@ priv fn interior_mut_record(mut memo: AbiMemo, slot: u64, yes: bool) {
 /// Reads existing entries in `memo.has_mut` without mutating it; call [[compiler.interior_mut]]
 /// when a mutable `AbiMemo` is available so answers are cached across queries.
 pub fn has_interior_mut(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return true }
-    if interior_mut_leaf(m.types[slot]) is Option.Some(value) { return value }
-    if memo_get(memo.has_mut, slot) is Option.Some(value) { return value }
-    let seen: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    has_interior_mut_walk(m, memo, ty, mut seen, mut spill)
+    type_pred_probe(m, memo, ty, .InteriorMut)
 }
 
 /// `has_interior_mut` answered once per type and memoized in `memo.has_mut` (transitive across
@@ -659,33 +861,24 @@ pub fn has_interior_mut(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
 /// for cycle-free subtrees during the walk; nodes depending on an active cycle stay `Unseen` until
 /// the root walk ends without a witness so `A -> (B, Cell), B -> A` never caches `B` as `No`.
 pub fn interior_mut(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    if type_pred_known(m, memo, ty, .InteriorMut) is .Some(v) { return v }
     let nt = m.types.len()
     let slot = ty.to_u64()
-    if slot >= nt { return true }
-    if interior_mut_leaf(m.types[slot]) is Option.Some(value) { return value }
-    if memo_get(memo.has_mut, slot) is Option.Some(value) { return value }
-    if interior_mut_flat(m, memo, slot) is Option.Some(value) {
-        LazyBuf.set_lazy(mut memo.has_mut, nt, slot, MemoCell.Unseen, memo_cell(value))
-        return value
+    if type_pred_flat(m, memo, slot, .InteriorMut) is .Some(v) {
+        LazyBuf.set_lazy(mut memo.has_mut, nt, slot, MemoCell.Unseen, memo_cell(v))
+        return v
     }
     LazyBuf.ensure(mut memo.has_mut, nt, MemoCell.Unseen)
     LazyBuf.ensure(mut memo.val_parent, nt, std.u32.MAX)
-    let seen: Vec<u32> = Vec.new()
-    match interior_mut_walk(m, mut memo, ty, mut seen) {
-        InteriorMutWalk.Yes => {
-            interior_mut_clear_seen(mut memo, seen)
-            true
-        }
-        InteriorMutWalk.Clean => {
-            if seen.len() > 0 { interior_mut_clear_seen(mut memo, seen) }
-            false
-        }
-        InteriorMutWalk.Defer => {
-            for vi in 0..seen.len() { interior_mut_record(mut memo, seen.items.get(vi).to_u64(), false) }
-            interior_mut_clear_seen(mut memo, seen)
-            false
-        }
-    }
+    let st = PredState { mode: .Write, use_scratch: true }
+    std.mem.swap(mut memo.has_mut, mut st.cache)
+    std.mem.swap(mut memo.val_parent, mut st.scratch)
+    let res = type_pred_walk(m, memo, ty, .InteriorMut, mut st)
+    if res is .Defer { pred_flush_no(mut st) }
+    pred_seen_clear_scratch(mut st)
+    std.mem.swap(mut memo.val_parent, mut st.scratch)
+    std.mem.swap(mut memo.has_mut, mut st.cache)
+    res is .Yes
 }
 
 /// Whether [[compiler.inline_interior_mut_with]] counts an inline `RuntimeCell` handle as mutable.
@@ -694,43 +887,6 @@ pub fn interior_mut(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
 /// checks pass `Exclude` because a `RuntimeCell` is a retained handle rather than inline storage.
 @derive(Copy, Eq)
 pub enum InlineRuntimeCell { Include, Exclude }
-
-/// Immediate `inline_interior_mut` answer for leaves, indirections, and zero-length arrays, or
-/// `Option.None` for inline aggregates that require descending.
-@inline priv fn inline_interior_mut_leaf(t: BirTypeNode, cells: InlineRuntimeCell) -> Option<bool> {
-    match t {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
-        | BirTypeNode.Mut { .. } => Option.Some(false)
-        BirTypeNode.RuntimeCell { .. } => Option.Some(cells is InlineRuntimeCell.Include)
-        BirTypeNode.Array { len: 0u32, .. } => Option.Some(false)
-        BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } | BirTypeNode.Tuple { .. }
-        | BirTypeNode.Array { .. } => Option.None
-    }
-}
-
-/// Whether `ty` is already in `seen`, using `memo.val_parent` when populated and falling back to
-/// linear `has_index` when `val_parent` is unallocated or shorter than `slot`.
-@inline priv fn val_parent_seen(memo: AbiMemo, seen: Vec<u32>, ty: u32, slot: u64) -> bool {
-    if slot < LazyBuf.len(memo.val_parent) {
-        LazyBuf.get(memo.val_parent, slot) != std.u32.MAX
-    } else {
-        has_index(seen, ty)
-    }
-}
-
-/// Records `ty` in `seen` and marks `slot` in `memo.val_parent`, lazily initializing and
-/// backfilling `val_parent` once `seen` reaches `SPILL_U32_MIN` entries.
-@inline priv fn val_parent_push(mut memo: AbiMemo, nt: u64, mut seen: Vec<u32>, ty: u32, slot: u64) {
-    if LazyBuf.len(memo.val_parent) == 0u64 && seen.len() >= SPILL_U32_MIN {
-        LazyBuf.ensure(mut memo.val_parent, nt, std.u32.MAX)
-        for vi in 0..seen.len() {
-            LazyBuf.set(mut memo.val_parent, seen.items.get(vi).to_u64(), 1u32)
-        }
-    }
-    interior_mut_push_seen(mut memo, mut seen, ty, slot)
-}
 
 /// Cached `inline_interior_mut` answer for `slot` under `cells`, or `Option.None` when unseen
 /// (or past the lazy buffer's length).
@@ -756,14 +912,7 @@ pub enum InlineRuntimeCell { Include, Exclude }
 /// Reads existing entries in `memo.inline_mut` / `memo.inline_mut_no_cell` and `memo.has_mut`
 /// without mutating `memo`; call [[compiler.inline_interior_mut_in_with]] to populate the cache.
 pub fn inline_interior_mut_with(m: BirModule, memo: AbiMemo, ty: u32, cells: InlineRuntimeCell) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return true }
-    if inline_interior_mut_leaf(m.types[slot], cells) is Option.Some(v) { return v }
-    if inline_mut_get(memo, slot, cells) is Option.Some(v) { return v }
-    if memo_get(memo.has_mut, slot) is Option.Some(false) { return false }
-    let seen: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    inline_interior_mut_walk(m, memo, ty, cells, mut seen, mut spill)
+    type_pred_probe(m, memo, ty, .InlineMut(cells))
 }
 
 /// Whether `ty` holds `@interior_mut` storage inline (through structs, enums, tuples and arrays,
@@ -788,256 +937,16 @@ pub fn inline_interior_mut_in(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool 
 /// `memo.has_mut == No` and reusing `memo.val_parent` as visited-set scratch (always restored to
 /// `u32.MAX` on exit).
 pub fn inline_interior_mut_in_with(m: BirModule, mut memo: AbiMemo, ty: u32, cells: InlineRuntimeCell) -> bool {
-    let nt = m.types.len()
-    let slot = ty.to_u64()
-    if slot >= nt { return true }
-    if inline_interior_mut_leaf(m.types[slot], cells) is Option.Some(v) { return v }
-    if inline_mut_get(memo, slot, cells) is Option.Some(v) { return v }
-    if memo_get(memo.has_mut, slot) is Option.Some(false) { return false }
+    let pred = TypePred.InlineMut(cells)
+    if type_pred_known(m, memo, ty, pred) is .Some(v) { return v }
     if !interior_mut(m, mut memo, ty) { return false }
-    let seen: Vec<u32> = Vec.new()
-    defer { if LazyBuf.len(memo.val_parent) > 0u64 { interior_mut_clear_seen(mut memo, seen) } }
-    let yes = inline_interior_mut_walk_in(m, mut memo, ty, cells, mut seen)
-    inline_mut_set(mut memo, nt, slot, cells, yes)
+    let st = PredState { use_scratch: true }
+    std.mem.swap(mut memo.val_parent, mut st.scratch)
+    let yes = type_pred_walk(m, memo, ty, pred, mut st) is .Yes
+    pred_seen_clear_scratch(mut st)
+    std.mem.swap(mut memo.val_parent, mut st.scratch)
+    inline_mut_set(mut memo, m.types.len(), ty.to_u64(), cells, yes)
     yes
-}
-
-/// Read-only recursive walk for [[compiler.inline_interior_mut_with]]; checks leaves, indirections,
-/// zero-length arrays, cached `inline_mut` / `inline_mut_no_cell`, and `memo.has_mut == No`
-/// before touching `seen`/`spill`.
-priv fn inline_interior_mut_walk(m: BirModule, memo: AbiMemo, ty: u32, cells: InlineRuntimeCell, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return true }
-    if inline_interior_mut_leaf(m.types[slot], cells) is Option.Some(v) { return v }
-    if inline_mut_get(memo, slot, cells) is Option.Some(v) { return v }
-    if memo_get(memo.has_mut, slot) is Option.Some(false) { return false }
-    if spill_u32_has(seen, mut spill, ty) { return false }
-    match m.types[slot] {
-        BirTypeNode.Struct { def } => {
-            let row = memo_struct_row(memo, def) ?? return true
-            if m.structs[row.to_u64()].interior_mut { return true }
-            if m.structs[row.to_u64()].fields.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for f in m.structs[row.to_u64()].fields {
-                if inline_interior_mut_walk(m, memo, f.ty, cells, mut seen, mut spill) { break true }
-            } else { false }
-        }
-        BirTypeNode.Enum { def } => {
-            let row = memo_enum_row(memo, def) ?? return true
-            let e = m.enums[row.to_u64()]
-            if e.variants.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for i in 0..e.variants.len() {
-                if is_cell(e, m, i.to_u32()) { continue }
-                for f in e.variants[i].fields {
-                    if inline_interior_mut_walk(m, memo, f.ty, cells, mut seen, mut spill) { return true }
-                }
-            }
-            false
-        }
-        BirTypeNode.Tuple { items } => {
-            if items.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for i in 0..items.len() {
-                if inline_interior_mut_walk(m, memo, items[i], cells, mut seen, mut spill) { break true }
-            } else { false }
-        }
-        BirTypeNode.Array { elem, len } => if len == 0u32 { false } else {
-            spill_u32_push(mut seen, mut spill, ty)
-            inline_interior_mut_walk(m, memo, elem, cells, mut seen, mut spill)
-        }
-        BirTypeNode.RuntimeCell { .. } => cells is InlineRuntimeCell.Include
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
-        | BirTypeNode.Mut { .. } => false
-    }
-}
-
-/// Scratch-backed recursive walk for [[compiler.inline_interior_mut_in_with]] reusing
-/// `memo.val_parent` (never calls `interior_mut` or `value_reaches`); caller clears `seen` entries.
-priv fn inline_interior_mut_walk_in(m: BirModule, mut memo: AbiMemo, ty: u32, cells: InlineRuntimeCell, mut seen: Vec<u32>) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return true }
-    if inline_interior_mut_leaf(m.types[slot], cells) is Option.Some(v) { return v }
-    if inline_mut_get(memo, slot, cells) is Option.Some(v) { return v }
-    if memo_get(memo.has_mut, slot) is Option.Some(false) { return false }
-    if val_parent_seen(memo, seen, ty, slot) { return false }
-    match m.types[slot] {
-        BirTypeNode.Struct { def } => {
-            let row = memo_struct_row(memo, def) ?? return true
-            if m.structs[row.to_u64()].interior_mut { return true }
-            if m.structs[row.to_u64()].fields.len() == 0 { return false }
-            val_parent_push(mut memo, m.types.len(), mut seen, ty, slot)
-            for f in m.structs[row.to_u64()].fields {
-                if inline_interior_mut_walk_in(m, mut memo, f.ty, cells, mut seen) { break true }
-            } else { false }
-        }
-        BirTypeNode.Enum { def } => {
-            let row = memo_enum_row(memo, def) ?? return true
-            let e = m.enums[row.to_u64()]
-            if e.variants.len() == 0 { return false }
-            val_parent_push(mut memo, m.types.len(), mut seen, ty, slot)
-            for i in 0..e.variants.len() {
-                if is_cell(e, m, i.to_u32()) { continue }
-                for f in e.variants[i].fields {
-                    if inline_interior_mut_walk_in(m, mut memo, f.ty, cells, mut seen) { return true }
-                }
-            }
-            false
-        }
-        BirTypeNode.Tuple { items } => {
-            if items.len() == 0 { return false }
-            val_parent_push(mut memo, m.types.len(), mut seen, ty, slot)
-            for i in 0..items.len() {
-                if inline_interior_mut_walk_in(m, mut memo, items[i], cells, mut seen) { break true }
-            } else { false }
-        }
-        BirTypeNode.Array { elem, len } => if len == 0u32 { false } else {
-            val_parent_push(mut memo, m.types.len(), mut seen, ty, slot)
-            inline_interior_mut_walk_in(m, mut memo, elem, cells, mut seen)
-        }
-        BirTypeNode.RuntimeCell { .. } => cells is InlineRuntimeCell.Include
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
-        | BirTypeNode.Mut { .. } => false
-    }
-}
-
-priv fn interior_mut_walk(m: BirModule, mut memo: AbiMemo, ty: u32, mut seen: Vec<u32>) -> InteriorMutWalk {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return InteriorMutWalk.Yes }
-    if interior_mut_leaf(m.types[slot]) is Option.Some(v) {
-        return if v { InteriorMutWalk.Yes } else { InteriorMutWalk.Clean }
-    }
-    match LazyBuf.get_or(memo.has_mut, slot, MemoCell.Unseen) {
-        MemoCell.No => return InteriorMutWalk.Clean
-        MemoCell.Yes => return InteriorMutWalk.Yes
-        MemoCell.Unseen => ()
-    }
-    let in_seen = if slot < LazyBuf.len(memo.val_parent) { LazyBuf.get(memo.val_parent, slot) != std.u32.MAX } else { has_index(seen, ty) }
-    if in_seen { return InteriorMutWalk.Defer }
-    let mark = seen.len()
-    let res = match m.types[slot] {
-        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
-            Option.None => InteriorMutWalk.Yes
-            Option.Some(row) => if m.structs[row.to_u64()].interior_mut {
-                InteriorMutWalk.Yes
-            } else if m.structs[row.to_u64()].fields.len() == 0 {
-                InteriorMutWalk.Clean
-            } else {
-                interior_mut_push_seen(mut memo, mut seen, ty, slot)
-                let deferred = false
-                for f in m.structs[row.to_u64()].fields {
-                    match interior_mut_walk(m, mut memo, f.ty, mut seen) {
-                        InteriorMutWalk.Yes => break InteriorMutWalk.Yes
-                        InteriorMutWalk.Defer => deferred = true
-                        InteriorMutWalk.Clean => ()
-                    }
-                } else { if deferred { InteriorMutWalk.Defer } else { InteriorMutWalk.Clean } }
-            }
-        }
-        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
-            Option.None => InteriorMutWalk.Yes
-            Option.Some(row) => if m.enums[row.to_u64()].variants.len() == 0 {
-                InteriorMutWalk.Clean
-            } else {
-                interior_mut_push_seen(mut memo, mut seen, ty, slot)
-                let out = InteriorMutWalk.Clean
-                for v in m.enums[row.to_u64()].variants {
-                    for f in v.fields {
-                        match interior_mut_walk(m, mut memo, f.ty, mut seen) {
-                            InteriorMutWalk.Yes => { out = InteriorMutWalk.Yes; break }
-                            InteriorMutWalk.Defer => out = InteriorMutWalk.Defer
-                            InteriorMutWalk.Clean => ()
-                        }
-                    }
-                    if out is InteriorMutWalk.Yes { break }
-                }
-                out
-            }
-        }
-        BirTypeNode.Tuple { items } => if items.len() == 0 {
-            InteriorMutWalk.Clean
-        } else {
-            interior_mut_push_seen(mut memo, mut seen, ty, slot)
-            let deferred = false
-            for i in 0..items.len() {
-                match interior_mut_walk(m, mut memo, items[i], mut seen) {
-                    InteriorMutWalk.Yes => break InteriorMutWalk.Yes
-                    InteriorMutWalk.Defer => deferred = true
-                    InteriorMutWalk.Clean => ()
-                }
-            } else { if deferred { InteriorMutWalk.Defer } else { InteriorMutWalk.Clean } }
-        }
-        BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
-        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } => {
-            interior_mut_push_seen(mut memo, mut seen, ty, slot)
-            interior_mut_walk(m, mut memo, elem, mut seen)
-        }
-        BirTypeNode.RuntimeCell { .. } => InteriorMutWalk.Yes
-        _ => InteriorMutWalk.Clean
-    }
-    match res {
-        InteriorMutWalk.Yes => {
-            interior_mut_record(mut memo, slot, true)
-            InteriorMutWalk.Yes
-        }
-        InteriorMutWalk.Clean => {
-            if slot < LazyBuf.len(memo.has_mut) {
-                LazyBuf.set(mut memo.has_mut, slot, MemoCell.No)
-                if seen.len() == mark + 1 {
-                    let _ = seen.pop() ?? 0u32
-                    LazyBuf.set(mut memo.val_parent, slot, std.u32.MAX)
-                }
-            }
-            InteriorMutWalk.Clean
-        }
-        InteriorMutWalk.Defer => InteriorMutWalk.Defer
-    }
-}
-
-priv fn has_interior_mut_walk(m: BirModule, memo: AbiMemo, ty: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return true }
-    if interior_mut_leaf(m.types[slot]) is Option.Some(v) { return v }
-    if memo_get(memo.has_mut, slot) is Option.Some(value) { return value }
-    if spill_u32_has(seen, mut spill, ty) { return false }
-    match m.types[slot] {
-        BirTypeNode.Struct { def } => {
-            let row = memo_struct_row(memo, def) ?? return true
-            if m.structs[row.to_u64()].interior_mut { return true }
-            if m.structs[row.to_u64()].fields.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for f in m.structs[row.to_u64()].fields {
-                if has_interior_mut_walk(m, memo, f.ty, mut seen, mut spill) { break true }
-            } else { false }
-        }
-        BirTypeNode.Enum { def } => {
-            let row = memo_enum_row(memo, def) ?? return true
-            if m.enums[row.to_u64()].variants.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for v in m.enums[row.to_u64()].variants {
-                for f in v.fields {
-                    if has_interior_mut_walk(m, memo, f.ty, mut seen, mut spill) { return true }
-                }
-            }
-            false
-        }
-        BirTypeNode.Tuple { items } => {
-            if items.len() == 0 { return false }
-            spill_u32_push(mut seen, mut spill, ty)
-            for i in 0..items.len() { if has_interior_mut_walk(m, memo, items[i], mut seen, mut spill) { break true } } else { false }
-        }
-        BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
-        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } => {
-            spill_u32_push(mut seen, mut spill, ty)
-            has_interior_mut_walk(m, memo, elem, mut seen, mut spill)
-        }
-        BirTypeNode.RuntimeCell { .. } => true
-        _ => false
-    }
 }
 
 /// Whether a `ParamConvention.Read` parameter of `ty` crosses by value, memoised per `BirModule.types`
@@ -1456,7 +1365,7 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
         BirOp.ArenaAllocSlice { init, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, init))
         BirOp.BufCopyBytes { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. } => CaptureOutcome.Captures
         BirOp.RtStoreU8 { val, .. } | BirOp.RtStoreU64 { val, .. } | BirOp.RtAtomicStoreU64 { val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
-        BirOp.RtStateSet { val, .. } | BirOp.CellStore { val, .. } | BirOp.AtomicStore { val, .. }
+        BirOp.RtStateSet { val, .. } | BirOp.CellStore { val, .. } | .VolatileStore { val, .. } | BirOp.AtomicStore { val, .. }
         | BirOp.AtomicRmw { val, .. } | BirOp.AtomicCmpXchg { desired: val, .. } | BirOp.StoreLe { value: val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
         // The address of a place, of a slice's data, of a `str` or of a job: the caller keeps a word
         // that names what it passed, so the callee handed a pointer on.
@@ -1487,7 +1396,7 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
         | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtMemcmp { .. } | BirOp.RtAlloc { .. }
         | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. } | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtAtomicAddI64 { .. } | BirOp.RtStateGet { .. }
         | BirOp.RtTrap { .. } | BirOp.RtStrFromParts { .. } | BirOp.AtomicLoad { .. }
-        | BirOp.AtomicFence { .. } | BirOp.CellLoad { .. }
+        | BirOp.AtomicFence { .. } | BirOp.CellLoad { .. } | .VolatileLoad
         | BirOp.Park { .. } | BirOp.BufIntoStr { .. } | BirOp.VolatileZero { .. }
         | BirOp.RtSliceFromParts { .. } | BirOp.RtBindBorrow { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.Crc32Ieee { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } | BirOp.RtBufFromParts { .. }
         | BirOp.TypeSize { .. } | BirOp.RtCellAddr { .. } | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.CpuHas { .. } => CaptureOutcome.Clean { height: 0u8 }
@@ -1523,102 +1432,24 @@ pub fn reg_carries_pointer(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg:
     ty_carries_ptr(m, mut memo, f.reg_types[reg.to_u64()])
 }
 
-/// Immediate pointer-carrying answer for non-aggregate leaves, or `Option.None` for aggregates
-/// whose members or recursive enum cell flags must be inspected.
-@inline priv fn carries_ptr_leaf(t: BirTypeNode) -> Option<bool> {
-    match t {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => Option.Some(false)
-        BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str | BirTypeNode.Buf { .. }
-        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. } => Option.Some(true)
-        // A borrow is the address of the `T` it lends, so its value is a pointer whatever `T` holds.
-        BirTypeNode.Mut { .. } => Option.Some(true)
-        BirTypeNode.Array { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Struct { .. }
-        | BirTypeNode.Enum { .. } => Option.None
-    }
-}
-
-/// Known pointer-carrying answer for `ty` without descending into uncached aggregates; out-of-range
-/// type ids fail closed (`true`).
-@inline priv fn carries_ptr_known(m: BirModule, memo: AbiMemo, ty: u32) -> Option<bool> {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return Option.Some(true) }
-    if carries_ptr_leaf(m.types[slot]) is Option.Some(v) { return Option.Some(v) }
-    memo_get(memo.carries_ptr, slot)
-}
-
-/// Left-to-right 1-level check; stops at the first uncached child (`Option.None`) so the full DFS
-/// still caches earlier clean subtrees beside a later cached pointer-carrying sibling.
-priv fn carries_ptr_flat(m: BirModule, memo: AbiMemo, slot: u64) -> Option<bool> {
-    match m.types[slot] {
-        BirTypeNode.Array { elem, .. } => carries_ptr_known(m, memo, elem)
-        BirTypeNode.Tuple { items } => for t in items {
-            match carries_ptr_known(m, memo, t) {
-                Option.Some(true) => break Option.Some(true)
-                Option.Some(false) => ()
-                Option.None => break Option.None
-            }
-        } else { Option.Some(false) }
-        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
-            Option.None => Option.Some(true)
-            Option.Some(row) => for f in m.structs[row.to_u64()].fields {
-                match carries_ptr_known(m, memo, f.ty) {
-                    Option.Some(true) => break Option.Some(true)
-                    Option.Some(false) => ()
-                    Option.None => break Option.None
-                }
-            } else { Option.Some(false) }
-        }
-        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
-            Option.None => Option.Some(true)
-            Option.Some(row) => if m.enums[row.to_u64()].variants.len() == 0 {
-                Option.Some(false)
-            } else if has_cells(m.enums[row.to_u64()], m) {
-                Option.Some(true)
-            } else {
-                let out: Option<bool> = Option.Some(false)
-                for v in m.enums[row.to_u64()].variants {
-                    for f in v.fields {
-                        match carries_ptr_known(m, memo, f.ty) {
-                            Option.Some(false) => ()
-                            other => { out = other; break }
-                        }
-                    }
-                    if !(out is Option.Some(false)) { break }
-                }
-                out
-            }
-        }
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => Option.Some(false)
-        BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str | BirTypeNode.Buf { .. }
-        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. }
-        | BirTypeNode.Mut { .. } => Option.Some(true)
-    }
-}
-
 /// Memoized pointer-carrying check for `ty` in `memo.carries_ptr`; out-of-range type ids fail
 /// closed (`true`) without allocating `memo.carries_ptr`, and deferred cyclic walks flush `ids` to
 /// `MemoCell.No` only once the root settles without a witness.
 priv fn ty_carries_ptr(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    if type_pred_known(m, memo, ty, .CarriesPtr) is .Some(v) { return v }
     let nt = m.types.len()
     let slot = ty.to_u64()
-    if slot >= nt { return true }
-    if carries_ptr_leaf(m.types[slot]) is Option.Some(value) { return value }
-    if memo_get(memo.carries_ptr, slot) is Option.Some(value) { return value }
-    if carries_ptr_flat(m, memo, slot) is Option.Some(value) {
-        LazyBuf.set_lazy(mut memo.carries_ptr, nt, slot, MemoCell.Unseen, memo_cell(value))
-        return value
+    if type_pred_flat(m, memo, slot, .CarriesPtr) is .Some(v) {
+        LazyBuf.set_lazy(mut memo.carries_ptr, nt, slot, MemoCell.Unseen, memo_cell(v))
+        return v
     }
     LazyBuf.ensure(mut memo.carries_ptr, nt, MemoCell.Unseen)
-    let ids: Vec<u32> = Vec.new()
-    let spill = SpillU32Set {}
-    match type_carries_pointer_walk(m, mut memo, ty, mut ids, mut spill, true) {
-        InteriorMutWalk.Yes => true
-        InteriorMutWalk.Clean => false
-        InteriorMutWalk.Defer => {
-            for vi in 0..ids.len() { LazyBuf.set(mut memo.carries_ptr, ids.items.get(vi).to_u64(), MemoCell.No) }
-            false
-        }
-    }
+    let st = PredState { mode: .Write }
+    std.mem.swap(mut memo.carries_ptr, mut st.cache)
+    let res = type_pred_walk(m, memo, ty, .CarriesPtr, mut st)
+    if res is .Defer { pred_flush_no(mut st) }
+    std.mem.swap(mut memo.carries_ptr, mut st.cache)
+    res is .Yes
 }
 
 /// Whether a value of `ty` can hold a pointer into other memory: a view, slice, `str`, `buf`,
@@ -1628,100 +1459,11 @@ priv fn ty_carries_ptr(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
 /// mutating `seen`; a non-empty caller-supplied `seen` leaves `memo.carries_ptr` unchanged.
 pub fn type_carries_pointer(m: BirModule, mut memo: AbiMemo, ty: u32, mut seen: Vec<u32>) -> bool {
     if seen.len() == 0 { return ty_carries_ptr(m, mut memo, ty) }
-    let spill = SpillU32Set {}
-    type_carries_pointer_walk(m, mut memo, ty, mut seen, mut spill, false) is InteriorMutWalk.Yes
-}
-
-/// Cycle-sound 3-state DFS for [[compiler.type_carries_pointer]]; checks leaves and `memo.carries_ptr`
-/// before `seen`/`spill`, and writes intermediate `MemoCell.No`/`Yes` entries only when `root_empty`.
-priv fn type_carries_pointer_walk(m: BirModule, mut memo: AbiMemo, ty: u32, mut seen: Vec<u32>, mut spill: SpillU32Set, root_empty: bool) -> InteriorMutWalk {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return InteriorMutWalk.Yes }
-    if carries_ptr_leaf(m.types[slot]) is Option.Some(v) {
-        return if v { InteriorMutWalk.Yes } else { InteriorMutWalk.Clean }
-    }
-    match LazyBuf.get_or(memo.carries_ptr, slot, MemoCell.Unseen) {
-        MemoCell.No => return InteriorMutWalk.Clean
-        MemoCell.Yes => if root_empty { return InteriorMutWalk.Yes }
-        MemoCell.Unseen => ()
-    }
-    if spill_u32_has(seen, mut spill, ty) { return InteriorMutWalk.Defer }
-    let res = match m.types[slot] {
-        BirTypeNode.Array { elem, .. } => {
-            spill_u32_push(mut seen, mut spill, ty)
-            type_carries_pointer_walk(m, mut memo, elem, mut seen, mut spill, root_empty)
-        }
-        BirTypeNode.Tuple { items } => if items.len() == 0 {
-            InteriorMutWalk.Clean
-        } else {
-            spill_u32_push(mut seen, mut spill, ty)
-            let deferred = false
-            for i in 0..items.len() {
-                match type_carries_pointer_walk(m, mut memo, items[i], mut seen, mut spill, root_empty) {
-                    InteriorMutWalk.Yes => break InteriorMutWalk.Yes
-                    InteriorMutWalk.Defer => deferred = true
-                    InteriorMutWalk.Clean => ()
-                }
-            } else { if deferred { InteriorMutWalk.Defer } else { InteriorMutWalk.Clean } }
-        }
-        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
-            Option.None => InteriorMutWalk.Yes
-            Option.Some(row) => if m.structs[row.to_u64()].fields.len() == 0 {
-                InteriorMutWalk.Clean
-            } else {
-                spill_u32_push(mut seen, mut spill, ty)
-                let deferred = false
-                for f in m.structs[row.to_u64()].fields {
-                    match type_carries_pointer_walk(m, mut memo, f.ty, mut seen, mut spill, root_empty) {
-                        InteriorMutWalk.Yes => break InteriorMutWalk.Yes
-                        InteriorMutWalk.Defer => deferred = true
-                        InteriorMutWalk.Clean => ()
-                    }
-                } else { if deferred { InteriorMutWalk.Defer } else { InteriorMutWalk.Clean } }
-            }
-        }
-        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
-            Option.None => InteriorMutWalk.Yes
-            Option.Some(row) => if m.enums[row.to_u64()].variants.len() == 0 {
-                InteriorMutWalk.Clean
-            } else if has_cells(m.enums[row.to_u64()], m) {
-                // A recursive variant is a headerless, uniquely owned heap cell (`@__blood_cell_alloc`), so
-                // the value is one pointer wide whatever its leaf fields hold:
-                // `enum List { Nil, Cons(u64, List) }` carries a heap pointer though every field it can
-                // reach is a scalar. Answering by fields alone would miss that pointer and let a caller
-                // mark a borrowed cell view `noalias`.
-                InteriorMutWalk.Yes
-            } else {
-                spill_u32_push(mut seen, mut spill, ty)
-                let out = InteriorMutWalk.Clean
-                for v in m.enums[row.to_u64()].variants {
-                    for f in v.fields {
-                        match type_carries_pointer_walk(m, mut memo, f.ty, mut seen, mut spill, root_empty) {
-                            InteriorMutWalk.Yes => { out = InteriorMutWalk.Yes; break }
-                            InteriorMutWalk.Defer => out = InteriorMutWalk.Defer
-                            InteriorMutWalk.Clean => ()
-                        }
-                    }
-                    if out is InteriorMutWalk.Yes { break }
-                }
-                out
-            }
-        }
-        BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str | BirTypeNode.Buf { .. }
-        | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. } => InteriorMutWalk.Yes
-        // A borrow is the address of the `T` it lends, so its value is a pointer whatever `T` holds.
-        BirTypeNode.Mut { .. } => InteriorMutWalk.Yes
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
-        | BirTypeNode.Simd { .. } => InteriorMutWalk.Clean
-    }
-    if root_empty {
-        match res {
-            InteriorMutWalk.Yes => LazyBuf.set(mut memo.carries_ptr, slot, MemoCell.Yes)
-            InteriorMutWalk.Clean => LazyBuf.set(mut memo.carries_ptr, slot, MemoCell.No)
-            InteriorMutWalk.Defer => ()
-        }
-    }
-    res
+    let st = PredState { mode: .ReadNoOnly }
+    std.mem.swap(mut st.ids, mut seen)
+    let yes = type_pred_walk(m, memo, ty, .CarriesPtr, mut st) is .Yes
+    std.mem.swap(mut st.ids, mut seen)
+    yes
 }
 
 /// `for_function` of the callee `key` names (`f`), worked out once per memo for all its call sites.
@@ -1764,10 +1506,33 @@ pub fn aapcs_align_for(t: LlvmTarget) -> AapcsAlign {
     if t is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { AapcsAlign.Unadjusted } else { AapcsAlign.Declared }
 }
 
+/// Unwrap a chain of single-field `@repr(transparent)` wrappers (without explicit `@align` on the
+/// wrapper or its field) whose sole field is a struct or enum. Returns `.Some(target)` with the
+/// underlying nominal `def` (`.Some(def)` when stopping at a non-wrapper), or `.None` on a by-value
+/// cycle. Arrays stop the chain because `--emit-header` wraps them in a one-field C struct and
+/// `pkg/abi` refuses them in C parameters and returns.
+pub fn bir_unwrap_transparent_record(m: BirModule, memo: AbiMemo, def: u32) -> Option<u32> {
+    loop (cur: u32 = def, steps: u64 = 0u64) {
+        let .Some(index) = memo_struct_row(memo, cur) else { break .Some(cur) }
+        if steps >= m.structs.len() { return .None }
+        let s = m.structs[index.to_u64()]
+        if s.align != 0u32 { break .Some(cur) }
+        let .Some(fty) = bir_transparent_single_field(m, s) else { break .Some(cur) }
+        if s.fields[0].align != 0u32 { break .Some(cur) }
+        let fi = fty.to_u64()
+        if m.types[fi] is .Struct { def: inner } { continue(inner, steps + 1u64) }
+        if m.types[fi] is .Enum { def: inner } { continue(inner, steps + 1u64) }
+        break .Some(cur)
+    }
+}
+
 /// Unadjusted alignment of C record `def` for AAPCS64 C.8: the maximum alignment of its direct
-/// members (including per-field `@align`), ignoring the record's own `@align`.
+/// members (including per-field `@align`), ignoring the record's own `@align`. Unwraps
+/// `@repr(transparent)` record wrappers via [[compiler.bir_unwrap_transparent_record]] to match
+/// their bare C `typedef`.
 pub fn aapcs_unadjusted_align(m: BirModule, mut memo: AbiMemo, def: u32) -> u64 {
-    if memo_struct_row(memo, def) is Option.Some(index) {
+    let target = bir_unwrap_transparent_record(m, memo, def) ?? return 1u64
+    if memo_struct_row(memo, target) is .Some(index) {
         let fields = m.structs[index.to_u64()].fields
         let align: u64 = 1
         for i in 0..fields.len() {
@@ -1778,8 +1543,8 @@ pub fn aapcs_unadjusted_align(m: BirModule, mut memo: AbiMemo, def: u32) -> u64 
         }
         return align
     }
-    if memo_enum_row(memo, def) is Option.Some {
-        if enum_layout(m, mut memo, def) is Option.Some { value: el } {
+    if memo_enum_row(memo, target) is .Some {
+        if enum_layout(m, mut memo, target) is .Some(el) {
             let ta: u64 = scalar_layout(el.tag).align
             let best: u64 = if ta > el.payload_align { ta } else { el.payload_align }
             return best

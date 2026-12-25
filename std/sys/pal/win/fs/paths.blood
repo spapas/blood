@@ -1,5 +1,5 @@
 /// Pure UTF-16 wide-path root calculation, `FindFirstFileW` fallback checks, path
-/// joining, and NT-relative path validation helpers for `pal_win_fs.blood`.
+/// joining, and NT-relative path validation helpers for `std/sys/pal/win/fs.blood`.
 namespace std;
 
 priv fn win_u16_is_sep(u: u16) -> bool { u == 47u16 || u == 92u16 }
@@ -24,36 +24,49 @@ pub enum std.sys.WinFindPathCheck {
 }
 
 /// Computes the immutable root prefix length (in UTF-16 code units) of `units[0..len]`, covering
-/// `\\?\UNC\srv\share\`, `\\?\C:\`, `\\.\C:\`, `\\?\Volume{...}\`, `\\srv\share\`, `C:\`, `C:`, and `\`.
+/// `\\?\UNC\srv\share\`, `\\.\UNC\srv\share\`, `\\?\C:\`, `\\.\C:\`, `\\?\Volume{...}\`,
+/// `\\srv\share\`, `C:\`, `C:`, and `\`. Strict verbatim `\\?\` treats only `\` as a separator;
+/// device-namespace prefixes (`\\.\`, `//./`, and non-verbatim `//?/` / `\\?/`) treat both `\`
+/// and `/` as separators.
 priv fn win_wide_slice_root_len(units: [u16], len: u64) -> u64 {
-    if len >= 8u64
-        && units[0] == 92u16 && units[1] == 92u16 && units[2] == 63u16 && units[3] == 92u16
-        && win_u16_eq_ascii_upper(units[4], 85u16)
-        && win_u16_eq_ascii_upper(units[5], 78u16)
-        && win_u16_eq_ascii_upper(units[6], 67u16)
-        && units[7] == 92u16
-    {
-        let slashes: u64 = 0u64
-        for i in 8u64..len {
-            if units[i] == 92u16 {
-                slashes += 1u64
-                if slashes == 2u64 { return i + 1u64 }
+    let is_verbatim = len >= 4
+        && units[0] == 92 && units[1] == 92 && units[2] == 63 && units[3] == 92
+    let is_device = !is_verbatim && len >= 4
+        && win_u16_is_sep(units[0]) && win_u16_is_sep(units[1])
+        && (units[2] == 46 || units[2] == 63) && win_u16_is_sep(units[3])
+    if is_verbatim || is_device {
+        if len >= 8
+            && win_u16_eq_ascii_upper(units[4], 85)
+            && win_u16_eq_ascii_upper(units[5], 78)
+            && win_u16_eq_ascii_upper(units[6], 67)
+            && (if is_verbatim { units[7] == 92 } else { win_u16_is_sep(units[7]) })
+        {
+            if is_verbatim {
+                let slashes: u64 = 0
+                for i in 8..len {
+                    if units[i] == 92 {
+                        slashes += 1
+                        if slashes == 2 { return i + 1 }
+                    }
+                }
+                return len
+            }
+            // Non-verbatim device paths collapse repeated separators between server and share.
+            let i: u64 = 8
+            while i < len && win_u16_is_sep(units[i]) { i += 1 }
+            while i < len && !win_u16_is_sep(units[i]) { i += 1 }
+            while i < len && win_u16_is_sep(units[i]) { i += 1 }
+            while i < len && !win_u16_is_sep(units[i]) { i += 1 }
+            return if i < len { i + 1 } else { len }
+        }
+        for i in 4..len {
+            if if is_verbatim { units[i] == 92 } else { win_u16_is_sep(units[i]) } {
+                return i + 1
             }
         }
-        len
-    } else if len >= 7u64
-        && units[0] == 92u16 && units[1] == 92u16 && (units[2] == 63u16 || units[2] == 46u16) && units[3] == 92u16
-        && win_u16_is_ascii_alpha(units[4]) && units[5] == 58u16 && units[6] == 92u16
-    {
-        7u64
-    } else if len >= 4u64
-        && units[0] == 92u16 && units[1] == 92u16 && (units[2] == 63u16 || units[2] == 46u16) && units[3] == 92u16
-    {
-        for i in 4u64..len {
-            if units[i] == 92u16 { return i + 1u64 }
-        }
-        len
-    } else if len >= 2u64 && win_u16_is_sep(units[0]) && win_u16_is_sep(units[1]) {
+        return len
+    }
+    if len >= 2u64 && win_u16_is_sep(units[0]) && win_u16_is_sep(units[1]) {
         let slashes: u64 = 0u64
         for i in 2u64..len {
             if win_u16_is_sep(units[i]) {
@@ -167,18 +180,30 @@ pub fn std.sys.win_find_fallback_decision(
     std.sys.WinFindFallbackOutcome.Accept { tag }
 }
 
+/// Whether `rel` carries a drive-absolute, UNC, device, verbatim, or double-separator root so
+/// [[std.sys.win_join_wide_path]] ignores `base_units` and encodes `rel` standalone.
+priv fn win_rel_ignores_base(rel: str) -> bool {
+    match std.path.parse_win_prefix(rel).kind {
+        .DriveAbs | .Unc | .Device | .VerbatimDrive | .VerbatimUnc | .Verbatim => true,
+        .Rooted => rel.len() >= 2
+            && std.path.is_sep_in(.Windows, rel.byte(0))
+            && std.path.is_sep_in(.Windows, rel.byte(1)),
+        .Relative | .DriveRel => false,
+    }
+}
+
 /// Joins relative UTF-8 path `rel` onto a `DirFd`'s wide `base_units`, collapsing `.` and `..`
 /// segments cleanly so `\\?\` verbatim paths remain valid, and returning a NUL-terminated
 /// `Vec<u16>`. If `rel` is already drive-absolute or UNC, ignores `base_units`. If `rel` is
-/// root-relative (a single leading `/` or `\`), resolves it against `base_units`'s root.
+/// root-relative (a single leading `/` or `\`), resolves it against `base_units`'s root. Preserves
+/// a single trailing `\` past the root when a joined `rel` ends in a separator or `.` segment
+/// (bare `..` does not append `\`).
 pub fn std.sys.win_join_wide_path(base_units: [u16], rel: str) -> Vec<u16> {
-    let rel_w: Vec<u16> = std.sys.utf8_to_utf16_nul(rel)
-    let rel_len: u64 = if rel_w.len() > 0u64 { rel_w.len() - 1u64 } else { 0u64 }
-    let rel_drive: bool = rel_len >= 3u64 && win_u16_is_ascii_alpha(rel_w[0]) && rel_w[1] == 58u16 && win_u16_is_sep(rel_w[2])
-    let rel_unc: bool = rel_len >= 2u64 && win_u16_is_sep(rel_w[0]) && win_u16_is_sep(rel_w[1])
-    if rel_drive || rel_unc {
+    if win_rel_ignores_base(rel) {
         return std.sys.to_win32_wide_path(rel)
     }
+    let rel_w: Vec<u16> = std.sys.utf8_to_utf16_nul(rel)
+    let rel_len = if rel_w.len() > 0 { rel_w.len() - 1 } else { 0 }
     let out: Vec<u16> = Vec.with_capacity<u16>(base_units.len + rel_len + 4u64)
     for i in 0u64..base_units.len {
         let u: u16 = base_units[i]
@@ -233,6 +258,12 @@ pub fn std.sys.win_join_wide_path(base_units: [u16], rel: str) -> Vec<u16> {
             continue(end)
         }
     }
+    if win_rel_has_trailing_dir(rel_w.view_of(), rel_len)
+        && out.len() > root_len
+        && out[out.len() - 1] != 92
+    {
+        out.push(92)
+    }
     out.push(0u16)
     out
 }
@@ -240,7 +271,9 @@ pub fn std.sys.win_join_wide_path(base_units: [u16], rel: str) -> Vec<u16> {
 /// Converts a clean relative UTF-8 path `rel` into a backslash-separated UTF-16 buffer (NO
 /// trailing NUL, NO leading backslash) suitable for `NtCreateFile`'s `OBJECT_ATTRIBUTES` with
 /// `RootDirectory = dir_handle`. Returns `None` if `rel` is drive-absolute, UNC, starts with a
-/// separator, or contains a `..` segment (those fall back to path join). `"."` yields empty `[]`.
+/// separator, or contains a `..` segment (those fall back to path join). Preserves a single
+/// trailing `\` on non-empty output when `rel` ends in a separator or `.` segment (`"."` and
+/// `"./"` yield empty `[]`).
 pub fn std.sys.win_nt_rel_wide(rel: str) -> Option<Vec<u16>> {
     if rel.len == 0u64 { return .None }
     let rel_w: Vec<u16> = std.sys.utf8_to_utf16_nul(rel)
@@ -275,11 +308,23 @@ pub fn std.sys.win_nt_rel_wide(rel: str) -> Option<Vec<u16>> {
             continue(end)
         }
     }
+    if ok && out.len() > 0 && win_rel_has_trailing_dir(rel_w.view_of(), n) {
+        out.push(92)
+    }
     if !ok || (out.len() * 2u64) > 65534u64 {
         .None
     } else {
         .Some(out)
     }
+}
+
+/// Whether non-verbatim relative `units[0..len]` ends in a separator or a `.` segment, requiring
+/// its resolved target to be a directory.
+priv fn win_rel_has_trailing_dir(units: [u16], len: u64) -> bool {
+    if len == 0 { return false }
+    let last = units[len - 1]
+    if win_u16_is_sep(last) { return true }
+    last == 46 && (len == 1 || win_u16_is_sep(units[len - 2]))
 }
 
 /// Decodes raw non-NUL UTF-8 slice `rel_bytes` to `str`, failing `EINVAL` on NUL or invalid UTF-8.

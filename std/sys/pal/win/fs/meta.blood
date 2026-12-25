@@ -1,5 +1,5 @@
 /// File identity (`FileIdInfo`), `fchmod`, stat helpers, `fstatat`, existence probes,
-/// and symlink/junction target reading for `pal_win_fs.blood`.
+/// and symlink/junction target reading for `std/sys/pal/win/fs.blood`.
 namespace std;
 
 /// FILE_ID_INFO contains a 64-bit volume serial and a 128-bit file number.
@@ -126,8 +126,8 @@ priv fn win_file_times_ticks(atime: std.sys.FileTime, mtime: std.sys.FileTime) -
 /// Applies `LastAccessTime` / `LastWriteTime` via `SetFileInformationByHandle(FileBasicInfo)`
 /// (`0` leaves a slot unchanged; `CreationTime`, `ChangeTime`, and `FileAttributes` remain `0`).
 /// When `allow_reopen` is true and `h` lacks `FILE_WRITE_ATTRIBUTES` (`ERROR_ACCESS_DENIED`),
-/// reopens `h` via `ReOpenFile` with `FILE_WRITE_ATTRIBUTES` + `WIN_SHARE_ALL` (and
-/// `FILE_FLAG_BACKUP_SEMANTICS` for directories).
+/// reopens `h` by handle: `ReOpenFile` for files, or handle-relative `NtCreateFile` with an empty
+/// name for directories (since `ReOpenFile` returns `ERROR_ACCESS_DENIED` on directory handles).
 priv fn win_set_times_handle(h: u64, access_ticks: i64, write_ticks: i64, allow_reopen: bool, is_dir: bool) fails { std.os.Errno } {
     if access_ticks == 0i64 && write_ticks == 0i64 { return }
     if std.os.target() is .Windows {
@@ -143,36 +143,48 @@ priv fn win_set_times_handle(h: u64, access_ticks: i64, write_ticks: i64, allow_
         let ok1: i32 = provide { WinFsSys } {
             WinFsSys.set_file_information_by_handle(h, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32())
         }
-        let (sok, gle): (i32, u32) = if ok1 != 0 {
-            (1i32, 0u32)
-        } else {
-            let err1: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            if !allow_reopen || err1 != WIN_ERR_ACCESS_DENIED {
-                (0i32, err1)
-            } else {
-                let rflags: u32 = if is_dir { WIN_FLAG_BACKUP_SEMANTICS } else { 0u32 }
-                let rh: u64 = provide { std.rt.WinKernelSys } {
-                    std.rt.WinKernelSys.re_open_file(h, WIN_FILE_WRITE_ATTRIBUTES, std.sys.WIN_SHARE_ALL, rflags)
-                }
-                if rh == 0u64 || rh == std.os.WIN_INVALID_HANDLE {
-                    let err2: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() };
-                    (0i32, err2)
-                } else {
-                    let ok2: i32 = provide { WinFsSys } {
-                        WinFsSys.set_file_information_by_handle(rh, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32())
-                    }
-                    let err2: u32 = if ok2 == 0 {
-                        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-                    } else {
-                        0u32
-                    }
-                    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(rh) };
-                    (ok2, err2)
-                }
-            }
+        if ok1 != 0 { return }
+        let err1 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if !allow_reopen || err1 != WIN_ERR_ACCESS_DENIED {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(err1) }
         }
-        if sok == 0 {
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        let rh = if is_dir {
+            // ReOpenFile fails ERROR_ACCESS_DENIED on directory handles even with
+            // FILE_FLAG_BACKUP_SEMANTICS; reopen the same kernel object by handle instead.
+            let opts = NT_OPT_DIRECTORY_FILE
+                | NT_OPT_OPEN_FOR_BACKUP_INTENT
+                | NT_OPT_OPEN_REPARSE_POINT
+                | NT_OPT_SYNCHRONOUS_IO_NONALERT
+            win_nt_open_relative(
+                h, [], WIN_FILE_WRITE_ATTRIBUTES | WIN_SYNCHRONIZE, NT_FILE_OPEN, opts,
+            )?
+        } else {
+            let h2 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.re_open_file(
+                    h, WIN_FILE_WRITE_ATTRIBUTES, std.sys.WIN_SHARE_ALL, 0,
+                )
+            }
+            if h2 == 0 || h2 == std.os.WIN_INVALID_HANDLE {
+                let err2 = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_last_error()
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(err2) }
+            }
+            h2
+        }
+        let ok2 = provide { WinFsSys } {
+            WinFsSys.set_file_information_by_handle(
+                rh, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32(),
+            )
+        }
+        let err2 = if ok2 == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(rh) }
+        if ok2 == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(err2) }
         }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -232,8 +244,8 @@ pub fn std.rt.win_set_times_path(path: str, atime: std.sys.FileTime, mtime: std.
 }
 
 /// Updates access and modification timestamps on open descriptor `raw` on Windows (supporting files
-/// and directories, with a `ReOpenFile` fallback when opened read-only without
-/// `FILE_WRITE_ATTRIBUTES`).
+/// and directories, reopening handles without `FILE_WRITE_ATTRIBUTES` via `ReOpenFile` for files
+/// and handle-relative `NtCreateFile` for directories).
 pub fn std.rt.win_set_times_fd(raw: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         let pin: WinFdPin = win_fd_pin(raw)?
@@ -262,11 +274,11 @@ priv fn win_stat_open_handle(h: u64, mut st: std.sys.CStat) fails { std.os.Errno
             std.rt.WinKernelSys.get_file_type(h)
         }
         if ftype == WIN_FILE_TYPE_CHAR {
-            std.sys.win_pack_cstat(mut st, .None, 0x21B6u16, 1, 0u64, 0u64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+            std.sys.win_pack_cstat(mut st, .None, 0x21B6, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             return
         }
         if ftype == WIN_FILE_TYPE_PIPE {
-            std.sys.win_pack_cstat(mut st, .None, 0x1180u16, 1, 0u64, 0u64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64)
+            std.sys.win_pack_cstat(mut st, .None, 0x1180, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             return
         }
         let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
@@ -446,8 +458,12 @@ pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, 
         return win_stat_path_mode(rel, mut st, follow)?
     }
     if (std.os.target() is .Windows) && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+        let (trimmed_len, trail) = win_rename_trim_trailing_sep(nt_rel.view_of(), nt_rel.len())
+        let requires_dir = trail is .Present
         let opts: u32 = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
-        if !follow {
+        if requires_dir {
+            opts = opts | NT_OPT_DIRECTORY_FILE
+        } else if !follow {
             opts = opts | NT_OPT_OPEN_REPARSE_POINT
         }
         let h: u64 = {
@@ -456,7 +472,12 @@ pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, 
             if !(pin.kind is std.os.WinFdKind.Dir) {
                 fail std.os.Errno { code: std.os.ENOTDIR }
             }
-            win_nt_open_relative(pin.handle, nt_rel, WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE, NT_FILE_OPEN, opts)?
+            let access = WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+            if requires_dir {
+                win_nt_open_trailing_dir(pin.handle, nt_rel.view_of(), trimmed_len, access, opts)?
+            } else {
+                win_nt_open_relative(pin.handle, nt_rel, access, NT_FILE_OPEN, opts)?
+            }
         }
         let err_code: i32 = try {
             win_stat_open_handle(h, mut st)?
@@ -469,6 +490,22 @@ pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, 
         return
     }
     let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    let (trimmed_len, trail) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    if trail is .Present {
+        let tmp = std.sys.zero_stat()
+        try {
+            win_stat_wide_vec(wide, mut tmp, true)?
+        } catch {
+            std.os.Errno { code } => fail std.os.Errno {
+                code: win_wide_refine_trailing_notdir(wide.view_of(), trimmed_len, code, .Follow),
+            },
+        }
+        if !(std.sys.stat_meta(tmp).kind is .Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+        st = tmp
+        return
+    }
     win_stat_wide_vec(wide, mut st, follow)?
 }
 

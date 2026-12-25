@@ -27,19 +27,111 @@ fn PackSlot.dir(slot: PackSlot, root: str) -> str {
     match slot { .Main => root.clone(), .Spare => "$root/spare" }
 }
 
-/// Best-effort unlink of one retired slot's exact pack files after `publish_seal`
-/// switches to the opposite slot. Never uses `remove_all` (`Main.dir` is the cache
-/// root holding `HEAD`, `selection.index`, `cache.lock`, `spare/`, and `std/`), and
-/// never fails an already-published install on `NotFound` or locked-file errors.
-/// Already-open `base.ref` borrowers keep reading mapped POSIX inodes; reopening
-/// after rotation misses cleanly in `open_cache` (`parent is .None`).
-priv fn remove_retired_slot(dir: str) needs { std.sys.Fs } {
+/// Best-effort unlink of a slot's pinned `std/{memo,intern}.pack` pair when `$dir/std` is a real
+/// directory (never following a symlink, and leaving unrelated files under `std/` untouched).
+priv fn remove_std_packs(dir: str) needs { std.sys.Fs } {
+    let std_dir = "$dir/std"
+    if !(is_real_dir_if_present(std_dir) ?? false) { return }
+    for file in ["memo", "intern"] {
+        std.sys.Fs.remove(pack_path(std_dir, file, .None)) ?? ()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DiscardScope { StdPacks, Seal }
+
+/// Best-effort discard of a damaged local seal (or only its pinned `std/{memo,intern}.pack` pair)
+/// under exclusive `cache.lock`, only while `expected` is still the live seal at `cache_dir`.
+/// Skips symlinked `cache_dir`, `spare`, and `std` directories; unlinks the seal before removing
+/// pinned std packs so a later `open_cache` misses cleanly instead of re-attaching damaged bytes.
+priv fn discard_damaged_local(
+    cache_dir: str,
+    index: IndexKind,
+    expected: Option<QueryIndex>,
+    scope: DiscardScope,
+) needs { std.sys.Fs } {
+    let .Some(prior) = expected else { return }
+    if scope is .StdPacks && prior.image.prefix is .None { return }
+    if !(is_real_dir_if_present(cache_dir) ?? false) { return }
+    let lock = std.sys.Fs.open("$cache_dir/cache.lock", .ReadWriteCreateNoFollow) ?? return
+    defer std.sys.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) ?? return
+    let (live, _) = read_envelope(cache_dir, index) ?? return
+    if live != prior { return }
+    if scope is .Seal {
+        let gone = match try std.sys.Fs.remove(seal_path(cache_dir, index)) {
+            .Ok(_) => true
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => true
+            .Err(_) => false
+        }
+        if !gone { return }
+    }
+    if prior.image.prefix is .None { return }
+    let slot_dir = prior.image.slot.dir(cache_dir)
+    if prior.image.slot is .Spare && !(is_real_dir_if_present(slot_dir) ?? false) { return }
+    remove_std_packs(slot_dir)
+}
+
+/// Best-effort discard of a damaged local seal's pinned `std/{memo,intern}.pack` pair while
+/// keeping the seal envelope in place for an in-wave cold retry's atomic swap.
+priv fn discard_damaged_std_packs(
+    cache_dir: str,
+    index: IndexKind,
+    expected: Option<QueryIndex>,
+) needs { std.sys.Fs } {
+    discard_damaged_local(cache_dir, index, expected, .StdPacks)
+}
+
+/// Best-effort discard of a damaged local seal envelope (and its pinned `std/{memo,intern}.pack`
+/// pair when prefixed) after a post-wave lazy cache read hits `CacheFault.Damaged`.
+priv fn discard_damaged_seal(
+    cache_dir: str,
+    index: IndexKind,
+    expected: Option<QueryIndex>,
+) needs { std.sys.Fs } {
+    discard_damaged_local(cache_dir, index, expected, .Seal)
+}
+
+/// Best-effort unlink of one retired tail pair (`memo.{a,b}`, `intern.{a,b}`) inside `dir` after
+/// `publish_seal` completes a same-slot `.Fold`. Matches [[remove_retired_slot]]: never fails an
+/// already-published install on `NotFound` or locked-file errors; already-mapped POSIX handles
+/// keep reading mapped inodes, while unmapped `Cache` handles and path-based `ReadAt` backings
+/// (such as `SimFs`) miss cleanly with `CacheFault.Missing`.
+priv fn remove_retired_tail(dir: str, tail: PackSlot) needs { std.sys.Fs } {
+    for file in ["memo", "intern"] {
+        std.sys.Fs.remove(pack_path(dir, file, .Some(tail))) ?? ()
+    }
+}
+
+/// Best-effort unlink of one retired slot's exact pack files (including `std/{memo,intern}.pack`)
+/// after `publish_seal` switches to the opposite slot. Never uses `remove_all` (`Main.dir` is the
+/// cache root holding `HEAD`, `selection.index`, `cache.lock`, `spare/`, and `std/`), and never
+/// fails an already-published install on `NotFound` or locked-file errors. Already-open `base.ref`
+/// borrowers keep reading mapped POSIX inodes; reopening after rotation misses cleanly in
+/// `open_cache` (`parent is .None`).
+priv fn remove_retired_slot(slot: PackSlot, dir: str) needs { std.sys.Fs } {
+    if slot is .Spare {
+        let real = (try is_real_dir_if_present(dir)).ok() ?? false
+        if !real { return }
+    }
     for file in ["memo", "intern"] {
         for tail in [Option<PackSlot>.None, .Some(.Main), .Some(.Spare)] {
             let _ = try std.sys.Fs.remove(pack_path(dir, file, tail))
         }
     }
     let _ = try std.sys.Fs.remove("$dir/base.ref")
+    remove_std_packs(dir)
+}
+
+/// Best-effort unlink of every pack file in both `Main` and `Spare` slots under `dir`:
+/// `memo.{pack,a,b}`, `intern.{pack,a,b}`, `base.ref`, and `std/{memo,intern}.pack` (under both
+/// `$dir/std` and `$dir/spare/std`). Caller must hold exclusive `$dir/cache.lock` and have already
+/// removed any seal (`HEAD` / `selection.index`). Never uses `remove_all`, skips symlinked `dir`,
+/// `spare`, and `std` directories, and leaves seals, `cache.lock`, and unrelated files untouched.
+pub fn remove_cache_packs(dir: str) needs { std.sys.Fs } {
+    if !(is_real_dir_if_present(dir) ?? false) { return }
+    remove_retired_slot(.Main, dir)
+    remove_retired_slot(.Spare, PackSlot.Spare.dir(dir))
 }
 
 /// Memo spans use one address space: a pinned std prefix, then the frozen
@@ -1777,14 +1869,25 @@ fn interval_covers_all(mut spans: Vec<(u64, u64)>, expected: u64) -> bool {
     covered == expected
 }
 
+/// One unloaded non-splice leaf page or answer block admitted to a prefetch batch.
 @derive(Copy)
-priv struct PendingLeaf { number: u32, span: Span }
+priv struct PendingSpan { priv id: u32, priv span: Span }
+/// One leaf page or answer block copied into the prefetch slab, in batch order.
 @derive(Copy)
-priv struct RawLeaf { number: u32, off: u64, len: u64, plain: u64, digest: blood_core.ContentDigest }
+priv struct RawSpan {
+    priv id: u32
+    priv off: u64
+    priv len: u64
+    priv plain: u64
+    priv digest: blood_core.ContentDigest
+}
 @derive(Copy)
 priv struct VerbatimJob { id: u32, form: BlockForm, off: u64, len: u64, plain: u64, digest: blood_core.ContentDigest }
 
-priv fn decode_leaf_item(job: RawLeaf, raw: [u8], mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>) -> Option<Vec<Row>> {
+priv fn decode_leaf_item(
+    job: RawSpan, raw: [u8],
+    mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
+) -> Option<Vec<Row>> {
     if block_digest(raw) != job.digest {
         vec_scratch_release(mut out, job.plain)
         return .None
@@ -1798,13 +1901,15 @@ priv fn decode_leaf_item(job: RawLeaf, raw: [u8], mut scratch: std.compress.zstd
     }
     vec_scratch_release(mut out, job.plain)
     let .Some(rows) = decoded else { return .None }
-    if !pg_validate_leaf_rows(rows, job.number) { return .None }
+    if !pg_validate_leaf_rows(rows, job.id) { return .None }
     .Some(move rows)
 }
 
 /// Decode and validate `jobs[slice]` in order on one worker's scratch, returning `.None` for any
 /// damaged digest, frame, row bound, ordering, or page mismatch.
-priv fn decode_leaf_slice(raw_all: [u8], jobs: [RawLeaf], slice: WorkSlice) -> Vec<Option<Vec<Row>>> {
+priv fn decode_leaf_slice(
+    raw_all: [u8], jobs: [RawSpan], slice: WorkSlice,
+) -> Vec<Option<Vec<Row>>> {
     let out: Vec<Option<Vec<Row>>> = Vec.with_capacity(slice.hi - slice.lo)
     let scratch = std.compress.zstd.DecompressScratch.new()
     let buf: Vec<u8> = []
@@ -1843,51 +1948,72 @@ priv fn release_oversized_batch_scratch(mut slab: std.bytes.Bytes, mut raw_buf: 
     if raw_buf.cap() > PACK_SCRATCH_MAX { pack_scratch_release(mut raw_buf) }
 }
 
-/// Prefetch unloaded non-splice leaf pages in bounded batches, reading their raw spans into one
-/// slab and decoding/validating them across the pool before making any row resident.
-priv fn prefetch_leaves(mut cache: Cache, pages: [u32]) needs { std.sys.Fs } fails { CacheFault } {
-    let .Some(old) = cache.image else { return }
-    load_directory(mut cache)?
-    let todo: Vec<PendingLeaf> = Vec.with_capacity(pages.len())
-    for number in pages {
-        if cache.loaded.contains(number) { continue }
-        let .Some(leaf) = cache.graph.leaves.get_cloned(number) else { continue }
-        if leaf.block.form is .Splice { continue }
-        todo.push(PendingLeaf { number, span: leaf.block.span })
-    }
-    if todo.len() < PAGE_PARALLEL_MIN { return }
+priv fn prefetch_ensure_maps(mut cache: Cache, old: Image, todo: [PendingSpan])
+    needs { std.sys.Fs } fails { CacheFault } {
     let need_base = false
     let need_tail = false
     for job in todo {
         if job.span.at < old.base { need_base = true } else { need_tail = true }
     }
     cache_ensure_span_maps(mut cache, old, need_base, need_tail)?
+}
+
+/// Copy one bounded prefetch batch starting at `todo[lo]` into `slab` (from offset 0), returning
+/// `(next_lo, slab_len, jobs)`.
+priv fn prefetch_read_batch(
+    mut cache: Cache, old: Image, todo: [PendingSpan], lo: u64,
+    max_items: u64, max_bytes: u64, mut slab: std.bytes.Bytes,
+) -> (u64, u64, Vec<RawSpan>) needs { std.sys.Fs } fails { CacheFault } {
+    let hi = lo
+    let batch_bytes: u64 = 0
+    while hi < todo.len() && hi - lo < max_items {
+        let raw_len = todo[hi].span.len.to_u64()
+        if !batch_span_fits(hi, lo, batch_bytes, raw_len, max_bytes) { break }
+        batch_bytes += raw_len
+        hi += 1
+    }
+    let jobs: Vec<RawSpan> = Vec.with_capacity(hi - lo)
+    let slab_len: u64 = 0
+    for p in lo..hi {
+        let job = todo[p]
+        let span = job.span
+        let off = slab_len
+        let (next_len, raw_len, plain_len) =
+            image_append_span(mut cache, old, span, mut slab, slab_len)?
+        slab_len = next_len
+        jobs.push(RawSpan {
+            id: job.id, off, len: raw_len, plain: plain_len, digest: span.digest,
+        })
+    }
+    (hi, slab_len, jobs)
+}
+
+/// Prefetch unloaded non-splice leaf pages in bounded batches, reading their raw spans into one
+/// slab and decoding/validating them across the pool before making any row resident.
+priv fn prefetch_leaves(mut cache: Cache, pages: [u32]) needs { std.sys.Fs } fails { CacheFault } {
+    let .Some(old) = cache.image else { return }
+    load_directory(mut cache)?
+    let todo: Vec<PendingSpan> = Vec.with_capacity(pages.len())
+    for number in pages {
+        if cache.loaded.contains(number) { continue }
+        let .Some(leaf) = cache.graph.leaves.get_cloned(number) else { continue }
+        if leaf.block.form is .Splice { continue }
+        todo.push(PendingSpan { id: number, span: leaf.block.span })
+    }
+    if todo.len() < PAGE_PARALLEL_MIN { return }
+    prefetch_ensure_maps(mut cache, old, todo.view_of())?
     let slab: std.bytes.Bytes = std.bytes.Bytes.new()
     defer pack_scratch_release(mut slab)
     defer pack_scratch_release(mut cache.raw_buf)
-    let slab_len: u64 = 0
     let lo: u64 = 0
     while lo < todo.len() {
-        let hi = lo
-        let batch_bytes: u64 = 0
-        while hi < todo.len() && hi - lo < LEAF_PREFETCH_BATCH_PAGES {
-            let raw_len = todo[hi].span.len.to_u64()
-            if !batch_span_fits(hi, lo, batch_bytes, raw_len, LEAF_PREFETCH_BATCH_BYTES) { break }
-            batch_bytes += raw_len
-            hi += 1
-        }
-        let jobs: Vec<RawLeaf> = Vec.with_capacity(hi - lo)
-        for p in lo..hi {
-            let job = todo[p]
-            let span = job.span
-            let off = slab_len
-            let (next_len, raw_len, plain_len) = image_append_span(mut cache, old, span, mut slab, slab_len)?
-            slab_len = next_len
-            jobs.push(RawLeaf { number: job.number, off, len: raw_len, plain: plain_len, digest: span.digest })
-        }
+        let (hi, slab_len, jobs) = prefetch_read_batch(
+            mut cache, old, todo.view_of(), lo,
+            LEAF_PREFETCH_BATCH_PAGES, LEAF_PREFETCH_BATCH_BYTES, mut slab,
+        )?
         if slab_len != 0 {
             let raw_all: [u8] = slab.view_of()[0..slab_len]
-            let jobs_view: [RawLeaf] = jobs.view_of()
+            let jobs_view: [RawSpan] = jobs.view_of()
             let decoded: Vec<Option<Vec<Row>>> = if jobs.len() < PAGE_PARALLEL_MIN {
                 decode_leaf_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
             } else {
@@ -1903,36 +2029,20 @@ priv fn prefetch_leaves(mut cache: Cache, pages: [u32]) needs { std.sys.Fs } fai
                 k += 1
                 match move item {
                     .None => fail CacheFault.Damaged
-                    .Some(rows) => { pg_admit_leaf_rows(mut cache, job.number, move rows)? }
+                    .Some(rows) => { pg_admit_leaf_rows(mut cache, job.id, move rows)? }
                 }
             }
         }
-        slab_len = 0
         release_oversized_batch_scratch(mut slab, mut cache.raw_buf)
         lo = hi
     }
 }
 
-/// One answer block decoded from the prefetch slab, in batch order.
-@derive(Copy)
-priv struct RawBlock {
-    priv id: u32
-    priv off: u64
-    priv len: u64
-    priv plain: u64
-    priv digest: blood_core.ContentDigest
-}
-
-/// One unloaded answer block admitted to an advisory prefetch.
-@derive(Copy)
-priv struct PendingBlockPrefetch {
-    priv id: u32
-    priv span: Span
-}
-
 /// Decode and validate `jobs[slice]` in order on one worker's scratch, returning `.None` for
 /// any damaged digest or frame. Never inserts; the main thread installs only verified bytes.
-priv fn decode_block_slice(raw_all: [u8], jobs: [RawBlock], slice: WorkSlice) -> Vec<Option<Vec<u8>>> {
+priv fn decode_block_slice(
+    raw_all: [u8], jobs: [RawSpan], slice: WorkSlice,
+) -> Vec<Option<Vec<u8>>> {
     let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(slice.hi - slice.lo)
     let scratch = std.compress.zstd.DecompressScratch.new()
     for i in slice.lo..slice.hi {
@@ -1959,7 +2069,7 @@ priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails
     if width <= 1 { return }
     load_directory(mut cache)?
     let seen = Set.new<u32>()
-    let todo: Vec<PendingBlockPrefetch> = Vec.with_capacity(ids.len())
+    let todo: Vec<PendingSpan> = Vec.with_capacity(ids.len())
     let planned_plain: u64 = 0
     for id in ids {
         if id == 0 || id == INLINE_EMPTY_DIAG_BLOCK || cache.blocks.contains(id) || !seen.insert(id) { continue }
@@ -1976,41 +2086,22 @@ priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails
             }
         }
         planned_plain += add
-        todo.push(PendingBlockPrefetch { id, span })
+        todo.push(PendingSpan { id, span })
     }
     if todo.len() < BLOCK_PREFETCH_MIN { return }
-    let need_base = false
-    let need_tail = false
-    for job in todo {
-        if job.span.at < old.base { need_base = true } else { need_tail = true }
-    }
-    cache_ensure_span_maps(mut cache, old, need_base, need_tail)?
+    prefetch_ensure_maps(mut cache, old, todo.view_of())?
     let slab: std.bytes.Bytes = std.bytes.Bytes.new()
     defer pack_scratch_release(mut slab)
     defer pack_scratch_release(mut cache.raw_buf)
-    let slab_len: u64 = 0
     let lo: u64 = 0
     while lo < todo.len() {
-        let hi = lo
-        let batch_bytes: u64 = 0
-        while hi < todo.len() && hi - lo < BLOCK_PREFETCH_BATCH_BLOCKS {
-            let raw_len = todo[hi].span.len.to_u64()
-            if !batch_span_fits(hi, lo, batch_bytes, raw_len, BLOCK_PREFETCH_BATCH_BYTES) { break }
-            batch_bytes += raw_len
-            hi += 1
-        }
-        let jobs: Vec<RawBlock> = Vec.with_capacity(hi - lo)
-        for p in lo..hi {
-            let job = todo[p]
-            let span = job.span
-            let off = slab_len
-            let (next_len, raw_len, plain_len) = image_append_span(mut cache, old, span, mut slab, slab_len)?
-            slab_len = next_len
-            jobs.push(RawBlock { id: job.id, off, len: raw_len, plain: plain_len, digest: span.digest })
-        }
+        let (hi, slab_len, jobs) = prefetch_read_batch(
+            mut cache, old, todo.view_of(), lo,
+            BLOCK_PREFETCH_BATCH_BLOCKS, BLOCK_PREFETCH_BATCH_BYTES, mut slab,
+        )?
         if slab_len != 0 {
             let raw_all: [u8] = slab.view_of()[0..slab_len]
-            let jobs_view: [RawBlock] = jobs.view_of()
+            let jobs_view: [RawSpan] = jobs.view_of()
             let decoded: Vec<Option<Vec<u8>>> = if jobs.len() < BLOCK_PREFETCH_MIN {
                 decode_block_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
             } else {
@@ -2033,7 +2124,6 @@ priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails
                 }
             }
         }
-        slab_len = 0
         release_oversized_batch_scratch(mut slab, mut cache.raw_buf)
         lo = hi
     }
@@ -2412,11 +2502,27 @@ fn install_tail_limit(base: u64) -> u64 {
 fn install_kind(cache: Cache) -> Install fails { CacheFault } {
     let .Some(old) = cache.image else { return .Base }
     let n = cache.graph.runs.len()
-    let limit = install_tail_limit(old.base)
-    if n < RUN_LIMIT && old.length - old.base <= limit { return .Append }
+    // On a `StdPrefix` image, `old.base` covers only `std` (`runs[0]`); `runs[1]` holds the
+    // initial (or last folded) project tier, so budget later edits against the end of `runs[1]`
+    // instead of rebasing the entire project on the first edit.
+    let baseline = if old.prefix is .Some && n >= 2 {
+        if n == 2 {
+            old.length
+        } else {
+            let run1 = cache.graph.runs[2].previous ?? fail CacheFault.Invariant
+            if !run1.valid(old.length) || run1.at < old.base { fail CacheFault.Invariant }
+            run1.at + run1.len.to_u64()
+        }
+    } else { old.base }
+    let limit = install_tail_limit(baseline)
+    if n < RUN_LIMIT && old.length - baseline <= limit { return .Append }
     if n < 2 { fail CacheFault.Invariant }
     let parent = cache.graph.runs[n - 1].previous ?? fail CacheFault.Invariant
     if old.length - parent.at - parent.len.to_u64() > limit { return .Base }
+    // Once compaction is due, if `runs[1]` itself exceeds the `std`-only budget, rebase to
+    // `.Base` (which copies all-live blocks verbatim and, for `.Selection`, writes `WideBlock`
+    // anchors) rather than repeatedly rewriting `runs[1]` through `.Fold`.
+    if baseline - old.base > install_tail_limit(old.base) { return .Base }
     .Fold
 }
 
@@ -2433,7 +2539,7 @@ priv fn proof_parent_rewrite(cache: Cache, request: QueryRequest) -> bool {
 /// blocks. A new base has no predecessor and relocates every live answer.
 fn plan_writer(cache: Cache, request: QueryRequest, borrow_layer: bool) -> Writer fails { CacheFault } {
     // A borrowed foreign image lives in another cache directory: fold above its
-    // pinned std prefix (hard-linking std packs) or mount its immutable base
+    // pinned std prefix (cloning/copying private std packs) or mount its immutable base
     // read-only via `base.ref` with a local delta tail (`borrow_layer`); fall back
     // to a standalone base only when neither is admissible.
     let rewrite = proof_parent_rewrite(cache, request)
@@ -2615,7 +2721,7 @@ priv const COLD_RANK_STAMP_MIN: u64 = 16u64
 /// holds 0-based upstream memo indices (self-loops excluded), `lens` holds each memo's count, and
 /// `unk` marks memos with at least one output or peer task missing a memo.
 priv struct RankDepChunk {
-    priv edges: Vec<u32>
+    priv edges: Vec<u64>
     priv lens: Vec<u32>
     priv unk: Vec<bool>
 }
@@ -2726,14 +2832,14 @@ priv fn cold_rank_slices(memo_deg: [u64], total_deg: u64, workers: u64) -> Vec<W
     out
 }
 
-/// Append `wu` to `edges` if it is neither `vu` (self-loop) nor already present in `edges[start..]`.
+/// Append `w` to `edges` if it is neither `v` (self-loop) nor already present in `edges[start..]`.
 @inline
-priv fn cold_rank_push_small(vu: u32, wu: u32, start: u64, mut edges: Vec<u32>) {
-    if wu == vu { return }
+priv fn cold_rank_push_small(v: u64, w: u64, start: u64, mut edges: Vec<u64>) {
+    if w == v { return }
     for k in start..edges.len() {
-        if edges[k] == wu { return }
+        if edges[k] == w { return }
     }
-    edges.push(wu)
+    edges.push(w)
 }
 
 /// Collect deduplicated 0-based upstream memo indices (excluding self-loops) and unknown-dep flags
@@ -2756,7 +2862,7 @@ priv fn cold_rank_dep_chunk(
     let count = slice.hi - slice.lo
     let obs_len = obs_dep_memo.len()
     let missing = std.u32.MAX
-    let edges: Vec<u32> = Vec.with_capacity<u32>(count * 4u64)
+    let edges: Vec<u64> = Vec.with_capacity<u64>(count * 4u64)
     let lens: Vec<u32> = Vec.with_capacity<u32>(count)
     let unk: Vec<bool> = Vec.with_capacity<bool>(count)
     let seen: Vec<u32> = Vec.new<u32>()
@@ -2786,11 +2892,10 @@ priv fn cold_rank_dep_chunk(
                 if hit == 0u32 || hit == last_hit { continue }
                 if hit == missing { is_unk = true; continue }
                 last_hit = hit
-                let wu = hit - 1u32
-                let w = wu.to_u64()
+                let w = (hit - 1u32).to_u64()
                 if seen[w] != stamp {
                     seen[w] = stamp
-                    edges.push(wu)
+                    edges.push(w)
                 }
             }
             for c in 0..plen {
@@ -2800,11 +2905,10 @@ priv fn cold_rank_dep_chunk(
                 if hit == 0u32 { is_unk = true; continue }
                 if hit == last_hit { continue }
                 last_hit = hit
-                let wu = hit - 1u32
-                let w = wu.to_u64()
+                let w = (hit - 1u32).to_u64()
                 if seen[w] != stamp {
                     seen[w] = stamp
-                    edges.push(wu)
+                    edges.push(w)
                 }
             }
         } else {
@@ -2815,7 +2919,7 @@ priv fn cold_rank_dep_chunk(
                 if hit == 0u32 || hit == last_hit { continue }
                 if hit == missing { is_unk = true; continue }
                 last_hit = hit
-                cold_rank_push_small(vu, hit - 1u32, start, mut edges)
+                cold_rank_push_small(v, (hit - 1u32).to_u64(), start, mut edges)
             }
             for c in 0..plen {
                 let task = peers[c].task
@@ -2824,7 +2928,7 @@ priv fn cold_rank_dep_chunk(
                 if hit == 0u32 { is_unk = true; continue }
                 if hit == last_hit { continue }
                 last_hit = hit
-                cold_rank_push_small(vu, hit - 1u32, start, mut edges)
+                cold_rank_push_small(v, (hit - 1u32).to_u64(), start, mut edges)
             }
         }
         lens.push((edges.len() - start).to_u32())
@@ -2872,118 +2976,32 @@ priv fn cold_rank_dep_chunks(
     single
 }
 
-/// Iterative Tarjan SCC condensation and longest-path DP (`1 + max(dep)`) over a deduplicated,
-/// self-loop-free CSR graph. Missing output or peer dependencies (`memo_unk[v]`) contribute
-/// `memo_count` as a floor. Singleton SCCs commit from `cur_best` directly without a second edge
-/// scan; multi-node SCCs scan their members' CSR rows once popped.
-priv fn cold_rank_tarjan(memo_count: u64, csr_off: [u64], csr_edges: [u32], memo_unk: [bool]) -> Vec<u32> {
-    let none = std.u32.MAX
+/// SCC condensation (via `compiler.csr_sccs`) and longest-path DP (`1 + max(dep)`) over a
+/// deduplicated, self-loop-free CSR graph. Missing output or peer dependencies (`memo_unk[v]`)
+/// contribute `memo_count` as a floor.
+priv fn cold_rank_tarjan(
+    memo_count: u64, csr_off: [u64], csr_edges: [u64], memo_unk: [bool],
+) -> Vec<u32> {
     let n_u32 = memo_count.to_u32()
-    let index: Vec<u32> = Vec.filled<u32>(memo_count, none)
-    let low: Vec<u32> = Vec.filled<u32>(memo_count, 0u32)
-    let on: Vec<bool> = Vec.filled<bool>(memo_count, false)
     let rank: Vec<u32> = Vec.filled<u32>(memo_count, 0u32)
-    let stack: Vec<u32> = Vec.new<u32>()
-    let calls: Vec<u32> = Vec.new<u32>()
-    let cursor: Vec<u64> = Vec.new<u64>()
-    let cur_best: Vec<u32> = Vec.new<u32>()
-    let next: u32 = 0u32
-    for s in 0..memo_count {
-        if index[s] != none { continue }
-        let su = s.to_u32()
-        index[s] = next
-        low[s] = next
-        next += 1u32
-        stack.push(su)
-        on[s] = true
-        calls.push(su)
-        cursor.push(csr_off[s])
-        cur_best.push(if memo_unk[s] { n_u32 } else { 0u32 })
-        while calls.len() > 0u64 {
-            let top = calls.len() - 1u64
-            let vu = calls[top]
-            let v = vu.to_u64()
-            let iv = index[v]
-            let lv = low[v]
-            let c = cursor[top]
-            let end = csr_off[v + 1u64]
-            let vb = cur_best[top]
-            let descended = false
-            while c < end {
-                let wu = csr_edges[c]
-                c += 1u64
-                let w = wu.to_u64()
-                let iw = index[w]
-                if iw == none {
-                    cursor[top] = c
-                    cur_best[top] = vb
-                    low[v] = lv
-                    index[w] = next
-                    low[w] = next
-                    next += 1u32
-                    stack.push(wu)
-                    on[w] = true
-                    calls.push(wu)
-                    cursor.push(csr_off[w])
-                    cur_best.push(if memo_unk[w] { n_u32 } else { 0u32 })
-                    descended = true
-                    break
-                } else if on[w] {
-                    if iw < lv { lv = iw }
-                } else {
-                    let dr = rank[w]
-                    if dr > vb { vb = dr }
-                }
-            }
-            if descended { continue }
-            low[v] = lv
-            calls.truncate(top)
-            cursor.truncate(top)
-            cur_best.truncate(top)
-            if lv == iv {
-                let slen = stack.len()
-                if stack[slen - 1u64] == vu {
-                    on[v] = false
-                    stack.truncate(slen - 1u64)
-                    rank[v] = if vb == std.u32.MAX { std.u32.MAX } else { vb + 1u32 }
-                } else {
-                    let base = slen
-                    loop {
-                        base -= 1u64
-                        let wu = stack[base]
-                        on[wu.to_u64()] = false
-                        if wu == vu { break }
-                    }
-                    // Tarjan emits SCCs sinks-first: `stack[base..slen]` still holds `rank == 0`,
-                    // while every strictly downstream SCC already holds its final rank >= 1.
-                    let best: u32 = 0u32
-                    let unknown = false
-                    for k in base..slen {
-                        let m = stack[k].to_u64()
-                        if memo_unk[m] { unknown = true }
-                        for ci in csr_off[m]..csr_off[m + 1u64] {
-                            let dr = rank[csr_edges[ci].to_u64()]
-                            if dr > best { best = dr }
-                        }
-                    }
-                    if unknown && n_u32 > best { best = n_u32 }
-                    let scc_rank: u32 = if best == std.u32.MAX { std.u32.MAX } else { best + 1u32 }
-                    for k in base..slen {
-                        rank[stack[k].to_u64()] = scc_rank
-                    }
-                    stack.truncate(base)
-                }
-            }
-            if top > 0u64 {
-                let parent = top - 1u64
-                let u = calls[parent].to_u64()
-                if lv < low[u] { low[u] = lv }
-                if lv == iv {
-                    let rv = rank[v]
-                    if rv > cur_best[parent] { cur_best[parent] = rv }
-                }
+    let sccs = compiler.csr_sccs(csr_off, csr_edges)
+    let count = sccs.at.len() - 1u64
+    // `csr_sccs` emits components sinks-first: current members still hold `rank == 0`, while
+    // every strictly downstream component already holds its final rank >= 1.
+    for c in 0..count {
+        let lo = sccs.at[c]
+        let hi = sccs.at[c + 1u64]
+        let best: u32 = 0u32
+        for k in lo..hi {
+            let m = sccs.members[k]
+            if memo_unk[m] && n_u32 > best { best = n_u32 }
+            for ci in csr_off[m]..csr_off[m + 1u64] {
+                let dr = rank[csr_edges[ci]]
+                if dr > best { best = dr }
             }
         }
+        let scc_rank: u32 = if best == std.u32.MAX { std.u32.MAX } else { best + 1u32 }
+        for k in lo..hi { rank[sccs.members[k]] = scc_rank }
     }
     rank
 }
@@ -3079,7 +3097,8 @@ priv fn canonical_ranks(mut cache: Cache, workers: u64) {
     }
     let csr_off: Vec<u64> = Vec.with_capacity<u64>(memo_count + 1u64)
     csr_off.push(0u64)
-    let csr_edges: Vec<u32> = if single { Vec.new<u32>() } else { Vec.with_capacity<u32>(total_edges) }
+    let csr_edges: Vec<u64> =
+        if single { Vec.new<u64>() } else { Vec.with_capacity<u64>(total_edges) }
     let memo_unk: Vec<bool> = if single { Vec.new<bool>() } else { Vec.with_capacity<bool>(memo_count) }
     let off = 0u64
     for part in move parts {
@@ -3211,6 +3230,11 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     }
     if cache.image is .Some(old) && can_reseal(cache, request, wave, moved.view_of(), old, live_shared) {
         verify_ordinals(cache.pack_dir, old, cache.ordinals.flushed_len, cache.ordinals.digest)?
+        let shared = collect_shared_std_packs(request.cache_dir)?
+        if shared.len() != 0 {
+            cache_unmap_idle(mut cache)
+            detach_shared_std_pack_entries(shared)?
+        }
         let seal = publish_seal(cache, old, request, current, wave, .None)?
         cache.image = .Some(old)
         cache.opened = .Some(seal)
@@ -3237,14 +3261,17 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     let was_foreign = cache.foreign
     let was_seeded = cache.seed is .Some(_)
     let rotate = w.kind is .Base || rewrite || was_seeded || was_foreign
-    if rotate && w.slot is .Spare { std.sys.Fs.make_dir_all(w.dir) ?? fail CacheFault.Storage }
+    if w.slot is .Spare {
+        ensure_real_spare_dir(w.dir, if rotate { .CreateIfMissing } else { .RequireExisting })?
+    }
     // A first project install pins the certified library pair beside its own
     // changes. A new base materializes those bytes and drops the prefix.
+    let pin_sync = std_pin_sync(request.sync)
     let prefix: Option<StdPrefix> = if w.kind is .Base { .None } else if cache.seed is .Some(p) {
-        .Some(p.pin(cache.pack_dir, w.dir)?)
+        .Some(std_prefix_pin(p, cache.pack_dir, w.dir, pin_sync)?)
     } else if cache.foreign || rewrite {
         match (cache.image ?? fail CacheFault.Invariant).prefix {
-            .Some(p) => .Some(p.pin("${cache.pack_dir}/std", w.dir)?)
+            .Some(p) => .Some(std_prefix_pin(p, "${cache.pack_dir}/std", w.dir, pin_sync)?)
             .None => .None
         }
     } else { (cache.image ?? fail CacheFault.Invariant).prefix }
@@ -3261,10 +3288,25 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     let start = w.end
     let fresh = start == w.origin
     let dest = pack_path(w.dir, "memo", w.tail)
+    if !fresh {
+        let shared = blood.store_v2.shared_linked_pack_stat(dest) ?? fail .Storage
+        if shared is .Some(expected) {
+            // Release active mappings before renaming the detached copy over `dest`.
+            w.close_frozen()
+            memo_maps_close(mut cache.maps)
+            detach_shared_pack(dest, expected)?
+        }
+    }
     let path = if fresh { "${w.dir}/memo.tmp" } else { dest.clone() }
-    let how: std.sys.OpenHow = if fresh { .Truncate } else { .WriteOnly }
+    // A checkout can bring its own `.blood`, where `memo.tmp` may be a link to someone's file.
+    // Drop whatever holds the name and create the file new, so nothing is written through a link.
+    if fresh { let _ = try std.sys.Fs.remove(path) }
+    let how: std.sys.OpenHow = if fresh { .CreateNew } else { .WriteOnlyNoFollow }
     let fd = std.sys.Fs.open(path, how) ?? fail CacheFault.Storage
-    let staged = try write_run_lent(fd, mut w, mut cache, mut wave, mut moved)
+    let staged = try {
+        if !fresh { verify_single_link_pack_fd(fd, dest)? }
+        write_run_lent(fd, mut w, mut cache, mut wave, mut moved)?
+    }
     std.sys.Fs.close(move fd) ?? fail CacheFault.Storage
     let root = match staged { .Ok(span) => span, .Err(fault) => fail fault }
     let st = std.sys.Fs.stat(path) ?? fail CacheFault.Storage
@@ -3283,6 +3325,7 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     w.close_frozen()
     memo_maps_close(mut cache.maps)
     cache.ordinals.close()
+    detach_shared_std_packs(request.cache_dir)?
     let (borrowed, next_borrow_dir): (Option<BorrowedBase>, str) = if w.kind is .Fold && cache.foreign && prefix is .None {
         let (target_dir, ref_dir) = borrow_plan ?? fail CacheFault.Invariant
         let old = cache.image ?? fail CacheFault.Invariant
@@ -3309,7 +3352,8 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     }
     let pending: Option<OrdinalInterner> = if w.ids is .Some(ix) {
         .Some(ix.staged(w.dir, w.tail, prefix)?)
-    } else if cache.ordinals.from_ord.len() != 0 || cache.seed is .Some(_) {
+    } else if cache.ordinals.from_ord.len() != 0 || cache.seed is .Some ||
+        (cache.ordinals.prefix != 0 && cache.ordinals.path != pack_path(w.dir, "intern", w.tail)) {
         .Some(cache.ordinals.staged(w.dir, w.tail, prefix)?)
     } else {
         if !(w.kind is .Append) {
@@ -3337,13 +3381,27 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
             fail fault
         }
     }
-    // Foreign installs do not own the foreign cache, and seeded re-installs keep the
-    // prior slot intact for readers (pinned by `std_proofs_tests`).
-    let retired_dir: Option<str> = if rotate && !was_foreign && !was_seeded {
+    // `cache.opened` matched the live seal in `request.cache_dir` under `cache.lock`, so `old_dir`
+    // is always a local slot even on a foreign-borrow install (`resolve_foreign_borrow_dir` checks
+    // lexical containment, directory `FileId`, and `Fs.resolve` containment when both paths
+    // resolve to qualified absolute paths against `cache_dir` and `spare/`). Seeded re-installs
+    // keep the prior slot intact for readers (pinned by `std_proofs_tests`).
+    let retired_dir: Option<(PackSlot, str)> = if rotate && !was_seeded {
         match cache.opened {
             .Some(prior) if prior.image.slot != w.slot => {
                 let old_dir = prior.image.slot.dir(request.cache_dir)
-                if old_dir != w.dir && old_dir != next_borrow_dir { .Some(move old_dir) } else { .None }
+                if old_dir != w.dir && old_dir != next_borrow_dir {
+                    .Some((prior.image.slot, move old_dir))
+                } else { .None }
+            }
+            _ => .None
+        }
+    } else { .None }
+    let retired_tail: Option<PackSlot> = if !rotate && w.kind is .Fold {
+        match (cache.image, w.tail) {
+            (.Some(old), .Some(next_tail)) => match old.tail {
+                .Some(prev_tail) if prev_tail != next_tail => .Some(prev_tail)
+                _ => .None
             }
             _ => .None
         }
@@ -3380,5 +3438,7 @@ fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.Publ
     cache.parent = .Some(seal)
     cache.certified.clear()
     cache.dirty.clear()
-    if retired_dir is .Some(old_dir) { remove_retired_slot(old_dir) }
+    if retired_dir is .Some((old_slot, old_dir)) { remove_retired_slot(old_slot, old_dir) }
+    if retired_tail is .Some(old_tail) { remove_retired_tail(cache.pack_dir, old_tail) }
+    if rotate && image.prefix is .None { remove_std_packs(cache.pack_dir) }
 }

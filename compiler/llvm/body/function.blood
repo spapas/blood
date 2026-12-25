@@ -147,7 +147,7 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
     false
 }
 
-/// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back (b3891).
+/// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
     let (staged, staged_regs) = plan_staged_consts(run.ctx.f, m, mut e.memo)?
@@ -173,7 +173,6 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
             let small_buf: bool = run.linkage is IrLinkage.Internal && run.call_sites > 0u64 && run.call_sites <= BUF_PLACE_INLINE_MAX_CALLERS
             if weight <= ARRAY_PLACE_INLINE_LINE && !has_budget_frame && (takes_array_place(f, m, c.abi) || (small_buf && takes_buf_place_in(f, m, e.memo.abi, c.abi))) { "alwaysinline " }
             else if weight <= INLINE_LINE && !has_budget_frame { "inlinehint " }
-            else if run.loop_hint is LoopHint.Callee { "noinline " }
             else { "" }
         }
     } }
@@ -196,9 +195,20 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let strip_blame = e.md.mode is LocateMode.Strip
     let traps = trap_table()
     traps.strip_blame = strip_blame
+    traps.compact_wasm = wasm_compact_traps_on(c.target, e.md.mode)
     let blame_sym: str = if strip_blame { intern_anon_fn(mut traps, c.target) } else { memo_blame_symbol(m, e.memo, f.def)? }
     let chk_prefix: str = memo_chk_prefix(m, e.memo, f.def)?
-    let fe = FnEmitter { steps, monotonic_contracts: c.monotonic_contracts, saves_heap, saves_copies, traps: move traps, glue: take_glue(mut e), states: Vec.new(), moved: Vec.new(), frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 }, at: Option<InstPosition>.None, key, bounds: e.bounds, debug: if e.md.debug { DebugInfo.Dwarfd { location: dbg0 } } else { DebugInfo.Off }, blame_sym, chk_prefix, strip_blame, ptr_width: e.memo.abi.ptr, target: c.target, rt_mode: c.rt_mode, simd_isa: c.simd_isa, target_attrs: c.target_attrs.clone(), source: run.source.clone(), signal_safe: f.signal_safe }
+    let fe = FnEmitter {
+        steps, monotonic_contracts: c.monotonic_contracts, saves_heap, saves_copies,
+        traps: move traps, glue: take_glue(mut e), states: Vec.new(), moved: Vec.new(),
+        frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 },
+        at: Option<InstPosition>.None, key, bounds: e.bounds,
+        debug: if e.md.debug { DebugInfo.Dwarfd { location: dbg0 } } else { DebugInfo.Off },
+        blame_sym, chk_prefix, strip_blame, ptr_width: e.memo.abi.ptr, target: c.target,
+        rt_mode: c.rt_mode, simd_isa: c.simd_isa, target_attrs: c.target_attrs.clone(),
+        source: run.source.clone(), signal_safe: f.signal_safe,
+        clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
+    }
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
@@ -215,7 +225,11 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
     bind_static_scalars(mut run.state, c, m, e.memo, ops)
-    run.state.cycles = function_block_cycles(f)
+    let pre_cycles = std.mem.replace<Option<BlockCycles>>(mut run.precomputed_cycles, .None)
+    run.state.cycles = match pre_cycles {
+        .Some(cs) => cs
+        .None => function_block_cycles(f)
+    }
     if c.switch_inline_defs.len() > 0u64 && (steps is StepCount.Off) && !(run.linkage is IrLinkage.AvailableExternally) {
         let sw_blocks = large_switch_arm_blocks_in(f, e.memo)
         if sw_blocks.len() > 0u64 {
@@ -266,15 +280,17 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let vec_lits: Vec<VecLitPlan> = if cont_on { [] } else { plan_vec_literals(c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes) }
     let tri = if !cont_on && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off) && allow_noalias_decl {
         plan_triangular_noalias(
-            c, m, ops, run.state.frame, homes.slots, cscan.bits, blocks,
+            c, m, ops, run.state.frame, homes.slots, blocks,
             mut e.memo.abi, mut e.md,
         )
     } else {
         TriangularNoaliasPlan {}
     }
     let wide_muls: Vec<WideMulSite> = if cont_on { [] } else { plan_wide_muls(f, m, c.ownership, ops, run.state.frame, homes.slots) }
-    let loop_idioms: Vec<LoopIdiom> = if cont_on { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
-    let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, run.state.union_fn_caps.len() != 0u64) }
+    // Skip loop idioms and CoW hoists when tracking union fn caps to keep invalidation stores.
+    let has_union_fn_caps = run.state.union_fn_caps.len() != 0
+    let loop_idioms: Vec<LoopIdiom> = if cont_on || has_union_fn_caps { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
+    let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, has_union_fn_caps) }
     if cont_on { homes.lifetimes = [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
@@ -284,7 +300,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         has_lifetimes: cont_on || homes.lifetimes.len() != 0u64,
         has_loop_idioms: has_loop_pre,
         has_buf_pushes: homes.buf_pushes.len() != 0u64 || vec_lits.len() != 0u64,
-        has_divisions: run.state.divisions.len() != 0u64 || tri.preheaders.len() != 0u64 || tri.outer_trims.len() != 0u64,
+        has_divisions: !run.state.divisions.is_empty() || !tri.preheaders.is_empty(),
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
@@ -294,18 +310,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     } else { [] }
     inst_push(mut e.out, run.state, "  br label %bb_0")
     if homes.lifetimes.len() > 0 {
-        // LLVM 16–21 require the size. LLVM 22+ upgrades these declarations
-        // and calls to the pointer-only form, including for cross-emitted IR.
-        for edge in ["start", "end"] {
-            let name = "llvm.lifetime.${edge}.p0"
-            run.state.traps.sites.push(c_decl(name, "declare void @$name(i64 immarg, ptr nocapture)"))
-        }
+        push_lifetime_decls(mut run.state.traps.sites)
     }
     if tri.preheaders.len() > 0u64 {
         run.state.traps.sites.push(c_decl("llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL))
-    }
-    if tri.outer_trims.len() > 0u64 {
-        run.state.traps.sites.push(c_decl("llvm.usub.sat.i64", DECL_USUB_SAT_I64))
     }
     run.flow = FnFlow {
         sp, scopes,
@@ -320,10 +328,19 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         cow_hoists,
         vec_lits,
         tri_preheaders: tri.preheaders,
-        tri_trims: tri.outer_trims,
         tri_insts: tri.insts,
     }
     head
+}
+
+/// Declares `@llvm.lifetime.start.p0` and `@llvm.lifetime.end.p0` in `sites` (deduplicated by
+/// [[sorted_defs]]). LLVM 16-21 require the size operand; LLVM 22+ upgrades these declarations
+/// and calls to the pointer-only form, including for cross-emitted IR.
+priv fn push_lifetime_decls(mut sites: Vec<EmitRow>) {
+    for edge in ["start", "end"] {
+        let name = "llvm.lifetime.${edge}.p0"
+        sites.push(c_decl(name, "declare void @$name(i64 immarg, ptr nocapture)"))
+    }
 }
 
 priv fn push_lifetimes(mut out: str, fe: FnEmitter, marks: Vec<LifetimeMark>, mut cursor: u64, inst: u64, edge: LifetimeEdge) fails { BodyGap } {
@@ -435,7 +452,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         seeded_bb = true
     }
     let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
-    let has_tri = run.flow.tri_preheaders.len() != 0u64 || run.flow.tri_trims.len() != 0u64
+    let has_tri = !run.flow.tri_preheaders.is_empty()
     let cont_on = run.cont_plan is Option.Some
     let tre_gates = TreGates {
         steps: run.state.steps,
@@ -452,8 +469,10 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cm = if cont_on { CoercedMerge {} } else { coerced_merge_plan(run, ret) }
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
-    let tail_fail_disabled = cont_on || tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64 || run.flow.vec_lits.len() > 0u64 || has_tri
-    let tail_fail = plan_tail_fail_calls(m, mut e.memo.abi, run.ctx, run.ops, ret, tail_fail_disabled)
+    let tail_fail = plan_tail_fail_calls(
+        m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
+        if cont_on || tre.active || has_loop_pre || steps_on || has_tri { .Off } else { .Enabled },
+    )
     let jt_gate = if cont_on || tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active || has_tri { JtGate.Off } else { JtGate.Enabled }
     let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
@@ -526,6 +545,8 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 break true
             }
             if tail_fail.active && tail_fail.tail_blocks[b] && j + 2 == run.ctx.f.blocks[b].insts.len() {
+                if active_buf is .Some { fail BodyGap { reason: "uncommitted DestBuf reservation at tail-fail call" } }
+                if active_veclit is .Some { fail BodyGap { reason: "uncommitted VecLit plan at tail-fail call" } }
                 run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
                 run.state.call_slots = CallSlots { block: id, inst: j, next: 0 }
                 if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .Start)? }
@@ -772,32 +793,11 @@ priv fn is_pure_scalar_binary(bo: BirBinOp) -> bool {
 
 /// One op the ownership plan left to the core emitters: every op borrows the emitter beside the
 /// function's read-only facts (`run.ctx`, `run.ops`, `run.scan`), so calls borrow `args` in place.
-priv fn find_tri_outer_trim(trims: Vec<TriOuterTrim>, at: u64) -> Option<TriOuterTrim> {
-    for tr in trims {
-        if tr.cmp_flat == at { return Option.Some(tr) }
-        if tr.cmp_flat > at { break }
-    }
-    Option.None
-}
-
 pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
     match run.ops[at] {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
-        BirOp.Binary { dst, operand_ty: _, op: BirBinOp.Lt, lhs, rhs } if run.flow.tri_trims.len() > 0u64 => {
-            if find_tri_outer_trim(run.flow.tri_trims, at) is Option.Some(tr) {
-                if tr.dst != dst || tr.lhs != lhs || tr.rhs != rhs {
-                    fail BodyGap { reason: "TriOuterTrim operand mismatch" }
-                }
-                let n = fresh_tmp(mut run.state)
-                let trm = ir_id("%trm_", n)
-                inst_ir2(mut e.out, run.state, "  ~0 = call i64 @llvm.usub.sat.i64(i64 ~1, i64 1)", trm, reg_ssa(run.state, rhs))
-                inst_ir3(mut e.out, run.state, "  ~0 = icmp ult i64 ~1, ~2", reg_ssa(run.state, dst), reg_ssa(run.state, lhs), trm)
-            } else {
-                push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
-            }
-        }
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {
@@ -818,14 +818,8 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
 pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
     let def = prepare_function(mut e, mut run, m)?
     emit_function_blocks(mut e, mut run, m)?
-    let wasm_had_trap = false
-    if wasm_compact_traps_on(run.ctx.target, e.md.mode) {
-        wasm_had_trap = compact_wasm_traps_in_fn(mut e.out, mut run.state.traps)
-    } else if run.ctx.target is LlvmTarget.Wasm32Unknown {
-        wasm_had_trap = traps_has_site(run.state.traps)
-    }
     if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
-        record_wasm_host_export_demands(mut e.traps, def.sym, m, mut e.memo, run.ctx.f, run.ops, wasm_had_trap)
+        record_wasm_host_export_demands(mut e.traps, def.sym, m, mut e.memo, run.ctx.f, run.ops, run.state.traps.trap_interns > 0u64)
     }
     merge_traps(mut e.traps, move run.state.traps); run.state.traps = trap_table()
     track_tls(mut e.memo, run.state.tls_refs)

@@ -106,6 +106,120 @@ test "second schema exercises repeated enums/strings/bytes, optional presence, b
     assert kwb.r#type == "t" && kwb.r#match == "m" && kwb.r#service == 5u64
 }
 
+test "map defaults and a known field with the wrong wire type survive together" {
+    // A varint for the string name, then ips["a"] with an implicit zero.
+    let data: [u8] = [0x10, 5, 0x0a, 3, 0x0a, 1, 0x61]
+    let stats = transport.v1.RouteStats.decode(data, proto.Options.standard())?
+    assert stats.name == ""
+    assert std.bytes.eq(stats.unknown.view_of(), [0x10, 5])
+    assert stats.ips.len() == 1 && stats.ips[0].key == "a" && stats.ips[0].value == 0
+
+    let wire = transport.v1.RouteStats.encode(stats)
+    assert wire.len() == 9 && wire.len() == transport.v1.RouteStats.encoded_len(stats)
+    let r = proto.Reader.new(wire, proto.Options.standard())?
+    let saw_key = false
+    let saw_zero = false
+    let saw_unknown = false
+    while r.next(wire)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let entry = r.child(wire, f)?
+                while entry.next(wire)? is .Some(part) {
+                    match part.number() {
+                        1 => saw_key = entry.string(wire, part)? == "a",
+                        2 => saw_zero = entry.int64(wire, part)? == 0,
+                        _ => assert false,
+                    }
+                }
+            },
+            2 => saw_unknown = std.bytes.eq(f.raw(wire), [0x10, 5]),
+            _ => assert false,
+        }
+    }
+    assert saw_key && saw_zero && saw_unknown
+}
+
+test "map entries write default keys and values even when both are empty" {
+    let item = warehouse.inventory.v2.Item {
+        flags: [warehouse.inventory.v2.Item_FlagsEntry {}],
+        by_row: [warehouse.inventory.v2.Item_ByRowEntry {}],
+    }
+    let wire = warehouse.inventory.v2.Item.encode(item)
+    assert wire.len() == warehouse.inventory.v2.Item.encoded_len(item)
+    let r = proto.Reader.new(wire, proto.Options.standard())?
+    let entries: u64 = 0
+    while r.next(wire)? is .Some(f) {
+        // Both the empty string and the absent message have zero-length payloads.
+        assert std.bytes.eq(f.payload(wire), [0x08, 0, 0x12, 0])
+        entries += 1
+    }
+    assert entries == 2
+}
+
+test "empty map entries expand to default keys and enum, bytes and float values" {
+    let stats = transport.v1.RouteStats.decode([0x1a, 0, 0x22, 0, 0x2a, 0], proto.Options.standard())?
+    assert stats.alerts.len() == 1 && stats.alerts[0].value == .Unspecified
+    assert stats.tokens.len() == 1 && stats.tokens[0].value.len() == 0
+    assert stats.latencies.len() == 1 && stats.latencies[0].value == 0.0
+
+    let wire = transport.v1.RouteStats.encode(stats)
+    assert wire.len() == transport.v1.RouteStats.encoded_len(stats)
+    assert std.bytes.eq(wire, [
+        0x1a, 4, 0x0a, 0, 0x10, 0,
+        0x22, 4, 0x0a, 0, 0x12, 0,
+        0x2a, 7, 0x0a, 0, 0x15, 0, 0, 0, 0,
+    ])
+}
+
+test "wrong wire types stay unknown inside their map entry" {
+    // A valid key and value, then a varint key and a length-delimited value.
+    let data: [u8] = [0x0a, 9, 0x0a, 1, 0x61, 0x10, 7, 0x08, 1, 0x12, 0]
+    let stats = transport.v1.RouteStats.decode(data, proto.Options.standard())?
+    assert stats.unknown.is_empty() && stats.ips.len() == 1
+    assert stats.ips[0].key == "a" && stats.ips[0].value == 7
+    assert std.bytes.eq(stats.ips[0].unknown.view_of(), [0x08, 1, 0x12, 0])
+    assert std.bytes.eq(transport.v1.RouteStats.encode(stats), data)
+}
+
+test "wrong wire types cannot replace an active oneof" {
+    // Select passed_tests, then send a varint for diagnostic.
+    let data: [u8] = [0x20, 7, 0x18, 1]
+    let event = buildlog.v1.BuildEvent.decode(data, proto.Options.standard())?
+    assert event.payload == .Some(.PassedTests(7))
+    assert std.bytes.eq(event.unknown.view_of(), [0x18, 1])
+    assert std.bytes.eq(buildlog.v1.BuildEvent.encode(event), data)
+}
+
+test "a group with a known field number stays intact and decoding continues" {
+    // Group 1 encloses a varint, followed by a valid seq outside the group.
+    let event = buildlog.v1.BuildEvent.decode([0x0b, 0x08, 9, 0x0c, 0x08, 7], proto.Options.standard())?
+    assert event.seq == 7
+    assert std.bytes.eq(event.unknown.view_of(), [0x0b, 0x08, 9, 0x0c])
+}
+
+test "generated decoders accept both repeated forms and apply unknown policy to other wires" {
+    // deltas is declared unpacked; checksums is packed. Mix both forms of each.
+    let data: [u8] = [
+        0x1a, 1, 2, 0x18, 4,
+        0x25, 3, 0, 0, 0, 0x22, 4, 4, 0, 0, 0,
+        0x20, 5, 0x68, 6, 0x70, 7,
+    ]
+    let item = warehouse.inventory.v2.Item.decode(data, proto.Options.standard())?
+    assert item.deltas.len() == 2 && item.deltas[0] == 1 && item.deltas[1] == 2
+    assert item.checksums.len() == 2 && item.checksums[0] == 3 && item.checksums[1] == 4
+    assert item.by_row.len() == 0 && item.source is .None
+    assert std.bytes.eq(item.unknown.view_of(), [0x20, 5, 0x68, 6, 0x70, 7])
+    let dropped = warehouse.inventory.v2.Item.decode(data, proto.Options { discard_unknown: true })?
+    assert dropped.unknown.is_empty()
+
+    // A matching packed wire with a partial fixed32 is still malformed.
+    let err: Option<proto.Error> = try {
+        let _ = warehouse.inventory.v2.Item.decode([0x22, 1, 0], proto.Options.standard())?
+        .None
+    } catch { e => .Some(e) }
+    assert err == .Some(proto.Error { at: 2, fault: .BadPackedLength { length: 1, unit: 4 } })
+}
+
 test "message map values merge within an entry and replace across entries" {
     let duplicate_keys: [u8] = [
         0x6au8, 0x09u8, 0x08u8, 0x01u8, 0x12u8, 0x05u8, 0x0au8, 0x01u8, 0x61u8, 0x10u8, 0x03u8,

@@ -326,7 +326,7 @@ test "serve_facet matches replay_slot_outputs bytes and digests, guards removed/
 
             let c_rp = open_cache(pin, ws_q.clone())?
             c_rp.read_only = true
-            let w_rp = Wave { domains: ws_q.domains, parameters: Map.new(), publication: .ReadOnly }
+            let w_rp = Wave { domains: ws_q.domains, parameters: Map.new(), publication: .ReadOnly, copy_answers: true }
             assert replay_task(mut c_rp, mut w_rp, leaf_access)?
 
             let .Some(rp_rows) = w_rp.computed.get_view(leaf_access) else { fail NotFound {} }
@@ -632,6 +632,143 @@ test "inspect_more extends cold and warm-dirty readonly sessions without re-chec
             assert !ro_ext("s5", mut ext_bad, bad_next.clone(), QueryRequest { scope: .Roots(bad_next.clone()), ..bad_q.clone() })
             assert (try ext_bad.inspect_more(bad_next.clone(), QueryRequest { scope: .Roots(bad_next), ..bad_q })) is .Err(.Unavailable)
             assert (try ext_bad.output(keep_c, .Diagnostics)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "ranked ReadOnly workspace-covered Roots skips untouched Access memos once invalidated roots settle" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let leaf_a = member_product(leaf_id, .Access)
+            let keep_a = member_product(keep_id, .Access)
+            let caller_a = member_product(caller_id, .Access)
+            let q = QueryRequest { cache_dir: "/cache", scope: .Roots([leaf_a, keep_a, caller_a]), copy_answers: false, ..ws_q.clone() }
+
+            // 1. Body-only edit of `leaf` settles with unchanged contract/loan: `keep` and `caller`
+            //    are trusted without replaying their outputs or loading facet blobs (matching cold).
+            let edited = "fn leaf(x: u64) -> u64 { x + 2 }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let warm = QuerySession.inspect(real_owner(edited)?, q)?
+            defer warm.close()
+            assert warm.is_clean() && warm.reader.wave.ranked && warm.reader.wave.ws_access is .All
+            assert warm.result.stats.checks == 1 && warm.result.stats.completed == 3
+            assert warm.reader.wave.trusted_root_count == 2
+            assert warm.ledger().work.ready_lookups == 1
+            assert !warm.reader.wave.computed.contains(keep_a) && !warm.reader.wave.computed.contains(caller_a)
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
+            let cold = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            defer cold.close()
+            assert warm.output(keep_a, .ControlFlowLoan)? == cold.output(keep_a, .ControlFlowLoan)?
+            assert warm.output(caller_a, .CheckedUnit)? == cold.output(caller_a, .CheckedUnit)?
+            assert warm.replay_evidence()?.0 == cold.replay_evidence()?.0
+
+            // 2. Signature change breaking `caller` is NOT skipped.
+            let broken = "fn leaf(x: u64) -> bool { true }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let bad = QuerySession.inspect(real_owner(broken)?, q)?
+            defer bad.close()
+            assert !bad.is_clean()
+            let bad_cold = QuerySession.inspect(real_owner(broken)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            defer bad_cold.close()
+            assert ro_issues_match(bad.result.issues.view_of(), bad_cold.result.issues.view_of())
+
+            // 3. An unknown DefId absent from the workspace seal is NOT falsely trusted: both warm
+            //    and cold fail with `Producer { fault: .Inconsistent }` on its missing contract.
+            let bogus_id = blood_core.DefId { hi: 99, lo: 99 }
+            let bogus_a = member_product(bogus_id, .Access)
+            let bogus_k = member_product(bogus_id, .Contract)
+            let bogus_q = QueryRequest { scope: .Roots([leaf_a, bogus_a]), ..q.clone() }
+            let bogus_owner = real_owner(edited)?
+            let bogus_res = try QuerySession.inspect(move bogus_owner, bogus_q)
+            assert bogus_res is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == bogus_k
+            let bogus_cold_owner = real_owner(edited)?
+            let bogus_cold_q = QueryRequest { mode: .Cold, ..bogus_q }
+            let bogus_cold = try QuerySession.inspect(move bogus_cold_owner, bogus_cold_q)
+            assert bogus_cold is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == bogus_k
+
+            // 4. A previously-interned DefId deleted in an earlier published workspace seal keeps
+            //    a nonzero ordinal in `cache.ordinals` after `retire_member` removes its memos;
+            //    an unrelated body edit plus an explicit Access request for it must NOT be trusted
+            //    as clean/completed and must match cold.
+            let without_caller = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\n"
+            let ws2 = real_check(without_caller, ws_q)?
+            assert ws2.is_clean()
+            assert ws2.reader.cache.ordinals.find(task_subject(.Member(caller_id), .None))? != 0
+            ws2.close()
+            let edited2 = "fn leaf(x: u64) -> u64 { x + 3 }\nfn keep(x: u64) -> u64 { x * 2 }\n"
+            let del_q = QueryRequest { scope: .Roots([leaf_a, caller_a]), ..q }
+            let caller_k = member_product(caller_id, .Contract)
+            let del_warm_owner = real_owner(edited2)?
+            let del_warm = try QuerySession.inspect(move del_warm_owner, del_q)
+            assert del_warm is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == caller_k
+            let del_cold_owner = real_owner(edited2)?
+            let del_cold = try QuerySession.inspect(
+                move del_cold_owner, QueryRequest { mode: .Cold, ..del_q },
+            )
+            assert del_cold is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == caller_k
+        }
+    }
+}
+
+test "ranked ReadOnly workspace-covered Roots walks a mutually recursive Access ring once via group replay" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let ring_fns = "fn r0(n: u64) -> u64 { if n == 0 { 0 } else { r1(n - 1) } }\nfn r1(n: u64) -> u64 { if n == 0 { 1 } else { r2(n - 1) } }\nfn r2(n: u64) -> u64 { if n == 0 { 2 } else { r3(n - 1) } }\nfn r3(n: u64) -> u64 { if n == 0 { 3 } else { r0(n - 1) } }\n"
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\n$ring_fns"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_a = member_product(find_def_id(mut ws, "leaf", 32)?, .Access)
+            let keep_a = member_product(find_def_id(mut ws, "keep", 32)?, .Access)
+            let r0 = member_product(find_def_id(mut ws, "r0", 32)?, .Access)
+            let r1 = member_product(find_def_id(mut ws, "r1", 32)?, .Access)
+            let r2 = member_product(find_def_id(mut ws, "r2", 32)?, .Access)
+            let r3 = member_product(find_def_id(mut ws, "r3", 32)?, .Access)
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let edited = "fn leaf(x: u64) -> u64 { x + 2 }\nfn keep(x: u64) -> u64 { x * 2 }\n$ring_fns"
+            let q = QueryRequest { cache_dir: "/cache", scope: .Roots([leaf_a, keep_a, r0, r1, r2, r3]), copy_answers: false, ..ws_q }
+            let warm = QuerySession.inspect(real_owner(edited)?, q)?
+            defer warm.close()
+            assert warm.is_clean() && warm.reader.wave.ranked && warm.reader.wave.ws_access is .All
+            assert warm.result.stats.checks == 1 && warm.result.stats.completed == 6
+            // Verify `r0..r3` truly form a peer-bearing `.Access` ring, routed to group replay
+            // (1 `converged_ring` walk total, not 4) with lazy `.Access` facets kept unloaded,
+            // while non-ring `keep` is still trusted directly.
+            let .Some((rat, ri)) = read_memo_slot(mut warm.reader.cache, blood_core.Probe { domain: warm.reader.wave.domains.access, product: r0 })? else { assert false; return }
+            assert warm.reader.cache.rows[rat].memos[ri].peers.len() != 0
+            assert warm.reader.wave.trusted_root_count == 1
+            assert warm.reader.wave.ring_walk_count == 1
+            assert !warm.reader.wave.computed.contains(keep_a)
+            for rp in [r0, r1, r2, r3] {
+                assert warm.reader.wave.computed.contains(rp)
+                assert warm.reader.wave.lazy_facets.contains(output_key(rp, .CheckedUnit))
+                assert warm.reader.wave.lazy_facets.contains(output_key(rp, .ControlFlowLoan))
+            }
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
         }
     }
 }

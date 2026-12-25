@@ -688,6 +688,261 @@ test "HTTP/2 buffered next flushes eagerly before decoding a buffered GoAway" {
     }
 }
 
+test "HTTP/2 buffered next flushes fatal GOAWAY and preserves the receive error" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let client = H2Socket.accept(std.os.from_raw(42), H2Config {})?
+            defer client.close()
+            let opened = H2Conn.open(.Client, H2Config {}, mut client.output)
+            client.conn = opened
+            assert client.conn.request(h2_eager_req(), mut client.output)? == 1
+            let wire = std.bytes.Bytes.new()
+            h2_prefix(mut wire, .Settings, H2Flags.none(), 0, 0)
+            h2_prefix(mut wire, .Headers, H2Flags.none().with_end_stream().with_end_headers(), 1, 1)
+            wire.push_byte(128)
+            client.input.push_bytes(wire.view_of())
+            MockSockCtl.clear_counts()
+
+            let failed: bool = try {
+                let _ = client.next(10_000)?
+                false
+            } catch {
+                H2Error { stream: 0, code: .Compression } => true,
+                err => fail err,
+            }
+            assert failed && client.conn.phase is .Failed
+            assert client.input.len() == 0 && client.output.len() == 0
+            assert MockSockCtl.send_calls() == 2
+            let sent = MockSockCtl.sent_bytes()
+            assert sent.len() >= 17
+            let goaway_at = sent.len() - 17
+            let goaway: H2FrameKind = .GoAway
+            assert sent[goaway_at + 3] == goaway.to_u8()
+            assert h2_word(sent, goaway_at + 13) == h2_number(.Compression)
+        }
+    }
+}
+
+test "HTTP/2 socket send_continue approves a deferred 100 Continue stream" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let server = H2Socket.accept(std.os.from_raw(42), H2Config.streaming())?
+            defer server.close()
+            let client_wire = std.bytes.Bytes.new()
+            let client = H2Conn.open(.Client, H2Config.streaming(), mut client_wire)
+            let at: u64 = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+            at = 0
+            assert client.receive_stream(server.output.view_of(), mut at, mut client_wire)? is .None
+            server.output.clear()
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+
+            let id = client.open_stream([
+                H2Field.new(":method", "POST"),
+                H2Field.new(":scheme", "http"),
+                H2Field.new(":authority", "localhost"),
+                H2Field.new(":path", "/upload"),
+                H2Field.new("content-length", "5"),
+                H2Field.new("expect", "100-continue"),
+            ], false, mut client_wire)?
+            server.input.push_bytes(client_wire.view_of())
+            client_wire.clear()
+            MockSockCtl.clear_counts()
+            assert server.poll_stream(10_000)?
+                is .Event(.Headers { stream: 1, end_stream: false, .. })
+            assert server.expects_continue(id) && server.output.len() == 0
+
+            server.send_continue(id)?
+            assert !server.expects_continue(id)
+            assert (try server.send_continue(id)) is .Err(H2Error { stream: 1, code: .Protocol })
+            server.flush(10_000)?
+            let sent = MockSockCtl.sent_bytes()
+            at = 0
+            let .Some(.Informational { stream: info_id, headers: info_h }) =
+                client.receive_stream(sent.view_of(), mut at, mut client_wire)?
+                else { assert false; return }
+            assert info_id == id && (h2_text(info_h, ":status") ?? "") == "100"
+
+            client_wire.clear()
+            client.send_data(id, b"hello", true, mut client_wire)?
+            server.input.push_bytes(client_wire.view_of())
+            assert server.poll_stream(10_000)?
+                is .Event(.Data { stream: 1, end_stream: true, .. })
+            server.send_headers(id, [H2Field.new(":status", "200")], true)?
+            server.flush(10_000)?
+            assert server.active() == 0
+        }
+    }
+}
+
+test "HTTP/2 socket stalled refusal exhausts reset budget on send_data and flush drains GOAWAY" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let config = H2Config.streaming()
+            config.max_resets = 0
+            let server = H2Socket.accept(std.os.from_raw(42), config)?
+            defer server.close()
+            let client_wire = std.bytes.Bytes.new()
+            let client = H2Conn.open(.Client, H2Config.streaming(), mut client_wire)
+            let at: u64 = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+            at = 0
+            assert client.receive_stream(server.output.view_of(), mut at, mut client_wire)? is .None
+            server.output.clear()
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+
+            let id = client.open_stream([
+                H2Field.new(":method", "POST"),
+                H2Field.new(":scheme", "http"),
+                H2Field.new(":authority", "localhost"),
+                H2Field.new(":path", "/upload"),
+                H2Field.new("expect", "100-continue"),
+            ], false, mut client_wire)?
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)?
+                is .Some(.Headers { stream: 1, end_stream: false, .. })
+            assert server.expects_continue(id)
+
+            // Even with a zero send window, committing END_STREAM charges max_resets up front.
+            server.conn.send_window = 0
+            server.send_headers(id, [H2Field.new(":status", "403")], false)?
+            server.output.clear()
+            server.input.push_bytes(b"secret")
+            assert (try server.send_data(id, b"no", true))
+                is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+            assert server.conn.phase is .Failed && server.active() == 0
+            assert server.input.len() == 0 && server.output.len() == 17
+            MockSockCtl.clear_counts()
+            server.flush(10_000)?
+            assert server.output.len() == 0 && MockSockCtl.send_calls() == 1
+            let sent = MockSockCtl.sent_bytes()
+            assert sent.len() == 17
+            assert sent[3] == H2FrameKind.GoAway.to_u8()
+            assert h2_word(sent, 13) == H2Code.EnhanceYourCalm.to_u32()
+        }
+    }
+}
+
+test "HTTP/2 socket synchronous refusal exhaustion zeroizes input and drains GOAWAY on flush" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let config = H2Config.streaming()
+            config.max_resets = 0
+            let server = H2Socket.accept(std.os.from_raw(42), config)?
+            defer server.close()
+            let client_wire = std.bytes.Bytes.new()
+            let client = H2Conn.open(.Client, H2Config.streaming(), mut client_wire)
+            let at: u64 = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+            at = 0
+            assert client.receive_stream(server.output.view_of(), mut at, mut client_wire)? is .None
+            server.output.clear()
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+
+            let id = client.open_stream([
+                H2Field.new(":method", "POST"),
+                H2Field.new(":scheme", "http"),
+                H2Field.new(":authority", "localhost"),
+                H2Field.new(":path", "/upload"),
+                H2Field.new("expect", "100-continue"),
+            ], false, mut client_wire)?
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)?
+                is .Some(.Headers { stream: 1, end_stream: false, .. })
+            assert server.expects_continue(id)
+            server.input.push_bytes(b"secret")
+
+            assert (try server.send_headers(id, [H2Field.new(":status", "403")], true))
+                is .Err(H2Error { stream: 0, code: .EnhanceYourCalm })
+            assert server.conn.phase is .Failed && server.active() == 0
+            assert server.input.len() == 0 && server.output.len() == 17
+            MockSockCtl.clear_counts()
+
+            server.flush(10_000)?
+            assert server.output.len() == 0 && MockSockCtl.send_calls() == 1
+            let sent = MockSockCtl.sent_bytes()
+            assert sent.len() == 17
+            let goaway: H2FrameKind = .GoAway
+            assert sent[3] == goaway.to_u8()
+            assert h2_word(sent, 13) == h2_number(.EnhanceYourCalm)
+
+            let poll_failed: bool = try {
+                let _ = server.poll_stream(10_000)?
+                false
+            } catch {
+                H2Error { stream: 0, code: .Protocol } => true,
+                err => fail err,
+            }
+            assert poll_failed
+        }
+    }
+}
+
+test "HTTP/2 poll_stream stream error flushes reset and preserves a live sibling" {
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            MockSockCtl.reset(1_000)
+            let server = H2Socket.accept(std.os.from_raw(42), H2Config.streaming())?
+            defer server.close()
+            let client_wire = std.bytes.Bytes.new()
+            let client = H2Conn.open(.Client, H2Config.streaming(), mut client_wire)
+            let at: u64 = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+            at = 0
+            assert client.receive_stream(server.output.view_of(), mut at, mut client_wire)? is .None
+            server.output.clear()
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)? is .None
+            client_wire.clear()
+
+            assert client.open_stream(h2_sock_headers(80, "/bad"), false, mut client_wire)? == 1
+            assert client.open_stream(h2_sock_headers(80, "/sibling"), true, mut client_wire)? == 3
+            at = 0
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)?
+                is .Some(.Headers { stream: 1, end_stream: false, .. })
+            assert server.conn.receive_stream(client_wire.view_of(), mut at, mut server.output)?
+                is .Some(.Headers { stream: 3, end_stream: true, .. })
+            assert server.active() == 2
+            client_wire.clear()
+
+            h2_control(mut client_wire, .WindowUpdate, 1, 0)
+            server.input.push_bytes(client_wire.view_of())
+            let failed: bool = try {
+                let _ = server.poll_stream(10_000)?
+                false
+            } catch {
+                H2Error { stream: 1, code: .Protocol } => true,
+                err => fail err,
+            }
+            assert failed && server.conn.phase is .Open && !server.draining()
+            assert server.active() == 1 && !server.has_stream(1) && server.has_stream(3)
+            assert server.output.len() == 0 && MockSockCtl.send_calls() == 1
+            let sent = MockSockCtl.sent_bytes()
+            assert sent.len() == 13 && sent[3] == H2FrameKind.RstStream.to_u8()
+            assert h2_word(sent, 5) == 1 && h2_word(sent, 9) == h2_number(.Protocol)
+
+            server.send_headers(3, h2_sock_reply(), true)?
+            server.flush(10_000)?
+            assert server.conn.phase is .Open && server.active() == 0
+            assert MockSockCtl.send_calls() == 2 && MockSockCtl.sent_bytes().len() > 13
+        }
+    }
+}
+
 test "HTTP/2 clear flush enforces expired deadline, handles WouldBlock and partial writes, and zeroizes on failure" {
     provide { MockSockCtlMem } {
         provide { MockSockClock, MockSockPoll, MockSockNet } {

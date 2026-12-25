@@ -1,0 +1,142 @@
+/// Intercepted `std.rt` C-string, allocation, byte-slice equality, and string-capacity host ops.
+namespace blood.eval
+
+@derive(Copy)
+pub struct VmCStrOps {
+    cstr_static: Option<u32> = Option<u32>.None,
+    cstr_len: Option<u32> = Option<u32>.None,
+    cstr_to_str: Option<u32> = Option<u32>.None,
+    rt_alloc: Option<u32> = Option<u32>.None,
+    rt_free: Option<u32> = Option<u32>.None,
+    slice_eq_u8: Option<u32> = Option<u32>.None,
+    str_with_capacity: Option<u32> = Option<u32>.None,
+    str_reserve: Option<u32> = Option<u32>.None,
+}
+
+/// Staging can ignore native effects only for the exact allocator ABIs intercepted here.
+pub fn vm_string_allocator(sym: compiler.SymbolHash, f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
+    let reserve = sym == STR_RESERVE_SYM
+    if !reserve && sym != STR_WITH_CAPACITY_SYM { return false }
+    if f.fails is .Some || f.budget is .Some || compiler.checks_requires(f) || f.wired.len() != 0 || f.needs.len() != 0 { return false }
+    let ret = f.return_type.to_u64()
+    if ret >= types.len() { return false }
+    if reserve {
+        if f.params.len() != 3 || !(types[ret] is .Unit) { return false }
+    } else if f.params.len() != 2 || !(types[ret] is .Str) { return false }
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let ty = p.ty.to_u64()
+        if ty >= types.len() { return false }
+        if reserve && i == 0 {
+            if !(p.convention is .Inout && types[ty] is .Str) { return false }
+        } else if !(p.convention is .Read && types[ty] is .Scalar(.U64)) { return false }
+    }
+    true
+}
+
+/// Whether the VM handles this runtime call in place of its native body.
+@inline
+pub fn cstr_is_op(fib: Fibers, func: u32) -> bool {
+    (fib.cstr_ops.cstr_static is .Some(s) && s == func)
+        || (fib.cstr_ops.cstr_len is .Some(n) && n == func)
+        || (fib.cstr_ops.cstr_to_str is .Some(t) && t == func)
+        || (fib.cstr_ops.rt_alloc is .Some(a) && a == func)
+        || (fib.cstr_ops.rt_free is .Some(r) && r == func)
+        || (fib.cstr_ops.slice_eq_u8 is .Some(e) && e == func)
+        || (fib.cstr_ops.str_with_capacity is .Some(w) && w == func)
+        || (fib.cstr_ops.str_reserve is .Some(r) && r == func)
+}
+
+/// Charge growth to the reserve call's active budgets. Later pushes see the same
+/// usable capacity as a string created with str_with_capacity.
+priv fn vm_str_reserve(args: Vec<compiler.BirCallArg>, vals: Vec<Val>, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    if args.len() != 3 || vals.len() != 3 { fail Gap { what: "str_reserve argument count" } }
+    let .ByPlace { place, convention: .Inout } = args[0] else { fail Gap { what: "str_reserve requires a mutable place" } }
+    let .Str { s, cap, meta } = vals[0] else { fail Gap { what: "expected string operand" } }
+    let spare = eval_bits(vals[1])?
+    let _ = eval_bits(vals[2])?
+    if spare == 0 { return }
+    if s.len() >= std.rt.BUF_CAP_LIMIT || spare >= std.rt.BUF_CAP_LIMIT - s.len() {
+        fail eval_trap(f, .ArenaOutOfMemory)
+    }
+    let total = s.len() + spare
+    if total <= cap || (cap == 0 && total <= compiler.SSO_MAX_LEN) { return }
+    let usable = str_usable_cap(total)
+    // A projected store already bills the string bytes when it rebuilds the parent.
+    let extra = if place.projections.len() == 0 { 0 } else { str_host_bytes(s.len()) }
+    seq_str_push_reserve(mut clk, f, Spend { host_bytes: usable, native_allocs: 1 }, extra)?
+    heap_observe_meta(mut h, meta)
+    eval_store(place, .Str { s: s.clone(), cap: usable }, mut f, mut h, mut clk)?
+    if f.lent_bytes != 0 && eval_proj_is_deref_only(place.projections) {
+        eval_slot_lent_set(mut f, place.root.to_u64(), 0)
+    }
+}
+
+/// Answers one `std.rt` call whose body needs raw host memory: `false` leaves `func` to run as
+/// guest code. `slice_eq_u8` compares its two byte views cell by cell, the answer native
+/// `memcmp` gives, so a pure caller of `std.bytes.eq` never reads a run counter to pick a path.
+/// `str_with_capacity` returns an empty valid UTF-8 string without entering TLS/raw-part ops,
+/// trapping `ArenaOutOfMemory` at or above `std.rt.BUF_CAP_LIMIT` and reserving the native
+/// slab/class usable capacity (`str_usable_cap(cap)`) plus one native allocation via
+/// `heap_reserve` when `cap > 0`, recording it on `Val.Str.cap` so `StrPush` fits in place.
+pub fn cstr_host(fib: Fibers, func: u32, vals: Vec<Val>, dst: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
+    if fib.cstr_ops.str_with_capacity is .Some(sw) && sw == func {
+        if vals.len() != 2 { return false }
+        let cap = eval_bits(vals[0])?
+        let _ = eval_bits(vals[1])?
+        let usable = if cap > 0 {
+            if cap >= std.rt.BUF_CAP_LIMIT { fail eval_trap(f, .ArenaOutOfMemory) }
+            let ncap = str_usable_cap(cap)
+            heap_reserve(mut clk, f, Spend { host_bytes: ncap, native_allocs: 1 })?
+            ncap
+        } else { 0 }
+        eval_set(mut f, dst, move .Str { s: "", cap: usable })?
+        return true
+    }
+    if fib.cstr_ops.slice_eq_u8 is .Some(se) && se == func {
+        if vals.len() != 2 { return false }
+        heap_observe_val(mut h, vals[0])
+        heap_observe_val(mut h, vals[1])
+        let n = heap_live_len(h, vals[0])?
+        let same = n == heap_live_len(h, vals[1])? && for i in 0..n { if seq_byte_at(h, vals[0], i)? != seq_byte_at(h, vals[1], i)? { break false } } else { true }
+        eval_set(mut f, dst, move .Bool(same))?
+        return true
+    }
+    if vals.len() != 1 { return false }
+    if fib.cstr_ops.rt_alloc is .Some(ra) && ra == func {
+        let addr = heap_rt_alloc(mut h, eval_bits(vals[0])?, mut clk, f)?
+        eval_set(mut f, dst, move .Bits(addr))?
+        return true
+    }
+    if fib.cstr_ops.rt_free is .Some(rf) && rf == func {
+        let raw = eval_bits(vals[0])?
+        if raw != 0 {
+            let hi = raw >> 32
+            if hi == 0 || (raw & 0xffff_ffff) != 0 { fail Gap { what: "invalid rt_free address" } }
+            heap_rt_free(mut h, hi - 1, mut clk)?
+        }
+        eval_set(mut f, dst, move .Unit)?
+        return true
+    }
+    let .Str { s, meta, .. } = vals[0] else { return false }
+    heap_observe_meta(mut h, meta)
+    if fib.cstr_ops.cstr_static is .Some(cs) && cs == func {
+        for i in 0..s.len() { if s.byte(i) == 0 { fail Gap { what: "cstr_static interior NUL" } } }
+        eval_set(mut f, dst, move .Str { s: s.clone() })?
+        return true
+    }
+    if fib.cstr_ops.cstr_len is .Some(cl) && cl == func {
+        eval_set(mut f, dst, move .Bits(s.len()))?
+        return true
+    }
+    if fib.cstr_ops.cstr_to_str is .Some(ct) && ct == func {
+        let _ = eval_at(f, dst)?
+        let native_allocs = if s.len() > compiler.SSO_MAX_LEN { 1 } else { 0 }
+        // Bill the retained string once atomically alongside the Ok enum cell (heap_own would bill it twice).
+        heap_reserve_with_host(mut clk, f, Spend { host_bytes: s.len(), native_allocs }, heap_cell_bytes(1))?
+        let ok = heap_own_raw(mut h, move .Enum { variant: 0, fields: [.Str { s: s.clone() }] })
+        eval_set(mut f, dst, move ok)?
+        return true
+    }
+    false
+}

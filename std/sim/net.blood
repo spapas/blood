@@ -44,6 +44,10 @@ pub struct Partition {
 
 /// Tape-driven fault injection knobs for `SimNet`. Choice `0` on `std.Tape` always selects the
 /// healthy path so shrinking removes unnecessary faults.
+///
+/// `drop_one_in` applies only to UDP datagrams (`send_to` and connected datagram sends); it is
+/// ignored on TCP streams so it never removes bytes from the middle of a stream. Use `reset_one_in`,
+/// `eagain_one_in`, `short_io`, or `base_delay_ns`/`max_jitter_ns` to fault TCP streams.
 @derive(std.Eq, std.Show, Copy)
 pub struct NetFaults {
     short_io: bool = false,
@@ -59,7 +63,8 @@ pub struct NetFaults {
 pub fn NetFaults.none() -> NetFaults { NetFaults {} }
 
 /// Pre-drawn fault choices for one socket operation (drawn via [[TapeCtrl]] before locking
-/// `NetState`, so mutexes are never nested).
+/// `NetState`, so mutexes are never nested). `drop_chunk` applies only to UDP datagrams and is
+/// ignored on TCP streams.
 @derive(Copy)
 pub struct NetDecision {
     short_limit: u64 = 0,
@@ -217,14 +222,6 @@ pub struct NetState {
     priv next_gen: u64,
     priv next_poller_id: u64,
     priv faults: NetFaults,
-}
-
-priv fn simnet_sat_add(a: u64, b: u64) -> u64 {
-    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
-}
-
-priv fn simnet_sat_mul(a: u64, b: u64) -> u64 {
-    if b == 0 { 0 } else if std.u64.MAX / b < a { std.u64.MAX } else { a * b }
 }
 
 priv fn simnet_empty() -> NetState {
@@ -525,7 +522,7 @@ priv fn simnet_reset_plan(mut conn: SimConn, now_ns: u64, delay_ns: u64, immedia
     let deliver_at: u64 = if immediate {
         0
     } else {
-        let base_at: u64 = simnet_sat_add(now_ns, delay_ns);
+        let base_at = now_ns.saturating_add(delay_ns)
         let at: u64 = if base_at < conn.last_tx_deliver_ns { conn.last_tx_deliver_ns } else { base_at };
         conn.last_tx_deliver_ns = at;
         at
@@ -631,7 +628,7 @@ priv struct SendPlan {
 
 priv fn simnet_tx_plan(mut conn: SimConn, now_ns: u64, delay_ns: u64, moved: u64, mut plan: SendPlan) {
     if conn.peer is .Some(p) {
-        let base_at: u64 = simnet_sat_add(now_ns, delay_ns);
+        let base_at = now_ns.saturating_add(delay_ns)
         let deliver_at: u64 = if base_at < conn.last_tx_deliver_ns { conn.last_tx_deliver_ns } else { base_at };
         conn.last_tx_deliver_ns = deliver_at;
         plan = SendPlan {
@@ -833,6 +830,9 @@ priv fn simnet_socket_op(mut st: NetState, family: std.sys.IpFamily, kind: std.s
 
 priv fn simnet_listen_op(mut st: NetState, addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError } {
     if !options.reuse_addr || options.reuse_port {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    if options.v6_only is .Some(flag) && (!addr.is_v6() || !flag) {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
     let cap: u64 = if options.backlog <= 0 { 128u64 } else { options.backlog.to_u64() }
@@ -1058,7 +1058,7 @@ priv fn simnet_connect_start_op(
 ) -> (i32, bool) fails { std.sys.IoError } {
     simnet_deliver_due(mut st, now_ns)
     if force_timeout { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
-    let deliver_at: u64 = simnet_sat_add(now_ns, delay_ns)
+    let deliver_at = now_ns.saturating_add(delay_ns)
     if delay_ns == 0u64 || deliver_at <= now_ns {
         let fd: i32 = simnet_connect_with_mode(mut st, addr, now_ns, false, true)?
         return (fd, true)
@@ -1438,7 +1438,7 @@ priv fn simnet_send_to_dispatch(
             } else {
                 bytes.clone()
             }
-            let deliver_at: u64 = simnet_sat_add(now_ns, dec.delay_ns)
+            let deliver_at = now_ns.saturating_add(dec.delay_ns)
             let (src_addr4, src_port, kind): (u32, u16, InFlightKind) = match src {
                 .V4 { ip, port } => (ip.bits(), port, .Datagram { bytes: move posted, from_wildcard }),
                 .V6 { ip, port, scope_id } => (0u32, port, .DatagramV6 { src_addr: ip, src_scope_id: scope_id, bytes: move posted, from_wildcard }),
@@ -1891,8 +1891,8 @@ priv fn simnet_send_chunk_op(
         simnet_emit_reset(mut st, plan, now_ns);
         fail e
     }
-    let drop_wire: bool = dec.drop_chunk
-        || (!plan.is_v6 && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port));
+    let drop_wire = !plan.is_v6
+        && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port)
     if plan.moved > 0 && !drop_wire && plan.dst_fd >= 0 {
         if plan.deliver_at <= now_ns {
             // `simnet_deliver_due` already drained every chunk <= `now_ns` above, and
@@ -2591,7 +2591,7 @@ priv fn simnet_draw_delay(f: NetFaults) -> u64 needs { TapeCtrl } {
     } else {
         TapeCtrl.pick(f.max_jitter_ns + 1)
     }
-    simnet_sat_add(f.base_delay_ns, jitter)
+    f.base_delay_ns.saturating_add(jitter)
 }
 
 priv fn simnet_draw_send_decision(f: NetFaults, avail: u64, allow_eagain: bool) -> NetDecision needs { TapeCtrl } {
@@ -2614,7 +2614,7 @@ priv fn simnet_timespec_ns(ts: std.os.Timespec) -> u64 {
     if ts.sec < 0 { return 0 }
     let s: u64 = ts.sec.to_u64();
     let ns: u64 = if ts.nsec < 0 { 0 } else { ts.nsec.to_u64() };
-    simnet_sat_add(simnet_sat_mul(s, 1_000_000_000), ns)
+    s.saturating_mul(1_000_000_000).saturating_add(ns)
 }
 
 /// Tape-driven partition toggle between `a` and `b`: when `flip_one_in > 0` and the tape rolls a
@@ -2645,9 +2645,10 @@ pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         std.os.from_raw(NetCtrl.socket(family, kind)?)
     }
-    /// Supports `reuse_addr: true`, `reuse_port: false`, and `backlog` (values `<= 0` clamp to
-    /// `128`). Any other flag combination fails `std.os.ENOTSUP` inside [[NetCtrl.listen]] before
-    /// changing state, advancing ephemeral ports, or drawing from the tape.
+    /// Supports `reuse_addr: true`, `reuse_port: false`, `v6_only: Some(true)` on IPv6 (matching
+    /// its family-isolated wildcard listeners), and `backlog` (values `<= 0` clamp to `128`). Any
+    /// other flag combination fails `std.os.ENOTSUP` inside [[NetCtrl.listen]] before changing
+    /// state, advancing ephemeral ports, or drawing from the tape.
     fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
         let raw: i32 = try { NetCtrl.listen(addr, options)? } catch { e => fail e.with_path(addr.text()) };
         std.os.from_raw(raw)
@@ -2710,8 +2711,8 @@ pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
         NetCtrl.local_port(fd.raw)?
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 0 { return }
         if NetCtrl.is_connected_dgram(fd.raw) {
-            if bytes.len() == 0u64 { return }
             let now: u64 = ClockCtrl.peek_ns()
             let f: NetFaults = NetCtrl.faults()
             let dec: NetDecision = simnet_draw_send_decision(f, 0u64, false)
@@ -2719,13 +2720,6 @@ pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
             return
         }
         let all: Vec<u8> = std.slice.to_vec(bytes);
-        if all.len() == 0 {
-            let now: u64 = ClockCtrl.peek_ns();
-            let f: NetFaults = NetCtrl.faults();
-            let dec: NetDecision = simnet_draw_send_decision(f, 0, false);
-            let _ = NetCtrl.send_chunk(fd.raw, [], now, dec)?;
-            return
-        }
         let at: u64 = 0;
         while at < all.len() {
             let now: u64 = ClockCtrl.peek_ns();
@@ -2743,7 +2737,8 @@ pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let end: u64 = tx.len();
-        if from >= end { return 0 }
+        if from > end { fail std.sys.io(.Invalid, "") }
+        if from == end { return 0 }
         let now: u64 = ClockCtrl.peek_ns();
         let f: NetFaults = NetCtrl.faults();
         let nb: bool = NetCtrl.is_nonblocking(fd.raw);
@@ -2942,8 +2937,8 @@ pub layer SimPoll: std.sys.Poll needs { NetCtrl, ClockCtrl } {
             if woken > 0 { return woken }
         }
         let deadline: Option<u64> = match timeout_ns {
-            Option.Some(dt) => Option.Some(simnet_sat_add(start, dt)),
-            Option.None => Option.None,
+            .Some(dt) => .Some(start.saturating_add(dt)),
+            .None => .None,
         };
         loop {
             let cur: u64 = ClockCtrl.peek_ns();

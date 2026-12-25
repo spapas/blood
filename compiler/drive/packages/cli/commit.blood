@@ -130,12 +130,26 @@ priv fn pkg_cli_is_local_path(s: str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with("/")
 }
 
-priv fn pkg_cli_pick_name(explicit: Option<str>, inferred: str, spec: str) -> str fails { PkgFault } {
+@derive(Copy)
+priv enum PkgNameScope { Local, External }
+
+priv fn pkg_cli_pick_name(
+    explicit: Option<str>,
+    inferred: str,
+    spec: str,
+    scope: PkgNameScope,
+) -> str fails { PkgFault } {
     match explicit {
-        Option.Some(n) => n.clone()
-        Option.None => {
-            if !pkg_cli_name_ok(inferred) {
-                fail PkgFault { why: "cannot infer a valid package name from '$spec'; pass --name NAME" }
+        .Some(n) => n.clone()
+        .None => {
+            let ok = match scope {
+                .Local => pkg_cli_name_ok(inferred)
+                .External => blood.drive_core.pkg_external_name_refusal(inferred) is .None
+            }
+            if !ok {
+                fail PkgFault {
+                    why: "cannot infer a valid package name from '$spec'; pass --name NAME",
+                }
             }
             inferred.clone()
         }
@@ -278,7 +292,7 @@ priv fn pkg_normalize_add_spec(
                 fail PkgFault { why: "invalid local path dependency '$spec'" }
             }
         }
-        let name = pkg_cli_pick_name(explicit_name, pkg_cli_basename(spec), spec)?
+        let name = pkg_cli_pick_name(explicit_name, pkg_cli_basename(spec), spec, .Local)?
         return blood.drive_core.DepSpec {
             name,
             source: blood.drive_core.DepSource.Path { path: spec.clone() },
@@ -304,7 +318,7 @@ priv fn pkg_normalize_add_spec(
             Option.None => (req_rev, req_tag, req_branch)
         }
         let inferred = if sub_path != "" { pkg_cli_basename(sub_path) } else { gh.repo.clone() }
-        let name = pkg_cli_pick_name(explicit_name, inferred, spec)?
+        let name = pkg_cli_pick_name(explicit_name, inferred, spec, .External)?
         pkg_cli_check_no_shadow(name, in_workspace, ws_members, root_name)?
         return blood.drive_core.DepSpec {
             name,
@@ -330,7 +344,7 @@ priv fn pkg_normalize_add_spec(
             fail PkgFault { why: "'@ref' shorthand is only supported for github:owner/repo@ref; pass --tag, --branch, or --rev with full Git URLs" }
         }
         let inferred = if sub_path != "" { pkg_cli_basename(sub_path) } else { pkg_cli_url_repo_name(spec) }
-        let name = pkg_cli_pick_name(explicit_name, inferred, spec)?
+        let name = pkg_cli_pick_name(explicit_name, inferred, spec, .External)?
         pkg_cli_check_no_shadow(name, in_workspace, ws_members, root_name)?
         return blood.drive_core.DepSpec {
             name,
@@ -691,33 +705,14 @@ priv fn pkg_cli_commit_files_with(
     pkg_cli_write_committed_with(manifest_path, orig_manifest, new_manifest, manifest_changed, lock_path, orig_lock, new_lock, lock_changed)?
 }
 
-/// Ensure `<ws_root>/.blood` is a real directory (not a symlink) and return the path of the
-/// persistent advisory lock file (`pkg-mutation.lock`) serializing workspace snapshots and commits.
-/// Kept on disk like `pkg_git_cache`'s sibling `.lock` files to avoid the POSIX `flock` unlink race.
-pub fn pkg_commit_lock_path(ws_root: str) -> str needs { std.sys.Fs } fails { PkgFault } {
-    let blood_dir = pkg_cli_join(pkg_cli_clean_root(ws_root), ".blood")
-    let existing: Option<std.sys.FileKind> = try {
-        Option.Some(std.sys.Fs.stat(blood_dir)?.kind)
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option.None
-        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot stat $path: $kind" }
+/// Ensure the per-user lock directory exists and return the path of the persistent lock file
+/// (`<key>.pkg-mutation.lock`) serializing workspace snapshots and commits. Kept on disk like
+/// `pkg_git_cache`'s sibling `.lock` files to avoid the POSIX `flock` unlink race.
+priv fn pkg_commit_lock_path(ws_root: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    match (try blood.drive_core.resolve_workspace_lock_path(pkg_cli_clean_root(ws_root), "pkg-mutation")) {
+        .Ok(path) => path
+        .Err(err) => fail PkgFault { why: err.message() }
     }
-    match existing {
-        Option.Some(std.sys.FileKind.Dir) => ()
-        Option.Some { .. } => fail PkgFault { why: "$blood_dir is not a directory" }
-        Option.None => {
-            try { std.sys.Fs.make_dir_all(blood_dir)? } catch {
-                std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create $path: $kind" }
-            }
-            let created_kind = try { std.sys.Fs.stat(blood_dir)?.kind } catch {
-                std.sys.IoError { kind, path } => fail PkgFault { why: "cannot stat $path: $kind" }
-            }
-            if !(created_kind is std.sys.FileKind.Dir) {
-                fail PkgFault { why: "$blood_dir is not a directory" }
-            }
-        }
-    }
-    pkg_cli_join(blood_dir, "pkg-mutation.lock")
 }
 
 /// Run `f` while holding the workspace's exclusive advisory commit lock (`pkg-mutation.lock`).
@@ -860,18 +855,4 @@ pub fn pkg_cli_commit_files(
             pkg_cli_commit_files_with(ws_root, manifest_path, orig_manifest, new_manifest, manifest_changed, lock_path, orig_lock, new_lock, lock_changed, extra_guards, expected_member_dirs)?
         }
     })?
-}
-
-/// Prune `.blood/pkgs` mounts against the current on-disk `package.lock` while holding the commit
-/// lock, so an abort or lagging prune never deletes a mount referenced by a newer `package.lock`.
-pub fn pkg_cli_prune_after_abort(ws_root: str, lock_path: str) needs { std.os.Libc } {
-    let clean = pkg_cli_clean_root(ws_root)
-    let pkgs = pkg_cli_join(clean, ".blood/pkgs")
-    let has_pkgs = provide { std.sys.SystemFs } { (try std.sys.Fs.exists(pkgs)).ok() ?? false }
-    if !has_pkgs { return }
-    let _ = try pkg_with_commit_lock(clean, || {
-        if (try pkg_read_prior_lock(lock_path)).ok() is Option.Some(cur_lock) {
-            pkg_prune_mounts(clean, cur_lock)
-        }
-    })
 }

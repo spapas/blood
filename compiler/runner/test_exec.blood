@@ -71,6 +71,8 @@ pub fn bare_sanitizer_notice(name: str) -> str {
 priv const WS_TEST_DB_ENV: str = "BLOOD_WS_TEST_DB"
 priv const WS_TEST_BRANCH_ENV: str = "BLOOD_WS_TEST_BRANCH"
 pub const WS_TEST_COMPILER_ENV: str = "BLOOD_WS_TEST_COMPILER"
+pub const WS_TEST_LOCKED_STORES_ENV: str = "BLOOD_TEST_LOCKED_STORES"
+pub const WS_TEST_LOCKED_IDS_ENV: str = "BLOOD_TEST_LOCKED_IDS"
 
 pub fn abs_against(path: str, cwd: str) -> str {
     if blood.drive_core.path_is_abs(path) || path == "" || cwd == "" { path.clone() }
@@ -89,6 +91,8 @@ pub struct TestStoreEnv {
     db: str = ""
     branch: str = ""
     compiler: str = ""
+    pub locked_stores: Vec<str> = []
+    pub locked_ids: Vec<str> = []
 }
 
 /// Whether a `TestStoreEnv` slot carries a filesystem path (skipped when both `cur` and
@@ -157,6 +161,45 @@ priv fn apply_env_default(
     env.push("$name=$want")
 }
 
+@derive(Copy, Eq)
+priv enum LockedListNorm {
+    AbsPath
+    Opaque
+}
+
+priv fn append_locked_list_items(
+    mut merged: Vec<str>,
+    items: Vec<str>,
+    norm: LockedListNorm,
+    cwd: str,
+) {
+    for item in items {
+        if item == "" { continue }
+        let val = if norm is .AbsPath { abs_against(item, cwd) } else { item.clone() }
+        if !merged.contains(val) { merged.push(val) }
+    }
+}
+
+priv fn apply_locked_list_env(
+    mut env: Vec<str>,
+    name: str,
+    current_items: Vec<str>,
+    fallback_items: Vec<str>,
+    norm: LockedListNorm,
+    cwd: str,
+    os: ChildEnvOs,
+) {
+    if current_items.len() == 0 && fallback_items.len() == 0 { return }
+    let merged: Vec<str> = []
+    append_locked_list_items(mut merged, current_items, norm, cwd)
+    append_locked_list_items(mut merged, fallback_items, norm, cwd)
+    if merged.len() == 0 { return }
+    let want = std.json.encode<Vec<str>>(merged)
+    if env_has_exact_single(env, name, want, os) { return }
+    env.retain({ e: str => env_entry_match_eq(e, name, os) is .None })
+    env.push("$name=$want")
+}
+
 priv fn apply_test_store_env_entries(
     move env: Vec<str>,
     current: TestStoreEnv,
@@ -167,6 +210,8 @@ priv fn apply_test_store_env_entries(
     apply_env_default(mut env, WS_TEST_DB_ENV, current.db, fallback.db, .Path, cwd, os)
     apply_env_default(mut env, WS_TEST_BRANCH_ENV, current.branch, fallback.branch, .Branch, cwd, os)
     apply_env_default(mut env, WS_TEST_COMPILER_ENV, current.compiler, fallback.compiler, .Path, cwd, os)
+    apply_locked_list_env(mut env, WS_TEST_LOCKED_STORES_ENV, current.locked_stores, fallback.locked_stores, .AbsPath, cwd, os)
+    apply_locked_list_env(mut env, WS_TEST_LOCKED_IDS_ENV, current.locked_ids, fallback.locked_ids, .Opaque, cwd, os)
     env
 }
 
@@ -425,7 +470,8 @@ pub fn test_child_env(tier: blood.query.TestTier, case_dir: str) -> Vec<str> nee
 /// the real CLI; a cacheable tier's scrubbed env never carries it, so its verdict stays hermetic.
 priv fn test_host_env() -> Vec<str> needs { std.os.Libc } {
     let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
-    let env: Vec<str> = [e.clone() for e in inherited if !e.starts_with("BLOOD_DEV_TEST_HOST=")]
+    let os = host_child_env_os()
+    let env: Vec<str> = [e.clone() for e in inherited if !e.starts_with("BLOOD_DEV_TEST_HOST=") && env_entry_match_eq(e, compiler.TEST_DONE_ENV, os) is .None]
     let own = std.os.self_path() ?? return env
     env.push("BLOOD_DEV_TEST_HOST=$own")
     env
@@ -438,10 +484,14 @@ priv fn test_host_env() -> Vec<str> needs { std.os.Libc } {
 pub fn test_host_env_for_store(store: Option<TestStoreEnv>, cwd: str) -> Vec<str> needs { std.os.Libc } {
     let env = test_host_env()
     let .Some(s) = store else { return env }
+    let raw_stores = blood.drive_core.env_text(WS_TEST_LOCKED_STORES_ENV)
+    let raw_ids = blood.drive_core.env_text(WS_TEST_LOCKED_IDS_ENV)
     let current = TestStoreEnv {
         db: blood.drive_core.env_text(WS_TEST_DB_ENV),
         branch: blood.drive_core.env_text(WS_TEST_BRANCH_ENV),
         compiler: blood.drive_core.env_text(WS_TEST_COMPILER_ENV),
+        locked_stores: if raw_stores != "" { std.json.decode<Vec<str>>(raw_stores) ?? [] } else { [] },
+        locked_ids: if raw_ids != "" { std.json.decode<Vec<str>>(raw_ids) ?? [] } else { [] },
     }
     apply_test_store_env_entries(move env, current, s, cwd, host_child_env_os())
 }
@@ -509,18 +559,10 @@ pub fn test_env_with_temp_dir(move env: Vec<str>, temp_dir: str) -> Vec<str> {
     test_env_with_temp_dir_for(move env, temp_dir, host_child_env_os())
 }
 
-/// `fstat(raw_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
+/// `fstat(dir_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
 /// non-zero file identity.
-priv fn host_temp_fd_dir_id(raw_fd: i32) -> Option<std.sys.FileId> needs { std.os.Libc } {
-    if std.os.target() is .Windows { return .None }
-    let raw_st = std.sys.zero_stat()
-    let ok: bool = try {
-        let _ = std.os.Libc.fstat(raw_fd, mut raw_st)?
-        true
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if !ok { return .None }
+priv fn host_temp_fd_dir_id(dir_fd: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = (try dir_fd.borrow().fstat()).ok() ?? return .None
     let st = std.sys.stat_meta(raw_st)
     if !(st.kind is std.sys.FileKind.Dir) { return .None }
     st.file_id()
@@ -529,11 +571,18 @@ priv fn host_temp_fd_dir_id(raw_fd: i32) -> Option<std.sys.FileId> needs { std.o
 /// `fstatat(parent, leaf, AT_SYMLINK_NOFOLLOW)` returning `Some(FileId)` iff `leaf` under
 /// `parent` is still a real directory with a non-zero file identity.
 priv fn host_temp_at_dir_id(parent: std.os.DirFd, leaf: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
-    if std.os.target() is .Windows { return .None }
     let raw_st = (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return .None
     let st = std.sys.stat_meta(raw_st)
     if !(st.kind is std.sys.FileKind.Dir) { return .None }
     st.file_id()
+}
+
+/// Compact POSIX leaf `.bt-<base36>` (at most 17 bytes for a full 64-bit nonce) so a nested
+/// `std.test.TempDir` plus a Unix-domain socket stays under `AF_UNIX` `sun_path` limits.
+priv fn host_temp_leaf(nonce: u64) -> str {
+    let out = ".bt-"
+    std.rt.push_base36_u64(mut out, nonce)
+    out
 }
 
 /// Creates a runner-owned temporary directory under the host temp root (absolutized against
@@ -558,7 +607,7 @@ pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Li
     let seed: u64 = std.rt.temp_nonce(pid, "bt")
     let leaf = ""
     for attempt in 0u64..64u64 {
-        let cand = std.os.temp_name("", "bt", pid, std.u64.wrapping_add(seed, attempt))
+        let cand = host_temp_leaf(std.u64.wrapping_add(seed, attempt))
         let made: bool = try {
             parent_fd.mkdir_at_bytes(std.bytes.of_str(cand).view_of(), 448u32)?
             true
@@ -584,7 +633,7 @@ pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Li
             return .None
         }
     }
-    let fd_id = host_temp_fd_dir_id(dir_fd.raw_fd())
+    let fd_id = host_temp_fd_dir_id(dir_fd)
     let at_id = host_temp_at_dir_id(parent_fd, leaf)
     let .Some(fid) = fd_id else {
         std.os.DirFd.close_quiet(move dir_fd)
@@ -629,7 +678,7 @@ pub fn test_host_temp_finish(move scope: HostTempScope) needs { std.os.Libc } {
             defer std.os.DirFd.close_quiet(move parent_fd)
             let cleared = {
                 defer std.os.DirFd.close_quiet(move dir_fd)
-                if host_temp_fd_dir_id(dir_fd.raw_fd()) == .Some(want_id) {
+                if host_temp_fd_dir_id(dir_fd) == .Some(want_id) {
                     std.os.DirFd.clear_tree(dir_fd) ?? ()
                     true
                 } else {
@@ -667,6 +716,28 @@ priv enum NativeSpecExecPlan {
     Seeded { cmd_start: u64, ring: u64, draws: Vec<Vec<u64>> }
 }
 
+/// Lazily allocate `batch_dir` under `scratch_prefix` without rewriting relative paths yet.
+priv fn ensure_batch_dir_raw(scratch_prefix: str, mut batch_dir: str) -> bool needs { std.os.Libc } {
+    if batch_dir == "" {
+        batch_dir = (try blood.drive_core.scratch_work_dir(scratch_prefix)).ok() ?? return false
+    }
+    true
+}
+
+/// Lazily allocate `batch_dir` and absolutize it against `cwd`, rejecting Windows
+/// drive-relative, rooted, or otherwise invalid spellings via [[test_done_dir_for]] before
+/// `abs_against` can rewrite them under `cwd`.
+priv fn ensure_batch_dir(cwd: str, scratch_prefix: str, mut batch_dir: str) -> bool needs { std.os.Libc } {
+    if !ensure_batch_dir_raw(scratch_prefix, mut batch_dir) { return false }
+    if host_child_env_os() is .Windows && test_done_dir_for(batch_dir, cwd, .Windows) is .None {
+        return false
+    }
+    if !blood.drive_core.path_is_abs(batch_dir) {
+        batch_dir = abs_against(batch_dir, cwd)
+    }
+    true
+}
+
 /// Apply per-case isolation, environment, and saturating timeout to `cmd`. Cacheable tiers lazily
 /// allocate `batch_dir` under `scratch_prefix`, absolutized against `cwd` so a relative `TMPDIR`
 /// satisfies `dev_x64`/`dev_arm64` worker directory checks and keeps child `TMPDIR` absolute,
@@ -685,12 +756,7 @@ priv fn configure_native_case_cmd(
     mut host_env: Option<Vec<str>>,
 ) -> bool needs { std.os.Libc } {
     if tier.cacheable() {
-        if batch_dir == "" {
-            let created = (try blood.drive_core.scratch_work_dir(scratch_prefix)).ok() ?? return false
-            batch_dir = abs_against(created, cwd)
-        } else if !blood.drive_core.path_is_abs(batch_dir) {
-            batch_dir = abs_against(batch_dir, cwd)
-        }
+        if !ensure_batch_dir(cwd, scratch_prefix, mut batch_dir) { return false }
         let case_dir = "${batch_dir}/${case_label}"
         if (try std.os.mkdir_all(case_dir.clone())).is_err() {
             return false
@@ -791,6 +857,24 @@ priv fn merge_native_rows(cmds: Vec<std.sys.Command>, move isolated: Vec<std.sys
 /// Default per-worker RAM cost (GiB) for cross-process jobserver sizing on `blood test` batches.
 priv const TEST_JOBSERVER_GIB_PER_WORKER: u64 = 1u64
 
+/// Per-worker RAM cost (GiB) for page-guarded or sanitizer `blood test` batches (page-per-alloc
+/// heap overhead, eager guard-metadata commit, and sanitizer shadow memory).
+priv const TEST_JOBSERVER_HEAVY_GIB_PER_WORKER: u64 = 2
+
+/// Per-worker RAM budget (GiB) for a native `blood test` jobserver lease from its resolved `guard`
+/// and `sanitizer` modes. Also counts verbatim inherited `BLOOD_RT_GUARD=1` because child
+/// environments forward `BLOOD_RT_*` into the test process.
+pub fn test_jobserver_gib_per_worker(
+    guard: GuardMode,
+    sanitizer: compiler.Sanitizer,
+) -> u64 needs { std.os.Libc } {
+    if guard.enabled() || sanitizer.is_enabled() || env_exact_is_one("BLOOD_RT_GUARD") {
+        TEST_JOBSERVER_HEAVY_GIB_PER_WORKER
+    } else {
+        TEST_JOBSERVER_GIB_PER_WORKER
+    }
+}
+
 /// Desired jobserver slot count for `count` test commands at requested width `jobs`: `0` when
 /// `count == 0`, otherwise `min(count, max(1, jobs))` so non-empty batches never drop below 1 and
 /// small batches never hoard unused slots.
@@ -820,15 +904,24 @@ priv fn test_acquire_pool_lease(pool: blood.drive_core.JobPool, wanted: u64) -> 
     TestJobLease { lease, width }
 }
 
-/// Opens the configured host jobserver pool (skipped when `wanted == 0`) and acquires up to
-/// `wanted` slots via [[test_acquire_pool_lease]].
-priv fn test_acquire_jobserver_lease(wanted: u64) -> TestJobLease needs { std.os.Libc } {
-    if wanted == 0u64 { return TestJobLease {} }
-    let pool = blood.drive_core.jobserver_open(TEST_JOBSERVER_GIB_PER_WORKER)
+/// Opens the configured host jobserver pool for `gib_per_worker` GiB/worker (skipped when
+/// `wanted == 0`) and acquires up to `wanted` slots via [[test_acquire_pool_lease]].
+priv fn acquire_jobserver_lease_with(
+    wanted: u64,
+    gib_per_worker: u64,
+) -> TestJobLease needs { std.os.Libc } {
+    if wanted == 0 { return TestJobLease {} }
+    let pool = blood.drive_core.jobserver_open(gib_per_worker)
     let held = test_acquire_pool_lease(pool, wanted)
     held.pool = pool
     held.owns_pool = true
     held
+}
+
+/// Opens the configured host jobserver pool (skipped when `wanted == 0`) and acquires up to
+/// `wanted` slots via [[test_acquire_pool_lease]].
+priv fn test_acquire_jobserver_lease(wanted: u64) -> TestJobLease needs { std.os.Libc } {
+    acquire_jobserver_lease_with(wanted, test_jobserver_gib_per_worker(.Off, .None))
 }
 
 /// Releases every leased slot descriptor (and closes `pool` when owned by this lease). Idempotent.
@@ -841,31 +934,364 @@ priv fn test_lease_release(mut held: TestJobLease) needs { std.os.Libc } {
     }
 }
 
+/// How many leading commands [[run_capture_batch_leased]] submits after acquiring a slot width.
+@derive(Copy, Eq)
+pub enum CaptureBatchLimit {
+    /// Submit all remaining commands, running up to the acquired lease width concurrently.
+    All
+    /// Submit at most `min(remaining, lease_width)` commands so callers can stop on fail-fast or
+    /// supersession between leased windows.
+    LeaseWidth
+}
+
+/// Outcome of [[run_capture_batch_leased]]: the exact prefix length submitted (`<= remaining`)
+/// alongside the `std.sys.run_capture_batch` result.
+pub enum LeasedCaptureResult {
+    /// `submitted` commands were submitted and `std.sys.run_capture_batch` returned `rows`.
+    Captured { submitted: u64, rows: Vec<std.sys.BytesOutput> }
+    /// `submitted` commands were submitted before `std.sys.run_capture_batch` returned `error`.
+    Failed { submitted: u64, error: std.sys.IoError }
+}
+
+/// Runs `cmds[offset..]` (all commands or at most the acquired lease width) via
+/// `std.sys.run_capture_batch` under a cross-process jobserver lease sized for `gib_per_worker`
+/// GiB/worker. Preserves the caller's `std.sys.Process` effect, skips opening the pool when empty
+/// or `!std.sys.allows_native_spawn()`, and releases every held slot via `defer` before returning.
+pub fn run_capture_batch_leased(
+    cmds: Vec<std.sys.Command>,
+    offset: u64,
+    jobs: u64,
+    gib_per_worker: u64,
+    limit: CaptureBatchLimit,
+) -> LeasedCaptureResult needs { std.os.Libc, std.sys.Process } {
+    if offset >= cmds.len() { return .Captured { submitted: 0, rows: [] } }
+    let remaining = cmds.len() - offset
+    let wanted = test_clamped_width(remaining, jobs)
+    if wanted == 0 { return .Captured { submitted: 0, rows: [] } }
+    let held = if std.sys.allows_native_spawn() {
+        acquire_jobserver_lease_with(wanted, gib_per_worker)
+    } else {
+        TestJobLease { width: wanted }
+    }
+    defer test_lease_release(mut held)
+    let width = if held.width < 1 { 1 } else { held.width }
+    let take = match limit {
+        .All => remaining
+        .LeaseWidth => if remaining < width { remaining } else { width }
+    }
+    let run_width = if take < width { take } else { width }
+    let outcome = if offset == 0 && take == cmds.len() {
+        try std.sys.run_capture_batch(cmds, run_width)
+    } else {
+        let window: Vec<std.sys.Command> = [cmds[offset + k].clone() for k in 0..take]
+        try std.sys.run_capture_batch(window, run_width)
+    }
+    match move outcome {
+        .Ok(rows) => .Captured { submitted: take, rows }
+        .Err(error) => .Failed { submitted: take, error }
+    }
+}
+
 /// Runs `cmds` via `std.sys.run_capture_batch` while holding a jobserver lease capped at
 /// `test_clamped_width(cmds.len(), jobs)`, returning `[]` without opening the pool when empty and
 /// releasing every held slot via `defer` before returning.
-priv fn test_run_capture_leased(cmds: Vec<std.sys.Command>, jobs: u64) -> Vec<std.sys.BytesOutput> needs { std.os.Libc } fails { std.sys.IoError } {
-    let wanted = test_clamped_width(cmds.len(), jobs)
-    if wanted == 0u64 { return [] }
-    let held = test_acquire_jobserver_lease(wanted)
-    defer test_lease_release(mut held)
-    provide { std.sys.SystemProcess } { std.sys.run_capture_batch(cmds, held.width)? }
+priv fn test_run_capture_leased(
+    cmds: Vec<std.sys.Command>,
+    jobs: u64,
+    gib_per_worker: u64,
+) -> Vec<std.sys.BytesOutput> needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemProcess } {
+        let capture = run_capture_batch_leased(cmds, 0, jobs, gib_per_worker, .All)
+        match move capture {
+            .Captured { rows, .. } => rows
+            .Failed { error, .. } => fail error
+        }
+    }
+}
+
+/// Whether a native test child emitted its per-invocation completion or skip record before exiting.
+@derive(Eq)
+pub enum TestCompletion {
+    Returned
+    Skipped { reason: str, case_index: u64 }
+    Missing
+}
+
+/// Diagnostic emitted when a native test child exits with status `0` without returning from `main`.
+pub const TEST_EARLY_EXIT_MSG: str = "test process exited with status 0 before returning"
+
+/// Format a failed native test runner launch with the runner path and OS error, adding a
+/// `TMPDIR` hint only when a permission error targets a runner path on POSIX (such as a `noexec`
+/// `/tmp` mount).
+pub fn native_spawn_error_detail(err: std.sys.IoError, fallback_path: str = "") -> str {
+    let has_path = err.path != "" || fallback_path != ""
+    let base = "failed to start native test runner: ${blood.drive_core.io_error_text(err, fallback_path)}"
+    if err.kind is .Denied && has_path && !std.os.windows() {
+        "$base (if the temp directory is mounted noexec, set TMPDIR to an executable directory)"
+    } else {
+        base
+    }
+}
+
+/// Format a window-level native test capture failure (such as `Poll.open`, `waitpid`, `EINTR`,
+/// `EFBIG`, or a disallowed native spawn) without labeling it as a per-slot runner launch error.
+pub fn native_window_error_detail(err: std.sys.IoError) -> str {
+    "native child window failed: ${blood.drive_core.io_error_text(err)}"
+}
+
+@derive(Eq)
+priv enum NativeWindowFault {
+    Isolate
+    Incomplete
+    Failed { detail: str }
+}
+
+priv fn native_window_fault_detail(fault: NativeWindowFault) -> str {
+    match fault {
+        .Isolate => "cannot isolate native test"
+        .Incomplete => "incomplete native child window"
+        .Failed { detail } => detail.clone()
+    }
+}
+
+priv fn run_capture_or_fault(
+    cmds: Vec<std.sys.Command>,
+    jobs: u64,
+    gib_per_worker: u64,
+) -> Vec<std.sys.BytesOutput> needs { std.os.Libc } fails { NativeWindowFault } {
+    try {
+        test_run_capture_leased(cmds, jobs, gib_per_worker)?
+    } catch {
+        err => fail NativeWindowFault.Failed { detail: native_window_error_detail(err) }
+    }
+}
+
+priv struct CapturedCase {
+    priv output: std.sys.Output
+    priv completion: TestCompletion
+}
+
+/// 128-bit lowercase-hex nonce drawn once per `arm_native_test_cmds` call; each command appends
+/// its slot index (`<nonce>-<i>`) inside the private `batch_dir/done` directory, and the child
+/// creates the file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW` / `CREATE_NEW`).
+priv fn fresh_test_done_nonce() -> str {
+    let pid: i32 = std.os.current_pid().to_i32()
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw, 0, std.rt.temp_nonce(pid, "test-done-0"))
+    std.bytes.store_u64_le_slice(mut raw, 8, std.rt.temp_nonce(pid, "test-done-1"))
+    let bytes: [u8] = raw[0..16]
+    std.enc.hex_str(bytes)
+}
+
+/// Normalize `raw_batch_dir` into the child-facing `done` directory path for `os`.
+/// On Windows, anchors relative paths against `cwd`, folds `.`/`..` and separators via
+/// `std.path.normalize_in(.Windows, ...)`, validates via `blood.dev.checked_windows_base`,
+/// and formats via `blood.dev.win_verbatim_path` so child `CreateFileW` handles paths
+/// at or past `MAX_PATH` (`>= 248`/`260` UTF-16 units) and UNC shares identically to `std.sys.Fs`.
+priv fn test_done_dir_for(raw_batch_dir: str, cwd: str, os: ChildEnvOs) -> Option<str> {
+    if raw_batch_dir == "" { return .None }
+    match os {
+        .Posix => {
+            let abs = abs_against(raw_batch_dir, cwd)
+            if abs.len() == 0 || abs.byte(0) != '/' || abs.contains("\0") {
+                return .None
+            }
+            .Some(if abs.ends_with("/") { "${abs}done" } else { "${abs}/done" })
+        }
+        .Windows => {
+            if raw_batch_dir.contains("\0") { return .None }
+            let raw_wp = std.path.parse_win_prefix(raw_batch_dir)
+            let anchored = match raw_wp.kind {
+                .Relative => if cwd == "" { return .None } else { std.path.join_in(.Windows, cwd, raw_batch_dir) }
+                .Rooted | .DriveRel => return .None
+                .DriveAbs | .Unc | .VerbatimDrive | .VerbatimUnc | .Verbatim | .Device => raw_batch_dir.clone()
+            }
+            let norm = std.path.normalize_in(.Windows, anchored)
+            let checked = (try blood.dev.checked_windows_base(norm)).ok() ?? return .None
+            let verb = blood.dev.win_verbatim_path(checked)
+            .Some(if verb.ends_with("\\") { "${verb}done" } else { "${verb}\\done" })
+        }
+    }
+}
+
+priv fn ensure_test_done_dir(cwd: str, scratch_prefix: str, mut batch_dir: str) -> Option<str> needs { std.os.Libc } {
+    if !ensure_batch_dir_raw(scratch_prefix, mut batch_dir) { return .None }
+    // Validate and anchor before `abs_against` so Windows drive-relative/rooted paths are rejected
+    // instead of being rewritten under `cwd`.
+    let done_dir = test_done_dir_for(batch_dir, cwd, host_child_env_os()) ?? return .None
+    if !blood.drive_core.path_is_abs(batch_dir) {
+        batch_dir = abs_against(batch_dir, cwd)
+    }
+    let mk_ok = try { std.os.mkdir(done_dir, 448u32)?; true } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST {
+            let st = (try std.os.lstat(done_dir)).ok() ?? return .None
+            std.sys.stat_meta(st).kind is .Dir
+        } else { false }
+    }
+    if !mk_ok { return .None }
+    .Some(done_dir)
+}
+
+/// Remove every remaining non-empty sentinel path in `paths`, ignoring missing entries.
+pub fn cleanup_test_done_paths(paths: Vec<str>) needs { std.os.Libc } {
+    for p in paths {
+        if p != "" { std.os.unlink_quiet(p) }
+    }
+}
+
+/// Attach a fresh per-invocation out-of-band sentinel path (`compiler.TEST_DONE_ENV`) inside the
+/// private scratch directory `batch_dir/done` (lazily created under `scratch_prefix` if empty) to
+/// every command in `cmds`, stripping any inherited entry first. Returns the sentinel paths in
+/// command order, or `.None` if the private directory cannot be prepared (fail closed).
+pub fn arm_native_test_cmds(mut cmds: Vec<std.sys.Command>, cwd: str, scratch_prefix: str, mut batch_dir: str) -> Option<Vec<str>> needs { std.os.Libc } {
+    if cmds.len() == 0 { return .Some([]) }
+    let done_dir = ensure_test_done_dir(cwd, scratch_prefix, mut batch_dir) ?? return .None
+    let os = host_child_env_os()
+    let sep = if os is .Windows { "\\" } else { "/" }
+    let nonce = fresh_test_done_nonce()
+    let inherited: Option<Vec<str>> = .None
+    let paths: Vec<str> = Vec.with_capacity(cmds.len())
+    for i in 0..cmds.len() {
+        let path = "${done_dir}${sep}${nonce}-${i}"
+        let env: Vec<str> = match cmds[i].env {
+            .Some(existing) => {
+                let copy = existing.clone()
+                copy.retain({ e: str => env_entry_match_eq(e, compiler.TEST_DONE_ENV, os) is .None })
+                copy
+            }
+            .None => {
+                if inherited is .None {
+                    let base = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+                    base.retain({ e: str => env_entry_match_eq(e, compiler.TEST_DONE_ENV, os) is .None })
+                    inherited = .Some(base)
+                }
+                match inherited { .Some(base) => base.clone(), .None => [] }
+            }
+        }
+        env.push("${compiler.TEST_DONE_ENV}=${path}")
+        cmds[i].env = .Some(env)
+        paths.push(path)
+    }
+    .Some(paths)
+}
+
+/// Shared failure detail when a native `BLOOD_TEST_SKIP1` record reports `case_index >= case_limit`.
+pub fn skip_case_index_detail(case_index: u64, case_limit: u64) -> str {
+    "native skip reported out-of-range case index $case_index (expected < $case_limit)"
+}
+
+/// Verify and remove the exclusive completion sentinel file at `path`. Returns `.Returned` for an
+/// exact `compiler.TEST_DONE_MAGIC` payload, `.Skipped` for a well-formed `compiler.TEST_SKIP_MAGIC`
+/// record (16-byte magic, `case_index: u64` LE, `raw_len: u64` LE, and
+/// `min(raw_len, compiler.TEST_SKIP_MAX_REASON_BYTES)` UTF-8 bytes), and `.Missing` otherwise.
+/// Always unlinks `path` before returning.
+///
+/// Trust boundary: like `TEST_DONE_MAGIC`, this prevents accidental or output-based spoofing
+/// (stdout/stderr, assertion text, caller-supplied sites, `getenv`, and forked children), and is
+/// not a sandbox against hostile native code able to discover `path` (such as via
+/// `/proc/self/environ` on Linux) or write process memory. Pair `.Skipped` with
+/// `compiler.TEST_SKIP_EXIT_CODE` via [[c3_exit_outcome]].
+pub fn consume_test_done_file(path: str) -> TestCompletion needs { std.os.Libc } {
+    if path == "" { return .Missing }
+    defer std.os.unlink_quiet(path)
+    let done_magic = std.bytes.of_str(compiler.TEST_DONE_MAGIC)
+    let max_bytes = compiler.TEST_SKIP_HEADER_BYTES + compiler.TEST_SKIP_MAX_REASON_BYTES
+    let raw = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes + 1)).ok()
+    } ?? return .Missing
+    let bytes = raw.view_of()
+    if std.bytes.eq(bytes, done_magic.view_of()) { return .Returned }
+    let skip_magic = std.bytes.of_str(compiler.TEST_SKIP_MAGIC)
+    if bytes.len() < compiler.TEST_SKIP_HEADER_BYTES { return .Missing }
+    if !std.bytes.eq(bytes[0..skip_magic.len()], skip_magic.view_of()) { return .Missing }
+    let case_index = std.bytes.load_u64_le(bytes, 16)
+    let raw_len = std.bytes.load_u64_le(bytes, 24)
+    if raw_len == 0 { return .Missing }
+    let stored = if raw_len > compiler.TEST_SKIP_MAX_REASON_BYTES {
+        compiler.TEST_SKIP_MAX_REASON_BYTES
+    } else {
+        raw_len
+    }
+    if bytes.len() != compiler.TEST_SKIP_HEADER_BYTES + stored { return .Missing }
+    let body = bytes[compiler.TEST_SKIP_HEADER_BYTES..bytes.len()]
+    let valid_end = if raw_len > stored {
+        let safe_end = std.bytes.utf8_safe_prefix_len(body, body.len())
+        if safe_end < body.len() {
+            // `utf8_safe_prefix_len` only rewinds to a valid RFC 3629 lead byte in `0xc2..=0xf4`.
+            let lead = body[safe_end]
+            let need: u64 = if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+            if raw_len - safe_end < need { return .Missing }
+        }
+        safe_end
+    } else {
+        body.len()
+    }
+    let prefix = (try std.text.from_utf8_slice(body[0..valid_end])).ok() ?? return .Missing
+    if raw_len <= compiler.TEST_SKIP_MAX_REASON_BYTES && !blood.test_skip_reason_ok(prefix) {
+        return .Missing
+    }
+    .Skipped { reason: blood.format_fail_msg_prefix(prefix, raw_len), case_index }
+}
+
+/// Consume `paths[idx]` and clear the slot so a deferred [[cleanup_test_done_paths]] skips it.
+pub fn consume_test_done_slot(mut paths: Vec<str>, idx: u64) -> TestCompletion needs { std.os.Libc } {
+    if idx >= paths.len() { return .Missing }
+    let path = std.mem.replace(mut paths[idx], "")
+    consume_test_done_file(path)
+}
+
+priv fn consume_test_done_paths(mut paths: Vec<str>) -> Vec<TestCompletion> needs { std.os.Libc } {
+    let out: Vec<TestCompletion> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() { out.push(consume_test_done_slot(mut paths, i)) }
+    out
+}
+
+priv fn captured_cases_from(outputs: Vec<std.sys.Output>, move completions: Vec<TestCompletion>) -> Vec<CapturedCase> {
+    let out: Vec<CapturedCase> = Vec.with_capacity(outputs.len())
+    for i in 0..outputs.len() {
+        let completion: TestCompletion = if i < completions.len() {
+            std.mem.replace(mut completions[i], .Missing)
+        } else {
+            .Missing
+        }
+        out.push(CapturedCase { output: outputs[i].clone(), completion })
+    }
+    out
 }
 
 /// Run `cmds` through an optional JIT worker or `run_capture_batch` with explicit per-case JIT
 /// requirement (`require`): a host/FFI signed snapshot is not a JIT decline, so it passes `false`.
-priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, jobs: u64, jit: Option<TestJit>, require: bool) -> Vec<std.sys.Output> needs { std.os.Libc } {
+priv fn native_window_req(
+    names: Vec<str>,
+    plans: Vec<NativeSpecExecPlan>,
+    cmds: Vec<std.sys.Command>,
+    jobs: u64,
+    jit: Option<TestJit>,
+    require: bool,
+    gib_per_worker: u64,
+    cwd: str,
+    mut batch_dir: str,
+) -> Vec<CapturedCase> needs { std.os.Libc } fails { NativeWindowFault } {
     if cmds.len() == 0 { return [] }
+    if require && jit is .None {
+        let _ = try std.os.eprint("ARM64 test worker unavailable before execution\n")
+        fail NativeWindowFault.Incomplete
+    }
+    let armed = cmds.clone()
+    let done_paths = arm_native_test_cmds(mut armed, cwd, "b2-test", mut batch_dir) ?? fail NativeWindowFault.Isolate
+    defer cleanup_test_done_paths(done_paths)
     let raw: Vec<std.sys.BytesOutput> = []
     let worker = false
     let entered: Vec<bool> = []
     let t0 = std.rt.monotonic_ns()
     if jit is .Some(.X64(image)) {
         let seen = {
-            let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
+            let held = acquire_jobserver_lease_with(
+                test_clamped_width(armed.len(), jobs), gib_per_worker,
+            )
             defer test_lease_release(mut held)
-            try { blood.dev_x64.run_worker(image, cmds, held.width)? } catch {
-                blood.dev.Fallback { reason } => { let _ = try std.os.eprint("x64 test worker: $reason\n"); return [] }
+            try { blood.dev_x64.run_worker(image, armed, held.width)? } catch {
+                blood.dev.Fallback { reason } => { let _ = try std.os.eprint("x64 test worker: $reason\n"); fail NativeWindowFault.Incomplete }
             }
         }
         let reply = seen.batch
@@ -877,30 +1303,43 @@ priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds:
             for hit in entered { if hit { direct += 1 } }
             let line = "runner=x64 pid=${reply.pid} cases=${reply.outputs.len()} witnessed=${entered.len()} direct_x64_executed=$direct companion=${cmds.len() - direct} run_ns=${reply.run_ns} elapsed_ns=${std.rt.monotonic_ns() - t0}\n"
             let append = blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != ""
-            if !blood.drive_core.dev_stats_write_runner(path, line, append) { return [] }
+            if !blood.drive_core.dev_stats_write_runner(path, line, append) { fail NativeWindowFault.Incomplete }
         }
         raw = reply.outputs
     } else if jit is .Some(.Arm64(image)) {
-        let any_host = batch_has_host(cmds)
+        let any_host = batch_has_host(armed)
         if any_host && require {
             let _ = try std.os.eprint("ARM64 worker requires isolated cases; host cases need signed execution\n")
-            return []
+            fail NativeWindowFault.Incomplete
         }
-        let isolated: Vec<std.sys.Command> = if any_host { [c.clone() for c in cmds if case_isolated(c)] } else { [] }
-        let answer = try {
-            if !any_host {
-                let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
-                defer test_lease_release(mut held)
-                blood.dev_arm64.run_worker(image, cmds, held.width)?
-            } else if isolated.len() > 0 {
-                let held = test_acquire_jobserver_lease(test_clamped_width(isolated.len(), jobs))
-                defer test_lease_release(mut held)
-                blood.dev_arm64.run_worker(image, isolated, held.width)?
-            } else {
-                Option<blood.dev.WorkerOutputs>.None
+        // Check the unarmed commands so `arm_native_test_cmds` materializing `inherited_env()`
+        // never bypasses `dev_arm64`'s `cmd.env == .None` decline guard.
+        let arm64_env_ok = for c in cmds {
+            if case_isolated(c) && c.env is .None { break false }
+        } else { true }
+        let isolated: Vec<std.sys.Command> = if any_host { [c.clone() for c in armed if case_isolated(c)] } else { [] }
+        let answer = if !arm64_env_ok {
+            Option<blood.dev.WorkerOutputs>.None
+        } else {
+            try {
+                if !any_host {
+                    let held = acquire_jobserver_lease_with(
+                        test_clamped_width(armed.len(), jobs), gib_per_worker,
+                    )
+                    defer test_lease_release(mut held)
+                    blood.dev_arm64.run_worker(image, armed, held.width)?
+                } else if isolated.len() > 0 {
+                    let held = acquire_jobserver_lease_with(
+                        test_clamped_width(isolated.len(), jobs), gib_per_worker,
+                    )
+                    defer test_lease_release(mut held)
+                    blood.dev_arm64.run_worker(image, isolated, held.width)?
+                } else {
+                    Option<blood.dev.WorkerOutputs>.None
+                }
+            } catch {
+                e => { let _ = try std.os.eprint("test worker: ${blood.dev.fault_text(e)}\n"); fail NativeWindowFault.Incomplete }
             }
-        } catch {
-            e => { let _ = try std.os.eprint("test worker: ${blood.dev.fault_text(e)}\n"); return [] }
         }
         if answer is .Some(reply) {
             worker = true
@@ -910,27 +1349,35 @@ priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds:
                 let _ = blood.drive_core.dev_stats_write_runner(path, line, false)
             }
             if any_host {
-                let host = [c.clone() for c in cmds if !case_isolated(c)]
-                let results = test_run_capture_leased(host, jobs) ?? return []
-                raw = merge_native_rows(cmds, reply.outputs.clone(), move results)
+                let host = [c.clone() for c in armed if !case_isolated(c)]
+                let results = run_capture_or_fault(host, jobs, gib_per_worker)?
+                raw = merge_native_rows(armed, reply.outputs.clone(), move results)
             } else { raw = reply.outputs.clone() }
         }
     }
     if !worker {
         if require {
             let _ = try std.os.eprint("ARM64 test worker unavailable before execution\n")
-            return []
+            fail NativeWindowFault.Incomplete
         }
-        raw = test_run_capture_leased(cmds, jobs) ?? return []
+        raw = run_capture_or_fault(armed, jobs, gib_per_worker)?
     }
-    if raw.len() != cmds.len() || !capture_native_rows(names, plans, cmds, raw, worker, entered) { return [] }
-    outputs_from_capture(raw) ?? []
+    if raw.len() != cmds.len() || !capture_native_rows(names, plans, cmds, raw, worker, entered) { fail NativeWindowFault.Incomplete }
+    let outputs = outputs_from_capture(cmds, raw)?
+    captured_cases_from(outputs, consume_test_done_paths(mut done_paths))
 }
 
-priv fn outputs_from_capture(raw: Vec<std.sys.BytesOutput>) -> Option<Vec<std.sys.Output>> {
+priv fn outputs_from_capture(
+    cmds: Vec<std.sys.Command>,
+    raw: Vec<std.sys.BytesOutput>,
+) -> Vec<std.sys.Output> fails { NativeWindowFault } {
     let outputs: Vec<std.sys.Output> = Vec.with_capacity(raw.len())
-    for r in raw {
-        if r.spawn is .Some { return .None }
+    for i in 0..raw.len() {
+        let r = raw[i]
+        if r.spawn is .Some(err) {
+            let program = if i < cmds.len() { cmds[i].program } else { "" }
+            fail NativeWindowFault.Failed { detail: native_spawn_error_detail(err, program) }
+        }
         outputs.push(std.sys.Output {
             status: r.status,
             stdout: std.sys.decode_utf8_lossy(r.stdout),
@@ -939,7 +1386,7 @@ priv fn outputs_from_capture(raw: Vec<std.sys.BytesOutput>) -> Option<Vec<std.sy
             elapsed_ms: r.elapsed_ms,
         })
     }
-    .Some(outputs)
+    outputs
 }
 
 /// Package constructors can start threads at dlopen. They belong in a fresh
@@ -1269,12 +1716,19 @@ priv fn bound_native_assert_message(move message: str, bytes: [u8]) -> str {
             }
         }
     }
-    if body.len > 512 {
-        let cut: u64 = 480
-        while cut < body.len && cut > 0 && (body.byte(cut) & 192u8) == 128u8 { cut = cut - 1 }
-        return "${head}${body[0u64..cut]}… (len ${body.len})\n"
+    if body.len() > NATIVE_MSG_MAX_BYTES {
+        return "${head}${truncate_native_utf8(body, body.len())}\n"
     }
     message
+}
+
+priv const NATIVE_MSG_MAX_BYTES: u64 = 512
+priv const NATIVE_MSG_KEEP_BYTES: u64 = 480
+
+priv fn truncate_native_utf8(text: str, total_len: u64) -> str {
+    let cut = if text.len() > NATIVE_MSG_KEEP_BYTES { NATIVE_MSG_KEEP_BYTES } else { text.len() }
+    while cut < text.len() && cut > 0 && (text.byte(cut) & 192u8) == 128u8 { cut -= 1 }
+    "${text[0..cut]}… (len $total_len)"
 }
 
 // Native stderr may include raw filenames. Escape only malformed bytes before any str slice.
@@ -1284,13 +1738,30 @@ fn native_output_text(bytes: [u8]) -> str {
     }
 }
 
-pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms: u64) -> blood.drive_core.TestOutcome {
+priv fn bound_early_exit_message(bytes: [u8]) -> str {
+    let total = bytes.len()
+    if total == 0 { return TEST_EARLY_EXIT_MSG.clone() }
+    let sample_len = if total > NATIVE_MSG_MAX_BYTES { NATIVE_MSG_MAX_BYTES } else { total }
+    let text = native_output_text(bytes[0..sample_len])
+    if total <= NATIVE_MSG_MAX_BYTES && text.len() <= NATIVE_MSG_MAX_BYTES {
+        return "${TEST_EARLY_EXIT_MSG}\n${text}"
+    }
+    "${TEST_EARLY_EXIT_MSG}\n${truncate_native_utf8(text, total)}"
+}
+
+pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms: u64, completion: TestCompletion = .Missing) -> blood.drive_core.TestOutcome {
     if o.timed_out { return blood.drive_core.TestOutcome.Timeout { elapsed_ms: limit_ms, limit_ms } }
     let exit_code = match o.status {
-        .Code { code: 0 } => return blood.drive_core.TestOutcome.Pass { elapsed_ms, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+        .Code { code: 0 } => match completion {
+            .Returned => return .Pass { elapsed_ms, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+            .Skipped | .Missing => return .Fail { exit_code: 0, site: blood.drive_core.NO_TEST_SITE, elapsed_ms, message: bound_early_exit_message(bytes) }
+        }
         .Code { code } => code.to_u32()
         .Signal { number } => return blood.drive_core.TestOutcome.Crash { signal: number, message: native_output_text(bytes), elapsed_ms }
         .Unknown => 255u32
+    }
+    if exit_code == compiler.TEST_SKIP_EXIT_CODE.to_u32() && completion is .Skipped { reason, case_index } {
+        return .Skipped { reason: reason.clone(), elapsed_ms, case_index }
     }
     let message = native_output_text(bytes)
     let site = native_trap_site(message) ?? blood.drive_core.NO_TEST_SITE

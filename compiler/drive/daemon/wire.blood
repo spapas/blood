@@ -1,9 +1,9 @@
 /// Wire protocol, endpoint naming, `.alive`/`.spawn.lock` coordination, environment allowlist,
-/// and deadline-bounded `[u32 LE <= 16 MiB][bind.Pack]` framing for `blood daemon` (`b51` PR-2a).
+/// and deadline-bounded `[u32 LE <= 16 MiB][bind.Pack]` framing for `blood daemon`.
 ///
 /// Reuses `blood.dev` (`encode`, `decode`, `private_worker_dir`, `ensure_private_dir`,
-/// `worker_uid`, `unlink_if_inode`, `parse_worker_idle_ms`, `clamp_i32_ms`, `deadline_after_ms`)
-/// and `blood.comptime.worker_exe_key`. Every POSIX-only helper guards directly on
+/// `worker_uid`, `unlink_if_inode`, `parse_worker_idle_ms`, `clamp_i32_ms`, `deadline_after_ms`).
+/// Every POSIX-only helper guards directly on
 /// `std.os.target_os() > 1u8` so per-function `prune_target_blocks` keeps Windows/Wasm builds
 /// free of foreign-call gaps.
 ///
@@ -12,8 +12,9 @@
 /// cross-package exports.
 namespace blood.drive;
 
-/// Current RPC schema version carried on every `DaemonRequest`.
-priv const DAEMON_SCHEMA_VERSION: u32 = 2u32
+/// Current RPC schema version carried on every `DaemonRequest`. Bump whenever the
+/// `bind.Pack` layout of `DaemonRequest`, `DaemonReply`, or `blood.diag.HumanDoc` changes.
+priv const DAEMON_SCHEMA_VERSION: u32 = 5
 
 /// Maximum encoded payload length for a single daemon RPC frame (16 MiB, matching `bind.Pack`).
 priv const DAEMON_MAX_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
@@ -114,13 +115,14 @@ priv const DAEMON_ALLOWED_BLOOD_ENV: [str; 21] = [
 
 /// Non-`BLOOD_*` host variables whose values affect compilation, linking, caching, git fetches, or
 /// output rendering and are folded into `env_digest` (in addition to any `GIT_*` variable).
-priv const DAEMON_HASHED_HOST_ENV: [str; 44] = [
+priv const DAEMON_HASHED_HOST_ENV: [str; 46] = [
     "ANDROID_HOME",
     "ANDROID_NDK_HOME",
     "ANDROID_NDK_ROOT",
     "ANDROID_SDK_ROOT",
     "CC",
     "CFLAGS",
+    "CLANG_NO_DEFAULT_CONFIG",
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "COLORTERM",
@@ -159,6 +161,7 @@ priv const DAEMON_HASHED_HOST_ENV: [str; 44] = [
     "XDG_RUNTIME_DIR",
     "XDG_STATE_HOME",
     "XROS_DEPLOYMENT_TARGET",
+    "ZERO_AR_DATE",
 ]
 
 /// ELF dynamic-loader override variables that cause `daemon_env_digest` to fail closed (`.Err`)
@@ -223,6 +226,8 @@ priv enum DaemonReply {
         text: str
         to_stdout: bool
         warnings: Vec<str>
+        doc: Option<blood.diag.HumanDoc> = .None
+        compact_text: Option<str> = .None
     }
     Status {
         status: DaemonStatus
@@ -314,6 +319,7 @@ priv enum DaemonEnvReject {
     DisallowedLoader(str)
     UnknownBloodVar(str)
     RelativePath { name: str }
+    InvalidCachePath { name: str }
     InvalidDevBackend
 }
 
@@ -323,6 +329,7 @@ priv fn daemon_env_reject_reason(reason: DaemonEnvReject) -> str {
         .DisallowedLoader(name) => "disallowed loader variable ${name}"
         .UnknownBloodVar(name) => "unknown BLOOD_* variable ${name}"
         .RelativePath { name } => "relative ${name} path"
+        .InvalidCachePath { name } => "invalid ${name} path (${blood.host.INVALID_CACHE_PATH_REASON})"
         .InvalidDevBackend => "invalid BLOOD_DEV_BACKEND value"
     }
 }
@@ -334,6 +341,8 @@ priv fn daemon_env_reject_reason(reason: DaemonEnvReject) -> str {
 /// Fails closed (returns `.Err` with a typed `DaemonEnvReject` reason) on:
 /// - any `BLOOD_*` key outside `DAEMON_ALLOWED_BLOOD_ENV`,
 /// - any dynamic-loader override in `DAEMON_DENIED_LOADER_ENV`,
+/// - a non-empty `BLOOD_CACHE_DIR` rejected by `blood.host.cache_override_dir` (relative, dot
+///   segments, control bytes, or padding),
 /// - a relative `BLOOD_STD_STORE` path (non-empty, not `"0"`, and not starting with `"/"`),
 /// - a relative `BLOOD_OBJ_CACHE` path (non-empty, not a disabled spelling `"0"`/`"off"`/`"none"`,
 ///   and not starting with `"/"`),
@@ -359,6 +368,9 @@ priv fn daemon_env_digest(entries: [str]) -> Result<str, DaemonEnvReject> {
             }
             if daemon_is_control_env(k) { continue }
             if !kept.contains(k) {
+                if k == "BLOOD_CACHE_DIR" && v != "" && blood.host.cache_override_dir(.Posix, v) is .None {
+                    return .Err(.InvalidCachePath { name: k })
+                }
                 if k == "BLOOD_STD_STORE" {
                     let t = std.text.trim(v)
                     if t != "" && t != "0" && !t.starts_with("/") {
@@ -531,6 +543,26 @@ priv fn daemon_resolve_path(raw: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+/// The 24 lowercase hex digits identifying the `blood` executable `exe` by path, full file
+/// identity, size, and modification time so a rebuilt compiler never reaches a stale daemon.
+/// Follows symlinks and requires a regular file with a file identity.
+priv fn daemon_exe_key(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe)) ?? return .None
+    if !(st.kind is .File) { return .None }
+    let fid = st.file_id() ?? return .None
+    let key = std.hash.Blake3.derive_key("blood.daemon.exe.v1")
+    let meta: Vec<u8> = []
+    bind.Pack.pack(exe, mut meta.items)
+    bind.Pack.pack(fid.dev, mut meta.items)
+    bind.Pack.pack(fid.low, mut meta.items)
+    bind.Pack.pack(fid.high, mut meta.items)
+    bind.Pack.pack(st.len, mut meta.items)
+    bind.Pack.pack("${st.modified}", mut meta.items)
+    key.update(meta.view_of())
+    let hex = std.enc.hex_32(key.finish())
+    .Some(hex[0..24].clone())
+}
+
 /// Resolves the private `0700` daemon runtime directory and endpoint path, preferring
 /// `$XDG_RUNTIME_DIR/bloodd` when both `$XDG_RUNTIME_DIR` and the `bloodd` leaf are owned by `uid`
 /// with mode `0700` and short enough for `UNIX_PATH_MAX`, falling back to
@@ -549,9 +581,8 @@ priv fn daemon_endpoint_resolve(
     let .Some(abs_db) = daemon_resolve_path(db) else {
         return .Err("cannot resolve db path '$db' for daemon endpoint")
     }
-    let exe_key = match (try blood.comptime.worker_exe_key(exe)) {
-        .Ok(k) => k
-        .Err(_) => return .Err("cannot compute daemon executable key")
+    let .Some(exe_key) = daemon_exe_key(exe) else {
+        return .Err("cannot compute daemon executable key")
     }
     let uid = blood.dev.worker_uid()
     let vintage = blood.drive_core.store_vintage()
@@ -877,8 +908,24 @@ priv fn daemon_send_request_until(fd: i32, is_socket: bool, req: DaemonRequest, 
     daemon_send_frame_until(fd, is_socket, bytes.view_of(), deadline_ns)
 }
 
+priv fn daemon_encode_reply_bounded(reply: DaemonReply, max_bytes: u64) -> Vec<u8> {
+    let bytes = blood.dev.encode(reply)
+    if bytes.len() <= max_bytes { return bytes }
+    if reply is .Ran { code, text, to_stdout, warnings, doc, compact_text } && (doc is .Some || compact_text is .Some) {
+        return blood.dev.encode(DaemonReply.Ran {
+            code,
+            text: text.clone(),
+            to_stdout,
+            warnings: warnings.clone(),
+            doc: .None,
+            compact_text: .None,
+        })
+    }
+    bytes
+}
+
 priv fn daemon_send_reply_until(fd: i32, is_socket: bool, reply: DaemonReply, deadline_ns: Option<u64>) -> Result<(), str> needs { std.os.Libc } {
     if std.os.target_os() > 1u8 { return .Err("daemon framing requires POSIX") }
-    let bytes = blood.dev.encode(reply)
+    let bytes = daemon_encode_reply_bounded(reply, DAEMON_MAX_FRAME_BYTES)
     daemon_send_frame_until(fd, is_socket, bytes.view_of(), deadline_ns)
 }

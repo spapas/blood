@@ -4,6 +4,10 @@
 /// burst frame pacing.
 namespace bterm
 
+priv fn dmtm_host_event(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a, b, t_ns: 1u64 }
+}
+
 priv fn dmtm_pane_text(pane: ui.terminal.PaneState, rows: u64) -> str {
     let out: str = std.text.with_capacity(256u64)
     for r in 0u64..rows {
@@ -150,6 +154,88 @@ test "dm_should_defer_snapshot_tick guards pending snapshots outside DEC 2026 ho
     assert dm_should_defer_snapshot_tick(pane)
     pane.sync_hold_since_ns = .Some(1u64)
     assert !dm_should_defer_snapshot_tick(pane)
+}
+
+priv fn collect_allowed_copies(
+    actions: [ui.terminal.PaneAction],
+    policy: BtClipboardPolicy,
+    origin: CopyOrigin,
+) -> Vec<str> {
+    let accepted = Vec.new<str>()
+    for action in actions {
+        if action is .CopyText(text) && single_pane_allows_copy(policy, origin) {
+            accepted.push(text.clone())
+        }
+    }
+    accepted
+}
+
+test "single-pane clipboard policy gates program copies, treats ask as deny, and always allows user copies" {
+    assert single_pane_allows_copy(.Allow, .Program)
+    assert !single_pane_allows_copy(.Deny, .Program)
+    assert !single_pane_allows_copy(.Ask, .Program)
+    assert single_pane_allows_copy(.Allow, .User)
+    assert single_pane_allows_copy(.Deny, .User)
+    assert single_pane_allows_copy(.Ask, .User)
+
+    // Program-initiated iTerm2 Copy= emits CopyText; user Copy emits CopyText for the selection.
+    let pane = ui.terminal.PaneState.new(4, 20, .Dark)
+    let program_actions = Vec.new<ui.terminal.PaneAction>()
+    pane.feed(std.bytes.of_str("hello\x1b]1337;Copy=:aGk=\x07"), 1, mut program_actions)
+    assert collect_allowed_copies(program_actions.view_of(), .Allow, .Program) == ["hi"]
+    assert collect_allowed_copies(program_actions.view_of(), .Deny, .Program).is_empty()
+    assert collect_allowed_copies(program_actions.view_of(), .Ask, .Program).is_empty()
+
+    let user_actions = Vec.new<ui.terminal.PaneAction>()
+    pane.handle_input(
+        .PointerDown { button: .Left, col: 0, row: 0, x_pt: 0.0, y_pt: 0.0, clicks: .Double, mods: vt.KeyMods.none() },
+        2,
+        mut user_actions,
+    )
+    pane.handle_input(
+        .PointerUp { button: .Left, col: 0, row: 0, x_pt: 0.0, y_pt: 0.0, mods: vt.KeyMods.none() },
+        3,
+        mut user_actions,
+    )
+    pane.handle_input(.Copy, 4, mut user_actions)
+    assert collect_allowed_copies(user_actions.view_of(), .Deny, .User) == ["hello"]
+    assert collect_allowed_copies(user_actions.view_of(), .Ask, .User) == ["hello"]
+}
+
+test "single-pane clipboard policy loads config values and defaults to deny on config error" {
+    let allow_cfg = cfg_default()
+    let deny_cfg = cfg_default()
+    deny_cfg.clipboard_write = .Deny
+    let ask_cfg = cfg_default()
+    ask_cfg.clipboard_write = .Ask
+    assert single_pane_clipboard_policy_from(allow_cfg, .Default) == .Allow
+    assert single_pane_clipboard_policy_from(deny_cfg, .Loaded) == .Deny
+    assert single_pane_clipboard_policy_from(ask_cfg, .Loaded) == .Ask
+    assert single_pane_clipboard_policy_from(allow_cfg, .Error("unreadable")) == .Deny
+
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ciot_temp_dir("single-pane-clip")?
+        defer { let _ = ciot_remove_tree(dir) }
+
+        let missing_path = cio_join_rel(dir, "missing.toml", '/')
+        let missing_args = dm_parse_args(["--config", missing_path, "--cmd", "true", "--screenshot", "out.png"])
+        assert load_single_pane_clipboard_policy(missing_args) == .Allow
+
+        let cfg_path = cio_join_rel(dir, "config.toml", '/')
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("clipboard_write = \"deny\"\n"))?
+        let shot_args = dm_parse_args(["--config", cfg_path.clone(), "--cmd", "true", "--screenshot", "out.png"])
+        assert load_single_pane_clipboard_policy(shot_args) == .Deny
+
+        let remote_args = dm_parse_args(["--config", cfg_path.clone(), "--ws", "wss://example.com/pty"])
+        assert load_single_pane_clipboard_policy(remote_args) == .Deny
+
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("clipboard_write = \"ask\"\n"))?
+        assert load_single_pane_clipboard_policy(remote_args) == .Ask
+
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("clipboard_write = [\n"))?
+        assert load_single_pane_clipboard_policy(remote_args) == .Deny
+        assert load_single_pane_clipboard_policy(shot_args) == .Deny
+    }
 }
 
 test "dm_exit_status_to_u8 maps normal, signaled, out-of-range, and unknown statuses" {
@@ -351,6 +437,150 @@ test "dm_try_queue_worker_action deduplicates bell, coalesces title, tracks byte
     assert dm_try_queue_worker_action(mut st, ui.terminal.PaneAction.Bell) is .None
     provide { pty.PtySys, std.os.Libc } {
         dmtm_drop_shared(move solo)
+        dmtm_drop_shared(move st)
+    }
+}
+
+test "dm_try_queue_worker_action and dm_worker_commit handle OSC 9, 777, 9;4, and 22" {
+    let q = dmtm_shared()
+    assert dm_try_queue_worker_action(mut q, .OscExt(.Notification { title: "CI", body: "ok" })) is .None
+    assert q.actions.len() == 1
+    assert q.actions_bytes == 4
+    let huge_body = std.text.repeat("x", dm_MAX_PENDING_UI_ACTION_BYTES)
+    assert dm_try_queue_worker_action(mut q, .OscExt(.Notification { title: "", body: move huge_body })) is .Some
+    assert q.actions.len() == 1
+    assert q.actions_bytes == 4
+
+    let st = dmtm_shared()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07\x1b]9;hi\x07\x1b]777;notify;T;B\x07")
+    let local_actions: Vec<ui.terminal.PaneAction> = []
+    let overflow: Vec<ui.terminal.PaneAction> = []
+    let overflow_head: u64 = 0
+    let tx_out = std.bytes.Bytes.new()
+    let resize_out: Option<DmPendingResize> = .None
+    let reply_dropped = false
+    let commit = provide { ui.terminal.KittyTransferSys, std.sys.Clock.Live } {
+        dm_worker_commit(
+            mut st, rx, 1000, rx.len(), 1, false, false, false, false,
+            0, 0, ui.terminal.KittyTransferLimits.none(), false, mut local_actions, mut overflow, mut overflow_head,
+            mut tx_out, mut resize_out, mut reply_dropped,
+        )
+    }
+    assert commit.need_wake_ui
+    assert st.app.progress == .Some(PaneProgress { state: .Normal, progress: .Some(50) })
+    assert st.app.pointer_cursor == .Some(.Pointer)
+    assert st.app.cursor_dirty
+    assert st.app.pane.dirty
+    assert st.actions.len() == 2
+    assert st.actions_bytes == 4
+
+    let ls = DmLoopState { has_ptr: true, raw_ptr_y: 40.0 }
+    assert dm_compute_cursor_ime(st.app.pane, ls, 0.0, st.app.pointer_cursor).cursor == .Pointer
+    let ls_bar = DmLoopState { has_ptr: true, raw_ptr_y: 10.0 }
+    assert dm_compute_cursor_ime(st.app.pane, ls_bar, 38.0, st.app.pointer_cursor).cursor == .Default
+
+    // Resetting progress (OSC 9;4;0) and pointer shape (OSC 22;) clears both without queuing.
+    let rx2 = std.bytes.Bytes.new()
+    rx2.push_str("\x1b]9;4;0\x07\x1b]22;\x07")
+    let _ = provide { ui.terminal.KittyTransferSys, std.sys.Clock.Live } {
+        dm_worker_commit(
+            mut st, rx2, 2000, rx2.len(), 1, false, false, false, false,
+            0, 0, ui.terminal.KittyTransferLimits.none(), false, mut local_actions, mut overflow, mut overflow_head,
+            mut tx_out, mut resize_out, mut reply_dropped,
+        )
+    }
+    assert st.app.progress is .None
+    assert st.app.pointer_cursor is .None
+    assert st.actions.len() == 2
+
+    // Pointer-shape-only update marks cursor_dirty without setting pane.dirty.
+    st.app.pane.dirty = false
+    st.app.cursor_dirty = false
+    assert apply_app_osc_ext(mut st.app, .PointerShape(.Some("ew-resize")))
+    assert st.app.pointer_cursor == .Some(.ResizeEW)
+    assert st.app.cursor_dirty
+    assert !st.app.pane.dirty
+
+    // RIS (ESC c) clears progress and pointer overrides in wire order (single-pane).
+    let rx_ris = std.bytes.Bytes.new()
+    rx_ris.push_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07\x1bc")
+    let _ = provide { ui.terminal.KittyTransferSys, std.sys.Clock.Live } {
+        dm_worker_commit(
+            mut st, rx_ris, 3000, rx_ris.len(), 1, false, false, false, false,
+            0, 0, ui.terminal.KittyTransferLimits.none(), false, mut local_actions, mut overflow, mut overflow_head,
+            mut tx_out, mut resize_out, mut reply_dropped,
+        )
+    }
+    assert st.app.progress is .None
+    assert st.app.pointer_cursor is .None
+
+    // An update after RIS in the same feed applies cleanly without retaining the prior 50%.
+    let rx_ris_after = std.bytes.Bytes.new()
+    rx_ris_after.push_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07\x1bc\x1b]9;4;2\x07\x1b]22;ns-resize\x07")
+    let _ = provide { ui.terminal.KittyTransferSys, std.sys.Clock.Live } {
+        dm_worker_commit(
+            mut st, rx_ris_after, 4000, rx_ris_after.len(), 1, false, false, false, false,
+            0, 0, ui.terminal.KittyTransferLimits.none(), false, mut local_actions, mut overflow, mut overflow_head,
+            mut tx_out, mut resize_out, mut reply_dropped,
+        )
+    }
+    assert st.app.progress == .Some(PaneProgress { state: .Error, progress: .None })
+    assert st.app.pointer_cursor == .Some(.ResizeNS)
+
+    // Workspace path: RIS clears overrides, preserves post-RIS ordering, and only marks
+    // sync_cursor for panes in the active tab (coalescing an alternating burst to one flag).
+    let (ws, bg_pane) = ly_workspace_new()
+    let .Some(fg_pane) = ly_new_tab(mut ws) else { assert false; return }
+    let model = cht_model()
+    model.ws = move ws
+    model.panes.push(cht_pane(bg_pane))
+    model.panes.push(cht_pane(fg_pane))
+    let ws_actions: Vec<ui.terminal.PaneAction> = []
+    model.panes[1].state.feed("\x1b]9;4;1;50\x07\x1b]22;pointer\x07", 1, mut ws_actions)
+    let sync_cursor = false
+    for act in move ws_actions {
+        if act is .OscExt(ext) {
+            assert apply_workspace_osc_ext(mut model, fg_pane, 1, ext, mut sync_cursor)
+        }
+    }
+    assert model.panes[1].progress == .Some(PaneProgress { state: .Normal, progress: .Some(50) })
+    assert model.panes[1].pointer_cursor == .Some(.Pointer)
+    assert sync_cursor
+
+    let ris_actions: Vec<ui.terminal.PaneAction> = []
+    model.panes[1].state.feed("\x1bc", 2, mut ris_actions)
+    model.dirty = false
+    sync_cursor = false
+    for act in move ris_actions {
+        if act is .OscExt(ext) {
+            assert apply_workspace_osc_ext(mut model, fg_pane, 1, ext, mut sync_cursor)
+        }
+    }
+    assert model.panes[1].progress is .None
+    assert model.panes[1].pointer_cursor is .None
+    assert model.dirty
+    assert sync_cursor
+
+    let burst_actions: Vec<ui.terminal.PaneAction> = []
+    model.panes[1].state.feed("\x1b]9;4;1;50\x07\x1b]22;pointer\x07\x1bc\x1b]9;4;2\x07\x1b]22;ew-resize\x07", 3, mut burst_actions)
+    sync_cursor = false
+    for act in move burst_actions {
+        if act is .OscExt(ext) {
+            assert apply_workspace_osc_ext(mut model, fg_pane, 1, ext, mut sync_cursor)
+        }
+    }
+    assert model.panes[1].progress == .Some(PaneProgress { state: .Error, progress: .None })
+    assert model.panes[1].pointer_cursor == .Some(.ResizeEW)
+    assert sync_cursor
+
+    let bg_sync = false
+    assert apply_workspace_osc_ext(mut model, bg_pane, 0, .PointerShape(.Some("pointer")), mut bg_sync)
+    assert model.panes[0].pointer_cursor == .Some(.Pointer)
+    assert !bg_sync
+
+    provide { pty.PtySys, std.os.Libc } {
+        dmtm_drop_shared(move q)
         dmtm_drop_shared(move st)
     }
 }
@@ -661,10 +891,6 @@ test "dm_report_ws and dm_report_client redact credentials and queries in std.Lo
             )
             dm_report_ws(
                 "failed to connect WebSocket",
-                http.WsConnError.Transport(http.FetchError.Downgrade { url: "http://u2d:pw2d@ex.com/d?token=tok2d" }),
-            )
-            dm_report_ws(
-                "failed to connect WebSocket",
                 http.WsConnError.Transport(http.FetchError.BadRedirect { why: "target https://bob:s3cr3t@ex.com/a?api_key=k3" }),
             )
             dm_report_client(
@@ -713,20 +939,19 @@ test "dm_report_ws and dm_report_client redact credentials and queries in std.Lo
         }
     }
     let recs: Vec<log.OwnedRecord> = ring.drain()
-    assert recs.len() == 11u64
+    assert recs.len() == 10u64
     assert dmtm_record_error(recs[0u64]).contains("<redacted>")
     assert dmtm_record_error(recs[1u64]).contains("<redacted>")
     assert dmtm_record_error(recs[2u64]).contains("ws://10.0.0.1:4096/pty")
     assert dmtm_record_error(recs[3u64]).contains("ws://10.0.0.2/pty")
-    assert dmtm_record_error(recs[4u64]).contains("http://ex.com/d")
-    assert dmtm_record_error(recs[5u64]).contains("<redacted>")
-    assert dmtm_record_error(recs[6u64]).contains("https://ex.com/resize")
-    assert dmtm_record_error(recs[6u64]).contains("http://ex.com/resize")
-    assert dmtm_record_error(recs[7u64]) == "PUT https://ex.com/resize: invalid url"
-    assert dmtm_record_error(recs[8u64]) == "PUT https://ex.com/resize: bad redirect"
-    assert dmtm_record_error(recs[9u64]) == "PUT https://ex.com/resize: invalid header"
-    assert dmtm_record_error(recs[10u64]).contains("https://ex.com/resize")
-    assert dmtm_record_error(recs[10u64]).contains("500")
+    assert dmtm_record_error(recs[4u64]).contains("<redacted>")
+    assert dmtm_record_error(recs[5u64]).contains("https://ex.com/resize")
+    assert dmtm_record_error(recs[5u64]).contains("http://ex.com/resize")
+    assert dmtm_record_error(recs[6u64]) == "PUT https://ex.com/resize: invalid url"
+    assert dmtm_record_error(recs[7u64]) == "PUT https://ex.com/resize: bad redirect"
+    assert dmtm_record_error(recs[8u64]) == "PUT https://ex.com/resize: invalid header"
+    assert dmtm_record_error(recs[9u64]).contains("https://ex.com/resize")
+    assert dmtm_record_error(recs[9u64]).contains("500")
     // Pathless client error URL keeps its scheme/host instead of swallowing the trailing ": ".
     assert dm_format_client_error(http.ClientError.Response {
         method: http.Method.Put,
@@ -737,16 +962,16 @@ test "dm_report_ws and dm_report_client redact credentials and queries in std.Lo
         kind: http.ResponseError.Status,
     }).starts_with("PUT https://ex.com: HTTP 500")
 
-    let secrets: [str; 22] = [
+    let secrets: [str; 20] = [
         "pw0", "tok1", "frag1", "pw1", "tok1b", "alice", "pw2", "t2", "sec2b",
-        "pw2d", "tok2d", "bob", "s3cr3t", "k3", "pw4", "k4", "frag4", "pw5",
+        "bob", "s3cr3t", "k3", "pw4", "k4", "frag4", "pw5",
         "tok5", "k6detail", "tok7", "s9",
     ]
     for ri in 0u64..recs.len() {
         let err_text: str = dmtm_record_error(recs[ri])
         assert !err_text.contains("token=") && !err_text.contains("api_key=") && !err_text.contains("ticket=") && !err_text.contains("secret=")
         assert !err_text.contains("pa\\ss") && !err_text.contains("pw6") && !err_text.contains("pw7") && !err_text.contains("pw9")
-        for si in 0u64..22u64 {
+        for si in 0u64..20u64 {
             assert !err_text.contains(secrets[si])
         }
     }
@@ -766,4 +991,1331 @@ test "dm_pane_has_visible_output ignores control sequences and counts text or Ki
     assert !dm_pane_has_visible_output(media_pane)
     media_pane.feed("\x1b_Ga=T,i=1,f=32,s=1,v=1,C=1,q=2;AQID/w==\x1b\\", 3_000u64, mut actions)
     assert dm_pane_has_visible_output(media_pane)
+}
+
+test "bterm mouse button helpers gate non-left chrome actions and clear held pane buttons" {
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    let middle: u32 = 2u32 << ui.engine.BUTTON_SHIFT
+    assert bt_is_left_button(0u32)
+    assert !bt_is_left_button(right)
+    assert !bt_is_left_button(middle)
+    assert bt_button_bit(0u32) == 1u8
+    assert bt_button_bit(right) == 2u8
+    assert bt_button_bit(middle) == 4u8
+    // Wire modifier bits are ignored by button decoding, and reserved encodings fall back to Left.
+    assert bt_is_left_button(2u32 | ui.engine.MOD_REPEAT)
+    assert !bt_is_left_button(right | 2u32 | ui.engine.MOD_REPEAT)
+    assert bt_button_bit(middle | 2u32 | ui.engine.MOD_REPEAT) == 4u8
+    assert bt_is_left_button(3u32 << ui.engine.BUTTON_SHIFT)
+    assert bt_button_bit(3u32 << ui.engine.BUTTON_SHIFT) == 1u8
+
+
+    provide { ui.WindowHost } {
+        provide { std.sys.Clock.Fixed } {
+            let sh: ui.Window = ui.Window.headless(.Dark)
+            let scene: ui.Scene<u8> = ui.Scene.open<u8>(16u64, 320.0, 200.0)
+            let app: DmApp = DmApp {
+                pane: ui.terminal.PaneState.new(24u64, 80u64, .Dark),
+                top_inset: 32.0,
+                win_w: 320.0,
+                title: "",
+                native_title: "",
+            }
+            let ls: DmLoopState = DmLoopState {}
+            let tracker: ui.terminal.InputTracker = ui.terminal.InputTracker.new()
+            let ime_buf: buf<u8> = std.buf.filled<u8>(dm_IME_BUF_CAP, 0u8)
+            let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+                1u64,
+                ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
+            )
+            let feed_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.feed("\x1b[?1002h", 0u64, mut feed_actions)
+            feed_actions.clear()
+            let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            let snap_ns: u64 = 0u64
+            let top_inset_fx: i32 = 32i32 * 16i32
+            let plat: ui.terminal.HostPlatform = ui.terminal.HostPlatform.MacOs
+
+            // Right press in the titlebar inset never arms a left titlebar press or forwards.
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni0) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni0 == 1u64
+            assert ls.titlebar_buttons_down == 2u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() == 0u64
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Right press inside the pane forwards to the pane without arming left drag state.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni1) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni1 == 1u64
+            assert ls.pane_buttons_down == 2u8 && ls.titlebar_buttons_down == 0u8
+            assert actions.len() > 0u64
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+
+            // Left press in the titlebar inset arms bit 0 of titlebar_buttons_down only.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni2) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni2 == 1u64
+            assert ls.titlebar_buttons_down == 1u8 && ls.pane_buttons_down == 2u8
+            assert actions.len() == 0u64
+
+            // Right release in the titlebar inset preserves titlebar_buttons_down and forwards
+            // because the pane still holds the right button, clearing the forwarded drag.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni3) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni3 == 1u64
+            assert ls.titlebar_buttons_down == 1u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() > 0u64
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Left press inside the pane arms left drag; a chorded right press/release in the
+            // titlebar inset neither disarms it nor forwards events to the pane.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni4) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni4 == 1u64
+            assert ls.pane_buttons_down == 1u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni5) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni5 == 1u64
+            assert ls.titlebar_buttons_down == 2u8 && ls.pane_buttons_down == 1u8
+            assert actions.len() == 0u64
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni6) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni6 == 1u64
+            assert ls.titlebar_buttons_down == 0u8 && ls.pane_buttons_down == 1u8
+            assert actions.len() == 0u64
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+
+            // Left release inside the pane clears pane drag and forwards the release.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni7) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni7 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert actions.len() > 0u64
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Titlebar-to-pane drag: right down in the titlebar, right up inside the pane must not
+            // forward an unmatched release.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni8) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni8 == 1u64
+            assert ls.titlebar_buttons_down == 2u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() == 0u64
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni9) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni9 == 1u64
+            assert ls.titlebar_buttons_down == 0u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() == 0u64
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Right drag in the pane keeps motion, cursor, and scroll forwarded over the titlebar.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni10) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni10 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_MOVE, 0u32, 120i32 * 16i32, 4i32 * 16i32)
+            }
+            let (_, ni11) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni11 == 1u64
+            assert ls.raw_ptr_y == 4.0
+            assert actions.len() > 0u64
+            assert dm_compute_cursor_ime(app.pane, ls, 32.0, app.pointer_cursor).cursor == ui.PointerCursor.Text
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_SCROLL, 0u32, 200i32, 640i32)
+            }
+            let (_, ni12) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni12 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert actions.len() > 0u64
+
+            // SafePaste + grid-changing resize clears PaneState.drag while the right button is still
+            // held; a right release in the titlebar must still be forwarded so the deferred release
+            // is preserved when the dialog is confirmed.
+            let paste_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(ui.terminal.PaneInput.Paste("echo hi\necho bye"), 0u64, mut paste_actions)
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_RESIZE, 0u32, 400i32 * 16i32, 300i32 * 16i32)
+            }
+            let (_, ni13) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni13 == 1u64
+            let tick_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.tick(50_000_001u64, mut tick_actions)
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert ls.pane_buttons_down == 2u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni14) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni14 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            let confirm_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.confirm_paste(mut confirm_actions)
+            assert app.pane.overlay is ui.terminal.Overlay.None
+            assert confirm_actions.len() == 2u64
+
+            // Chorded release order A: left down, suppressed right down/up, motion continues, left up.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni15) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni15 == 1u64
+            assert ls.pane_buttons_down == 1u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni16) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni16 == 1u64
+            assert actions.len() == 0u64
+            assert ls.pane_buttons_down == 1u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni17) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni17 == 1u64
+            assert actions.len() == 0u64
+            assert ls.pane_buttons_down == 1u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_MOVE, 0u32, 120i32 * 16i32, 64i32 * 16i32)
+            }
+            let (_, ni18) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni18 == 1u64
+            assert actions.len() > 0u64
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, 0u32, 240i32, 64i32 * 16i32)
+            }
+            let (_, ni19) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni19 == 1u64
+            assert actions.len() > 0u64
+            assert ls.pane_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Chorded release order B: left down, suppressed right down, left up clears drag, then
+            // right up is suppressed without emitting an unmatched release.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni20) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni20 == 1u64
+            assert ls.pane_buttons_down == 1u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni21) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni21 == 1u64
+            assert actions.len() == 0u64
+            assert ls.pane_buttons_down == 1u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni22) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni22 == 1u64
+            assert actions.len() > 0u64
+            assert ls.pane_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni23) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni23 == 1u64
+            assert actions.len() == 0u64
+            assert ls.pane_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Blur clears both held-button masks and active click/drag flags.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni24) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni24 == 1u64
+            assert ls.pane_buttons_down == 1u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni25) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni25 == 1u64
+            assert actions.len() == 0u64
+            assert ls.titlebar_buttons_down == 2u8 && ls.pane_buttons_down == 1u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32)
+            }
+            let (_, ni26) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni26 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+
+            // SafePaste survives a debounced resize and EV_BLUR: right-down in the pane, paste,
+            // resize tick, blur clearing the held-button mask, then a post-blur right release still
+            // forwards so confirm_paste flushes the deferred release and the paste bytes.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni27) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni27 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            let paste_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(ui.terminal.PaneInput.Paste("echo hi\necho bye"), 0u64, mut paste_actions2)
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_RESIZE, 0u32, 480i32 * 16i32, 360i32 * 16i32)
+            }
+            let (_, ni28) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni28 == 1u64
+            let tick_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.tick(100_000_002u64, mut tick_actions2)
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert ls.pane_buttons_down == 2u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32)
+            }
+            let (_, ni29) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni29 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni30) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni30 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            let confirm_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.confirm_paste(mut confirm_actions2)
+            assert app.pane.overlay is ui.terminal.Overlay.None
+            assert confirm_actions2.len() == 2u64
+
+            // Seed a genuinely held right button deferred while SafePaste is open: right-down in
+            // the pane, open SafePaste, resize moves the drag into the deferred held slot, and blur
+            // clears the host button masks.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_FOCUS, 0u32, 0i32, 0i32)
+            }
+            let (_, ni31) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni31 == 1u64
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni32) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni32 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            let paste_actions3: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(ui.terminal.PaneInput.Paste("echo hi\necho bye"), 0u64, mut paste_actions3)
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_RESIZE, 0u32, 560i32 * 16i32, 420i32 * 16i32)
+            }
+            let (_, ni33) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni33 == 1u64
+            let tick_actions3: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.tick(200_000_001u64, mut tick_actions3)
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert ls.pane_buttons_down == 2u8
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32)
+            }
+            let (_, ni34) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni34 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // A titlebar-originated right press while SafePaste is open is suppressed on release,
+            // so confirm_paste emits only the paste bytes and no deferred mouse release.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni35) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni35 == 1u64
+            assert ls.titlebar_buttons_down == 2u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() == 0u64
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni36) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni36 == 1u64
+            assert ls.titlebar_buttons_down == 0u8 && ls.pane_buttons_down == 0u8
+            assert actions.len() == 0u64
+            let confirm_actions3: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.confirm_paste(mut confirm_actions3)
+            assert app.pane.overlay is ui.terminal.Overlay.None
+            assert confirm_actions3.len() == 1u64
+
+            // A duplicate same-button right press in the titlebar inset clears ForwardedMouse even
+            // while SafePaste is open, so dismissing the dialog cannot strand the drag.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni37) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni37 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            let paste_actions4: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(ui.terminal.PaneInput.Paste("echo hi\necho bye"), 0u64, mut paste_actions4)
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni38) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni38 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert actions.len() == 0u64
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni39) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni39 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert actions.len() == 0u64
+            app.pane.cancel_overlay()
+            assert app.pane.overlay is ui.terminal.Overlay.None
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // A fresh pane press while SafePaste is open is ignored without arming host capture;
+            // after Escape dismisses the dialog the release emits no unmatched pane action.
+            let paste_actions5: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(ui.terminal.PaneInput.Paste("echo hi\necho bye"), 0u64, mut paste_actions5)
+            assert app.pane.overlay is ui.terminal.Overlay.SafePaste(_)
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni40) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni40 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            let cancel_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.pane.handle_input(
+                ui.terminal.PaneInput.Key(vt.KeyEvent {
+                    key: vt.Key.Escape,
+                    mods: vt.KeyMods.none(),
+                    action: vt.KeyAction.Press,
+                    text: "",
+                    shifted_key: .None,
+                    base_layout_key: .None,
+                }),
+                0u64,
+                mut cancel_actions,
+            )
+            assert app.pane.overlay is ui.terminal.Overlay.None
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni41) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni41 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert actions.len() == 0u64
+            assert app.pane.drag is ui.terminal.DragState.None
+
+            // Duplicate same-button right press in the titlebar inset after a pane right press
+            // clears the stale pane capture and drag, arms titlebar state, and the right up emits
+            // no pane action.
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 48i32 * 16i32)
+            }
+            let (_, ni42) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni42 == 1u64
+            assert ls.pane_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_DOWN, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni43) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni43 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 2u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert actions.len() == 0u64
+            actions.clear()
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+                into[0u64] = dmtm_host_event(ui.engine.EV_UP, right, 160i32, 8i32 * 16i32)
+            }
+            let (_, ni44) = dm_process_host_events(
+                ev_buf, 0u64, 1u64, sh, mut ime_buf, mut tracker, mut ls, mut app,
+                mut scene, mut actions, plat, 32.0, top_inset_fx, mut snap_ns, false,
+            )
+            assert ni44 == 1u64
+            assert ls.pane_buttons_down == 0u8 && ls.titlebar_buttons_down == 0u8
+            assert app.pane.drag is ui.terminal.DragState.None
+            assert actions.len() == 0u64
+        }
+    }
+}
+
+priv fn dmtm_bt_pane(id: PaneId) -> BtPaneEntry {
+    let state: ui.terminal.PaneState = ui.terminal.PaneState.new(24u64, 80u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    state.feed("\x1b[?1002h", 0u64, mut actions)
+    BtPaneEntry {
+        id,
+        mux_id: 0u64,
+        state: move state,
+        title: "",
+        cwd: "",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        is_remote: false,
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    }
+}
+
+priv fn dmtm_bt_multi_win() -> Option<BtWin> needs { ui.WindowHost } {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(p1) = ly_split(mut ws, SplitDir.Horizontal) else { return .None }
+    if p1 == p0 || !ly_focus_pane(mut ws, p0) { return .None }
+    let panes: Vec<BtPaneEntry> = Vec.with_capacity<BtPaneEntry>(2u64)
+    panes.push(dmtm_bt_pane(p0))
+    panes.push(dmtm_bt_pane(p1))
+    let model: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0,
+        win_h: 600.0,
+        top_inset: 32.0,
+        ws: move ws,
+        panes: move panes,
+        cfg: cfg_default(),
+        theme: ui.terminal.Theme.dark(),
+        is_dark: true,
+        home: "",
+        platform: ui.terminal.HostPlatform.MacOs,
+        overlay: BtOverlay.None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "",
+        dirty: true,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    .Some(BtWin {
+        sh: ui.Window.headless(.Dark),
+        scene: ui.Scene.open<BtMsg>(4096u64, 800.0, 600.0),
+        model: move model,
+        reg_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        bound_font_family: "",
+        ime_scratch: std.buf.filled<u8>(dm_IME_BUF_CAP, 0u8),
+        tracker: ui.terminal.InputTracker.new(),
+        last_ime: DmCursorIme {},
+    })
+}
+
+priv fn dmtm_bt_app() -> Option<BtApp> needs { ui.WindowHost } {
+    let .Some(win) = dmtm_bt_multi_win() else { return .None }
+    let empty_keys: Vec<BtKeybind> = Vec.new<BtKeybind>()
+    let keymap: BtKeymap = km_build(ui.terminal.HostPlatform.MacOs, empty_keys.view_of())
+    let app: BtApp = BtApp {
+        is_demo: false,
+        is_headless: true,
+        default_cols: 80u64,
+        default_rows: 24u64,
+        initial_cmd: "",
+        initial_cwd: "",
+        theme_override: .None,
+        platform: ui.terminal.HostPlatform.MacOs,
+        home: "",
+        local_host: "",
+        kitty_limits: ui.terminal.KittyTransferLimits.none(),
+        cfg: cfg_default(),
+        cfg_store: bt_empty_config_store(""),
+        keymap: move keymap,
+        wins: Vec.new<BtWin>(),
+        hotkey_raw: "",
+        inline_locals: Vec.new<BtInlineLocal>(),
+        ev_buf: std.buf.filled<ui.engine.HostEvent>(
+            dm_EVENT_BUF_CAP,
+            ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
+        ),
+        rx_buf: std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP),
+    }
+    app.wins.push(move win)
+    .Some(move app)
+}
+
+test "bterm multi-pane mouse routing isolates non-left presses and clears chorded pane pointer state" {
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    let middle: u32 = 2u32 << ui.engine.BUTTON_SHIFT
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p0: PaneId = app.wins[0u64].model.panes[0u64].id
+        let p1: PaneId = app.wins[0u64].model.panes[1u64].id
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+
+        // bt_scene_input gates non-left clicks and forwards left clicks to the UI scene.
+        assert !bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_DOWN, right, 1600i32, 3200i32), 100.0, 200.0)
+        assert !bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_UP, right, 1600i32, 3200i32), 100.0, 200.0)
+        assert !bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_DOWN, middle, 1600i32, 3200i32), 100.0, 200.0)
+        assert !bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_UP, middle, 1600i32, 3200i32), 100.0, 200.0)
+        assert bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_DOWN, 0u32, 1600i32, 3200i32), 100.0, 200.0)
+        assert bt_scene_input(mut app.wins[0u64], dmtm_host_event(ui.engine.EV_UP, 0u32, 1600i32, 3200i32), 100.0, 200.0)
+
+        // bt_clear_win_pointer_state clears held buttons and ForwardedMouse even without an active left drag.
+        app.wins[0u64].pane_buttons_down = 2u8
+        app.wins[0u64].model.panes[0u64].state.drag = ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        bt_clear_win_pointer_state(mut app.wins[0u64])
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+
+        // Right drag in Pane A: motion over the bar stays forwarded, a chorded left press in
+        // Pane B is ignored, and a duplicate right press on the bar clears the pane capture plus
+        // drag without arming chrome state; the following divider press stays idle.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_MOVE, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8
+        assert !app.wins[0u64].bar_press_active
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+        assert app.wins[0u64].pane_buttons_down == 2u8
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].bar_press_active
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].dragging
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+
+        // Left drag in Pane A: chorded right presses in Pane B, the bar, and the divider are ignored.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].bar_press_active
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].dragging
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+
+        // Duplicate left EV_DOWN on another pane after a missed EV_UP clears the old pane's drag
+        // before focusing and forwarding to the new pane.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p1)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+    }
+}
+
+test "bterm multi-pane focus change and SafePaste blur flush captured drag state" {
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p0: PaneId = app.wins[0u64].model.panes[0u64].id
+        let p1: PaneId = app.wins[0u64].model.panes[1u64].id
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+
+        // Holding the right button in Pane A then changing keyboard focus to Pane B settles the
+        // captured gesture: both panes clear drag state and the later release does not touch Pane B.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        bt_exec_action(mut app, 1u64, BtAction.FocusRight, mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p1)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+
+        bt_exec_action(mut app, 1u64, BtAction.FocusLeft, mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+
+        // SafePaste + EV_BLUR without resize: clearing pointer state preserves the pane drag so
+        // Focus(false) moves it into safepaste_held_mouse, and the post-blur release still flushes
+        // both the deferred release and paste bytes on confirm.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        let paste_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(
+            ui.terminal.PaneInput.Paste("echo hi\necho bye"),
+            0u64,
+            mut paste_actions,
+        )
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32), "", mux, 0u64)
+        assert !app.wins[0u64].model.is_focused
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        let confirm_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.confirm_paste(mut confirm_actions)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.None
+        assert confirm_actions.len() == 2u64
+
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_FOCUS, 0u32, 0i32, 0i32), "", mux, 0u64)
+        assert app.wins[0u64].model.is_focused
+        assert app.wins[0u64].model.panes[0u64].state.focused
+
+        // SafePaste + resize + EV_BLUR + EV_UP: the resize moves the drag into safepaste_held_mouse,
+        // blur clears held-button masks, and the final release still confirm-pastes two actions.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        let paste_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(
+            ui.terminal.PaneInput.Paste("echo hi\necho bye"),
+            0u64,
+            mut paste_actions2,
+        )
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert bt_handle_host_event(
+            mut app,
+            1u64,
+            dmtm_host_event(ui.engine.EV_RESIZE, 0u32, 400i32 * 16i32, 300i32 * 16i32),
+            "",
+            mux,
+            0u64,
+        )
+        let tick_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.tick(50_000_001u64, mut tick_actions)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert app.wins[0u64].pane_buttons_down == 2u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        let confirm_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.confirm_paste(mut confirm_actions2)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.None
+        assert confirm_actions2.len() == 2u64
+    }
+}
+
+test "bterm multi-pane duplicate presses chorded releases and overlay routing keep capture state clean" {
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p0: PaneId = app.wins[0u64].model.panes[0u64].id
+        let p1: PaneId = app.wins[0u64].model.panes[1u64].id
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+
+        // Duplicate right press across panes with focus disabled isolates the clear path: Pane A's
+        // drag must clear without relying on a Focus(false) transition.
+        app.wins[0u64].model.is_focused = false
+        app.wins[0u64].model.panes[0u64].state.focused = false
+        app.wins[0u64].model.panes[1u64].state.focused = false
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p1)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p1)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        app.wins[0u64].model.is_focused = true
+        app.wins[0u64].model.panes[0u64].state.focused = false
+        app.wins[0u64].model.panes[1u64].state.focused = false
+        bt_exec_action(mut app, 1u64, BtAction.FocusLeft, mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.focused
+        bt_clear_win_pointer_state(mut app.wins[0u64])
+
+        // Duplicate same-button right press on the bar clears captured pane state without arming
+        // bar_press_active.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert !app.wins[0u64].bar_press_active && !app.wins[0u64].dragging
+
+        // Duplicate same-button left press on the divider clears the pane drag and arms dragging.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].dragging && app.wins[0u64].drag_split is .Some(_)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].dragging && app.wins[0u64].drag_split is .None
+        bt_clear_win_pointer_state(mut app.wins[0u64])
+
+        // Clean idle non-left bar and divider presses are ignored without arming chrome state.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert !app.wins[0u64].bar_press_active && !app.wins[0u64].dragging
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert !app.wins[0u64].bar_press_active && !app.wins[0u64].dragging
+
+        // Active bar_press_active keeps a chorded right down/up from touching pane state, and the
+        // following left release clears bar_press_active.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].bar_press_active && app.wins[0u64].pane_buttons_down == 0u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].bar_press_active && app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].bar_press_active && app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].bar_press_active && app.wins[0u64].pane_buttons_down == 0u8
+
+        // Active divider dragging suppresses chorded right down/up and clears on the left release.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].dragging && app.wins[0u64].pane_buttons_down == 0u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].dragging && app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].dragging && app.wins[0u64].pane_buttons_down == 0u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].dragging && app.wins[0u64].pane_buttons_down == 0u8
+
+        // Overlay routing rejects non-left clicks before scene dispatch while left clicks still
+        // mark the model dirty.
+        app.wins[0u64].model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+        app.wins[0u64].model.dirty = false
+        app.wins[0u64].has_ptr = false
+        app.wins[0u64].pointer_x = 0.0
+        app.wins[0u64].pointer_y = 0.0
+        bt_handle_overlay_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].has_ptr && app.wins[0u64].pointer_x == 650.0 && app.wins[0u64].pointer_y == 200.0
+        assert !app.wins[0u64].model.dirty
+        app.wins[0u64].model.dirty = false
+        bt_handle_overlay_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pointer_x == 100.0 && app.wins[0u64].pointer_y == 200.0
+        assert !app.wins[0u64].model.dirty
+        app.wins[0u64].model.dirty = false
+        bt_handle_overlay_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].model.dirty
+        app.wins[0u64].model.overlay = BtOverlay.None
+        bt_clear_win_pointer_state(mut app.wins[0u64])
+
+        // During a right drag the cursor stays Text over the bar and divider instead of reverting
+        // to Default or divider resize cursors.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_MOVE, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pointer_y == 10.0 && app.wins[0u64].pane_buttons_down == 2u8
+        assert bt_desired_cursor(app.wins[0u64]) == .Text
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_MOVE, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pointer_x == 400.0 && app.wins[0u64].pane_buttons_down == 2u8
+        assert bt_desired_cursor(app.wins[0u64]) == .Text
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+
+        // Cross-pane chorded release order A: left down in Pane A, suppressed right down/up in
+        // Pane B, continued motion, then the primary left release clears Pane A.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 650i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_MOVE, 0u32, 120i32 * 16i32, 64i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pointer_x == 120.0 && app.wins[0u64].pointer_y == 64.0
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Left }
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 240i32 * 16i32, 64i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert app.wins[0u64].model.panes[1u64].state.drag is ui.terminal.DragState.None
+    }
+}
+
+test "bterm multi-pane SafePaste ignores fresh presses and palette clears stranded drag" {
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p0: PaneId = app.wins[0u64].model.panes[0u64].id
+        assert ly_active_pane(app.wins[0u64].model.ws) == .Some(p0)
+
+        // A fresh pane press while SafePaste is open is ignored without arming host capture;
+        // after Escape dismisses the dialog the release leaves capture and drag state clean.
+        let paste_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(
+            ui.terminal.PaneInput.Paste("echo hi\necho bye"),
+            0u64,
+            mut paste_actions,
+        )
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        let cancel_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(
+            ui.terminal.PaneInput.Key(vt.KeyEvent {
+                key: vt.Key.Escape,
+                mods: vt.KeyMods.none(),
+                action: vt.KeyAction.Press,
+                text: "",
+                shifted_key: .None,
+                base_layout_key: .None,
+            }),
+            0u64,
+            mut cancel_actions,
+        )
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+
+        // Holding right in Pane A, opening SafePaste, then opening the palette clears pointer
+        // capture and ForwardedMouse instead of stranding the drag across palette dismissal.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 2u8 && app.wins[0u64].pane_capture_id == .Some(p0)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        let paste_actions2: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(
+            ui.terminal.PaneInput.Paste("echo hi\necho bye"),
+            0u64,
+            mut paste_actions2,
+        )
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.SafePaste(_)
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.ForwardedMouse { button: vt.MouseButton.Right }
+        bt_exec_action(mut app, 1u64, BtAction.OpenPalette, mux, 0u64)
+        assert app.wins[0u64].model.overlay is BtOverlay.Palette { .. }
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].model.overlay is BtOverlay.Palette { .. }
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        app.wins[0u64].model.overlay = BtOverlay.None
+        let confirm_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.confirm_paste(mut confirm_actions)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is ui.terminal.Overlay.None
+        assert confirm_actions.len() == 1u64
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_MOVE, 0u32, 120i32 * 16i32, 64i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8 && app.wins[0u64].pane_capture_id is .None
+        assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+
+        // Chrome-bar, divider, and chorded non-left presses suppress their matching EV_UP when
+        // SafePaste is open; a fresh pane press clears any stale chrome_buttons_down bit.
+        let paste_actions3 = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.handle_input(.Paste("echo a\necho b"), 0u64, mut paste_actions3)
+        assert app.wins[0u64].model.panes[0u64].state.overlay is .SafePaste
+        for (down_x, down_y) in [(650i32, 10i32), (400i32, 200i32)] {
+            assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, down_x * 16i32, down_y * 16i32), "", mux, 0u64)
+            assert app.wins[0u64].chrome_buttons_down == 2u8
+            assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+            assert app.wins[0u64].chrome_buttons_down == 0u8
+        }
+        // Chorded right press during a divider drag stays suppressed even after left release.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].chrome_buttons_down == 0u8
+        // Chorded right press during a bar press is also suppressed on release.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        // Fresh pane press clears a stale chrome_buttons_down bit so its release reaches SafePaste.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].chrome_buttons_down == 0u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, right, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        let dismiss_actions = Vec.new<ui.terminal.PaneAction>()
+        app.wins[0u64].model.panes[0u64].state.confirm_paste(mut dismiss_actions)
+
+        // Missed left EV_UP on the chrome bar is cleared by a subsequent left EV_DOWN in a pane
+        // or on a divider, instead of stealing the release and stranding pane capture.
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].bar_press_active
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].bar_press_active
+        assert app.wins[0u64].pane_buttons_down == 1u8
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 100i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert app.wins[0u64].pane_buttons_down == 0u8
+        assert app.wins[0u64].pane_capture_id is .None
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 650i32 * 16i32, 10i32 * 16i32), "", mux, 0u64)
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].bar_press_active
+        assert app.wins[0u64].dragging
+        assert bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 400i32 * 16i32, 200i32 * 16i32), "", mux, 0u64)
+        assert !app.wins[0u64].dragging
+    }
 }

@@ -1,7 +1,7 @@
 /// Core bytecode memory, local-variable, array, match, and substitution interpreter operations.
 namespace bawk2;
 
-priv fn vm_op_ldl(mut vm: Vm, d_abs: u64, abs: u64) -> bool {
+priv fn vm_op_ldl(mut vm: Vm, d_abs: u64, abs: u64, flags: u8) -> bool {
     match vm.local_slots[abs] {
         .OwnedArr { .. } | .AliasArr { .. } => vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context"),
         .Uninit => {
@@ -10,7 +10,11 @@ priv fn vm_op_ldl(mut vm: Vm, d_abs: u64, abs: u64) -> bool {
             true
         },
         .Scalar => {
-            let v: Val = copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            let v = if (flags & LOAD_TAKE) != 0u8 {
+                move_slot(mut vm.local_vals[abs])
+            } else {
+                copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            }
             vm_set_vreg(mut vm, d_abs, v)
             true
         },
@@ -19,7 +23,11 @@ priv fn vm_op_ldl(mut vm: Vm, d_abs: u64, abs: u64) -> bool {
                 return vm_fail_msg_bool(mut vm, "attempt to use array in a scalar context")
             }
             vm.local_slots[abs] = LocalSlot.Scalar
-            let v: Val = copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            let v = if (flags & LOAD_TAKE) != 0u8 {
+                move_slot(mut vm.local_vals[abs])
+            } else {
+                copy_slot(mut vm.str_pool, vm.local_vals[abs])
+            }
             vm_set_vreg(mut vm, d_abs, v)
             true
         },
@@ -494,19 +502,136 @@ priv fn vm_op_sub_op_slow(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, fl
     } catch { e => vm_set_err(mut vm, move e) }
 }
 
+@derive(Copy)
+priv enum Vm.SubFieldOutcome {
+    Done,
+    Failed,
+    Fallback,
+}
+
+@cold
+priv fn Vm.drop_scratch_d(mut vm: Vm) {
+    let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
+}
+
+@inline
+priv fn Vm.reset_scratch_d(mut vm: Vm) {
+    vm.scratch_d.clear()
+    if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
+        vm.drop_scratch_d()
+    }
+}
+
+@cold
+priv fn Vm.commit_sub_field_slow(mut vm: Vm, k: u32) -> bool {
+    let ok: bool = try {
+        let nid: StrId = vm.str_pool.alloc_bytes(vm.scratch_d.view_of())?
+        commit_field_owned(mut vm, k, Val.str_val(nid))?
+        true
+    } catch { e => vm_set_err(mut vm, move e) }
+    vm.reset_scratch_d()
+    ok
+}
+
+/// Zero-copy `sub`/`gsub` fast path for a constant regex and constant field `$k` (`k > 0`)
+/// when the replacement is `Str`/`Strnum`/`Uninit` and `$k` is unmodified, absent, or a
+/// modified `Str`/`Strnum`/`Uninit`.
+@overflow(wrap)
+priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> Vm.SubFieldOutcome {
+    let fidx: u64 = (k - 1).to_u64()
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    vm.rec.ensure_field(k, rbuf, mut vm.re_cache, vm.enc)
+    let consts: [u8] = vm.prog.str_blob.view_of()
+    let spans: [ByteSpan] = vm.prog.str_spans.view_of()
+    let in_bounds: bool = fidx < vm.rec.fields.len()
+    let is_mod: bool = false
+    let midx: u64 = 0
+    let src_s: [u8] = ""
+    if in_bounds {
+        let fr: FieldRef = vm.rec.fields[fidx]
+        if fr.is_modified() {
+            is_mod = true
+            midx = fr.mod_idx().to_u64()
+            let mv: Val = vm.rec.mod_fields[midx]
+            if !mv.has_str_id() && !mv.is_uninit() { return .Fallback }
+            src_s = if mv.is_uninit() { "" } else { val_str_slice(mv, vm.str_pool, consts, spans) }
+        } else {
+            let lo: u64 = fr.lo
+            let hi: u64 = fr.hi()
+            let r0: [u8] = vm_rec0_slice(vm.rec, rbuf)
+            if lo < hi && hi <= r0.len() { src_s = r0[lo..hi] }
+        }
+    }
+    let repl_s: [u8] = if repl_v.is_uninit() { "" } else { val_str_slice(repl_v, vm.str_pool, consts, spans) }
+    let count: u64 = try {
+        ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
+    } catch {
+        e => {
+            vm.reset_scratch_d()
+            let _ = vm_set_err(mut vm, move e)
+            return .Failed
+        },
+    }
+    if count == 0 {
+        vm.i_regs[d_abs] = 0
+        return .Done
+    }
+    let out_len: u64 = vm.scratch_d.len()
+    if in_bounds && field_clobber_ready(vm) && (vm.ov_mask & 4) == 0 {
+        if out_len == 0 {
+            vm.reset_scratch_d()
+            store_field_owned(mut vm, fidx, Val.str_val(STR_EMPTY))
+            vm.i_regs[d_abs] = count.to_i64()
+            return .Done
+        }
+        if !str_buffer_is_oversized(vm.scratch_d.cap(), out_len) {
+            if is_mod {
+                let mv: Val = vm.rec.mod_fields[midx]
+                if mv.has_str_id() && mv.str_id().is_dyn() {
+                    let oid: StrId = mv.str_id()
+                    let oidx: u64 = oid.index()
+                    if vm.str_pool.refs[oidx] == 1 {
+                        std.mem.swap(mut vm.str_pool.bufs[oidx].bytes, mut vm.scratch_d)
+                        vm.reset_scratch_d()
+                        vm.str_pool.hashes[oidx] = 0
+                        let _ = move_slot(mut vm.rec.mod_fields[midx])
+                        store_field_owned(mut vm, fidx, Val.str_val(oid))
+                        vm.i_regs[d_abs] = count.to_i64()
+                        return .Done
+                    }
+                }
+            }
+            if vm.str_pool.try_alloc_swap(mut vm.scratch_d) is .Some(nid) {
+                store_field_owned(mut vm, fidx, Val.str_val(nid))
+                vm.i_regs[d_abs] = count.to_i64()
+                return .Done
+            }
+        }
+    }
+    if !vm.commit_sub_field_slow(k) { return .Failed }
+    vm.i_regs[d_abs] = count.to_i64()
+    .Done
+}
+
 priv fn vm_op_sub_op(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: u8, i_base: u64, v_base: u64, slot_base: u64) -> bool needs { std.sys.Env } {
-    if vm.prog.aux[aux_off] == 0u32 && vm.prog.aux[aux_off + 3] == VM_TGT_FLD_CONST && vm.prog.aux[aux_off + 4] == 0u32 && !vm.rec.rec0_dirty && (vm.rec.rec0_val is .None) {
+    if vm.prog.aux[aux_off] == 0 && vm.prog.aux[aux_off + 3] == VM_TGT_FLD_CONST {
+        let fk: u32 = vm.prog.aux[aux_off + 4]
         let repl_v: Val = vm.v_regs[v_base + vm.prog.aux[aux_off + 2].to_u64()]
-        if repl_v.has_str_id() || repl_v.is_uninit() {
+        if (repl_v.has_str_id() || repl_v.is_uninit()) && (fk > 0 || (!vm.rec.rec0_dirty && (vm.rec.rec0_val is .None))) {
             let h: RegexHandle = vm.prog.regex_handles[vm.prog.aux[aux_off + 1].to_u64()]
+            let mode: SubMode = if flags == 1 { .Gsub } else { .Sub }
+            if fk > 0 {
+                return match vm.sub_field(d_abs, h, mode, repl_v, fk) {
+                    .Done => true,
+                    .Failed => false,
+                    .Fallback => vm_op_sub_op_slow(mut vm, d_abs, aux_off, arr_kind, flags, i_base, v_base, slot_base),
+                }
+            }
             let repl_s: [u8] = if repl_v.is_uninit() {
                 ""
             } else {
-                let rid: StrId = repl_v.str_id()
-                if rid.is_const() { const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), rid) }
-                else { vm.str_pool.dyn_slice(rid) }
+                val_str_slice(repl_v, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
             }
-            let mode: SubMode = if flags == 1u8 { SubMode.Gsub } else { SubMode.Sub }
             if !vm.rec.is_owned && vm.live_rec_spans == 0 && vm.rec.fields.len() == 0
                 && vm.rec.mod_fields.len() == 0 && !vm.fs_dirty && (vm.ov_mask & 4u8) == 0u8
                 && vm_fs_snap_eq(vm.rec.saved_fs, vm.fs_snap)
@@ -543,10 +668,7 @@ priv fn vm_op_sub_op(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: 
                 ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
             } catch {
                 e => {
-                    vm.scratch_d.clear()
-                    if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
-                        let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
-                    }
+                    vm.reset_scratch_d()
                     return vm_set_err(mut vm, move e)
                 },
             }

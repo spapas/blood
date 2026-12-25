@@ -51,12 +51,21 @@ pub struct Edit {
     expr: u64
 }
 
-pub struct Plan { edits: Vec<Edit> = [], unmapped: u32 = 0, candidates: u32 = 0, skipped: u32 = 0 }
+pub struct Plan {
+    edits: Vec<Edit> = []
+    /// Edits dropped because a `//` or `///` comment in `before` is not preserved in `after`, or
+    /// conservatively because a `//`-bearing fragment failed `blood.parse_lex_hole` (disjoint from
+    /// `skipped`, which counts scan-skipped defs from `scan_with`, and `unmapped`).
+    pub comment_skipped: Vec<Edit> = []
+    unmapped: u32 = 0
+    candidates: u32 = 0
+    skipped: u32 = 0
+}
 
 /// Index the immediate enclosing-expression context and inherited parser gates of every expression
 /// in `d` via a monotone worklist fixed point (independent of arena index order). Exhaustive over
 /// `std.meta.ExprNode` and `blood.DefKind` so new AST forms are classified explicitly.
-priv fn build_outer_ctx(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, body: str) -> Vec<OuterSlot> {
+priv fn build_outer_ctx(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, open: [blood.Open], body: str) -> Vec<OuterSlot> {
     let n = d.exprs.len()
     let slots: Vec<OuterSlot> = Vec.filled(n, OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {} })
     let wrapped_cache: Vec<u8> = Vec.filled(n, 0u8)
@@ -72,12 +81,12 @@ priv fn build_outer_ctx(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, body: s
         | blood.DefKind.Trait { .. } | blood.DefKind.Bundle { .. } | blood.DefKind.Unsupported { .. } => ()
     }
     for i in 0..n {
-        propagate_outer_node(d, spans, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+        propagate_outer_node(d, spans, open, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
     }
     while work.len() > 0u64 {
         let i = work.pop() ?? break
         in_work[i] = false
-        propagate_outer_node(d, spans, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+        propagate_outer_node(d, spans, open, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
     }
     slots
 }
@@ -271,7 +280,7 @@ priv fn surface_has_construct(t: blood.Surface, id: blood.SurfaceExprId, whole: 
             blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.QuoteRecord { .. }
             | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. }
             | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. }
-            | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Quote { .. } => return true
+            | .WithTimeout | .Quote | .Provide => return true
             blood.SurfaceExprKind.Binary { lhs, rhs, .. } => { stack.push(lhs); stack.push(rhs) }
             blood.SurfaceExprKind.Assign { place, value } => { stack.push(place); stack.push(value) }
             blood.SurfaceExprKind.Default { operand, fallback } => { stack.push(operand); stack.push(fallback) }
@@ -309,7 +318,7 @@ priv fn surface_has_construct(t: blood.Surface, id: blood.SurfaceExprId, whole: 
                 }
             }
             blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
-            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.Return { .. }
+            | .Pinned | .Return
             | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
             | blood.SurfaceExprKind.ImplicitVariant { .. } | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.LetPat { .. }
             | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. }
@@ -487,6 +496,56 @@ fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
         kept.push(item.clone())
     }
     kept
+}
+
+/// Collect every `//` line comment and `///` doc comment in an expression fragment `code`
+/// (excluding trailing `\r`/`\n`). Skips lexing when `//` is absent; otherwise uses
+/// `blood.parse_lex_hole` (forbidding a leading BOM or `#!` shebang) and returns `.None` on lex
+/// failure so callers fail closed.
+priv fn collect_comments(code: str) -> Option<Vec<str>> {
+    if !code.contains("//") { return .Some([]) }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_hole(code)? } catch { blood.Rejected { .. } => return .None }
+    let bytes: [u8] = code
+    let len = bytes.len()
+    let out: Vec<str> = []
+    let prev: u64 = 0
+    for tok in move toks {
+        let tlo = tok.span.lo.to_u64()
+        let thi = tok.span.hi.to_u64()
+        let gap_end = if tlo <= len { tlo } else { len }
+        let i = prev
+        while i < gap_end {
+            if blood.lex_line_comment_at(bytes, i, gap_end) {
+                let cend = std.bytes.find_byte2(bytes, i + 2, gap_end, 10u8, 13u8)
+                out.push(code[i..cend].clone())
+                i = cend
+            } else {
+                i += 1
+            }
+        }
+        if tok.kind is .Doc { out.push(move tok.text) }
+        if thi > prev { prev = thi }
+    }
+    .Some(out)
+}
+
+/// Whether `after` fails to preserve the multiset of `//` and `///` comments present in `before`.
+/// Neither side is lexed when `before` lacks `//`, and `after` is lexed only when `before` holds at
+/// least one real comment; a lex failure on a lexed side returns `true`.
+priv fn loses_comment(before: str, after: str) -> bool {
+    let .Some(want) = collect_comments(before) else { return true }
+    if want.len() == 0 { return false }
+    let .Some(have) = collect_comments(after) else { return true }
+    if have.len() < want.len() { return true }
+    want.sort()
+    have.sort()
+    let hi: u64 = 0
+    for w in want {
+        while hi < have.len() && have[hi] < w { hi += 1 }
+        if hi >= have.len() || have[hi] != w { return true }
+        hi += 1
+    }
+    false
 }
 
 /// Whether `code` has a depth-0 generic-head `<` whose closing `>` is not inside `code`, so a
@@ -723,8 +782,9 @@ priv fn guard_adjacent_lparen_edits(
 }
 
 /// Plan every rule over `scope`, refusing an absent source span, a moved byte or a cross-rule
-/// overlap. A rule's own contained matches keep the innermost; edits dropped by generic-angle
-/// finalization count in `Plan.unmapped`.
+/// overlap. A rule's own contained matches keep the innermost; edits whose `before` comment
+/// multiset is not preserved in `after` move to `Plan.comment_skipped`, and edits dropped by
+/// generic-angle or interpolation finalization count in `Plan.unmapped`.
 pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fails { RewriteFault } {
     let plan = Plan {}
     let ctxs: Vec<DefRewriteCtx> = []
@@ -790,7 +850,7 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
             let outer_ctxs: Vec<OuterSlot> = if row < scope.defs.len() {
                 let has_single = for h in f.hits { if h.first == h.last { break true } } else { false }
                 if has_single {
-                    let built = build_outer_ctx(scope.defs[row].def, f.spans, body)
+                    let built = build_outer_ctx(scope.defs[row].def, f.spans, scope.defs[row].open.view_of(), body)
                     if ci < stmt_sep_los_ready_by_ci.len() && !stmt_sep_los_ready_by_ci[ci] {
                         for oi in 0..built.len() {
                             if built[oi].gates.allow_stmt_sep {
@@ -879,6 +939,10 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
             let kept = kept_matches(row_placed)?
             if ci < edits_by_ci.len() {
                 for e in move kept {
+                    if loses_comment(e.before, e.after) {
+                        plan.comment_skipped.push(move e)
+                        continue
+                    }
                     let meta_key = (e.lo, e.hi, e.expr)
                     let meta = match row_meta.get_cloned(meta_key) {
                         .Some(m) => m
@@ -1011,6 +1075,9 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
     final_edits.sort_by(|a: Edit, b: Edit| -> Ordering {
         a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
     })
+    plan.comment_skipped.sort_by { a: Edit, b: Edit =>
+        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
+    }
     plan.edits = final_edits
     plan
 }

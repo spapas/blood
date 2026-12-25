@@ -55,19 +55,27 @@ priv struct ChanQueue<T> {
 
 /// One receive waiter's intrusive node (`@repr(C)`, owned by the waiter's frame). Every field is
 /// read and written only under the channel lock while the node may be linked; `slot_a` points at
-/// uninitialised storage for one `T`, and `claim_a` / `firing_a` / `wake_a` at the waiter's `u32`
+/// uninitialised storage for one `T`, and `claim_a` / `firing_a` at the waiter's `u32`
 /// words (`claim_a` is shared by all of one waiter's sources, so at most one source wins it).
 ///
 /// Hand-off protocol (claim-before-move): under the lock a send or close CASes `*claim_a` `0 -> tag`.
 /// Only the winner unlinks the node as `CHAN_WAIT_ITEM` / `CHAN_WAIT_CLOSED`, bumps `*firing_a`
 /// (pinning the frame) and, for a send, moves the item into `slot_a`; a loser's stale node is
 /// unlinked as `CHAN_WAIT_IDLE` and the item stays with the sender. After unlocking, the winner
-/// wakes `wake_a` and only then drops its pin, so once [[chan_wait_unregister]] has seen
-/// `firing == 0` no firer can touch the node, slot or wake word again. The firer never writes
-/// `wake_a`: the waiter parks on a word the claim CAS changes (typically `claim_a` itself).
+/// wakes the poller (`poll_cell`) or the claim word and only then drops its pin. Once
+/// [[chan_wait_unregister]] sees `firing == 0` no firer can touch the node, slot or wake target.
 @repr(C)
 @derive(Copy)
-priv struct ChanWait { next: u64, prev: u64, claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, tag: u32, linked: u32 }
+priv struct ChanWait {
+    priv next: u64,
+    priv prev: u64,
+    priv claim_a: u64,
+    priv firing_a: u64,
+    priv slot_a: u64,
+    priv poll_cell: u64,
+    priv tag: u32,
+    priv linked: u32,
+}
 
 /// `ChanWait.linked`: unlinked (fresh, unregistered, or dropped after losing its claim).
 priv const CHAN_WAIT_IDLE: u32 = 0u32;
@@ -88,29 +96,28 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 /// lean on the queue mutex's release/acquire edge: every "is there room / an item?" re-check runs
 /// inside a critical section, so whichever side reaches the lock second sees the other's prior write.
 /// - Receivers: `recv` pops optimistically and touches `wake_pending` only on its slow path
-///   (load `not_empty` seq, `fetch_add` `CHAN_RECV_PARK_INC` SeqCst, re-check, park, and `defer`
-///   `fetch_sub` `CHAN_RECV_PARK_INC`). A send loads `wake_pending` (`Acquire`) after pushing; `0`
+///   (load `not_empty` seq, `fetch_add` `CHAN_WAKE_PARK_INC` SeqCst, re-check, park, and `defer`
+///   `fetch_sub` `CHAN_WAKE_PARK_INC`). A send loads `wake_pending` (`Acquire`) after pushing; `0`
 ///   skips the slow path, while a non-zero count bumps `not_empty` and calls `wake_one_u32` (or
 ///   `wake_all_u32` on close) instead of waking every idle receiver.
-/// - Senders: `full_wake_pending` starts at `1` (no sender waiting). A bounded `send` pushes
-///   optimistically and touches `full_wake_pending` only on its slow path, after its brief spin:
-///   it loads `not_full` seq (`Acquire`), stores `full_wake_pending = 0` (`SeqCst`), re-checks room
-///   and `closed` under the lock, and parks on `not_full`. A receive or drain that frees room on a
-///   bounded channel loads `full_wake_pending` (`Acquire`) after releasing the lock; if `0`, it
-///   swaps `full_wake_pending` to `1` (`SeqCst`) and bumps/wakes all on `not_full` only on the
-///   `0 -> 1` edge. If the pop's section follows the sender's re-check, the clear happens-before
-///   the load (unlock -> lock), so either this receive or a concurrent `0 -> 1` winner (which bumps
-///   `not_full` after the sender's seq load) wakes it; if the pop precedes, the re-check sees the
-///   freed slot. Close sets `full_wake_pending = 1` and bumps and wakes both words unconditionally.
+/// - Senders: `full_wake_pending` (`fwp`) uses the exact same packed word (starts at `0`, idle;
+///   bit 0 = locked-path spinner; bits 1..31 = parked-sender count). A bounded `send` pushes
+///   optimistically and touches `fwp` only on its slow path, after its brief spin: it loads
+///   `not_full` seq (`Acquire`), increments `fwp` (`CHAN_WAKE_PARK_INC`, `SeqCst`), re-checks room
+///   and `closed`, parks on `not_full`, and decrements `fwp` on exit (or unwind via `ChanParkNode`).
+///   A single-item receive loads `fwp` (`Acquire`) after releasing the lock (or after a lock-free
+///   ring pop + `SeqCst` fence); `0` skips the slow path, while a non-zero count bumps `not_full`
+///   and calls `wake_one_u32` (and `chan_drain` wakes up to the number of freed slots, capped at
+///   the parked-sender count, broadcasting `wake_all_u32` when draining all of them). Close clears
+///   the spinner bit without zeroing either waiter count and broadcasts `wake_all_u32` on both words.
 /// - Vyukov ring fast path: when spinning on an unsealed lock-free ring, receivers and senders poll
-///   the next slot's `seq` word directly without modifying `wp`/`fwp` (leaving an idle word in
-///   `CHAN_RECV_IDLE` / `CHAN_WAKE_IDLE` and avoiding extra RMWs on spin hits). This preserves
-///   no-lost-wakeup safety because a spinner never parks without first publishing itself with
-///   `SeqCst` (`fetch_add` `CHAN_RECV_PARK_INC` on `wp` for receivers; storing `CHAN_WAKE_PARKED`
-///   on `fwp` for senders), issuing a `SeqCst` fence, and re-checking the ring (paired with each
-///   producer/consumer's `Release` slot-seq store, `SeqCst` fence, and `Acquire` load of
-///   `wp`/`fwp`). Only the sequence-word spin fallback sets `CHAN_RECV_SPIN` on `wp` (locked
-///   fallback on `ne`) or `CHAN_WAKE_SPINNING` on `fwp` (spinning on `nf`).
+///   the next slot's `seq` word directly without modifying `wp`/`fwp` (leaving an idle word at
+///   `CHAN_WAKE_IDLE` (`0`) and avoiding extra RMWs on spin hits). This preserves no-lost-wakeup
+///   safety because a spinner never parks without first publishing itself with `SeqCst` (`fetch_add`
+///   `CHAN_WAKE_PARK_INC` on `wp` for receivers or `fwp` for senders), issuing a `SeqCst` fence,
+///   and re-checking the ring (paired with each producer/consumer's `Release` slot-seq store,
+///   `SeqCst` fence, and `Acquire` load of `wp`/`fwp`). Only the sequence-word spin fallback sets
+///   `CHAN_WAKE_SPIN` on `wp` (locked fallback on `ne`) or `fwp` (spinning on `nf`).
 /// Bit 62 of the Vyukov ring's `tail` word: set permanently on close, `wait_any` registration,
 /// `Receiver` creation, or `into_vec`, sealing the lock-free ring while existing items
 /// drain in FIFO order into `ChanQueue`.
@@ -131,7 +138,14 @@ priv const RING_SEND_SPIN_OFF: u64 = 264
 priv const RING_SLOTS_OFF: u64 = 384
 
 @derive(Copy) priv enum RingSendRes<T> { Ok, Full { item: T }, Slow { item: T } }
-@derive(Copy) priv enum RingRecvRes<T> { Ok { value: T }, Empty, InFlight, Slow }
+@derive(Copy)
+priv enum RingRecvRes<T> {
+    Ok { value: T },
+    Empty,
+    InFlight { slot: u64, seq: u64 },
+    Contended,
+    Slow,
+}
 
 @inline priv fn ring_align_up(n: u64, a: u64) -> u64 { (n + (a - 1)) & ~(a - 1) }
 
@@ -183,12 +197,12 @@ priv fn chan_cell_make<T: ?Discard + std.Portable>(move q: ChanQueue<T>, ring_pt
         not_empty: Atomic.new<u32>(0u32),
         wake_count: Atomic.new<u32>(0u32),
         _pad1: [0u64; 16],
-        full_wake_pending: Atomic.new<u32>(1u32),
+        full_wake_pending: Atomic.new<u32>(0u32),
         not_full: Atomic.new<u32>(0u32),
     }
 }
 
-@inline priv fn chan_off<T: ?Discard>() -> u64 { std.rt.shared_off_for(shared_align_of<ChanCell<T>>()) }
+@inline priv fn chan_off<T: ?Discard>() -> u64 { std.rt.shared_off_for(std.mem.align_of<ChanCell<T>>()) }
 
 @inline
 priv fn chan_addrs_of<T: ?Discard + std.Portable>(c: ChanCell<T>) -> ChanAddrs {
@@ -327,7 +341,8 @@ priv fn chan_handle_release<T: ?Discard + std.Portable>(ptr: u64, rx: bool) -> b
             }
             if rx {
                 shared_check_live(q.receivers > 0u64);
-                if q.receivers == 1u64 && rp != 0 && !ring_await_published_until(rp, true, 0, false, 0) {
+                if q.receivers == 1 && rp != 0
+                    && !ring_await_published_until(rp, .Immediate, .All).0 {
                     return (q, (false, 0u64, true))
                 }
                 q.receivers = q.receivers - 1u64;
@@ -335,7 +350,8 @@ priv fn chan_handle_release<T: ?Discard + std.Portable>(ptr: u64, rx: bool) -> b
                 (q, out)
             } else {
                 shared_check_live(q.senders > 0u64);
-                if q.senders == 1u64 && rp != 0 && !ring_await_published_until(rp, true, 0, false, 0) {
+                if q.senders == 1 && rp != 0
+                    && !ring_await_published_until(rp, .Immediate, .All).0 {
                     return (q, (false, 0u64, true))
                 }
                 q.senders = q.senders - 1u64;
@@ -360,11 +376,11 @@ pub fn Channel.new<T: ?Discard + std.Portable>(cap: u64) -> Channel<T> {
         senders: 0u64, receivers: 0u64, waiter_head: 0u64, waiter_tail: 0u64,
     };
     let off = chan_off<T>();
-    let ptr = shared_alloc_box(off, shared_size_of<ChanCell<T>>());
-    let align_t = shared_align_of<T>();
+    let ptr = shared_alloc_box(off, std.mem.size_of<ChanCell<T>>());
+    let align_t = std.mem.align_of<T>();
     let rp: u64 = if std.perf.steps() == 0 && std.os.target_os() != 3 && cap > 0 && cap <= RING_MAX_CAP && (cap & (cap - 1)) == 0 && align_t <= 16 {
         let vo = ring_align_up(8, align_t);
-        let raw_s = ring_align_up(vo + shared_size_of<T>(), 16);
+        let raw_s = ring_align_up(vo + std.mem.size_of<T>(), 16);
         let stride = if cap <= 64 && raw_s < 128 { 128 } else { raw_s };
         let p = std.rt.cell_alloc_aligned(RING_SLOTS_OFF + cap * stride, RING_ALIGN);
         if p != 0 {
@@ -429,22 +445,15 @@ priv fn queue_drain<T: ?Discard>(mut q: ChanQueue<T>, mut out: std.Vec<T>) -> u6
     moved
 }
 
-/// `full_wake_pending` (`fwp`) 3-state protocol for bounded-channel senders:
-/// - `0`: at least one sender is about to park or parked (must bump seq and wake).
-/// - `1`: idle / already signalled (fast path skips both RMW and futex wake).
-/// - `2`: at least one sender is actively spinning on the sequence word (bump seq, skip futex wake).
-priv const CHAN_WAKE_PARKED: u32 = 0
-priv const CHAN_WAKE_IDLE: u32 = 1
-priv const CHAN_WAKE_SPINNING: u32 = 2
-
-/// `wake_pending` (`wp`) packed receiver-waiter word: bit 0 is `SPIN` (a locked-path receiver
-/// is spinning on `not_empty`), and bits 1..31 hold the exact count of receivers currently inside
-/// their check-and-park window (step `2`). Tracking the exact count lets sends wake one parked
-/// receiver with `wake_one_u32` instead of broadcasting `wake_all_u32` to all `N` idle workers.
-priv const CHAN_RECV_IDLE: u32 = 0u32
-priv const CHAN_RECV_SPIN: u32 = 1u32
-priv const CHAN_RECV_PARK_INC: u32 = 2u32
-priv const CHAN_RECV_PARK_MASK: u32 = 0xFFFF_FFFEu32
+/// Packed waiter word shared by `wake_pending` (`wp`, receivers) and `full_wake_pending` (`fwp`,
+/// bounded-channel senders): bit 0 is `SPIN` (a locked-path waiter is spinning on `not_empty` or
+/// `not_full`), and bits 1..31 hold the exact count of waiters currently inside their
+/// check-and-park window (step `2`). Tracking the exact count lets sends and single-item receives
+/// wake one parked waiter with `wake_one_u32` instead of broadcasting `wake_all_u32` to all `N`.
+priv const CHAN_WAKE_IDLE: u32 = 0u32
+priv const CHAN_WAKE_SPIN: u32 = 1u32
+priv const CHAN_WAKE_PARK_INC: u32 = 2u32
+priv const CHAN_WAKE_PARK_MASK: u32 = 0xFFFF_FFFEu32
 priv const CHAN_SPIN_MIN_ITERS: u32 = 64
 priv const CHAN_SPIN_ITERS: u32 = 4096
 priv const CHAN_SPIN_PROBE_STRIDE: u32 = 64
@@ -493,14 +502,14 @@ priv fn chan_ring_spin_record(rp: u64, off: u64, packed: u32, hit: bool) {
     if next != packed { std.rt.atomic_store_at<u32>(rp + off, next, Ordering.Relaxed) }
 }
 
-/// Clears the low `CHAN_RECV_SPIN` bit without disturbing the parked-receiver count in bits 1..31,
+/// Clears the low `CHAN_WAKE_SPIN` bit without disturbing the parked-waiter count in bits 1..31,
 /// returning the observed word prior to clearing (read-only when no spinner bit is set).
 @inline
-priv fn chan_recv_clear_spin(wp: u64) -> u32 {
+priv fn chan_wait_clear_spin(word: u64) -> u32 {
     loop {
-        let cur: u32 = std.rt.atomic_load_at<u32>(wp, Ordering.Acquire);
-        if (cur & CHAN_RECV_SPIN) == 0u32 { return cur }
-        let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(wp, cur, cur & CHAN_RECV_PARK_MASK, Ordering.AcqRel, Ordering.Acquire);
+        let cur: u32 = std.rt.atomic_load_at<u32>(word, Ordering.Acquire);
+        if (cur & CHAN_WAKE_SPIN) == 0u32 { return cur }
+        let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(word, cur, cur & CHAN_WAKE_PARK_MASK, Ordering.AcqRel, Ordering.Acquire);
         if ok { return cur }
     }
 }
@@ -509,17 +518,17 @@ priv fn chan_recv_clear_spin(wp: u64) -> u32 {
 priv fn chan_signal_not_empty(a: ChanAddrs) {
     // Read-only fast path: the mutex unlock->lock edge (or caller's `SeqCst` fence after a lock-free
     // ring push) orders a receiver's `wp` increment before this load; `0` skips the slow path.
-    if std.rt.atomic_load_at<u32>(a.wp, Ordering.Acquire) != CHAN_RECV_IDLE {
+    if std.rt.atomic_load_at<u32>(a.wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
         chan_signal_not_empty_slow(a)
     }
 }
 
 @cold
 priv fn chan_signal_not_empty_slow(a: ChanAddrs) {
-    let prev: u32 = chan_recv_clear_spin(a.wp);
-    if prev != CHAN_RECV_IDLE {
+    let prev: u32 = chan_wait_clear_spin(a.wp);
+    if prev != CHAN_WAKE_IDLE {
         let _ = std.rt.atomic_fetch_add_at<u32>(a.ne, 1, Ordering.Release);
-        if prev >= CHAN_RECV_PARK_INC {
+        if prev >= CHAN_WAKE_PARK_INC {
             let _ = std.rt.atomic_fetch_add_at<u32>(a.wc, 1, Ordering.Relaxed);
             std.rt.wake_one_u32(a.ne);
         }
@@ -530,8 +539,8 @@ priv fn chan_job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_pa
 
 /// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` node (`[prev, code, env, depth]` + `armed`) used only
 /// inside a native `@export` trap firewall (`mutex_unwind_depth() != 0`). Because recoverable traps
-/// skip Blood `defer`, the cleanup thunk decrements our parked-receiver slot and relays one
-/// `wake_one_u32_raw` if at least one sibling receiver remains parked.
+/// skip Blood `defer`, the cleanup thunk decrements our parked-waiter slot and relays one
+/// `wake_one_u32_raw` if at least one sibling waiter remains parked.
 @repr(C) @interior_mut
 priv struct ChanParkNode {
     prev: u64,
@@ -545,14 +554,46 @@ priv struct ChanParkNode {
 
 priv fn chan_park_node_addr(n: ChanParkNode) -> u64 = @intrinsic("atomic_addr");
 
-/// Registers one parked-receiver slot in `a.wp` around a re-check-and-park attempt, passing `seq`
-/// loaded before the registration. Uses `defer` on the normal path and additionally links a
-/// [[ChanParkNode]] onto `TLS_UNWIND_CLEANUP_HEAD` when `mutex_unwind_depth() != 0`.
+/// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` helpers. `chan_job_parts` returns a pointer to the
+/// closure's stack-allocated capture environment, so the `chan_job_parts` call MUST stay in the
+/// frame that owns `node` (never in a helper that returns before `unwind_cleanup_pop`).
+/// [[chan_park_node_unwind]] runs inside that unwind closure to release the waiter slot and relay
+/// one wake to any remaining parked sibling; [[chan_park_node_leave]] unlinks `node` and performs
+/// the at-most-once decrement on normal exit.
+priv fn chan_park_node_unwind(armed_at: u64, word: u64, seq_word: u64) {
+    let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
+    if swapped {
+        let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(word, CHAN_WAKE_PARK_INC, Ordering.AcqRel);
+        if prev >= (CHAN_WAKE_PARK_INC << 1u32) {
+            let _ = std.rt.atomic_fetch_add_at<u32>(seq_word, 1u32, Ordering.Release);
+            std.rt.wake_one_u32_raw(seq_word);
+        }
+    }
+}
+
+priv fn chan_park_node_leave(node: ChanParkNode, pushed: bool, cleanup_env: u64, word: u64) {
+    let node_at: u64 = chan_park_node_addr(node);
+    let armed_at: u64 = atomic_addr_of(node.armed);
+    if pushed {
+        std.rt.unwind_cleanup_pop(node_at);
+        let _ = std.u64.black_box(node_at);
+        let _ = std.u64.black_box(cleanup_env);
+    }
+    let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
+    if swapped {
+        let _ = std.rt.atomic_fetch_sub_at<u32>(word, CHAN_WAKE_PARK_INC, Ordering.Release);
+    }
+}
+
+/// Registers one parked-receiver slot in `a.wp` around a re-check-and-park attempt on `a.ne`,
+/// passing `seq` loaded before the registration. Uses `defer` on the normal path and additionally
+/// links a stack-pinned [[ChanParkNode]] onto `TLS_UNWIND_CLEANUP_HEAD` when
+/// `mutex_unwind_depth() != 0`.
 priv fn chan_with_park_slot<R: ?Discard>(a: ChanAddrs, body: |u32| -> R from {}) -> R from {} {
     let seq: u32 = std.rt.atomic_load_at<u32>(a.ne, Ordering.Acquire);
     if mutex_unwind_depth() == 0u64 {
-        let _ = std.rt.atomic_fetch_add_at<u32>(a.wp, CHAN_RECV_PARK_INC, Ordering.SeqCst);
-        defer { let _ = std.rt.atomic_fetch_sub_at<u32>(a.wp, CHAN_RECV_PARK_INC, Ordering.Release); };
+        let _ = std.rt.atomic_fetch_add_at<u32>(a.wp, CHAN_WAKE_PARK_INC, Ordering.SeqCst);
+        defer { let _ = std.rt.atomic_fetch_sub_at<u32>(a.wp, CHAN_WAKE_PARK_INC, Ordering.Release); };
         return body(seq)
     }
     let wp: u64 = a.wp;
@@ -565,49 +606,19 @@ priv fn chan_with_park_slot<R: ?Discard>(a: ChanAddrs, body: |u32| -> R from {})
     let armed_at: u64 = atomic_addr_of(node.armed);
     let cleanup_env: u64 = 0u64;
     let pushed: bool = false;
-    let (ccode, cenv, cpay) = chan_job_parts(|| -> () {
-        let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
-        if swapped {
-            let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(wp, CHAN_RECV_PARK_INC, Ordering.AcqRel);
-            if prev >= (CHAN_RECV_PARK_INC << 1u32) {
-                let _ = std.rt.atomic_fetch_add_at<u32>(ne, 1u32, Ordering.Release);
-                std.rt.wake_one_u32_raw(ne);
-            }
-        }
-    });
+    let (ccode, cenv, cpay) = chan_job_parts({ => chan_park_node_unwind(armed_at, wp, ne) });
     if ccode != 0u64 {
         cleanup_env = if cpay == 0u64 { 0u64 } else { cenv };
         std.rt.unwind_cleanup_push(node_at, ccode, cleanup_env);
         pushed = true;
     }
-    defer {
-        if pushed {
-            std.rt.unwind_cleanup_pop(node_at);
-            let _ = std.u64.black_box(chan_park_node_addr(node));
-            let _ = std.u64.black_box(cleanup_env);
-        }
-        let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
-        if swapped {
-            let _ = std.rt.atomic_fetch_sub_at<u32>(wp, CHAN_RECV_PARK_INC, Ordering.Release);
-        }
-    };
-    let _ = std.rt.atomic_fetch_add_at<u32>(wp, CHAN_RECV_PARK_INC, Ordering.SeqCst);
+    defer { chan_park_node_leave(node, pushed, cleanup_env, wp); };
+    let _ = std.rt.atomic_fetch_add_at<u32>(wp, CHAN_WAKE_PARK_INC, Ordering.SeqCst);
     std.rt.atomic_store_at<u32>(armed_at, 1u32, Ordering.Release);
     body(seq)
 }
 
-/// Bumps `not_full` and wakes every sender parked on it. Always `wake_all_u32`: one coalesced
-/// `0 -> 1` edge of `full_wake_pending` stands for every parked sender, so waking only one would
-/// strand the rest.
-priv fn chan_signal_not_full(a: ChanAddrs) {
-    let _ = std.rt.atomic_fetch_add_at<u32>(a.nf, 1u32, Ordering.Release);
-    std.rt.wake_all_u32(a.nf)
-}
-
-/// Coalesced wake for senders waiting on `not_full` after a receive freed room, mirroring
-/// [[chan_signal_not_empty]]. Uses the 3-state `fwp` protocol (`PARKED = 0`, `IDLE = 1`,
-/// `SPINNING = 2`): `SPINNING -> IDLE` bumps `not_full` without a futex wake; `PARKED -> IDLE`
-/// bumps `not_full` and wakes all parked senders.
+/// Bumps `not_full` and wakes one parked sender (single-slot release).
 @inline
 priv fn chan_signal_room(a: ChanAddrs) {
     if std.rt.atomic_load_at<u32>(a.fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
@@ -617,12 +628,37 @@ priv fn chan_signal_room(a: ChanAddrs) {
 
 @cold
 priv fn chan_signal_room_slow(a: ChanAddrs) {
-    let prev = std.rt.atomic_swap_at<u32>(a.fwp, CHAN_WAKE_IDLE, Ordering.SeqCst);
+    let prev: u32 = chan_wait_clear_spin(a.fwp);
     if prev != CHAN_WAKE_IDLE {
-        if prev == CHAN_WAKE_PARKED {
-            chan_signal_not_full(a)
+        let _ = std.rt.atomic_fetch_add_at<u32>(a.nf, 1u32, Ordering.Release);
+        if prev >= CHAN_WAKE_PARK_INC {
+            std.rt.wake_one_u32(a.nf)
+        }
+    }
+}
+
+/// Wakes parked senders after `chan_drain` freed `freed` slots (`>= 1`): wakes `1` when `freed == 1`,
+/// broadcasts `wake_all_u32` when `freed` meets or exceeds the observed parked-sender count, and
+/// otherwise issues `freed` `wake_one_u32` calls so excess parked senders stay asleep.
+@inline
+priv fn chan_signal_room_many(a: ChanAddrs, freed: u64) {
+    if freed == 0u64 { return }
+    if std.rt.atomic_load_at<u32>(a.fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+        if freed == 1u64 { chan_signal_room_slow(a) } else { chan_signal_room_many_slow(a, freed) }
+    }
+}
+
+@cold
+priv fn chan_signal_room_many_slow(a: ChanAddrs, freed: u64) {
+    let prev: u32 = chan_wait_clear_spin(a.fwp);
+    if prev != CHAN_WAKE_IDLE {
+        let _ = std.rt.atomic_fetch_add_at<u32>(a.nf, 1u32, Ordering.Release);
+        let parked: u64 = (prev >> 1u32).to_u64();
+        if parked == 0u64 { return }
+        if freed >= parked {
+            std.rt.wake_all_u32(a.nf)
         } else {
-            let _ = std.rt.atomic_fetch_add_at<u32>(a.nf, 1, Ordering.Release);
+            for _i in 0u64..freed { std.rt.wake_one_u32(a.nf) }
         }
     }
 }
@@ -670,7 +706,7 @@ priv fn ring_try_send_contended<T: ?Discard + std.Portable>(
             if pos < h + mask + 1 {
                 let cur: u64 = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire);
                 if cur != pos { pos = cur } else {
-                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, 1_000);
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i)
                     pos = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire)
                 }
             } else {
@@ -686,10 +722,11 @@ priv fn ring_try_send_contended<T: ?Discard + std.Portable>(
 @cold
 @overflow(wrap)
 priv fn ring_try_recv_contended<T: ?Discard + std.Portable>(
-    rp: u64, mask: u64, stride: u64, head_a: u64, has_deadline: bool, deadline: u64,
+    rp: u64, mask: u64, stride: u64, head_a: u64, inflight: RingInflight,
 ) -> RingRecvRes<T> {
     let lost: u32 = 0u32;
     let inflight_i: u32 = 0u32;
+    let retries: u32 = 0
     if chan_can_spin() { chan_pause(0u32); lost = 1u32 }
     let pos: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
     loop {
@@ -705,6 +742,10 @@ priv fn ring_try_recv_contended<T: ?Discard + std.Portable>(
                 std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
                 return RingRecvRes<T>.Ok { value }
             }
+            if inflight is .Return {
+                if retries >= CHAN_SPIN_RETRIES { return .Contended }
+                retries += 1
+            }
             if chan_can_spin() { chan_pause(lost); if lost < 7u32 { lost = lost + 1u32 } }
             pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
         } else if seq < want {
@@ -712,19 +753,25 @@ priv fn ring_try_recv_contended<T: ?Discard + std.Portable>(
             if (t & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
             if t > pos {
                 let cur: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
-                if cur != pos { pos = cur } else {
-                    let wait_ns: u64 = if has_deadline {
-                        let w = ring_inflight_wait_ns(deadline);
-                        if w == 0 { return RingRecvRes<T>.InFlight }
-                        w
-                    } else { 1_000 };
-                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, wait_ns);
+                if cur != pos {
+                    if inflight is .Return {
+                        if retries >= CHAN_SPIN_RETRIES { return .Contended }
+                        retries += 1
+                    }
+                    pos = cur
+                } else {
+                    if inflight is .Return { return .InFlight { slot, seq } }
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i)
                     pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
                 }
             } else {
                 return RingRecvRes<T>.Empty
             }
         } else {
+            if inflight is .Return {
+                if retries >= CHAN_SPIN_RETRIES { return .Contended }
+                retries += 1
+            }
             pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
         }
     }
@@ -770,30 +817,273 @@ priv fn chan_can_spin() -> bool {
     cpus > 1
 }
 
+/// Single-slice park bound (1 us) while waiting for an in-flight Vyukov-ring peer that already
+/// claimed a slot to publish its next sequence word.
+priv const RING_INFLIGHT_WAIT_NS: u64 = 1_000
+
+/// How [[ring_try_recv_fast]] handles a producer reservation that claimed `head` without yet
+/// publishing its sequence word.
+@derive(Copy)
+priv enum RingInflight {
+    /// Spin and park until the producer publishes or the ring seals.
+    Wait,
+    /// Return `InFlight` or (after a bounded burst of lost tickets or moved-head reloads)
+    /// `Contended` so a timed caller drives its own [[ChanBudget]].
+    Return,
+}
+
+/// Pending-charge phase of [[ChanBudget]], separating an uncharged check from a completed wait or
+/// post-spin retry.
+@derive(Copy)
+priv enum ChanBudget.Phase {
+    /// No uncharged wait has completed; only forward clock progress is debited.
+    Initial,
+    /// A wait or post-spin retry completed with `pending_ns` of served sleep (`0` on wake or race).
+    After { pending_ns: u64 },
+}
+
+/// Relative native timed-wait budget threaded across [[chan_recv_timeout]] and its Vyukov-ring
+/// in-flight reservation waits so elapsed time, completed park slices, and `stalled_retries` live
+/// in one ledger without reading the clock after a wake that immediately delivers an item.
+@derive(Copy)
+priv struct ChanBudget {
+    priv inner: WaitBudget,
+    priv phase: ChanBudget.Phase,
+}
+
+/// Wait bound for Vyukov-ring in-flight reservation waits.
+@derive(Copy)
+priv enum RingWait {
+    /// Wait until every requested in-flight reservation publishes.
+    Unbounded,
+    /// Return immediately without waiting when a reservation is still in flight or a bounded ring
+    /// contention burst finishes.
+    Immediate,
+    /// Native timed wait whose [[ChanBudget]] starts lazily on the first actual wait or before
+    /// acquiring the queue mutex, avoiding a clock read when `recv_timeout` hits an already-ready
+    /// item on an open ring.
+    Unstarted(u64),
+    /// Active native timed wait carrying the caller's remaining [[ChanBudget]].
+    Timed(ChanBudget),
+}
+
+/// Which unpublished slots [[ring_await_published_until]] waits for after sealing the ring.
+@derive(Copy)
+priv enum RingAwaitScope {
+    /// Every still-undrained slot in `[head, target)`.
+    All,
+    /// Only the oldest slot at the expected `head` ticket, returning as soon as `head` advances.
+    Head(u64),
+}
+
+/// Outcome of one [[chan_with_park_slot]] round in [[chan_recv_timeout]].
+@derive(Copy)
+priv enum ChanRecvRound<T> {
+    /// Deliver the result to the caller without relaying `not_empty`.
+    Done(std.Result<T, RecvTimeoutError>),
+    /// An in-flight ring reservation or sustained ring contention timed out; relay `not_empty`
+    /// after dropping the waiter slot, then return `RecvTimeoutError.Timeout`.
+    TimeoutBaton,
+    /// Retry with the updated [[ChanBudget]].
+    Retry(ChanBudget),
+}
+
+/// Starts a native [[ChanBudget]] for `timeout_ns` at baseline `now` (`0` pins sleep-only).
+@inline
+priv fn chan_budget_start(timeout_ns: u64, now: u64) -> ChanBudget {
+    ChanBudget { inner: wait_budget_start(timeout_ns, now), phase: .Initial }
+}
+
+/// Records `served_ns` of completed sleep (`0` on a wake or post-spin race) to be charged on the
+/// next [[chan_budget_step]], saturating onto any still-pending sleep so none is dropped.
+@inline
+priv fn chan_budget_after(b: ChanBudget, served_ns: u64) -> ChanBudget {
+    let total = match b.phase {
+        .Initial => served_ns,
+        .After { pending_ns } => std.rt.add_sat_u64(pending_ns, served_ns),
+    }
+    ChanBudget { inner: b.inner, phase: .After { pending_ns: total } }
+}
+
+/// Settles any pending sleep or forward clock progress at `now` and returns `(settled, step_ns,
+/// nap_ns)` with `step_ns` capped at `cap_ns`. In `Phase.Initial`, an unchanged or backward `now`
+/// (including `0`) leaves `stalled_retries` untouched; `settled` always resets to `Phase.Initial`
+/// so an early return before parking never double-charges `pending_ns`.
+@overflow(trap)
+priv fn chan_budget_step(b: ChanBudget, now: u64, cap_ns: u64) -> (ChanBudget, u64, u64) {
+    let next = match b.phase {
+        .Initial => if now > wait_budget_last_now(b.inner) {
+            wait_budget_charge(b.inner, now, 0)
+        } else {
+            b.inner
+        },
+        .After { pending_ns } => wait_budget_charge(b.inner, now, pending_ns),
+    }
+    let settled = ChanBudget { inner: next, phase: .Initial }
+    let rem = wait_budget_rem(next)
+    if rem == 0 { return (settled, 0, 0) }
+    let nap = wait_stalled_nap_ns(next)
+    let step = if rem < cap_ns { rem } else { cap_ns }
+    (settled, step, nap)
+}
+
+/// Runtime park primitive selected by [[ring_park_inflight_slot]].
+@derive(Copy)
+priv enum RingParkMode {
+    /// Direct timed futex wait ([[std.rt.park_u32_timeout]]) for brief open-ring reservations.
+    Direct,
+    /// Blocking-aware wait ([[std.rt.park_point]]) that hands off the `PoolTasks` runnable token
+    /// while waiting on a sealed ring (including during `close` and demotion).
+    Blocking,
+}
+
+/// Reason [[ring_try_recv_fast]] yielded back to [[ring_retry_timed]] under `RingInflight.Return`.
+@derive(Copy)
+priv enum RingRetry {
+    /// Producer claimed `head` at `slot` while its sequence word was still `seq`.
+    Slot { slot: u64, seq: u64 },
+    /// A bounded burst of lost-ticket CASes or moved-head reloads finished without claiming an
+    /// item.
+    Contended,
+}
+
+/// Whether `wait` may still spend time waiting on an in-flight reservation or contention retry.
+@inline
+priv fn ring_wait_has_budget(wait: RingWait) -> bool {
+    match wait {
+        .Unbounded => true,
+        .Immediate => false,
+        .Unstarted(ns) => ns != 0,
+        .Timed(b) => wait_budget_rem(b.inner) != 0,
+    }
+}
+
+/// Materializes a lazy `.Unstarted` budget with one `std.rt.monotonic_ns()` read before entering
+/// potentially blocking work (such as acquiring the queue mutex). Other variants are unchanged.
+@inline
+priv fn ring_wait_start(wait: RingWait) -> RingWait {
+    match wait {
+        .Unstarted(timeout_ns) => if timeout_ns == 0 {
+            .Timed(chan_budget_start(0, 0))
+        } else {
+            .Timed(chan_budget_start(timeout_ns, std.rt.monotonic_ns()))
+        },
+        .Timed | .Immediate | .Unbounded => wait,
+    }
+}
+
+/// Starts a lazy `.Unstarted` budget or advances an active `.Timed` budget using one fresh
+/// `std.rt.monotonic_ns()` read (skipped once the budget is spent), returning `(settled, step_ns,
+/// nap_ns)`. Returns `.None` for `.Immediate` and `.Unbounded`.
+@cold
+priv fn ring_wait_step(wait: RingWait, cap_ns: u64) -> Option<(ChanBudget, u64, u64)> {
+    match wait {
+        .Unstarted(timeout_ns) => {
+            if timeout_ns == 0 { return .Some((chan_budget_start(0, 0), 0, 0)) }
+            let now = std.rt.monotonic_ns()
+            .Some(chan_budget_step(chan_budget_start(timeout_ns, now), now, cap_ns))
+        }
+        .Timed(b) => {
+            if wait_budget_rem(b.inner) == 0 {
+                return .Some((ChanBudget { inner: b.inner, phase: .Initial }, 0, 0))
+            }
+            .Some(chan_budget_step(b, std.rt.monotonic_ns(), cap_ns))
+        }
+        .Immediate | .Unbounded => .None,
+    }
+}
+
+/// Bounded stalled-clock backoff nap on a private, never-woken stack word via
+/// [[std.rt.park_point]], forwarding `min_last_now` so a backward clock step or catch-up jump
+/// cannot cut the nap short. Keeps `PoolTasks` runnable-token handoff and stays behind the VM-fiber
+/// and capability boundary; uses `park_point` rather than `park_cancel` so an in-flight reservation
+/// wait in an already-cancelled scope still makes progress (capped at `WAIT_FALLBACK_INIT_NS`, 100
+/// us).
+@cold
+priv fn chan_stalled_nap(nap_ns: u64, min_last_now: u64) {
+    let nap_word = Atomic.new<u32>(0)
+    std.rt.park_point(atomic_addr_of(nap_word), 0, .Some(nap_ns), min_last_now)
+    let _ = Atomic.into_inner(move nap_word)
+}
+
+/// Parks on `slot`'s low 32 bits for up to `wait_ns` while its 64-bit sequence word stays `seq`,
+/// forwarding `min_last_now` so a backward clock step or catch-up jump cannot end the inner wait
+/// early. Returns `wait_ns` when `slot` is still `seq` on return (since `seq` is monotonic across
+/// `pos < 2^62 - 1`), or `0` if the slot changed before or during the park.
+@inline
+priv fn ring_park_inflight_slot(
+    slot: u64,
+    seq: u64,
+    wait_ns: u64,
+    min_last_now: u64,
+    mode: RingParkMode,
+) -> u64 {
+    let lo = std.rt.atomic_load_at<u32>(slot, .Relaxed)
+    if std.rt.atomic_load_at<u64>(slot, .Acquire) != seq { return 0 }
+    match mode {
+        .Direct => std.rt.park_u32_timeout(slot, lo, wait_ns, min_last_now),
+        .Blocking => std.rt.park_point(slot, lo, .Some(wait_ns), min_last_now),
+    }
+    if std.rt.atomic_load_at<u64>(slot, .Acquire) == seq { wait_ns } else { 0 }
+}
+
 /// Spins or parks briefly waiting for an in-flight peer that already claimed `slot` to publish its
 /// next sequence word. Outlined `@cold` so [[ring_try_send_fast]] and [[ring_try_recv_fast]] stay
 /// compact enough to inline into their wrappers.
 @cold
 @overflow(wrap)
-priv fn ring_wait_inflight(slot: u64, seq: u64, inflight_i: u32, wait_ns: u64) -> u32 {
+priv fn ring_wait_inflight(slot: u64, seq: u64, inflight_i: u32) -> u32 {
     if inflight_i < CHAN_SPIN_RETRIES && chan_can_spin() {
-        chan_pause(inflight_i);
+        chan_pause(inflight_i)
         return inflight_i + 1
     }
-    let lo: u32 = std.rt.atomic_load_at<u32>(slot, Ordering.Relaxed);
-    if std.rt.atomic_load_at<u64>(slot, Ordering.Acquire) == seq {
-        std.rt.park_u32_timeout(slot, lo, wait_ns)
-    }
+    let _ = ring_park_inflight_slot(slot, seq, RING_INFLIGHT_WAIT_NS, 0, .Direct)
     inflight_i
 }
 
+/// One timed spin, park, or stalled-clock nap step after [[ring_try_recv_fast]] yielded `InFlight {
+/// slot, seq }` or `Contended`. Returns `(retry, next_wait, next_inflight_i)`; `retry` is `false`
+/// when `wait` is exhausted while `slot` is still at `seq` or under `Contended` (if `slot` already
+/// advanced, returns `true` with the zeroed budget for one final non-blocking probe). Because
+/// `head` only advances after `slot` publishes `(pos << 1) | 1 > seq`, a single sequence load
+/// suffices to test whether the reservation is still pending.
 @cold
-priv fn ring_inflight_wait_ns(deadline: u64) -> u64 {
-    if deadline == 0 { return 0 }
-    let now: u64 = std.rt.monotonic_ns();
-    if now >= deadline { return 0 }
-    let rem: u64 = deadline - now;
-    if rem < 1_000 { rem } else { 1_000 }
+@overflow(wrap)
+priv fn ring_retry_timed(
+    wait: RingWait,
+    inflight_i: u32,
+    target: RingRetry,
+) -> (bool, RingWait, u32) {
+    let still_pending = match target {
+        .Slot { slot, seq } => std.rt.atomic_load_at<u64>(slot, .Acquire) == seq,
+        .Contended => true,
+    }
+    if !still_pending && inflight_i < CHAN_SPIN_RETRIES {
+        return (true, wait, inflight_i + 1)
+    }
+    let .Some((stepped, step, nap)) = ring_wait_step(wait, RING_INFLIGHT_WAIT_NS) else {
+        return (false, wait, inflight_i)
+    }
+    if step == 0 { return (!still_pending, .Timed(stepped), inflight_i) }
+    let floor = wait_budget_last_now(stepped.inner)
+    if nap != 0 {
+        chan_stalled_nap(nap, floor)
+        return (true, .Timed(chan_budget_after(stepped, nap)), inflight_i)
+    }
+    let .Slot { slot, seq } = target else {
+        // Count a bounded contention burst as a zero-sleep return so sustained consumer churn on a
+        // stalled clock reaches `chan_stalled_nap` and cannot spin forever.
+        return (true, .Timed(chan_budget_after(stepped, 0)), inflight_i)
+    }
+    if !still_pending {
+        return (true, .Timed(chan_budget_after(stepped, 0)), inflight_i)
+    }
+    if inflight_i < CHAN_SPIN_RETRIES && chan_can_spin() {
+        chan_pause(inflight_i)
+        return (true, .Timed(stepped), inflight_i + 1)
+    }
+    let served = ring_park_inflight_slot(slot, seq, step, floor, .Direct)
+    (true, .Timed(chan_budget_after(stepped, served)), inflight_i)
 }
 
 // All index/offset arithmetic below stays strictly in range: `pos < RING_POS_MASK = 2^62 - 1`,
@@ -838,7 +1128,7 @@ priv fn ring_try_send_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, move it
                 if cur != pos {
                     pos = cur
                 } else {
-                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, 1_000);
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i)
                     pos = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire)
                 }
             } else {
@@ -851,12 +1141,17 @@ priv fn ring_try_send_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, move it
 }
 
 /// Attempts one receive from the lock-free Vyukov ring. When a producer already claimed `head`
-/// (`tail > pos`) but has not yet published its sequence, waits for the 2-instruction release
-/// unless `has_deadline` is true and `deadline` (or `0` for an immediate timeout) has elapsed,
-/// in which case it returns `RingRecvRes.InFlight` instead of parking past the caller's budget.
+/// (`tail > pos`) but has not yet published its sequence, waits for the 2-instruction release when
+/// `inflight` is `.Wait`, or returns `InFlight` (or `Contended` after a bounded burst of lost
+/// tickets or moved-head reloads) when `inflight` is `.Return` so a timed caller drives its own
+/// [[ChanBudget]] while keeping `ChanBudget` out of the untimed signature.
 @inline
 @overflow(wrap)
-priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, has_deadline: bool, deadline: u64) -> RingRecvRes<T> {
+priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(
+    sa: u64,
+    rp: u64,
+    inflight: RingInflight,
+) -> RingRecvRes<T> {
     if mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(sa, Ordering.Relaxed)) {
         return RingRecvRes<T>.Slow
     }
@@ -865,6 +1160,7 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, has_dea
     let head_a: u64 = rp + RING_HEAD_OFF;
     let pos: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
     let inflight_i: u32 = 0;
+    let reloads: u32 = 0
     loop {
         if (pos & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
         let slot: u64 = rp + RING_SLOTS_OFF + (pos & mask) * stride;
@@ -878,7 +1174,7 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, has_dea
                 std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
                 return RingRecvRes<T>.Ok { value }
             }
-            return ring_try_recv_contended<T>(rp, mask, stride, head_a, has_deadline, deadline)
+            return ring_try_recv_contended<T>(rp, mask, stride, head_a, inflight)
         } else if seq < want {
             let t: u64 = std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire);
             if (t & RING_SLOW_BIT) != 0 {
@@ -889,33 +1185,32 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, has_dea
             if t > pos {
                 let cur: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
                 if cur != pos {
+                    if inflight is .Return {
+                        if reloads >= CHAN_SPIN_RETRIES { return .Contended }
+                        reloads += 1
+                    }
                     pos = cur
                 } else {
-                    let wait_ns: u64 = if has_deadline {
-                        let w = ring_inflight_wait_ns(deadline);
-                        if w == 0 { return RingRecvRes<T>.InFlight }
-                        w
-                    } else { 1_000 };
-                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, wait_ns);
+                    if inflight is .Return { return .InFlight { slot, seq } }
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i)
                     pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
                 }
             } else {
                 return RingRecvRes<T>.Empty
             }
         } else {
+            if inflight is .Return {
+                if reloads >= CHAN_SPIN_RETRIES { return .Contended }
+                reloads += 1
+            }
             pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
         }
     }
 }
 
 @inline
-priv fn ring_try_recv_until<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, has_deadline: bool, deadline: u64) -> RingRecvRes<T> {
-    ring_try_recv_fast<T>(a.sa, rp, has_deadline, deadline)
-}
-
-@inline
 priv fn ring_try_recv<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> RingRecvRes<T> {
-    ring_try_recv_fast<T>(a.sa, rp, false, 0)
+    ring_try_recv_fast<T>(a.sa, rp, .Wait)
 }
 
 @derive(Copy, std.Eq)
@@ -925,7 +1220,7 @@ priv enum RingSpin { Timeout, Ready, Sealed }
 /// appears or the ring seals, returning `(outcome, remaining_budget)` so callers that lose a CAS
 /// race to a peer consumer keep spinning with the remaining budget instead of parking early.
 /// Leaves `wp` untouched (preserving any peer waiters and keeping an idle word in
-/// `CHAN_RECV_IDLE` so the sender skips `wp` writes and `not_empty` wakes on spin hits).
+/// `CHAN_WAKE_IDLE` so the sender skips `wp` writes and `not_empty` wakes on spin hits).
 @inline
 priv fn ring_spin_recv(rp: u64, budget: u32) -> (RingSpin, u32) {
     let mask: u64 = std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, Ordering.Relaxed);
@@ -994,26 +1289,38 @@ priv fn ring_seal_both(rp: u64) -> u64 {
     target
 }
 
-/// Seals `rp` and waits **outside** `chan_with_lock` until every still-undrained slot in
-/// `[head, target)` has been published by its producer (`seq >= (p << 1) | 1`). When `has_deadline`
-/// is true, returns `false` once `deadline` (`0` = immediate zero-budget check) expires instead of
-/// waiting past the caller's budget.
-priv fn ring_await_published_until(rp: u64, has_deadline: bool, deadline: u64, head_only: bool, expect_h: u64) -> bool {
-    if rp == 0 { return true }
+/// Whether `scope` is `RingAwaitScope.Head(expect_h)` and `head_a` has moved past `expect_h`.
+@inline
+priv fn ring_head_moved(head_a: u64, scope: RingAwaitScope) -> bool {
+    scope is .Head(expect_h)
+        && (std.rt.atomic_load_at<u64>(head_a, .Acquire) & RING_POS_MASK) != expect_h
+}
+
+/// Seals `rp` and waits **outside** `chan_with_lock` until every slot selected by `scope` in
+/// `[head, target)` has been published by its producer (`seq >= (p << 1) | 1`), returning `(ready,
+/// next_wait)`. Under `.Immediate`, `.Unstarted`, or `.Timed`, returns `false` once the wait budget
+/// expires (unless `scope` is `.Head(expect_h)` and `head` already advanced).
+priv fn ring_await_published_until(
+    rp: u64,
+    wait: RingWait,
+    scope: RingAwaitScope,
+) -> (bool, RingWait) {
+    if rp == 0 { return (true, wait) }
     let target: u64 = ring_seal_both(rp);
     let head_a: u64 = rp + RING_HEAD_OFF;
     let mask: u64 = std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, Ordering.Relaxed);
     let stride: u64 = std.rt.atomic_load_at<u64>(rp + RING_STRIDE_OFF, Ordering.Relaxed);
-    let wait_i: u32 = 0;
+    let wait_i: u32 = 0
+    let cur_wait = wait
     loop {
         let h: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK;
         // When waiting only on the oldest unpublished slot (`expect_h`), return immediately once
         // another receiver advances `head`: a peer may have demoted multiple contiguous published
         // slots into `ChanQueue` (leaving a ready item queued behind a later unpublished ticket).
-        if h >= target || (head_only && h != expect_h) { return true }
+        if h >= target || (scope is .Head(expect_h) && h != expect_h) { return (true, cur_wait) }
         let pending_p: u64 = target;
         let pending_seq: u64 = 0;
-        let stop: u64 = if head_only && h < target { h + 1 } else { target };
+        let stop = if scope is .Head && h < target { h + 1 } else { target }
         let p: u64 = h;
         while p < stop {
             let slot: u64 = rp + RING_SLOTS_OFF + (p & mask) * stride;
@@ -1025,31 +1332,38 @@ priv fn ring_await_published_until(rp: u64, has_deadline: bool, deadline: u64, h
             }
             p = p + 1
         }
-        if pending_p >= target { return true }
-        let wait_ns: u64 = if has_deadline {
-            if deadline == 0 {
-                return head_only && (std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK) != expect_h
+        if pending_p >= target { return (true, cur_wait) }
+        let wait_ns = match cur_wait {
+            .Immediate => return (ring_head_moved(head_a, scope), cur_wait),
+            .Unbounded => RING_INFLIGHT_WAIT_NS,
+            .Unstarted | .Timed => {
+                let .Some((stepped, step, nap)) = ring_wait_step(cur_wait, RING_INFLIGHT_WAIT_NS)
+                    else { return (ring_head_moved(head_a, scope), cur_wait) }
+                cur_wait = .Timed(stepped)
+                if step == 0 { return (ring_head_moved(head_a, scope), cur_wait) }
+                if nap != 0 {
+                    chan_stalled_nap(nap, wait_budget_last_now(stepped.inner))
+                    cur_wait = .Timed(chan_budget_after(stepped, nap))
+                    continue
+                }
+                step
             }
-            let now: u64 = std.rt.monotonic_ns();
-            if now >= deadline {
-                return head_only && (std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK) != expect_h
-            }
-            let rem: u64 = deadline - now;
-            if rem < 1_000 { rem } else { 1_000 }
-        } else {
-            1_000
-        };
+        }
         if (std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire) & RING_POS_MASK) > pending_p {
+            if cur_wait is .Timed(b) && wait_i >= CHAN_SPIN_RETRIES {
+                cur_wait = .Timed(chan_budget_after(b, 0))
+            }
             continue
         }
         let slot: u64 = rp + RING_SLOTS_OFF + (pending_p & mask) * stride;
         if wait_i < CHAN_SPIN_RETRIES && chan_can_spin() {
-            chan_pause(wait_i);
-            wait_i = wait_i + 1
+            chan_pause(wait_i)
+            wait_i += 1
         } else {
-            let lo: u32 = std.rt.atomic_load_at<u32>(slot, Ordering.Relaxed);
-            if std.rt.atomic_load_at<u64>(slot, Ordering.Acquire) == pending_seq {
-                std.rt.park_point(slot, lo, .Some(wait_ns))
+            let floor = if cur_wait is .Timed(b) { wait_budget_last_now(b.inner) } else { 0 }
+            let served = ring_park_inflight_slot(slot, pending_seq, wait_ns, floor, .Blocking)
+            if cur_wait is .Timed(b) {
+                cur_wait = .Timed(chan_budget_after(b, served))
             }
         }
     }
@@ -1061,7 +1375,7 @@ priv fn ring_await_published_until(rp: u64, has_deadline: bool, deadline: u64, h
 @inline
 priv fn ring_prepare_demote(a: ChanAddrs, rp: u64) {
     if rp != 0 && !mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(a.sa, Ordering.Relaxed)) {
-        let _ = ring_await_published_until(rp, false, 0, false, 0)
+        let _ = ring_await_published_until(rp, .Unbounded, .All)
     }
 }
 
@@ -1222,20 +1536,28 @@ priv fn chan_sender_count<T: ?Discard + std.Portable>(ch: Channel<T>) -> u64 {
 
 /// Hands `item` to the oldest linked [[ChanWait]] whose claim it wins, else queues it. A hand-off
 /// skips `not_empty`: a node is only linked while the queue is empty, so no plain receiver is owed.
+/// On a bounded channel, a direct hand-off leaves a newly freed buffer slot untouched, so a waking
+/// sender relays room to one sibling still parked on `not_full` (avoiding stranding a second
+/// parked sender when a `wait_any` waiter links between a pop and the woken sender's retry).
 priv fn chan_try_send_locked<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move val: T) -> std.Result<(), SendError<T>> {
     ring_prepare_demote(a, rp);
-    let (res, ok, hand) = chan_with_lock<T, (std.Result<(), SendError<T>>, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<(), SendError<T>>, bool, u64)) {
+    let (res, ok, hand, hand_room) = chan_with_lock<T, (std.Result<(), SendError<T>>, bool, u64, bool)>(a, { move q =>
         ring_demote_locked<T>(rp, mut q);
         let w: u64 = if !q.closed && q.waiter_head != 0u64 { chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM) } else { 0u64 };
-        if q.closed { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: val } }, false, 0u64)) }
+        if q.closed { (q, (.Err { error: .Closed { item: val } }, false, 0u64, false)) }
         else if w != 0u64 {
             std.rt.cell_store_at<T>(chan_wait_load(w).slot_a, move val);
-            (q, (std.Result<(), SendError<T>>.Ok { value: () }, false, w))
+            (q, (.Ok { value: () }, false, w, q.max_cap > 0u64))
         }
-        else if q.max_cap > 0u64 && queue_len<T>(q) >= q.max_cap { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Full { item: val } }, false, 0u64)) }
-        else { chan_buf_push<T>(mut q.in_buf, move val); (q, (std.Result<(), SendError<T>>.Ok { value: () }, true, 0u64)) }
+        else if q.max_cap > 0u64 && queue_len<T>(q) >= q.max_cap { (q, (.Err { error: .Full { item: val } }, false, 0u64, false)) }
+        else { chan_buf_push<T>(mut q.in_buf, move val); (q, (.Ok { value: () }, true, 0u64, false)) }
     });
-    if hand != 0u64 { chan_wait_fire(hand) } else if ok { chan_signal_not_empty(a); }
+    if hand != 0u64 {
+        chan_wait_fire(hand);
+        if hand_room { chan_signal_room(a) }
+    } else if ok {
+        chan_signal_not_empty(a);
+    }
     res
 }
 
@@ -1262,6 +1584,59 @@ priv fn chan_send_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move i
             SendError.Closed { item: back } => std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } },
             SendError.Full { item: back } => chan_send_full<T>(a, rp, move back),
         },
+    }
+}
+
+/// One attempt to send `item` inside a registered parked-sender slot on `a.fwp`, returning
+/// `(result, relay)` where `relay` is `true` when `park_cancel` returned cancelled so the caller
+/// relays one wakeup to any remaining parked sibling *after* our `fwp` slot decrements.
+/// Keeps `item: T` (`T: ?Discard`) as a direct `move` parameter instead of capturing it in a
+/// closure or `std.Option<T>`, and mirrors [[chan_with_park_slot]]'s `ChanParkNode` unwind guard
+/// when `mutex_unwind_depth() != 0`.
+priv fn chan_send_park_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move item: T) -> (std.Result<(), SendError<T>>, bool) {
+    let seq: u32 = std.rt.atomic_load_at<u32>(a.nf, Ordering.Acquire);
+    if mutex_unwind_depth() == 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(a.fwp, CHAN_WAKE_PARK_INC, Ordering.SeqCst);
+        defer { let _ = std.rt.atomic_fetch_sub_at<u32>(a.fwp, CHAN_WAKE_PARK_INC, Ordering.Release); };
+        return chan_send_try_or_park<T>(a, rp, seq, move item)
+    }
+    let fwp: u64 = a.fwp;
+    let nf: u64 = a.nf;
+    let node = ChanParkNode {
+        prev: 0u64, code: 0u64, env: 0u64, depth: 0u64,
+        armed: Atomic.new<u32>(0u32), _pad: 0u32, _pin: std.Pinned {},
+    };
+    let node_at: u64 = chan_park_node_addr(node);
+    let armed_at: u64 = atomic_addr_of(node.armed);
+    let cleanup_env: u64 = 0u64;
+    let pushed: bool = false;
+    let (ccode, cenv, cpay) = chan_job_parts({ => chan_park_node_unwind(armed_at, fwp, nf) });
+    if ccode != 0u64 {
+        cleanup_env = if cpay == 0u64 { 0u64 } else { cenv };
+        std.rt.unwind_cleanup_push(node_at, ccode, cleanup_env);
+        pushed = true;
+    }
+    defer { chan_park_node_leave(node, pushed, cleanup_env, fwp); };
+    let _ = std.rt.atomic_fetch_add_at<u32>(fwp, CHAN_WAKE_PARK_INC, Ordering.SeqCst);
+    std.rt.atomic_store_at<u32>(armed_at, 1u32, Ordering.Release);
+    chan_send_try_or_park<T>(a, rp, seq, move item)
+}
+
+@inline
+priv fn chan_send_try_or_park<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, seq: u32, move item: T) -> (std.Result<(), SendError<T>>, bool) {
+    if rp != 0 { std.sync.fence(Ordering.SeqCst) }
+    match chan_try_send<T>(a, rp, move item) {
+        .Err { error } => match error {
+            .Full { item: back } => {
+                if !std.rt.park_cancel(a.nf, seq, .None) {
+                    (.Err { error: .Closed { item: back } }, true)
+                } else {
+                    (.Err { error: .Full { item: back } }, false)
+                }
+            }
+            .Closed { item: back } => (.Err { error: .Closed { item: back } }, false),
+        },
+        ok => (ok, false),
     }
 }
 
@@ -1294,7 +1669,7 @@ priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move r
         }
         if allow_spin {
             let sseq = std.rt.atomic_load_at<u32>(a.nf, Ordering.Acquire);
-            let _ = std.rt.atomic_cas_at<u32>(a.fwp, CHAN_WAKE_IDLE, CHAN_WAKE_SPINNING, Ordering.SeqCst, Ordering.Relaxed);
+            let _ = std.rt.atomic_cas_at<u32>(a.fwp, CHAN_WAKE_IDLE, CHAN_WAKE_SPIN, Ordering.SeqCst, Ordering.Relaxed);
             if rp != 0 { std.sync.fence(Ordering.SeqCst) }
             match chan_try_send<T>(a, rp, move cur) {
                 std.Result.Ok { .. } => break std.Result<(), SendError<T>>.Ok { value: () },
@@ -1315,33 +1690,30 @@ priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move r
                 },
             }
         }
-        let seq = std.rt.atomic_load_at<u32>(a.nf, Ordering.Acquire);
-        std.rt.atomic_store_at<u32>(a.fwp, CHAN_WAKE_PARKED, Ordering.SeqCst);
-        if rp != 0 { std.sync.fence(Ordering.SeqCst) }
-        match chan_try_send<T>(a, rp, move cur) {
-            std.Result.Ok { .. } => break std.Result<(), SendError<T>>.Ok { value: () },
-            std.Result.Err { error } => match error {
-                SendError.Full { item: back } => {
-                    if !std.rt.park_cancel(a.nf, seq, .None) {
-                        break std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } }
-                    }
-                    continue(back, chan_can_spin())
-                }
-                SendError.Closed { item: back } => break std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } },
+        let (res, relay) = chan_send_park_once<T>(a, rp, move cur);
+        // Relay runs after `chan_send_park_once` decremented our waiter slot, so a `wake_one_u32`
+        // consumed by a cancelled sender passes cleanly to a sibling still parked on `not_full`.
+        if relay { chan_signal_room(a) }
+        match move res {
+            .Ok { .. } => break .Ok { value: () },
+            .Err { error } => match error {
+                .Full { item: back } => continue(back, chan_can_spin()),
+                .Closed { item: back } => break .Err { error: .Closed { item: back } },
             },
         }
     }
 }
 
-/// After unlocking a section that closed the queue: clears any spinner bit while leaving the
-/// parked-receiver count intact for waking receivers to decrement, broadcasts `wake_all_u32` on
+/// After unlocking a section that closed the queue: clears any spinner bits while leaving both
+/// parked-waiter counts intact for waking waiters to decrement, broadcasts `wake_all_u32` on
 /// `not_empty` and `not_full`, and fires the [[ChanWait]] chain [[chan_close_locked]] claimed.
 priv fn chan_wake_closed(a: ChanAddrs, fire: u64) {
-    let _ = chan_recv_clear_spin(a.wp);
+    let _ = chan_wait_clear_spin(a.wp);
     let _ = std.rt.atomic_fetch_add_at<u32>(a.ne, 1u32, Ordering.Release);
     std.rt.wake_all_u32(a.ne);
-    std.rt.atomic_store_at<u32>(a.fwp, 1u32, Ordering.Release);
-    chan_signal_not_full(a);
+    let _ = chan_wait_clear_spin(a.fwp);
+    let _ = std.rt.atomic_fetch_add_at<u32>(a.nf, 1u32, Ordering.Release);
+    std.rt.wake_all_u32(a.nf);
     chan_wait_fire_chain(fire);
 }
 
@@ -1384,9 +1756,9 @@ priv fn chan_close_edge<T: ?Discard + std.Portable>(ptr: u64) -> bool {
 
 /// A fresh, unlinked [[ChanWait]] for the caller to store at its node address before
 /// [[chan_wait_register]]. `tag` (non-zero) is what a winning claim CASes into `*claim_a`.
-priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, tag: u32) -> ChanWait {
+priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, poll_cell: u64, tag: u32) -> ChanWait {
     shared_check_live(tag != 0u32);
-    ChanWait { next: 0u64, prev: 0u64, claim_a, firing_a, slot_a, wake_a, tag, linked: CHAN_WAIT_IDLE }
+    ChanWait { next: 0, prev: 0, claim_a, firing_a, slot_a, poll_cell, tag, linked: CHAN_WAIT_IDLE }
 }
 
 @inline priv fn chan_wait_load(node_a: u64) -> ChanWait { std.rt.cell_load_at<ChanWait>(node_a) }
@@ -1394,8 +1766,7 @@ priv fn chan_wait_node(claim_a: u64, firing_a: u64, slot_a: u64, wake_a: u64, ta
 /// Wins the waiter for this channel: `*claim_a` `0 -> tag`. Fails if any source already claimed it.
 @inline
 priv fn chan_wait_claim(n: ChanWait) -> bool {
-    let (_, won) = std.rt.atomic_cas_at<u32>(n.claim_a, 0u32, n.tag, Ordering.SeqCst, Ordering.Acquire);
-    won
+    wait_claim(n.claim_a, n.tag)
 }
 
 /// Removes `n` (stored at `node_a`) from the waiter list (caller holds the lock; `n` is linked)
@@ -1443,8 +1814,7 @@ priv fn chan_wait_claim_locked<T: ?Discard>(mut q: ChanQueue<T>, state: u32) -> 
 /// after the pin drops: from then on the waiter may free or reuse it.
 priv fn chan_wait_fire(node_a: u64) {
     let n = chan_wait_load(node_a);
-    std.rt.wake_all_u32(n.wake_a);
-    let _ = std.rt.atomic_fetch_sub_at<u32>(n.firing_a, 1u32, Ordering.Release);
+    wait_fire(n.claim_a, n.firing_a, n.poll_cell)
 }
 
 /// Fires every node of a [[chan_close_locked]] chain, reading each `next` before its pin drops.
@@ -1479,7 +1849,7 @@ priv fn chan_wait_drain(firing_a: u64) {
 /// - `CHAN_WAIT_ITEM`: an item was queued and this call won the claim; the oldest item is in the slot.
 /// - `CHAN_WAIT_CLOSED`: the queue is empty and closed and this call won the claim.
 /// - `CHAN_WAIT_IDLE`: another source already claimed the waiter; nothing was taken or linked.
-/// - `CHAN_WAIT_LINKED`: linked at the tail; a later send or close claims it and wakes `wake_a`.
+/// - `CHAN_WAIT_LINKED`: linked at the tail; a later send or close claims it and wakes the waiter.
 /// Every outcome must be followed by [[chan_wait_unregister]] before the node is reused or freed.
 priv fn chan_wait_register<T: ?Discard + std.Portable>(ptr: u64, node_a: u64) -> u32 {
     let a = chan_addrs<T>(ptr);
@@ -1553,51 +1923,70 @@ priv fn chan_try_recv<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> std.
     let (res, _, _) = chan_try_recv_arm<T>(a, rp, false); res
 }
 
-/// Probes the channel while respecting `deadline` (`0` = zero-budget immediate check) when a
-/// producer reservation is in flight on the Vyukov ring. Returns `Ok(Some(v))` on delivery,
-/// `Ok(None)` when genuinely empty, `Err(Timeout)` if an in-flight reservation outlived `deadline`,
-/// and `Err(Closed)` when sealed and drained.
-priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, deadline: u64) -> std.Result<std.Option<T>, RecvTimeoutError> {
+/// Probes the channel while respecting `wait` when a producer reservation is in flight on the
+/// Vyukov ring, returning `(outcome, next_wait)`. `outcome` is `Ok(Some(v))` on delivery,
+/// `Ok(None)` when genuinely empty, `Err(Timeout)` if an in-flight reservation or sustained ring
+/// contention outlived `wait`, and `Err(Closed)` when sealed and drained.
+priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
+    a: ChanAddrs,
+    rp: u64,
+    wait: RingWait,
+) -> (std.Result<Option<T>, RecvTimeoutError>, RingWait) {
+    let cur_wait = wait
     if rp != 0 {
-        match ring_try_recv_until<T>(a, rp, true, deadline) {
-            RingRecvRes.Ok { value } => {
-                std.sync.fence(Ordering.SeqCst);
-                chan_signal_room(a);
-                return std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.Some { value } }
+        let inflight_i: u32 = 0
+        loop {
+            let target: RingRetry = match ring_try_recv_fast<T>(a.sa, rp, .Return) {
+                .Ok { value } => {
+                    std.sync.fence(.SeqCst)
+                    chan_signal_room(a)
+                    return (.Ok(.Some(value)), cur_wait)
+                }
+                .InFlight { slot, seq } => .Slot { slot, seq },
+                .Contended => .Contended,
+                .Empty => return (.Ok(.None), cur_wait),
+                .Slow => break,
             }
-            RingRecvRes.InFlight => return std.Result<std.Option<T>, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout },
-            RingRecvRes.Empty => return std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.None },
-            RingRecvRes.Slow => (),
+            if !ring_wait_has_budget(cur_wait) {
+                return (.Err(.Timeout), cur_wait)
+            }
+            let (retry, next_wait, next_i) = ring_retry_timed(cur_wait, inflight_i, target)
+            cur_wait = next_wait
+            inflight_i = next_i
+            if !retry { return (.Err(.Timeout), cur_wait) }
         }
     }
+    // Start a lazy budget before acquiring the queue mutex so time blocked on a contended slow-path
+    // lock (including a demoted ring or `rp == 0` channel) counts against `timeout_ns`.
+    cur_wait = ring_wait_start(cur_wait)
     let slow_rp: u64 = if rp != 0 && !mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(a.sa, Ordering.Relaxed)) { rp } else { 0 };
     // Consume any already-published contiguous FIFO prefix before waiting or timing out on later
     // in-flight producer reservations during a concurrent close/demotion.
     loop {
         let (res, _, _, in_flight, head_pos) = chan_try_recv_core<T>(a, slow_rp, false, slow_rp != 0);
         match res {
-            std.Result.Ok { value } => return std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.Some { value } },
-            std.Result.Err { error } => match error {
-                TryRecvError.Closed => return std.Result<std.Option<T>, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed },
-                TryRecvError.Empty => {
+            .Ok { value } => return (.Ok(.Some(value)), cur_wait),
+            .Err { error } => match error {
+                .Closed => return (.Err(.Closed), cur_wait),
+                .Empty => {
                     if !in_flight || slow_rp == 0 {
-                        return std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.None }
+                        return (.Ok(.None), cur_wait)
                     }
-                    if !ring_await_published_until(slow_rp, true, deadline, true, head_pos) {
+                    let (ready, next_wait) =
+                        ring_await_published_until(slow_rp, cur_wait, .Head(head_pos))
+                    cur_wait = next_wait
+                    if !ready {
                         // One final locked reprobe so an item demoted into `ChanQueue` right as the
                         // deadline fired is never hidden behind a false `Timeout`.
                         let (r2, _, _, in_flight2, _) = chan_try_recv_core<T>(a, slow_rp, false, true);
-                        return match r2 {
-                            std.Result.Ok { value } => std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.Some { value } },
-                            std.Result.Err { error: e2 } => match e2 {
-                                TryRecvError.Closed => std.Result<std.Option<T>, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed },
-                                TryRecvError.Empty => if in_flight2 {
-                                    std.Result<std.Option<T>, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
-                                } else {
-                                    std.Result<std.Option<T>, RecvTimeoutError>.Ok { value: std.Option.None }
-                                },
+                        let final_res: std.Result<Option<T>, RecvTimeoutError> = match r2 {
+                            .Ok { value } => .Ok(.Some(value)),
+                            .Err { error: e2 } => match e2 {
+                                .Closed => .Err(.Closed),
+                                .Empty => if in_flight2 { .Err(.Timeout) } else { .Ok(.None) },
                             },
                         }
+                        return (final_res, cur_wait)
                     }
                 }
             },
@@ -1605,13 +1994,13 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64,
     }
 }
 
-/// Like [[chan_try_recv]], except when empty and `maybe_spin` is true it checks [[chan_can_spin]]
-/// (avoiding those loads on the non-empty fast path). On an unsealed Vyukov ring it spins directly
-/// on the head slot's `seq` word (leaving `wp` untouched and keeping the remaining budget across
-/// peer-consumer races); on the locked fallback it CASes `wp` from `CHAN_RECV_IDLE` to
-/// `CHAN_RECV_SPIN` under the same critical section (never clobbering an active parked count). When
-/// `partial_demote` is true, skips the
-/// ring fast path and `ring_prepare_demote` and returns `(res, sseq, armed, in_flight, head_pos)`.
+/// Like [[chan_try_recv]], except that with `maybe_spin` a caller who finds the locked queue open but
+/// empty, and may spin ([[chan_can_spin]]), tries to CAS `wp` from `CHAN_WAKE_IDLE` to
+/// `CHAN_WAKE_SPIN` under the same critical section (never clobbering an active parked count). Only
+/// [[chan_recv_slow]] asks for that. It runs once the ring was seen absent, sealed or poisoned, so the
+/// ring cannot answer `.Empty` there; on an open ring [[chan_recv_empty]] spins. When
+/// `partial_demote` is true, skips the ring fast path and `ring_prepare_demote`. Returns
+/// `(res, sseq, armed, in_flight, head_pos)`.
 priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, maybe_spin: bool, partial_demote: bool) -> (std.Result<T, TryRecvError>, u32, bool, bool, u64) {
     if rp != 0 && !partial_demote {
         match ring_try_recv<T>(a, rp) {
@@ -1620,32 +2009,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
                 chan_signal_room(a);
                 return (std.Result<T, TryRecvError>.Ok { value }, 0, false, false, 0)
             }
-            RingRecvRes.Empty | RingRecvRes.InFlight => {
-                if !maybe_spin || !chan_can_spin() {
-                    return (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, 0, false, false, 0)
-                }
-                let spin_p: u32 = std.rt.atomic_load_at<u32>(rp + RING_RECV_SPIN_OFF, Ordering.Relaxed);
-                let sealed: bool = loop (budget: u32 = chan_ring_spin_budget(spin_p)) {
-                    let (st, left) = ring_spin_recv(rp, budget);
-                    match st {
-                        RingSpin.Timeout => { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
-                        RingSpin.Sealed => break true,
-                        RingSpin.Ready => match ring_try_recv<T>(a, rp) {
-                            RingRecvRes.Ok { value } => {
-                                std.sync.fence(Ordering.SeqCst);
-                                chan_signal_room(a);
-                                chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, true);
-                                return (std.Result<T, TryRecvError>.Ok { value }, 0, false, false, 0)
-                            }
-                            RingRecvRes.Empty | RingRecvRes.InFlight => if left > 1 { continue(left - 1) } else { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
-                            RingRecvRes.Slow => break true,
-                        },
-                    }
-                };
-                if !sealed {
-                    return (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, 0, false, false, 0)
-                }
-            }
+            .Empty | .InFlight | .Contended => return (.Err(.Empty), 0, false, false, 0),
             RingRecvRes.Slow => (),
         }
     }
@@ -1657,7 +2021,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
             if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after)) }
             else if maybe_spin && chan_can_spin() {
                 let s = std.rt.atomic_load_at<u32>(a.ne, Ordering.Relaxed);
-                let _ = std.rt.atomic_cas_at<u32>(a.wp, CHAN_RECV_IDLE, CHAN_RECV_SPIN, Ordering.Relaxed, Ordering.Relaxed);
+                let _ = std.rt.atomic_cas_at<u32>(a.wp, CHAN_WAKE_IDLE, CHAN_WAKE_SPIN, Ordering.Relaxed, Ordering.Relaxed);
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, s, true, rem_inflight, pos_after))
             } else {
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, false, rem_inflight, pos_after))
@@ -1689,8 +2053,8 @@ priv fn chan_try_recv_arm<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, may
 /// Iterative spin-and-park continuation when [[ring_try_recv_fast]] already observed `Empty` or
 /// `InFlight` on an unsealed ring, avoiding a duplicate initial probe. (When an item is already
 /// queued, [[chan_recv_ptr]] takes it without writing `wake_pending` so an otherwise idle word
-/// stays `CHAN_RECV_IDLE` (`0`) and a later send skips its wake slow path; untimed
-/// [[chan_recv_ptr]] calls spin or add `CHAN_RECV_PARK_INC` via [[chan_with_park_slot]] and
+/// stays `CHAN_WAKE_IDLE` (`0`) and a later send skips its wake slow path; untimed
+/// [[chan_recv_ptr]] calls spin or add `CHAN_WAKE_PARK_INC` via [[chan_with_park_slot]] and
 /// re-check before parking only here or in [[chan_recv_slow]], while timed receives register via
 /// [[chan_with_park_slot]] in [[chan_recv_timeout]].) Transitions once to [[chan_recv_slow]] if the
 /// ring seals while spinning or parked.
@@ -1698,13 +2062,13 @@ priv fn chan_try_recv_arm<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, may
 priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T fails { ChannelClosed } {
     loop (check_first: bool = false) {
         if check_first {
-            match ring_try_recv_fast<T>(a.sa, rp, false, 0) {
+            match ring_try_recv_fast<T>(a.sa, rp, .Wait) {
                 RingRecvRes.Ok { value } => {
                     std.sync.fence(Ordering.SeqCst);
                     chan_signal_room(a);
                     return value
                 }
-                RingRecvRes.Empty | RingRecvRes.InFlight => (),
+                .Empty | .InFlight | .Contended => (),
                 RingRecvRes.Slow => return chan_recv_slow<T>(a, rp)?,
             }
         }
@@ -1715,14 +2079,19 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
                 match st {
                     RingSpin.Timeout => { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
                     RingSpin.Sealed => break true,
-                    RingSpin.Ready => match ring_try_recv_fast<T>(a.sa, rp, false, 0) {
+                    .Ready => match ring_try_recv_fast<T>(a.sa, rp, .Wait) {
                         RingRecvRes.Ok { value } => {
                             std.sync.fence(Ordering.SeqCst);
                             chan_signal_room(a);
                             chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, true);
                             return value
                         }
-                        RingRecvRes.Empty | RingRecvRes.InFlight => if left > 1 { continue(left - 1) } else { chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false); break false },
+                        .Empty | .InFlight | .Contended => if left > 1 {
+                            continue(left - 1)
+                        } else {
+                            chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, false)
+                            break false
+                        },
                         RingRecvRes.Slow => break true,
                     },
                 }
@@ -1824,12 +2193,13 @@ priv fn chan_park_fiber(a: ChanAddrs, seq: u32, timer: u64) -> std.Result<(), Re
 /// timed park cannot lose a wakeup; under VM fibers it parks on `not_empty` raced against a
 /// virtual-clock timer fiber so sends and closes wake promptly.
 priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> {
-    let deadline: u64 = if timeout_ns == 0u64 || rp == 0u64 || std.rt.fibers_active() || std.os.target_os() == 3u8 {
-        0u64
-    } else {
-        std.rt.add_sat_u64(std.rt.monotonic_ns(), timeout_ns)
-    };
-    match chan_recv_probe_until<T>(a, rp, deadline) {
+    // Check `std.perf.steps() == 0` (matching `Channel.new`) instead of `std.rt.fibers_active()`:
+    // under the BIR VM `fibers_active()` spawns and joins a probe fiber, which would yield and
+    // consume a fiber slot before delivering an already-ready or closed channel.
+    let native_timed = timeout_ns != 0 && std.perf.steps() == 0 && std.os.target_os() != 3
+    let init_wait: RingWait = if native_timed { .Unstarted(timeout_ns) } else { .Immediate }
+    let (first_probe, after_first) = chan_recv_probe_until<T>(a, rp, init_wait)
+    match first_probe {
         std.Result.Ok { value } => match value {
             std.Option.Some { value: item } => return std.Result<T, RecvTimeoutError>.Ok { value: item },
             std.Option.None => (),
@@ -1883,34 +2253,75 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
     if std.os.target_os() == 3u8 {
         return std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
     }
-    let wait_deadline: u64 = if deadline != 0u64 { deadline } else { std.rt.add_sat_u64(std.rt.monotonic_ns(), timeout_ns) };
-    loop {
-        let (done, baton) = chan_with_park_slot<(std.Option<std.Result<T, RecvTimeoutError>>, bool)>(a, |seq: u32| -> (std.Option<std.Result<T, RecvTimeoutError>>, bool) {
-            if rp != 0 { std.sync.fence(Ordering.SeqCst) }
-            match chan_recv_probe_until<T>(a, rp, wait_deadline) {
-                std.Result.Ok { value } => match value {
-                    std.Option.Some { value: item } => (std.Option.Some { value: std.Result<T, RecvTimeoutError>.Ok { value: item } }, false),
-                    std.Option.None => {
-                        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
-                            (std.Option.Some { value: std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed } }, false)
+    let init_budget = match ring_wait_start(after_first) {
+        .Timed(b) => b,
+        // Reached only when `std.perf.steps() != 0` without active VM fibers (`rp == 0`).
+        .Immediate => chan_budget_start(timeout_ns, std.rt.monotonic_ns()),
+        .Unstarted | .Unbounded => {
+            shared_check_live(false)
+            chan_budget_start(0, 0)
+        }
+    }
+    loop (budget = init_budget) {
+        let round = chan_with_park_slot<ChanRecvRound<T>>(a, { seq: u32 =>
+            if rp != 0 { std.sync.fence(.SeqCst) }
+            let (probe, after_probe) = chan_recv_probe_until<T>(a, rp, .Timed(budget))
+            let cur = match after_probe {
+                .Timed(b) => b,
+                .Unstarted | .Immediate | .Unbounded => {
+                    shared_check_live(false)
+                    chan_budget_start(0, 0)
+                }
+            }
+            match probe {
+                .Ok(.Some(item)) => .Done(.Ok(item)),
+                .Ok(.None) => {
+                    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                        .Done(.Err(.Closed))
+                    } else {
+                        let (stepped, step, nap) =
+                            chan_budget_step(cur, std.rt.monotonic_ns(), std.u64.MAX)
+                        let floor = wait_budget_last_now(stepped.inner)
+                        if step == 0 {
+                            .Done(.Err(.Timeout))
+                        } else if nap != 0 {
+                            chan_stalled_nap(nap, floor)
+                            .Retry(chan_budget_after(stepped, nap))
                         } else {
-                            let now: u64 = std.rt.monotonic_ns();
-                            if now >= wait_deadline {
-                                (std.Option.Some { value: std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout } }, false)
-                            } else {
-                                let _ = std.rt.park_cancel(a.ne, seq, .Some(wait_deadline - now));
-                                (std.Option.None, false)
+                            // Credit only the exact slice `park_cancel_timed` passed to
+                            // `park_point` (which reflects the 20 ms `@export` clamp and honors
+                            // `floor`) and only when `a.ne` stayed at `seq` with no cancellation,
+                            // modulo an exact `2^32` wrap of `a.ne`.
+                            let served = match park_cancel_timed(a.ne, seq, step, floor) {
+                                .Some(actual_ns) => if std.rt.atomic_load_at<u32>(a.ne, .Acquire)
+                                    == seq
+                                    && std.rt.cancel_scope_state()
+                                        != std.rt.CANCEL_SCOPE_CANCELLED {
+                                    actual_ns
+                                } else {
+                                    0
+                                },
+                                .None => 0,
                             }
+                            .Retry(chan_budget_after(stepped, served))
                         }
                     }
-                },
-                std.Result.Err { error } => (std.Option.Some { value: std.Result<T, RecvTimeoutError>.Err { error } }, error is RecvTimeoutError.Timeout),
+                }
+                .Err(.Timeout) => .TimeoutBaton,
+                .Err(.Closed) => .Done(.Err(.Closed)),
             }
-        });
-        // Baton pass runs after `chan_with_park_slot` decremented our waiter slot, so an in-flight
-        // publish that coincided with timeout wakes a sibling waiter instead of stranding it.
-        if baton { chan_signal_not_empty(a); }
-        if move done is std.Option.Some { value } { break value }
+        })
+        match move round {
+            .Done(value) => break value,
+            .TimeoutBaton => {
+                // Baton pass runs after `chan_with_park_slot` decremented our waiter slot, so an
+                // in-flight publish that coincided with timeout wakes a sibling waiter instead of
+                // stranding it.
+                chan_signal_not_empty(a)
+                break .Err(.Timeout)
+            }
+            .Retry(next_budget) => continue(next_budget),
+        }
     }
 }
 
@@ -1941,20 +2352,23 @@ priv fn ring_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
                 chan_buf_push<T>(mut out.items, move value);
                 moved = moved + 1
             }
-            RingRecvRes.Empty | RingRecvRes.InFlight => break,
+            .Empty | .InFlight | .Contended => break,
             RingRecvRes.Slow => return (moved, true),
         }
     }
     (moved, false)
 }
 
-priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut out: std.Vec<T>) -> (u64, bool, bool) {
+/// One drain pass. Returns `(total_moved, unsignalled_moved, bounded, used_ring)` so when a ring
+/// demotion hits mid-pass and signals `rm` freed ring slots immediately, the caller only wakes
+/// senders for the remaining `moved` locked-queue slots (never double-counting `rm`).
+priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut out: std.Vec<T>) -> (u64, u64, bool, bool) {
     let pre: u64 = if rp != 0 {
         let (rm, slow) = ring_drain_once<T>(a, rp, mut out);
-        if !slow { return (rm, true, true) }
+        if !slow { return (rm, rm, true, true) }
         if rm > 0u64 {
             std.sync.fence(Ordering.SeqCst);
-            chan_signal_room(a)
+            chan_signal_room_many(a, rm)
         }
         rm
     } else { 0 };
@@ -1965,24 +2379,24 @@ priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
         let m = queue_drain<T>(mut q, mut out);
         (q, (m, b))
     });
-    (pre + moved, bounded, rp != 0)
+    (pre + moved, moved, bounded, rp != 0)
 }
 
 priv fn chan_drain<T: ?Discard + std.Portable>(ptr: u64, mut out: std.Vec<T>) -> u64 {
     let a = chan_addrs<T>(ptr);
     let rp = chan_ring_ptr<T>(ptr);
-    let (n1, b1, r1) = chan_drain_once<T>(a, rp, mut out);
+    let (n1, s1, b1, r1) = chan_drain_once<T>(a, rp, mut out);
     // Wake senders for slots freed in pass 1 before pass 2 runs so a trap while pre-reserving
     // pass 2 cannot strand a sender behind an already-released ring slot.
-    if n1 > 0u64 && b1 {
+    if s1 > 0u64 && b1 {
         if r1 { std.sync.fence(Ordering.SeqCst) }
-        chan_signal_room(a)
+        chan_signal_room_many(a, s1)
     }
     if r1 { std.sync.fence(Ordering.SeqCst) }
-    let (n2, b2, r2) = chan_drain_once<T>(a, rp, mut out);
-    if n2 > 0u64 && b2 {
+    let (n2, s2, b2, r2) = chan_drain_once<T>(a, rp, mut out);
+    if s2 > 0u64 && b2 {
         if r2 { std.sync.fence(Ordering.SeqCst) }
-        chan_signal_room(a)
+        chan_signal_room_many(a, s2)
     }
     n1 + n2
 }
@@ -1995,7 +2409,7 @@ priv fn chan_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) -> std
         match ring_try_send_fast<T>(sa, rp, move item) {
             RingSendRes.Ok => {
                 std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_RECV_IDLE {
+                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
                 return std.Result<(), SendError<T>>.Ok { value: () }
@@ -2015,7 +2429,7 @@ priv fn chan_try_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) ->
         match ring_try_send_fast<T>(sa, rp, move item) {
             RingSendRes.Ok => {
                 std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_RECV_IDLE {
+                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
                 return std.Result<(), SendError<T>>.Ok { value: () }
@@ -2032,7 +2446,7 @@ priv fn chan_try_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) ->
 priv fn chan_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> T fails { ChannelClosed } {
     let (rp, sa, fwp) = chan_fast_ptrs<T>(ptr, false);
     if rp != 0 {
-        match ring_try_recv_fast<T>(sa, rp, false, 0) {
+        match ring_try_recv_fast<T>(sa, rp, .Wait) {
             RingRecvRes.Ok { value } => {
                 std.sync.fence(Ordering.SeqCst);
                 if std.rt.atomic_load_at<u32>(fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
@@ -2040,7 +2454,8 @@ priv fn chan_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> T fails { Channel
                 }
                 return value
             }
-            RingRecvRes.Empty | RingRecvRes.InFlight => return chan_recv_empty<T>(chan_addrs<T>(ptr), rp)?,
+            .Empty | .InFlight | .Contended =>
+                return chan_recv_empty<T>(chan_addrs<T>(ptr), rp)?,
             RingRecvRes.Slow => return chan_recv_slow<T>(chan_addrs<T>(ptr), rp)?,
         }
     }
@@ -2052,7 +2467,7 @@ priv fn chan_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> T fails { Channel
 priv fn chan_try_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> std.Result<T, TryRecvError> {
     let (rp, sa, fwp) = chan_fast_ptrs<T>(ptr, false);
     if rp != 0 {
-        match ring_try_recv_fast<T>(sa, rp, false, 0) {
+        match ring_try_recv_fast<T>(sa, rp, .Wait) {
             RingRecvRes.Ok { value } => {
                 std.sync.fence(Ordering.SeqCst);
                 if std.rt.atomic_load_at<u32>(fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
@@ -2060,7 +2475,7 @@ priv fn chan_try_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> std.Result<T,
                 }
                 return std.Result<T, TryRecvError>.Ok { value }
             }
-            RingRecvRes.Empty | RingRecvRes.InFlight => return std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty },
+            .Empty | .InFlight | .Contended => return .Err(.Empty),
             RingRecvRes.Slow => return chan_try_recv<T>(chan_addrs<T>(ptr), rp),
         }
     }
@@ -2092,7 +2507,13 @@ pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_
 /// Inside a `defer` a native `recv` or `send` waits on, whatever the scope says.
 @inline pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { ChannelClosed } { chan_recv_ptr<T>(ch.ptr)? }
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
-/// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes.
+/// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes. With
+/// `timeout_ns == 0`, returns `Timeout` without waiting for an item or a reservation to publish
+/// when the channel is empty, a ring reservation is still in flight, or a bounded burst of
+/// concurrent-consumer ring contention occurs (unlike [[Channel.try_recv]], which keeps retrying
+/// lost ring tickets); acquiring the queue mutex on an unringed or demoted channel can still block.
+/// On native targets, if the monotonic clock fails (`0`), stalls, or steps backward, completed host
+/// park slices still drain the timeout so the wait cannot hang.
 pub fn Channel.recv_timeout<T: ?Discard + std.Portable>(ch: Channel<T>, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> { chan_recv_timeout<T>(chan_addrs<T>(ch.ptr), chan_ring_ptr<T>(ch.ptr), timeout_ns) }
 /// Moves every queued item to the end of `out`, oldest first, and returns how many it moved.
 pub fn Channel.drain<T: ?Discard + std.Portable>(ch: Channel<T>, mut out: std.Vec<T>) -> u64 { chan_drain<T>(ch.ptr, mut out) }

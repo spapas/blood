@@ -91,56 +91,6 @@ priv fn require_objc_block_b64(target: LlvmTarget, ptr: PtrWidth) fails { BodyGa
     }
 }
 
-priv fn objc_block_encode_ret(mut out: str, m: BirModule, mut memo: EmitMemo, target: LlvmTarget, ret: CRet, mut st: ObjcEncState) fails { BodyGap } {
-    match ret {
-        CRet.Void => objc_enc_push(mut out, mut st, "v")?
-        CRet.Int { scalar } | CRet.Float { scalar } => objc_enc_push(mut out, mut st, llvm_scalar_row(scalar).objc)?
-        CRet.Handle { .. } => objc_enc_push(mut out, mut st, "@")?
-        CRet.StructVal { def } => { let _ = objc_encode_record(mut out, m, mut memo, target, def, mut st)? }
-        _ => objc_enc_push(mut out, mut st, "^v")?
-    }
-}
-
-priv fn objc_block_push_off(mut tail: str, mut off: u64, mut st: ObjcEncState, size: u64) fails { BodyGap } {
-    objc_enc_push(mut tail, mut st, "$off")?
-    off = checked_add(off, size) ?? fail BodyGap { reason: "Objective-C block type encoding frame offset overflows u64" }
-}
-
-priv fn objc_block_push_arg(mut tail: str, mut off: u64, mut st: ObjcEncState, code: str, size: u64) fails { BodyGap } {
-    objc_enc_push(mut tail, mut st, code)?
-    objc_block_push_off(mut tail, mut off, mut st, size)?
-}
-
-/// Append the encoded C arguments one block parameter `p` becomes, advancing `off` by the bytes
-/// clang's `getObjCEncodingTypeSize` gives each piece: an integer at least an `int`'s 4, a float
-/// its own size, a record its [[c_aggregate]] size, a pointer 8. A slice is its pointer and length,
-/// an `iovec` list its pointer and `int` count.
-priv fn objc_block_encode_param(mut tail: str, mut off: u64, m: BirModule, mut memo: EmitMemo, target: LlvmTarget, p: CParam, mut st: ObjcEncState) fails { BodyGap } {
-    match p {
-        CParam.Int { scalar } => {
-            let b = scalar_row(scalar).bits / 8
-            objc_block_push_arg(mut tail, mut off, mut st, llvm_scalar_row(scalar).objc, if b < 4 { 4u64 } else { b })?
-        }
-        CParam.Float { scalar } => objc_block_push_arg(mut tail, mut off, mut st, llvm_scalar_row(scalar).objc, scalar_row(scalar).bits / 8)?
-        CParam.Handle { .. } | CParam.Block { .. } => objc_block_push_arg(mut tail, mut off, mut st, "@", 8u64)?
-        CParam.CStr => objc_block_push_arg(mut tail, mut off, mut st, "*", 8u64)?
-        CParam.Callback { .. } => objc_block_push_arg(mut tail, mut off, mut st, "^?", 8u64)?
-        CParam.Slice { .. } => {
-            objc_block_push_arg(mut tail, mut off, mut st, "^v", 8u64)?
-            objc_block_push_arg(mut tail, mut off, mut st, "Q", 8u64)?
-        }
-        CParam.IoVecs => {
-            objc_block_push_arg(mut tail, mut off, mut st, "^v", 8u64)?
-            objc_block_push_arg(mut tail, mut off, mut st, "i", 4u64)?
-        }
-        CParam.StructVal { def } => {
-            let size = objc_encode_record(mut tail, m, mut memo, target, def, mut st)?
-            objc_block_push_off(mut tail, mut off, mut st, size)?
-        }
-        _ => objc_block_push_arg(mut tail, mut off, mut st, "^v", 8u64)?
-    }
-}
-
 /// Apple ObjC block type encoding string: `<ret><frame>@?0<p0><off0>...`, each offset the running
 /// total of the sizes before it from the block pointer's 8, as clang writes `@encode` of a block.
 /// Enforces `PtrWidth.B64` via [[require_objc_block_b64]], suspends `memo.track_types`, validates
@@ -156,15 +106,19 @@ pub fn objc_block_type_encoding(m: BirModule, mut memo: EmitMemo, target: LlvmTa
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
     tramp_check_cb_records(m, mut memo.abi, cb, "Objective-C block", mut seen, mut spill)?
+    let target_row = objc_cb_fn_row(m, memo.abi, cb)?
     let st = ObjcEncState {}
-    let r: str = ""
-    objc_block_encode_ret(mut r, m, mut memo, target, cb.ret, mut st)?
+    let r = ""
+    let ret_hint = objc_cb_ret_bool(m, target_row)
+    objc_encode_ret(mut r, m, mut memo, target, cb.ret, ret_hint, mut st)?
     let off: u64 = 8
-    let tail: str = ""
+    let tail = ""
     objc_enc_push(mut tail, mut st, "@?0")?
-    for p in cb.params {
+    for pi in 0..cb.params.len() {
         objc_enc_take_visit(mut st)?
-        objc_block_encode_param(mut tail, mut off, m, mut memo, target, p, mut st)?
+        let hint = objc_cb_param_bool(m, target_row, cb.captures, pi)
+        let slot = ObjcParamSlot { param: cb.params[pi], form: .Block, hint }
+        objc_encode_param(mut tail, mut off, m, mut memo, target, slot, mut st)?
     }
     let frame_txt = "$off"
     objc_enc_take_bytes(mut st, frame_txt.len())?
@@ -359,12 +313,29 @@ priv fn block_wraps_walk(m: BirModule, memo: AbiMemo, ty: u32, kind: BlockWrapKi
 /// `copy_helper`, `dispose_helper`, and `invoke` with autorelease pool + foreign-thread arena guard.
 /// Under [[cdylib_firewall]], helpers that can trap save and null `@__blood_export_jmp` before any
 /// trapping operation and restore it on normal return (after `objc_autoreleasePoolPop` in `invoke`).
-/// Emitted rows are staged locally and newly recorded TLS tracking is truncated on `BodyGap`, so
-/// a late failure leaves `rows` and `memo.tracking.meta.tls` unchanged.
+/// Emitted rows are staged locally; on `BodyGap`, newly recorded TLS tracking, `TrapSiteTable`
+/// entries, and `trap_interns` are rolled back (clearing the private lazy site index when `sites`
+/// shrinks), leaving `rows`, `memo.tracking.meta.tls`, and `traps` records intact.
 pub fn emit_objc_block_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, mut traps: TrapSiteTable, target: LlvmTarget, flags: HeadFlags, key: u32, kind: ObjcBlockKind, cb: CCallback, rt_mode: RtMode, apple_objc: bool) -> ObjcBlockLayout fails { BodyGap } {
+    if target_is_darwin(target) && !apple_objc {
+        fail BodyGap { reason: "Darwin Objective-C block helpers require apple_objc (libobjc unwind personality and guarded pool pop)" }
+    }
     let tls_mark = memo.tracking.meta.tls.len()
+    let sites_mark = traps.sites.len()
+    let allocs_mark = traps.allocs.len()
+    let interns_mark = traps.trap_interns
     let committed: bool = false
-    defer { if !committed { memo.tracking.meta.tls.truncate(tls_mark) } }
+    defer {
+        if !committed {
+            memo.tracking.meta.tls.truncate(tls_mark)
+            if traps.sites.len() != sites_mark {
+                traps.sites.truncate(sites_mark)
+                reset_trap_site_index(mut traps)
+            }
+            traps.allocs.truncate(allocs_mark)
+            traps.trap_interns = interns_mark
+        }
+    }
     let layout = objc_block_layout(m, mut memo, target, key, kind, cb)?
     let tag = objc_block_tag(m, memo, key, kind)?
     let bty = "%ObjcBlock_$tag"
@@ -470,14 +441,14 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     let sym = memo_fn_symbol(m, memo, key)?
     let blame_sym = memo_blame_symbol(m, memo, key)?
     let t = Tramp { allocas: "", site_fn: blame_sym.clone(), target }
-    let pw = c_abi_ptr(c_abi(target))
-    let TrampParams { c_params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, target, pw, f, abi, cb, TrampEntry.ObjcBlock)?
+    let pw = target_ptr_width(target)
+    let TrampParams { c_params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, f, abi, cb, .ObjcBlock)?
     let c_sret = layout.use_sret
     let sret = if c_sret { TrampSret.Indirect } else { TrampSret.Direct }
     let (rt, ext) = tramp_lower_ret(m, mut memo, target, cb.ret, sret, mut c_params, mut regions, "unsupported ObjC block return")?
     let guard_jmp: bool = cdylib_firewall(rt_mode, target)
     let head: str = ""
-    if guard_jmp { push_cb_jmp_save(mut traps, mut t, mut head, rt_mode, target)? }
+    if guard_jmp { push_cb_jmp_save(mut traps, mut t, mut head, rt_mode)? }
     if kind is ObjcBlockKind.Once {
         let site = intern_site(mut traps, blame_sym, Option<u32>.None, target)
         head.push("  %clp = getelementptr inbounds $bty, ptr %block, i64 0, i32 5\n  %cas = cmpxchg ptr %clp, i32 0, i32 1 acq_rel acquire, align 4\n  %ok = extractvalue { i32, i1 } %cas, 1\n  br i1 %ok, label %blk_run, label %blk_double_call\nblk_double_call:\n  call void @__blood_trap_assertion_failed(ptr $site) #1\n  unreachable\nblk_run:\n")
@@ -551,9 +522,6 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     }
     tramp_disjoint(mut body, t, mut traps, pw, regions)
     if post_disjoint.len() > 0 { body.push(post_disjoint) }
-    if target_is_darwin(target) && !apple_objc {
-        fail BodyGap { reason: "Darwin Objective-C block helpers require apple_objc (libobjc unwind personality and guarded pool pop)" }
-    }
     let is_once: bool = kind is ObjcBlockKind.Once
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let unwind_eh: bool = embeds_eh || (target_is_darwin(target) && apple_objc)
@@ -561,16 +529,16 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     let blk_mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
     let guarded_pop: bool = wrap_pool && target_is_darwin(target) && apple_objc
     let pop_sym: str = if guarded_pop { "blood_objc_try_pool_pop" } else { "objc_autoreleasePoolPop" }
-    push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode, target)?
+    push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode)?
     if embeds_eh {
         push_export_personality_decl(mut traps, rt_mode)
-        push_cb_eh_enter(mut body, mut t, mut memo, mut traps, rt_mode, target, ptr_bytes(memo.abi.ptr), m.uses_arena)?
-        push_cb_cont_node(mut body, mut t, mut traps, rt_mode, target)?
+        push_cb_eh_enter(mut body, mut t, mut memo, mut traps, rt_mode, m.uses_arena)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
     } else if unwind_eh {
-        push_cb_objc_uw_save(mut body, mut t, mut traps, rt_mode, target)?
+        push_cb_objc_uw_save(mut body, mut t, mut traps, rt_mode)?
     } else if blk_mask_node {
-        push_cb_mask_node(mut body, mut t, mut traps, rt_mode, target, ptr_bytes(memo.abi.ptr))?
-        push_cb_cont_node(mut body, mut t, mut traps, rt_mode, target)?
+        push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
     }
     if guarded_pop {
         let pop_link: str = if rt_mode is RtMode.HostExport { "" } else { "hidden " }
@@ -582,7 +550,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     if is_once {
         body.push("  store atomic i32 2, ptr %clp release, align 4\n")
     }
-    let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, target, cb.ret, Option<u32>.Some(f.return_type), value)?
+    let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, .Some(f.return_type), value)?
     let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if unwind_eh { " personality ptr @__objc_personality_v0" } else { "" }
     out.push("define internal $ext$rt $inv_sym(${c_join(c_params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body")
     tramp_arena_restore(mut out, m, flags)
@@ -590,7 +558,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
         out.push("  br i1 %cb_arena_owned, label %blk_arena_out, label %blk_ret\nblk_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %blk_ret\nblk_ret:\n")
     }
     if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
-    push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, ptr_bytes(memo.abi.ptr))
+    push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, ptr_bytes(pw))
     if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
     out.push("cbr_done:\n")

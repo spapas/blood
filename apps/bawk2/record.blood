@@ -201,7 +201,6 @@ priv fn format_regex_error(err: RegexError) -> RuntimeError {
 
 /// Drops consumed prefix bytes while retaining 1 consumed sentinel byte once `!at_stream_start`,
 /// keeping `pos >= 1` so `^` anchoring (`anchor_zero = 0`) in regex `RS` never fires mid-stream.
-@budget(max_heap_allocs: 0, runtime: true)
 priv fn compact_reader_buf(mut r: InputReader) {
     if r.pos == 0 { return }
     if r.at_stream_start {
@@ -343,7 +342,6 @@ priv fn scan_single_byte_rs(mut r: InputReader, sep: u8, crlf: bool) -> Option<(
 
 /// Compacts intra-paragraph `\r\n` pairs to `\n` in place inside `buf[start..end]`, leaving lone
 /// interior `\r` and a trailing `\r` at `end - 1` untouched. Returns the compacted end offset.
-@budget(max_heap_allocs: 0, runtime: true)
 priv fn compact_crlf_in_place(mut buf: std.bytes.Bytes, start: u64, end: u64) -> u64 {
     let first_cr: u64 = std.bytes.find_byte(buf.view_of(), start, end, '\r')
     if first_cr >= end { return end }
@@ -367,7 +365,6 @@ priv fn compact_crlf_in_place(mut buf: std.bytes.Bytes, start: u64, end: u64) ->
 /// Advances past complete `\n` and `\r\n` sequences inside `view[from..blen]`, stopping before a
 /// trailing `\r` at `blen - 1` so the next call resolves any chunk-split `\r|\n`.
 @inline
-@budget(max_heap_allocs: 0)
 priv fn skip_crlf_blank_tail(view: [u8], from: u64, blen: u64) -> u64 {
     let skip_end: u64 = from
     while skip_end < blen {
@@ -475,7 +472,6 @@ priv fn scan_paragraph_rs(mut r: InputReader, crlf: bool) -> Option<(u64, u64)> 
 }
 
 /// Returns `true` iff `pat` contains no POSIX ERE metacharacters.
-@budget(max_heap_allocs: 0)
 priv fn is_pure_literal_ere(pat: [u8]) -> bool {
     for i in 0..pat.len {
         let c: u8 = pat[i]
@@ -579,34 +575,11 @@ priv fn scan_regex_rs_cached(
     .Some(finish_regex_rs(mut r, chosen, blen))
 }
 
-/// Same regex `RS` buffering and leftmost-longest search contract using a caller-supplied
-/// matcher callback (used by unit tests while `regex_ere.RegexCache.find_from` is stubbed).
-priv fn scan_regex_rs_with(
-    mut r: InputReader, enc: Encoding, limit: u64, find_at: |[u8], u64| -> Option<MatchSpan>,
-) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
-    if !buffer_to_eof_bounded(mut r, limit)? { return .None }
-    let blen: u64 = r.buf.len()
-    let search_from: u64 = r.pos
-    let chosen: Option<MatchSpan> = .None
-    while search_from <= blen {
-        match find_at(r.buf.view_of(), search_from) {
-            .None => break,
-            .Some(sp) => {
-                if sp.hi > sp.lo { chosen = .Some(sp); break }
-                if sp.lo >= blen { break }
-                search_from = sp.lo + decode_unit(r.buf.view_of(), sp.lo, enc).byte_len
-            },
-        }
-    }
-    .Some(finish_regex_rs(mut r, chosen, blen))
-}
-
 // ============================================================================
 // Snapshotted `FS` & Lazy SIMD Field Splitting
 // ============================================================================
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn promote_paragraph_fs(fs_snap: FsSnap) -> FsSnap {
     match fs_snap {
         .SingleByte { sep } => if sep == '\n' { fs_snap } else { FsSnap.ParagraphByte { sep } },
@@ -722,6 +695,15 @@ priv fn rec_mask32(rec: [u8], at: u64, sep: u8) -> u64 {
     (std.simd.u8x32.load(rec, at) == vsep).bitmask().to_u64()
 }
 
+/// Bitmask of `sep` in `rec[scan_from..n]` via one overlapping 32-byte load.
+/// Requires `n >= 32`, `n <= rec.len()`, `scan_from < n`, and `n - scan_from < 32`.
+@inline(always)
+@overflow(wrap)
+priv fn rec_tail_mask32(rec: [u8], scan_from: u64, n: u64, sep: u8) -> u64 {
+    let tail_at: u64 = n - 32
+    rec_mask32(rec, tail_at, sep) >> (scan_from - tail_at)
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn drain_nth_mask(mask_in: u64, scan_from: u64, mut cur: u64, mut rem: u64) -> Option<(u64, u64)> {
@@ -787,17 +769,19 @@ priv fn split_byte_core(rec: [u8], sep: u8, also_nl: bool, want: u64, mut fields
     let scan_from: u64 = cur
     while fields.len() < want && scan_from <= n && n - scan_from >= 64 {
         let mask: u64 = if also_nl { std.bytes.mask64_2(rec, scan_from, sep, '\n') } else { rec_mask64(rec, scan_from, sep) }
-        if mask == 0 { scan_from += 64; continue }
-        drain_sep_mask(mask, scan_from, want, mut fields, mut cur)
-        scan_from = cur
+        if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
+        scan_from += 64
     }
-    if !also_nl && fields.len() < want && scan_from <= n && n - scan_from >= 32 {
-        let mask: u64 = rec_mask32(rec, scan_from, sep)
-        if mask == 0 {
+    if !also_nl && fields.len() < want && n >= 32 && scan_from < n {
+        if n - scan_from >= 32 {
+            let mask: u64 = rec_mask32(rec, scan_from, sep)
+            if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
             scan_from += 32
-        } else {
-            drain_sep_mask(mask, scan_from, want, mut fields, mut cur)
-            scan_from = cur
+        }
+        if fields.len() < want && scan_from < n {
+            let mask: u64 = rec_tail_mask32(rec, scan_from, n, sep)
+            if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
+            scan_from = n
         }
     }
     if also_nl {
@@ -851,7 +835,6 @@ priv fn split_empty_chars(rec: [u8], enc: Encoding, want: u64, mut fields: Vec<F
 
 /// Returns the leftmost-longest separator between `re_hit` and `[nl, nl + 1)` when `also_nl` is true.
 @inline
-@budget(max_heap_allocs: 0)
 priv fn select_regex_sep(re_hit: Option<MatchSpan>, nl: u64, n: u64, also_nl: bool) -> Option<MatchSpan> {
     if !also_nl || nl >= n { return re_hit }
     let nl_span: MatchSpan = MatchSpan { lo: nl, hi: nl + 1 }
@@ -1184,17 +1167,25 @@ pub fn find_nth_field_byte(rec: [u8], sep: u8, k: u64) -> (u64, u64) {
     let rem: u64 = k
     while scan_from <= n && n - scan_from >= 64 {
         let mask: u64 = rec_mask64(rec, scan_from, sep)
-        if mask == 0 { scan_from += 64; continue }
-        if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return sp }
-        scan_from = cur
-    }
-    if scan_from <= n && n - scan_from >= 32 {
-        let mask: u64 = rec_mask32(rec, scan_from, sep)
-        if mask == 0 {
-            scan_from += 32
-        } else {
+        if mask != 0 {
             if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return sp }
-            scan_from = cur
+        }
+        scan_from += 64
+    }
+    if n >= 32 && scan_from < n {
+        if n - scan_from >= 32 {
+            let mask: u64 = rec_mask32(rec, scan_from, sep)
+            if mask != 0 {
+                if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return sp }
+            }
+            scan_from += 32
+        }
+        if scan_from < n {
+            let mask: u64 = rec_tail_mask32(rec, scan_from, n, sep)
+            if mask != 0 {
+                if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return sp }
+            }
+            scan_from = n
         }
     }
     let i: u64 = scan_from

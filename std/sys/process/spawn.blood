@@ -107,23 +107,31 @@ priv fn run_child_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput
             Option.Some(std.sys.io(kind, path))
         },
     };
-    match drain_err {
+    let status = match drain_err {
         Option.Some(e) => {
             let phase: std.sys.ChildPhase = child.phase;
             if phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
             let status: std.sys.Exit = abandon(mut child);
             if !too_large { fail e };
-            std.sys.BytesOutput { status, stdout: out_bytes, stderr: err_bytes, truncated: true, timed_out: child.spent }
+            status
         },
         Option.None => {
             let status: std.sys.Exit = abandon(mut child);
             if child.spent {
                 fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
             };
-            let now: u64 = std.rt.monotonic_ns();
-            let elapsed_ms: u64 = if now > child.budget.started { (now - child.budget.started) / 1000000u64 } else { 0u64 };
-            std.sys.BytesOutput { status, stdout: out_bytes, stderr: err_bytes, elapsed_ms }
+            status
         },
+    }
+    let now = std.rt.monotonic_ns()
+    let elapsed_ms = if now > child.budget.started { (now - child.budget.started) / 1_000_000u64 } else { 0u64 }
+    std.sys.BytesOutput {
+        status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+        truncated: too_large,
+        timed_out: child.spent,
+        elapsed_ms,
     }
 }
 
@@ -581,33 +589,62 @@ priv fn truncate_regular_stream(ends: std.sys.PipeEnds, s: std.sys.Stream) needs
 }
 
 /// Builds `child`'s file targets, pipes and actions and starts `cmd` in it, in a process group of
-/// its own with `group` its signal mask when one is given. Any `Stream.File` not already opened by
-/// a raw launcher is opened once without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`,
-/// relocated above stdio), truncated only once all stream/pipe/action setup succeeds (if regular),
-/// and duplicated into the child, sharing one descriptor when `stdout` and `stderr` name the same
-/// path. Every failure leaves `child` owning what it opened, for `abandon`.
+/// its own with `group` its signal mask when one is given. Each `Stream.File` is opened once
+/// without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`, relocated above stdio).
+/// Non-append regular files are truncated only once all stream, pipe, and action setup succeeds,
+/// and equal `stdout` and `stderr` file streams share one descriptor. Every failure leaves
+/// `child` owning what it opened, for `abandon`.
 priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cwd_mode: SpawnCwdMode = if (std.os.target() is .Linux)
+        && cmd.cwd.len() > 0
+        && !linux_has_addchdir()
+    {
+        .LinuxFork
+    } else {
+        .PosixSpawn
+    }
+    spawn_child_with_mode(mut child, cmd, stdin_mode, group, cwd_mode)?
+}
+
+/// Runs [[spawn_child]] with an explicit working-directory launch mode so Linux fallback tests can
+/// exercise the `fork` + `chdir` + `execve` branch on hosts that also provide `addchdir_np`.
+priv fn spawn_child_with_mode(
+    mut child: std.sys.Child,
+    cmd: std.sys.Command,
+    stdin_mode: SpawnStdin,
+    group: SpawnGroup,
+    cwd_mode: SpawnCwdMode,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     let share_file: bool = is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr);
-    let opened_out: bool = if is_file(cmd.stdout) && raw_of(child.out.write) < 0 {
-        open_stream_file_notrunc(mut child.out, cmd.stdout)?
-    } else {
+    let opened_out = open_stream_file_notrunc(mut child.out, cmd.stdout)?
+    let opened_err = if share_file {
         false
-    };
-    let opened_err: bool = if !share_file && is_file(cmd.stderr) && raw_of(child.err.write) < 0 {
+    } else {
         open_stream_file_notrunc(mut child.err, cmd.stderr)?
-    } else {
-        false
-    };
+    }
     if is_capture(cmd.stdout) {
         pipe_into(mut child.out, cmd.program)?
     };
     if is_capture(cmd.stderr) {
         pipe_into(mut child.err, cmd.program)?
     };
-    let use_linux_fork_cwd: bool = (std.os.target() is .Linux) && cmd.cwd.len > 0 && !linux_has_addchdir();
-    if !use_linux_fork_cwd {
+    let use_linux_fork_cwd = cwd_mode is .LinuxFork
+    let fork_fds = linux_fork_fds_closed()
+    defer linux_fork_fds_close(move fork_fds)
+    if use_linux_fork_cwd {
+        let stderr_mode: ForkStderr = if share_file || (cmd.stderr is .MergeStdout) {
+            .MergeStdout
+        } else {
+            .Separate
+        }
+        try {
+            linux_prepare_fork_fds(mut fork_fds, child, cmd, stdin_mode, stderr_mode)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, cmd.program),
+        }
+    } else {
         let init: i32 = std.sys.ProcSys.actions_init(mut child.actions);
         if init != 0 {
             fail std.sys.io_of(init, cmd.program)
@@ -659,7 +696,7 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
         truncate_regular_stream(child.err, cmd.stderr)?
     };
     let rc: i32 = if use_linux_fork_cwd {
-        linux_fork_exec_in_dir(mut pid, child, cmd, stdin_mode, share_file, group, argv, envp)
+        linux_fork_exec_prepared(mut pid, mut fork_fds, cmd, group, argv, envp)
     } else {
         let actions: std.sys.SpawnActions = child.actions;
         let spawned_rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp);

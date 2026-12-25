@@ -139,13 +139,15 @@ priv fn checked_has_bir_trap(checked: Option<blood.Checked>, env: blood.Sigs) ->
     bir_has_unproved_trap(f)
 }
 
-/// Resolved call slots in one checked graph, in first-call order, unique. Shared by the driver,
-/// K2 and snippet tests so every callee summary pair keys the same resolved slot.
+/// Resolved call slots in one checked definition (`cfg`, `ops`, and `layer` `step_cfg` via
+/// `each_checked_cfg`), in first-call order, unique. Shared by the driver and snippet tests
+/// so every callee summary pair keys the same resolved slot.
 pub fn resolved_callee_slots(checked: blood.Checked) -> Vec<u16> {
     let out: Vec<u16> = []
     let seen = Set.new<u16>()
-    resolved_slots_cfg(checked.cfg, mut seen, mut out, 0u64)
-    for op in checked.ops { resolved_slots_cfg(op, mut seen, mut out, 0u64) }
+    each_checked_cfg(checked, { graph =>
+        resolved_slots_cfg(graph, .None, mut seen, mut out)
+    })
     out
 }
 
@@ -153,23 +155,45 @@ pub fn resolved_callee_slots(checked: blood.Checked) -> Vec<u16> {
 pub fn cfg_callee_slots(g: blood.cfg.Cfg) -> Vec<u16> {
     let out: Vec<u16> = []
     let seen = Set.new<u16>()
-    resolved_slots_cfg(g, mut seen, mut out, 0u64)
+    resolved_slots_cfg(g, .None, mut seen, mut out)
     out
 }
 
-priv fn resolved_slots_cfg(g: blood.cfg.Cfg, mut seen: Set<u16>, mut out: Vec<u16>, depth: u64) {
+/// Visit every resolved `Op.Call { callee: .Slot { slot } }` in `graph` and its nested closures
+/// below `MAX_LINT_DEPTH`, passing the owning CFG, op index, and slot in first-call order.
+priv fn each_cfg_slot_call(
+    graph: blood.cfg.Cfg,
+    depth: u64,
+    visit: (blood.cfg.Cfg, u64, u16) -> (),
+) {
     if depth >= MAX_LINT_DEPTH { return }
-    for oi in 0..g.ops.rows.len() {
-        match g.ops.rows[oi] {
-            blood.cfg.Op.Call { callee, .. } => if callee is blood.Callee.Slot { slot } {
-                if seen.insert(slot) { out.push(slot) }
+    for op_index in 0..graph.ops.rows.len() {
+        let .Call { callee: .Slot { slot }, .. } = graph.ops.rows[op_index] else { continue }
+        visit(graph, op_index, slot)
+    }
+    for closure_index in 0..graph.closures.rows.len() {
+        each_cfg_slot_call(graph.closures.rows[closure_index].body, depth + 1, visit)
+    }
+}
+
+/// Collect unique resolved call slots from `graph` (and nested closures), applying `expr_mask`
+/// (when present) to each call's `perf_op_span` before deduplicating into `seen`.
+priv fn resolved_slots_cfg(
+    graph: blood.cfg.Cfg,
+    expr_mask: Option<[bool]>,
+    mut seen: Set<u16>,
+    mut out: Vec<u16>,
+) {
+    each_cfg_slot_call(graph, 0, { owner, op_index, slot =>
+        let keep = match expr_mask {
+            .None => true
+            .Some(mask) => match perf_op_span(owner, op_index) {
+                .Some(expr_id) => expr_id.to_u64() < mask.len() && mask[expr_id.to_u64()]
+                .None => false
             }
-            _ => ()
         }
-    }
-    for ci in 0..g.closures.rows.len() {
-        resolved_slots_cfg(g.closures.rows[ci].body, mut seen, mut out, depth + 1u64)
-    }
+        if keep && seen.insert(slot) { out.push(slot) }
+    })
 }
 
 priv fn perf_temp_ty(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<blood.TyId> {
@@ -192,9 +216,9 @@ priv fn perf_index(subject: LintSubject) -> PerfIndex {
     let copy_owner_spans = Set.new<u32>()
     let open_dot = perf_build_open_dot(subject.open)
     let Option.Some(c) = subject.checked else { return PerfIndex { resolved_names, copy_owner_spans, open_dot } }
-    perf_index_cfg(subject, c.def, c.cfg, mut resolved_names, 0u64)
-    for op in c.ops { perf_index_cfg(subject, c.def, op, mut resolved_names, 0u64) }
-    if c.step_cfg is Option.Some(sc) { perf_index_cfg(subject, c.def, sc, mut resolved_names, 0u64) }
+    perf_index_cfg(subject, c.def, open_dot, c.cfg, mut resolved_names, 0u64)
+    for op in c.ops { perf_index_cfg(subject, c.def, open_dot, op, mut resolved_names, 0u64) }
+    if c.step_cfg is Option.Some(sc) { perf_index_cfg(subject, c.def, open_dot, sc, mut resolved_names, 0u64) }
     PerfIndex { resolved_names, copy_owner_spans, open_dot }
 }
 
@@ -206,7 +230,33 @@ priv fn perf_record_resolved_slot(subject: LintSubject, sp: u32, slot: u16, mut 
     true
 }
 
-priv fn perf_index_cfg(subject: LintSubject, sealed: blood.Def, g: blood.cfg.Cfg, mut resolved_names: Map<u32, str>, depth: u64) {
+/// Whether `sig` is the non-foreign `std.tasks.Tasks` service.
+priv fn is_std_tasks_service(sig: blood.Sig) -> bool {
+    sig.node is .Service { origin, foreign: false, .. } && origin == blood.own.STD_TASKS_ORIGIN
+}
+
+/// Returns `.Some(is_std_tasks)` when `slot` resolves in `env` to a `Trait` or `Service` whose
+/// operation `op_idx` matches `word`, so synthetic concurrency-wrapper `Callee.Op` calls sharing a
+/// single-call arm's span cannot shadow an unsealed call.
+priv fn perf_op_match(env: blood.Sigs, slot: u16, op_idx: u64, word: view str) -> Option<bool> {
+    if word.len == 0u64 { return .None }
+    let si = slot.to_u64()
+    if si >= env.slot.len() { return .None }
+    let row = env.slot[si].to_u64()
+    if row >= env.sig_count() { return .None }
+    let sig = env.sig_view(row)
+    if sig.node is .Trait { ops, .. } {
+        return if op_idx < ops.len() && ops[op_idx].name == word { .Some(false) } else { .None }
+    }
+    if sig.node is .Service { ops, .. } {
+        if op_idx < ops.len() && ops[op_idx].name == word {
+            return .Some(is_std_tasks_service(sig))
+        }
+    }
+    .None
+}
+
+priv fn perf_index_cfg(subject: LintSubject, sealed: blood.Def, open_dot: Map<u32, str>, g: blood.cfg.Cfg, mut resolved_names: Map<u32, str>, depth: u64) {
     if depth >= MAX_LINT_DEPTH { return }
     let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
     let sealed_en = sealed.exprs.len()
@@ -235,12 +285,35 @@ priv fn perf_index_cfg(subject: LintSubject, sealed: blood.Def, g: blood.cfg.Cfg
             prev_sealed_hit = sealed_hit
             if sealed_hit { continue }
         }
-        if g.ops.rows[oi] is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } {
-            let _ = perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+        match g.ops.rows[oi] {
+            .Call { callee: .Slot { slot }, .. } => {
+                let _ = perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+            }
+            .Call { callee: .Op { slot, op }, .. } => {
+                if sp.to_u64() < sealed_en && sealed.exprs[sp.to_u64()] is .Call { has_member, member, .. } {
+                    let word: view str = perf_dot_member_or_empty(open_dot, sp, has_member, member)
+                    if perf_op_match(subject.env, slot, op.to_u64(), word) is .Some(is_tasks) {
+                        let is_tasks_slot = is_tasks || perf_env_slot_name_view(subject, slot) == "std.tasks.Tasks"
+                        let allow = match resolved_names.get_view(sp) {
+                            .None => true
+                            // Let a matching user trait/service op (e.g. `cancel`, `fork`, `token`)
+                            // replace a synthetic `std.tasks.Tasks` wrapper op sharing its span.
+                            .Some(prev) => !is_tasks_slot && prev == "std.tasks.Tasks"
+                        }
+                        if allow {
+                            let _ = perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+                        }
+                    }
+                }
+            }
+            .Intrinsic { row: .StrPush, .. } => {
+                if resolved_names.get_view(sp) is .None { resolved_names.insert(sp, "std.text.push") }
+            }
+            _ => ()
         }
     }
     for ci in 0..g.closures.rows.len() {
-        perf_index_cfg(subject, sealed, g.closures.rows[ci].body, mut resolved_names, depth + 1u64)
+        perf_index_cfg(subject, sealed, open_dot, g.closures.rows[ci].body, mut resolved_names, depth + 1u64)
     }
 }
 
@@ -311,15 +384,15 @@ priv fn perf_expr_is_clone_call(subject: LintSubject, open_dot: Map<u32, str>, e
 }
 
 /// The scan half of the perf pass's rules. `DefKind.Test` and test files are skipped for every
-/// perf rule.
-pub fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: LintReport) {
+/// perf rule. Returns the `PerfIndex` when constructed so `lint_core` can reuse it.
+priv fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: LintReport) -> Option<PerfIndex> {
     if !rule_on(allowed_mask, RuleId.CheckedArithInWrapHelper)
         && !rule_on(allowed_mask, RuleId.LoopTransientBuffer)
         && !rule_on(allowed_mask, RuleId.DiscardedAllocatingCall)
         && !rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
         && !rule_on(allowed_mask, RuleId.EagerFrontCompact)
-        && !rule_on(allowed_mask, RuleId.NeedlessGetCloned) { return }
-    if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return }
+        && !rule_on(allowed_mask, RuleId.NeedlessGetCloned) { return .None }
+    if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return .None }
     if rule_on(allowed_mask, RuleId.CheckedArithInWrapHelper) {
         match subject.def.kind {
             blood.DefKind.Fn { func } => if func.overflow is std.meta.OverflowMode.Wrap {
@@ -331,13 +404,13 @@ pub fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: L
     if rule_on(allowed_mask, RuleId.NeedlessGetCloned) { check_get_cloned_borrowed(subject, mut out) }
     let need_walk = rule_on(allowed_mask, RuleId.LoopTransientBuffer) || rule_on(allowed_mask, RuleId.DiscardedAllocatingCall) || rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
     let check_eager = rule_on(allowed_mask, RuleId.EagerFrontCompact) && efc_may_contain_pair(subject)
-    if !need_walk && !check_eager { return }
+    if !need_walk && !check_eager { return .None }
     let idx = perf_index(subject)
     if check_eager {
         let efc_budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
         check_eager_front_compact(subject, idx, mut efc_budget, mut out)
     }
-    if !need_walk { return }
+    if !need_walk { return .Some(idx) }
     let budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
     match subject.def.kind {
         blood.DefKind.Fn { func } => perf_walk_fn(subject, allowed_mask, mut idx, func, mut budget, mut out),
@@ -364,6 +437,7 @@ pub fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: L
         }
         _ => ()
     }
+    .Some(idx)
 }
 
 priv fn perf_walk_fn(subject: LintSubject, allowed_mask: RuleMask, mut idx: PerfIndex, func: blood.DefFn, mut budget: u64, mut out: LintReport) {
@@ -397,18 +471,24 @@ priv fn perf_call_base_view(subject: LintSubject, idx: PerfIndex, expr_id: u32, 
     ""
 }
 
+/// Join a resolved call base name with an optional member word when `base` names only the owner
+/// (`std.Show` + `show` -> `std.Show.show`).
+priv fn perf_join_call_name(base: view str, word: view str) -> str {
+    if base.len() != 0 {
+        if word.len() != 0 && !perf_name_has_member(base, word) { return "${base}.${word}" }
+        return base.to_owned()
+    }
+    if word.len() != 0 { return word.to_owned() }
+    ""
+}
+
 /// The canonical call name: the direct slot name when the call names one, else the checked graph's
 /// resolved slot name (needed for a draft open dot call whose AST callee is still `Open`),
 /// joining a member word that the slot names only as its owner (`std.Show` + `show`).
 priv fn perf_call_name(subject: LintSubject, idx: PerfIndex, expr_id: u32, callee: std.meta.Def, has_member: bool, member: str) -> str {
     let base: view str = perf_call_base_view(subject, idx, expr_id, callee)
     let word: view str = perf_dot_member_or_empty(idx.open_dot, expr_id, has_member, member)
-    if base.len != 0u64 {
-        if word.len != 0u64 && !perf_name_has_member(base, word) { return "${base}.${word}" }
-        return base.to_owned()
-    }
-    if word.len != 0u64 { return word.to_owned() }
-    ""
+    perf_join_call_name(base, word)
 }
 
 priv fn perf_env_slot_name_view(subject: LintSubject, slot: u16) -> view str from { subject } {
@@ -728,29 +808,29 @@ priv fn perf_is_show_into(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr
     perf_joined_eq(base, word, "std.Show.show")
 }
 
+/// The format-buffer name and block expression id of a lowered string-interpolation `Let`: a
+/// text literal initializer and a block whose tail returns that buffer local.
+priv fn perf_interpolation_body(subject: LintSubject, eid: u64) -> Option<(str, u64)> {
+    if eid >= subject.def.exprs.len() { return .None }
+    let .Let { value, name, body, .. } = subject.def.exprs[eid] else { return .None }
+    if !perf_is_text_literal(subject, value) { return .None }
+    if body.id >= subject.def.exprs.len() { return .None }
+    let .Block { has_tail, tail, .. } = subject.def.exprs[body.id] else { return .None }
+    if !has_tail || tail.id >= subject.def.exprs.len() { return .None }
+    if !(subject.def.exprs[tail.id] is .Local { name: tail_name } && tail_name == name) { return .None }
+    .Some((name.clone(), body.id))
+}
+
 /// The canonical resolver's lowered string interpolation: a `str` Let whose value is the first
 /// text literal, whose body is a Block of Show.show/push statements over that buffer, and whose
 /// tail returns the buffer local.
 priv fn perf_is_interpolation_let(subject: LintSubject, idx: PerfIndex, eid: u32) -> bool {
-    if eid.to_u64() >= subject.def.exprs.len() { return false }
-    match subject.def.exprs[eid.to_u64()] {
-        std.meta.ExprNode.Let { value, name, body, .. } => {
-            if !perf_is_text_literal(subject, value) { return false }
-            if body.id >= subject.def.exprs.len() { return false }
-            match subject.def.exprs[body.id] {
-                std.meta.ExprNode.Block { stmts, has_tail, tail } => {
-                    if !has_tail || tail.id >= subject.def.exprs.len() { return false }
-                    if !(subject.def.exprs[tail.id] is std.meta.ExprNode.Local { name: tail_name } && tail_name == name) { return false }
-                    for s in stmts {
-                        if perf_is_show_into(subject, idx, s, name) { return true }
-                    }
-                    false
-                }
-                _ => false,
-            }
-        }
-        _ => false,
+    let .Some((name, body_id)) = perf_interpolation_body(subject, eid.to_u64()) else { return false }
+    let .Block { stmts, .. } = subject.def.exprs[body_id] else { return false }
+    for s in stmts {
+        if perf_is_show_into(subject, idx, s, name) { return true }
     }
+    false
 }
 
 priv fn perf_walk(

@@ -18,6 +18,24 @@ namespace blood.find;
 @derive(Copy)
 pub struct PatId { raw: u32 }
 
+/// A type-argument node's place in `Pattern.types`.
+@derive(Copy, Eq)
+pub struct PatTyId { priv raw: u32 }
+
+/// One concrete explicit type argument inside `Pat.Call.type_args`; children index `Pattern.types`.
+pub enum Pat.TypeArg {
+    Unit
+    Bool
+    Str
+    Scalar { kind: std.meta.Scalar }
+    Named { targets: Vec<RefTarget>, args: Vec<PatTyId> }
+    Slice { elem: PatTyId }
+    Buf { elem: PatTyId }
+    Array { elem: PatTyId, len: u32 }
+    Tuple { items: Vec<PatTyId> }
+    View { elem: PatTyId }
+}
+
 /// One target a pattern names: its K2 id, which a followed open dot candidate's lineage handle
 /// carries, and its definition stem, which only a pinned candidate carries.
 @derive(Eq, Copy)
@@ -39,8 +57,11 @@ pub enum Pat {
     Ref { targets: Vec<RefTarget> }
     /// A call whose resolved callee is one of `targets`, or an open `.member` dot call with one
     /// of them among its candidates. A method spelling's receiver is the first argument
-    /// (`recv_dot` when the pattern wrote it as `$t.member(..)`).
-    Call { targets: Vec<RefTarget>, member: str, args: Vec<PatArg>, recv_dot: bool }
+    /// (`recv_dot` when the pattern wrote it as `$t.member(..)`). Empty `type_args` matches any
+    /// instantiation in `ScanMode.Query` and requires the subject call's resolved `type_args` to be
+    /// empty in `ScanMode.Rewrite` (including resolver-synthesized `[self_ty]` on `T.op(..)` and
+    /// `Self.op(..)`) so rewrites never silently drop type arguments.
+    Call { targets: Vec<RefTarget>, member: str, args: Vec<PatArg>, recv_dot: bool, type_args: Vec<PatTyId> = [] }
     Field { base: PatId, name: str }
     Assign { place: PatId, value: PatId }
     Propagate { operand: PatId }
@@ -53,7 +74,7 @@ pub enum Pat {
     Run { stmts: Vec<PatId> }
 }
 
-pub struct Pattern { nodes: Vec<Pat>, root: PatId }
+pub struct Pattern { nodes: Vec<Pat>, root: PatId, pub types: Vec<Pat.TypeArg> = [] }
 
 /// One declaration the pattern may name: display name, K2 id, and definition stem.
 pub struct NameEntry { display: str, id: blood_core.DefId, stem: blood.Hash, member_op: bool = false }
@@ -134,6 +155,12 @@ pub fn shape(at: u32) -> PatFault { PatFault { why: PatWhy.Shape { at } } }
 fn push(mut p: Pattern, move n: Pat) -> PatId {
     p.nodes.push(n)
     PatId { raw: (p.nodes.len() - 1).to_u32() }
+}
+
+priv fn push_ty(mut p: Pattern, move n: Pat.TypeArg, at: u32) -> PatTyId fails { PatFault } {
+    if p.types.len() > std.u32.MAX.to_u64() { fail shape(at) }
+    p.types.push(n)
+    PatTyId { raw: (p.types.len() - 1).to_u32() }
 }
 
 /// Maximum nesting depth for pattern lowering and dotted-path chains (matches `blood.MAX_PARSE_DEPTH`).
@@ -252,10 +279,54 @@ fn bound_some_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> 
     got
 }
 
+/// Builtin `Pat.TypeArg` for `name` when it matches the resolver's `builtin_type` rule
+/// (numeric scalars via `blood.type_scalar`, `str`, and `bool`).
+priv fn builtin_type_arg(name: str) -> Option<Pat.TypeArg> {
+    if blood.type_scalar(name) is .Some(kind) { return .Some(.Scalar { kind }) }
+    if name == "bool" { return .Some(.Bool) }
+    if name == "str" { return .Some(.Str) }
+    .None
+}
+
 /// Whether `name` spells a builtin type recognized by `lit_ty` / `ty_name` and the resolver's
 /// `builtin_type` rule (numeric scalars via `blood.type_scalar`, `str`, and `bool`).
 fn is_builtin_type_name(name: str) -> bool {
-    blood.type_scalar(name) is .Some(_) || name == "str" || name == "bool"
+    builtin_type_arg(name) is .Some
+}
+
+priv fn lower_type_args(mut p: Pattern, s: blood.Surface, args: Vec<blood.SurfaceTyId>, ns: NameSpace, depth: u64) -> Vec<PatTyId> fails { PatFault } {
+    let out: Vec<PatTyId> = []
+    for t in args {
+        out.push(lower_type_arg(mut p, s, t, ns, depth)?)
+    }
+    out
+}
+
+priv fn lower_type_arg(mut p: Pattern, s: blood.Surface, t: blood.SurfaceTyId, ns: NameSpace, depth: u64) -> PatTyId fails { PatFault } {
+    let .Some(ty) = surf_ty_at(s, t) else { fail shape(0u32) }
+    let at = ty.span.lo
+    if depth > MAX_PATTERN_DEPTH { fail shape(at) }
+    let node: Pat.TypeArg = match ty.kind {
+        .Unit => .Unit
+        .Path { name, args } => match builtin_type_arg(name) {
+            .Some(builtin) => {
+                if args.len() > 0 { fail shape(at) }
+                builtin
+            }
+            .None => {
+                let targets = bound_some_mode(ns, name, false)?
+                let lowered = lower_type_args(mut p, s, args, ns, depth + 1)?
+                .Named { targets, args: lowered }
+            }
+        }
+        .Slice { elem } => .Slice { elem: lower_type_arg(mut p, s, elem, ns, depth + 1)? }
+        .Buf { elem } => .Buf { elem: lower_type_arg(mut p, s, elem, ns, depth + 1)? }
+        .Array { elem, len } => .Array { elem: lower_type_arg(mut p, s, elem, ns, depth + 1)?, len }
+        .Tuple { items } => .Tuple { items: lower_type_args(mut p, s, items, ns, depth + 1)? }
+        .View { elem } => .View { elem: lower_type_arg(mut p, s, elem, ns, depth + 1)? }
+        .Fn | .Closure | .Simd | .Splice | .Any => fail shape(at)
+    }
+    push_ty(mut p, move node, at)?
 }
 
 fn type_names(s: blood.Surface, t: blood.SurfaceTyId, ns: NameSpace) -> Vec<str> fails { PatFault } {
@@ -399,23 +470,27 @@ priv fn lower_inner(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns
         blood.SurfaceExprKind.Path { name } => Pat.Ref { targets: bound_some_mode(ns, name, false)? }
         blood.SurfaceExprKind.Field { .. } => lower_field(mut p, s, e, ns, depth)?
         blood.SurfaceExprKind.Call { callee, type_args, args } => {
-            if type_args.len() > 0 { fail shape(at) }
             let Option.Some(name) = dotted(s, callee) else { fail shape(at) }
             let parts = name.split(".")
             let leaf = parts[parts.len() - 1].clone()
-            Pat.Call { targets: bound_some_mode(ns, name, true)?, member: leaf, args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false }
+            let targets = bound_some_mode(ns, name, true)?
+            let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
+            .Call { targets, member: leaf, args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false, type_args: targs }
         }
         blood.SurfaceExprKind.DotCall { recv, member, type_args, args, .. } => {
-            if type_args.len() > 0 { fail shape(at) }
             let stat: Vec<RefTarget> = match dotted(s, recv) { Option.Some(value) => bound_targets_mode(ns, "$value.$member", true), Option.None => [] }
             if stat.len() > 0 {
-                Pat.Call { targets: stat, member: member.clone(), args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false }
+                let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
+                .Call { targets: stat, member: member.clone(), args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false, type_args: targs }
             } else if blood.builtin_copy_member(member) && args.len() == 0 {
+                if type_args.len() > 0 { fail shape(at) }
                 Pat.Copy { operand: lower(mut p, s, recv, ns, depth + 1u64)? }
             } else {
+                let targets = bound_some_mode(ns, member, true)?
+                let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
                 let all: Vec<PatArg> = [PatArg { access: Option<std.meta.Convention>.None, pat: lower(mut p, s, recv, ns, depth + 1u64)? }]
                 for a in lower_args(mut p, s, args, ns, depth + 1u64)? { all.push(a) }
-                Pat.Call { targets: bound_some_mode(ns, member, true)?, member: member.clone(), args: all, recv_dot: true }
+                .Call { targets, member: member.clone(), args: all, recv_dot: true, type_args: targs }
             }
         }
         blood.SurfaceExprKind.Assign { place, value } => Pat.Assign { place: lower(mut p, s, place, ns, depth + 1u64)?, value: lower(mut p, s, value, ns, depth + 1u64)? }

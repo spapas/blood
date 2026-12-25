@@ -112,6 +112,48 @@ priv fn read_ready(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow)
     }
 }
 
+priv fn recv_record(mut wire: Wire) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..1024 {
+        if !wire.needs_recv() { return true }
+        match wire.receive() {
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ended | .Failed => return false,
+            .Moved => (),
+        }
+    }
+    !wire.needs_recv()
+}
+
+priv fn recv_eof(mut wire: Wire) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..1024 {
+        match wire.receive() {
+            .Ended => return true,
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Failed => return false,
+            .Moved => (),
+        }
+    }
+    false
+}
+
+priv fn open_peer_closed_server(move server: Stream) -> (Wire, tls.Session, Option<str>) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { tls.Error } {
+    let Stream { wire: server_wire, session: server_session, alpn: server_alpn } = move server
+    assert recv_record(mut server_wire)
+    let sink = std.bytes.Bytes.new()
+    let opened: tls.Opened = try {
+        server_session.open(mut server_wire.rx, mut sink, mut server_wire.tx)?
+    } catch {
+        error => {
+            server_wire.close()
+            server_session.abort()
+            fail error
+        }
+    }
+    assert opened == .PeerClosed
+    assert server_session.peer_closed() && server_session.is_alive() && server_wire.buffered_read() == 0
+    (server_wire, server_session, server_alpn)
+}
+
 priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
     let (listener, client_fd, server_fd) = pair()?
     let identity: tls.TlsServer = try {
@@ -477,7 +519,7 @@ test "a non-blocking client and server handshake exchange data and close_notify"
         client_live.session.close_notify(mut client_live.wire.tx)
         assert client_live.wire.flush() == Flush.Done
         let (server_live, ended): (Stream, Flow) = read_ready(server_live, mut got)
-        assert ended == Flow.Ended && server_live.peer_closed
+        assert ended == .Ended && server_live.peer_closed()
         let (server_live, reply): (Stream, Flow) = server_live.write("pong")
         assert reply == Flow.Moved { n: 4 }
         assert !server_live.wants_write() && server_live.session.is_alive()
@@ -489,18 +531,28 @@ test "a non-blocking client and server handshake exchange data and close_notify"
 test "a half-closed server still delivers queued application data before shutdown" {
     provide { std.sys.Net.Live, std.sys.Clock.Live } {
         let (client, server) = connected()?
-        // After the peer's close_notify the local write side is still open.
-        server.peer_closed = true
-        let (server, sent) = server.write("queued")
-        assert sent == Flow.Moved { n: 6 }
+        // The client ends its write side with a real close_notify; the server's write side stays
+        // open and still seals application data before its own close.
+        let client_wire = client.close_notify()
+        let alert_len = client_wire.pending_write()
+        assert alert_len > 2 && client_wire.flush() == .Done
         let got = std.bytes.Bytes.new()
-        let (client, received) = read_ready(client, mut got)
-        assert received == Flow.Moved { n: 6 }
-        assert got.view_of().eq("queued")
-        assert server.shutdown_write().close() == Flush.Done
-        let (client, ended) = read_ready(client, mut got)
-        assert ended == Flow.Ended
-        client.close()
+        let (server, ended) = read_ready(move server, mut got)
+        assert ended == .Ended && server.peer_closed()
+        let (server, sent) = server.write("queued")
+        assert sent == .Moved(6) && !server.wants_write() && server.is_alive()
+        // close_notify currently retires both directions' keys (#1814), so observe the sealed
+        // records on the raw wire rather than decrypting them.
+        assert recv_record(mut client_wire)
+        let data_len = client_wire.buffered_read()
+        assert data_len == alert_len - 2 + 6 && client_wire.rx.byte(0) == 0x17
+        client_wire.clear_read()
+        assert server.shutdown_write().close() == .Done
+        assert recv_record(mut client_wire)
+        assert client_wire.buffered_read() == alert_len && client_wire.rx.byte(0) == 0x17
+        client_wire.clear_read()
+        assert recv_eof(mut client_wire) && client_wire.buffered_read() == 0
+        client_wire.close()
     }
 }
 
@@ -613,6 +665,23 @@ priv fn advance_failure(move hs: Handshake) -> Option<tls.Error> needs { std.sys
                 continue(next, left - 1)
             }
             .Open(stream) => { stream.close(); break .None }
+        }
+    }
+}
+
+test "raw numeric DNS references send no ClientHello over loopback" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for host in ["0x7f000001", "127.0.0.0x1", "127.0x.0x.0x1"] {
+            let cfg = client_cfg()?
+            cfg.server_name = tls.ServerName.Dns { name: host.clone() }
+            let (listener, client_fd, server_fd) = pair()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            defer { std.sys.Net.close(move server_fd) ?? () }
+            let hs = Handshake.client_manual(move cfg, move client_fd, seed(7), now())
+            assert advance_failure(move hs) == .Some(tls.Error.Protocol { rule: tls.Rule.IllegalParameter, at: tls.Phase.ClientHello })
+            std.sys.Net.set_nonblocking(server_fd, false)?
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(server_fd, mut got, 65536)? == 0
         }
     }
 }
@@ -1068,7 +1137,7 @@ test "a peer close discards trailing bytes coalesced behind close_notify" {
         let (server, first) = server.read(mut got)
         assert first == Flow.Moved { n: 5 } && got.view_of().eq("hello")
         let (server, ended) = server.read(mut got)
-        assert ended == Flow.Ended && server.peer_closed
+        assert ended == .Ended && server.peer_closed()
         assert server.wire.rx.len() == 0 && server.wire.needs_recv()
         server.close()
         // close_notify consumed the client session; only its wire is left to release.
@@ -1332,5 +1401,87 @@ test "Wire.drain compacts under sustained backpressure and preserves byte stream
         w.close()
         peer.close()
         assert blocked && ok && done_ok && end_ok
+    }
+}
+
+test "Stream.from_session preserves peer_closed, drops trailing input, and stays writable" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let client_wire = client.close_notify()
+        let alert_len = client_wire.pending_write()
+        assert alert_len > 2 && client_wire.flush() == .Done
+        try {
+            client_wire.half_close()?
+        } catch {
+            error => {
+                client_wire.close()
+                server.close()
+                fail error
+            }
+        }
+        let (server_wire, server_session, server_alpn) = try {
+            open_peer_closed_server(move server)?
+        } catch {
+            error => {
+                client_wire.close()
+                fail error
+            }
+        }
+        assert recv_eof(mut server_wire) && server_wire.buffered_read() == 0
+        server_wire.queue_read([0x17, 0x03, 0x03, 0x00, 0x08, 1, 2, 3, 4])
+        let wrapped = Stream.from_session(move server_wire, move server_session, server_alpn)
+        assert wrapped.peer_closed() && wrapped.is_alive() && wrapped.buffered_read() == 0 && wrapped.needs_recv()
+        wrapped.wire.queue_read([0x17, 0x03, 0x03, 0x00, 0x02, 9, 9])
+        let sink = std.bytes.Bytes.new()
+        let (wrapped, buffered_flow) = wrapped.read_buffered(mut sink)
+        assert buffered_flow == .Ended && sink.len() == 0 && wrapped.buffered_read() == 0 && wrapped.needs_recv()
+        let (wrapped, read_flow) = wrapped.read(mut sink)
+        assert read_flow == .Ended && sink.len() == 0 && wrapped.is_alive()
+        let (wrapped, sent) = wrapped.write("still-open")
+        assert sent == .Moved(10) && !wrapped.wants_write()
+        assert recv_record(mut client_wire)
+        let reply_len = client_wire.buffered_read()
+        assert reply_len == alert_len - 2 + 10 && client_wire.rx.byte(0) == 0x17
+        client_wire.clear_read()
+        assert wrapped.shutdown_write().close() == .Done
+        assert recv_record(mut client_wire)
+        assert client_wire.buffered_read() == alert_len && client_wire.rx.byte(0) == 0x17
+        client_wire.clear_read()
+        assert recv_eof(mut client_wire) && client_wire.buffered_read() == 0
+        client_wire.close()
+    }
+}
+
+test "Stream.from_session with peer_closed fails closed when draining queued output fails" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        provide { WireRealNetSys, WireBpState } {
+            provide { WireBpNet } {
+                for buffered_only in [true, false] {
+                    let (client, server) = connected()?
+                    let client_wire = client.close_notify()
+                    assert client_wire.flush() == .Done
+                    let sink = std.bytes.Bytes.new()
+                    let (server_wire, server_session, server_alpn) = try {
+                        open_peer_closed_server(move server)?
+                    } catch {
+                        error => {
+                            client_wire.close()
+                            fail error
+                        }
+                    }
+                    server_wire.queue_read([0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4])
+                    server_wire.tx.reserve(tls.sealed_len(7))
+                    assert server_session.seal("pending", mut server_wire.tx).is_ok()
+                    let wrapped = Stream.from_session(move server_wire, move server_session, server_alpn)
+                    assert wrapped.peer_closed() && wrapped.buffered_read() == 0 && wrapped.wants_write()
+                    WireBpCtrl.plan([.Error(std.os.EPIPE)])
+                    let (wrapped, failed) = if buffered_only { wrapped.read_buffered(mut sink) } else { wrapped.read(mut sink) }
+                    assert failed == .Failed(.Io(std.sys.io_of(std.os.EPIPE, "wire test")))
+                    assert !wrapped.is_alive() && !wrapped.wants_write() && wrapped.buffered_read() == 0 && wrapped.pending_write() == 0 && wrapped.sent_bytes() == 0
+                    wrapped.close()
+                    client_wire.close()
+                }
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-/// Error payloads, lexical frames, user calls, pattern destructuring, and `reduce` folds for `eval.blood`.
+/// Error payloads, lexical frames, user calls, and `reduce` folds for `eval.blood`.
 namespace bjq;
 
 /// `error(v)`: remember the typed payload and fail with its message text. The innermost `try`
@@ -24,6 +24,63 @@ priv fn take_error_value(mut ast: Ast) -> Option<Value> {
     let v: Value = clone_value(ast.error_values[last])
     truncate_vec_values_iter(mut ast.error_values, last)
     Option.Some(v)
+}
+
+/// A fault raised partway through a generator, held until the values made before it have run.
+/// Its payload leaves `ast.error_values` meanwhile, so a `catch` that one of those values
+/// reaches cannot take it.
+priv struct HeldFault {
+    priv err: Fault,
+    priv payload: Option<Value>,
+}
+
+priv fn hold_fault(mut ast: Ast, move err: Fault) -> HeldFault {
+    HeldFault { err, payload: take_error_value(mut ast) }
+}
+
+priv fn drop_held_fault(mut held: Option<HeldFault>) {
+    if std.mem.replace(mut held, .None) is .Some(HeldFault { payload, .. }) {
+        drop_opt_value_iter(move payload)
+    }
+}
+
+priv fn raise_held(mut ast: Ast, mut held: Option<HeldFault>) fails { Fault } {
+    let .Some(HeldFault { err, payload }) = std.mem.replace(mut held, .None) else { return }
+    if move payload is .Some(v) {
+        observe_value_depth(mut ast, v)
+        ast.error_values.push(move v)
+    }
+    fail err
+}
+
+/// [[eval_into]] for a caller that collects a generator before using it: `out` keeps the values
+/// made before a fault, and the caller raises the fault once they have run. A generator is
+/// streamed, because [[eval_into]] collects operands of its own that a fault would lose.
+priv fn eval_held(
+    mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_buf(mut ast, id, input, .None, mut out)?
+        } else {
+            eval_into(mut ast, id, input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
+}
+
+/// [[eval_held]] on an owned input.
+priv fn eval_owned_held(
+    mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } {
+    try {
+        if multiple(ast.flow, id) {
+            eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        } else {
+            eval_owned_into(mut ast, id, move input, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, err)) }
 }
 
 /// The frame `levels` lexically enclosing frames out from the one being evaluated.
@@ -308,99 +365,29 @@ priv fn eval_call_param_owned_into(
     if failed is Option.Some(err) { fail err }
 }
 
-priv fn bind_cell(mut row: Vec<Value>, slot: u64, v: Value) {
-    if row.len() < slot { row.reserve(slot - row.len() + 1) }
-    while row.len() < slot { row.push(.Null) }
-    if row.len() == slot { row.push(clone_value(v)) }
-    else { row.items.set(slot, clone_value(v)) }
-}
-
-/// A computed key may itself be a generator. Each answer binds one independent
-/// row; named fields and array indexes keep the current rows in place.
-priv fn destructure(
-    mut ast: Ast, pattern: Pattern, v: Value, mut rows: Vec<Vec<Value>>,
-) needs { QueryHost } fails { Fault } {
-    match pattern {
-        .Var { slot } => {
-            for row in mut rows { bind_cell(mut row, slot, v) }
-        },
-        .Array { parts } => {
-            for i in 0..parts.len() {
-                let got = std.buf.new<Value>()
-                index_into(v, i.to_i64(), false, mut got)?
-                destructure(mut ast, parts[i], got.get(0), mut rows)?
-            }
-        },
-        .Object { fields } => {
-            for field in fields {
-                if rows.len() == 0 { return }
-                match field.key {
-                    .Name { text } => {
-                        let got = std.buf.new<Value>()
-                        field_into(v, text, false, mut got)?
-                        destructure(mut ast, field.pat, got.get(0), mut rows)?
-                    },
-                    .Expr { node } => {
-                        let keys = std.buf.new<Value>()
-                        eval_into(mut ast, node, v, mut keys)?
-                        let expanded: Vec<Vec<Value>> = []
-                        for row in rows {
-                            for i in 0..keys.len() {
-                                let got = std.buf.new<Value>()
-                                dyn_index_into(v, keys.get(i), false, mut got)?
-                                let branch: Vec<Vec<Value>> = [row.clone()]
-                                destructure(mut ast, field.pat, got.get(0), mut branch)?
-                                for answer in branch { expanded.push(answer.clone()) }
-                            }
-                        }
-                        rows = move expanded
-                    },
-                }
-            }
-        },
-        .Choice { .. } => fail runtime("a pattern alternative must be outermost"),
+priv fn eval_reduce_one(
+    mut ast: Ast,
+    id: NodeId,
+    env: u64,
+    expr: NodeId,
+    move initial: Value,
+    input: Value,
+) -> Value needs { QueryHost } fails { Fault } {
+    let slot = begin_fold(mut ast, move initial)?
+    defer { ast.folds.truncate(slot) }
+    let conts: Vec<Cont> = [Cont { id, env, kind: .Reduce { fold: slot } }]
+    let sink = sink_buf(std.buf.new<Value>())
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            eval_stage_limited(mut ast, expr, conts, 0, input, .None, mut sink)?
+            .None
+        } catch { err => .Some(err) }
     }
-}
-
-priv fn pattern_count(pattern: Pattern) -> u64 {
-    if pattern is .Choice { arms, .. } { return arms.len() }
-    1
-}
-
-priv fn pattern_rows(
-    mut ast: Ast, pattern: Pattern, item: Value, attempt: u64,
-) -> Vec<Vec<Value>> needs { QueryHost } fails { Fault } {
-    let rows: Vec<Vec<Value>> = [[]]
-    match pattern {
-        .Choice { arms, width } => {
-            destructure(mut ast, arms[attempt], item, mut rows)?
-            for row in mut rows {
-                if row.len() < width { row.reserve(width - row.len()) }
-                while row.len() < width { row.push(.Null) }
-            }
-        },
-        _ => destructure(mut ast, pattern, item, mut rows)?,
+    if failed is .Some(err) {
+        Fold.drain_iter(mut ast.folds[slot])
+        fail err
     }
-    for i in 0..rows.len() / 2 { rows.swap(i, rows.len() - 1 - i) }
-    rows
-}
-
-priv fn retry_pattern(mut ast: Ast, move err: Fault, attempt: u64, count: u64) fails { Fault } {
-    if !(err.kind is .Runtime) || attempt + 1 == count { fail err }
-    let _ = take_error_value(mut ast)
-}
-
-priv fn bind_pattern(
-    mut ast: Ast, pattern: Pattern, v: Value, mut env: Vec<Value>,
-) needs { QueryHost } fails { Fault } {
-    let count = pattern_count(pattern)
-    for i in 0..count {
-        let rows = try { pattern_rows(mut ast, pattern, v, i)? } catch {
-            err => { retry_pattern(mut ast, err, i, count)?; continue },
-        }
-        if rows.len() != 0 { env = rows.items.pop() }
-        return
-    }
+    end_fold(mut ast, slot)?
 }
 
 /// `reduce` consumes its generator once per initial value. Only the carried state
@@ -412,25 +399,18 @@ priv fn eval_reduce_into(
     mut out: buf<Value>,
 ) needs { QueryHost } fails { Fault } {
     let .Reduce { expr, init, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
-    let inits = std.buf.new<Value>()
-    eval_into(mut ast, init, input, mut inits)?
-    for i in 0..inits.len() {
-        let slot = begin_fold(mut ast, clone_value(inits.get(i)))?
-        defer { ast.folds.truncate(slot) }
-        let conts: Vec<Cont> = [Cont { id, env: ast.cur, kind: .Reduce { fold: slot } }]
-        let sink = sink_buf(std.buf.new<Value>())
-        let failed: Option<Fault> = provide { DiscardStdio } {
-            try {
-                eval_stage_limited(mut ast, expr, conts, 0, input, .None, mut sink)?;
-                .None
-            } catch { err => .Some(err) }
-        }
-        if failed is .Some(err) {
-            Fold.drain_iter(mut ast.folds[slot])
-            fail err
-        }
-        out.push(end_fold(mut ast, slot)?)
+    if multiple(ast.flow, init) {
+        eval_limited_buf(mut ast, id, input, .None, mut out)?
+        return
     }
+    let inits = std.buf.new<Value>()
+    defer { drain_buf_iter(mut inits) }
+    let held = eval_held(mut ast, init, input, mut inits)
+    defer { drop_held_fault(mut held) }
+    for i in 0..inits.len() {
+        out.push(eval_reduce_one(mut ast, id, ast.cur, expr, clone_value(inits.get(i)), input)?)
+    }
+    raise_held(mut ast, mut held)?
 }
 
 priv fn begin_fold(mut ast: Ast, move initial: Value) -> u64 fails { Fault } {
@@ -449,26 +429,45 @@ priv fn end_fold(mut ast: Ast, slot: u64) -> Value fails { Fault } {
     move val
 }
 
-/// The same transition handles a generated row and a decoded input document.
-priv fn reduce_row(mut ast: Ast, id: NodeId, slot: u64, move row: Value) needs { QueryHost } fails { Fault } {
-    let .Reduce { pattern, update, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
-    let vars: Vec<Value> = []
-    if pattern is .Var {
-        vars.push(move row)
-    } else {
-        try { bind_pattern(mut ast, pattern, row, mut vars)? } catch {
-            err => { drop_value_iter(move row); fail err },
-        }
-        drop_value_iter(move row)
-    }
-    let prev = ast.cur
-    let frame = push_frame(mut ast, prev, move vars, [])
-    defer { pop_frame(mut ast, frame, prev) }
-    let (made, ext_ub, updates_ub) = fold_updates(mut ast, slot, update)?
+priv fn reduce_fold_step(
+    mut ast: Ast,
+    slot: u64,
+    update: NodeId,
+) needs { QueryHost } fails { Fault } {
+    let (made, ext_ub, updates_ub, held) = fold_updates(mut ast, slot, update)?
+    defer { drop_held_fault(mut held) }
     let next = if made.len() == 0 { Value.Null } else { made.pop() }
-    while made.len() > 0 { drop_value_iter(made.pop()) }
+    drain_buf_iter(mut made)
     ast.folds[slot].acc_ub = updates_ub
     Fold.put_scratch(mut ast.folds[slot], move made)
     Fold.put_value(mut ast.folds[slot], move next)
+    if held is .Some(_) { raise_held(mut ast, mut held)? }
     ast.max_depth_ub = ext_ub
+}
+
+/// The same transition handles a generated row and a decoded input document.
+priv fn reduce_row(
+    mut ast: Ast,
+    id: NodeId,
+    slot: u64,
+    move row: Value,
+) needs { QueryHost } fails { Fault } {
+    let .Reduce { pattern, update, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
+    if pattern is .Var { slot: var_slot } {
+        let prev = ast.cur
+        let frame = push_frame(mut ast, prev, single_var_frame_owned(var_slot, move row), [])
+        defer { pop_frame(mut ast, frame, prev) }
+        reduce_fold_step(mut ast, slot, update)?
+        return
+    }
+    let holder = std.buf.one(move row)
+    defer { drain_buf_iter(mut holder) }
+    provide { DiscardStdio } {
+        let sink = sink_buf(std.buf.new<Value>())
+        defer { drain_buf_iter(mut sink.items) }
+        run_pattern_arms(
+            mut ast, id, ast.cur, .Reduce { fold: slot, update },
+            no_conts(), 0, .Null, holder.get(0), .None, mut sink,
+        )?
+    }
 }

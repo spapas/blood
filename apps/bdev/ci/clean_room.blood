@@ -3,7 +3,7 @@
 /// `ld.bfd` linker enforcement and warning verification.
 namespace bdev;
 
-priv const CI_CLEAN_ROOM_USAGE: str = "usage: blood-dev ci clean-room --blood BIN [--std-store DIR] [--root DIR] [--pkgs LIST] [--linker ld.bfd|default] [--keep-temp]\n\nCopies pkg/ into a temporary Git mirror tagged v<version>, adds each package to a fresh\nexternal consumer project via `blood pkg add`, and runs `blood check` + `blood build --dev`.\n\nExit codes: 0 ok, 1 check/build/warning failure, 2 usage/setup error.\n"
+priv const CI_CLEAN_ROOM_USAGE: str = "usage: blood-dev ci clean-room --blood BIN [--std-store DIR] [--root DIR] [--pkgs LIST] [--linker ld.bfd|default] [--keep-temp]\n\nCopies pkg/ into a temporary Git mirror tagged v<version>, adds each package to a fresh\nexternal consumer project via `blood pkg add`, and runs `blood check`, `blood build --dev`, and the compiled binary.\n\nExit codes: 0 ok, 1 pkg add/check/build/run/linker failure, 2 usage/setup error.\n"
 
 priv const CI_CLEAN_ROOM_CC_CANDIDATES: [str; 10] = [
     "clang-23", "clang-22", "clang-21", "clang-20",
@@ -158,6 +158,51 @@ pub fn ci_clean_room_file_url(dir: str) -> Result<str, str> {
     ci_clean_room_file_url_for(dir, std.os.windows())
 }
 
+/// Environment variables stripped from clean-room child invocations so ambient caches,
+/// daemons, dev-backend overrides, and linker selections never leak into the hermetic run.
+priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 14] = [
+    "BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "BLOOD_DAEMON",
+    "BLOOD_DEV_BACKEND", "BLOOD_TOOLCHAIN_REPO", "BLOOD_TOOLCHAIN_ACTIVE",
+    "BLOOD_STD_STORE", "BLOOD_OBJ_CACHE", "FORCE_COLOR", "CLICOLOR_FORCE",
+    "BLOOD_LD", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD",
+]
+
+/// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
+/// and pinning `BLOOD_CACHE_DIR` under the temp cache directory so Windows never falls through
+/// to inherited `LOCALAPPDATA`.
+priv struct CiCleanRoomEnv {
+    home: str,
+    xdg: str,
+    cache_dir: str,
+    mirror_url: str,
+    std_store: Option<str>,
+    bfd_wrapper: Option<str>,
+}
+
+priv fn ci_clean_room_build_env_from(base_env: [str], casing: EnvCase, spec: CiCleanRoomEnv) -> Vec<str> {
+    let keys: Vec<str> = [
+        "HOME", "USERPROFILE", "XDG_CACHE_HOME", "BLOOD_CACHE_DIR",
+        "BLOOD_TOOLCHAIN", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_PKG_OFFICIAL_REPO", "NO_COLOR",
+    ]
+    let vals: Vec<str> = [
+        spec.home.clone(), spec.home.clone(), spec.xdg.clone(), spec.cache_dir.clone(),
+        "local", "1", spec.mirror_url.clone(), "1",
+    ]
+    if spec.std_store is .Some(sd) {
+        keys.push("BLOOD_STD_STORE")
+        vals.push(sd.clone())
+    }
+    if spec.bfd_wrapper is .Some(wrapper) {
+        keys.push("BLOOD_CC")
+        vals.push(wrapper.clone())
+        keys.push("BLOOD_DIRECT_LD")
+        vals.push("0")
+        keys.push("BLOOD_USE_MOLD")
+        vals.push("0")
+    }
+    merge_env_overrides(base_env, CI_CLEAN_ROOM_ENV_UNSETS, keys.view_of(), vals.view_of(), casing)
+}
+
 /// Output executable path for the compiled clean-room consumer (`<tmp>/bin/consumer[.exe]`),
 /// distinct from the `<tmp>/consumer` source directory.
 pub fn ci_clean_room_out_bin(tmp: str, flavor: std.path.PathFlavor) -> str {
@@ -211,16 +256,23 @@ priv fn ci_clean_room_check_shell_path(label: str, path: str) -> Result<(), str>
 /// `--ld-path=...`, and `-Wl,--no-dependent-libraries` flags from Blood's link policy and pins
 /// the linker on link invocations to `ld_target`: via `--ld-path=<ld_target>` when `use_ld_path`
 /// is true, or `-fuse-ld=bfd -B<ld_target>` (where `ld_target` holds `ld.bfd`) when false.
-pub fn ci_clean_room_bfd_wrapper(real_cc: str, ld_target: str, use_ld_path: bool) -> Result<str, str> {
+pub fn ci_clean_room_bfd_wrapper(real_cc: str, ld_target: str, use_ld_path: bool, stamp_path: Option<str> = .None) -> Result<str, str> {
     if ci_clean_room_check_shell_path("C compiler path", real_cc) is .Err(e) { return .Err(e) }
     if ci_clean_room_check_shell_path("linker path", ld_target) is .Err(e) { return .Err(e) }
+    let stamp_line: str = match stamp_path {
+        .Some(sp) => {
+            if ci_clean_room_check_shell_path("ld.bfd stamp path", sp) is .Err(e) { return .Err(e) }
+            "    printf 'ok\\n' > ${ci_sh_single_quote(sp)}\n"
+        },
+        .None => "",
+    }
     let quoted_cc: str = ci_sh_single_quote(real_cc)
     let link_flag: str = if use_ld_path {
         ci_sh_single_quote("--ld-path=${ld_target}")
     } else {
         "-fuse-ld=bfd ${ci_sh_single_quote("-B${ld_target}")}"
     }
-    let script: str = "#!/bin/sh\nset -eu\nlink=1\nskip_next=0\nif [ \"$$#\" -eq 0 ]; then link=0; fi\nn=$$#\ni=0\nwhile [ \"$$i\" -lt \"$$n\" ]; do\n    a=$$1\n    shift\n    i=$$((i + 1))\n    if [ \"$$skip_next\" -eq 1 ]; then\n        skip_next=0\n        continue\n    fi\n    case \"$$a\" in\n        -fuse-ld=*|--ld-path=*|-Wl,--no-dependent-libraries)\n            continue\n            ;;\n        -fuse-ld|--ld-path)\n            skip_next=1\n            continue\n            ;;\n        -c|-S|-E|-fsyntax-only|--version|-v|-V|-dumpmachine|-dumpversion|-M|-MM|-print-*)\n            link=0\n            ;;\n    esac\n    set -- \"$$@\" \"$$a\"\ndone\nif [ \"$$link\" -eq 1 ]; then\n    exec ${quoted_cc} \"$$@\" ${link_flag}\nfi\nexec ${quoted_cc} \"$$@\"\n"
+    let script: str = "#!/bin/sh\nset -eu\nlink=1\nskip_next=0\nif [ \"$$#\" -eq 0 ]; then link=0; fi\nn=$$#\ni=0\nwhile [ \"$$i\" -lt \"$$n\" ]; do\n    a=$$1\n    shift\n    i=$$((i + 1))\n    if [ \"$$skip_next\" -eq 1 ]; then\n        skip_next=0\n        continue\n    fi\n    case \"$$a\" in\n        -fuse-ld=*|--ld-path=*|-Wl,--no-dependent-libraries)\n            continue\n            ;;\n        -fuse-ld|--ld-path)\n            skip_next=1\n            continue\n            ;;\n        -c|-S|-E|-fsyntax-only|--version|-v|-V|-###|-dumpmachine|-dumpversion|-M|-MM|-print-*|--print-*)\n            link=0\n            ;;\n    esac\n    set -- \"$$@\" \"$$a\"\ndone\nif [ \"$$link\" -eq 1 ]; then\n${stamp_line}    exec ${quoted_cc} \"$$@\" ${link_flag}\nfi\nexec ${quoted_cc} \"$$@\"\n"
     .Ok(script)
 }
 
@@ -239,7 +291,7 @@ priv fn ci_clean_room_find_cc() -> Result<str, str> needs { std.sys.Env, std.sys
     .Err("cannot find clang or cc on PATH for --linker ld.bfd wrapper")
 }
 
-priv fn ci_clean_room_setup_bfd(bin_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn ci_clean_room_setup_bfd(bin_dir: str) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let ld_bfd_raw: str = match std.sys.which("ld.bfd", std.sys.WhichMode.BinaryOnly) {
         .Some(p) => p,
         .None => match std.sys.which("/usr/bin/ld.bfd", std.sys.WhichMode.BinaryOnly) {
@@ -286,7 +338,8 @@ priv fn ci_clean_room_setup_bfd(bin_dir: str) -> Result<str, str> needs { std.sy
         if mk is .Err(e) { return .Err(e) }
         bfd_dir
     }
-    let script: str = match ci_clean_room_bfd_wrapper(real_cc, ld_target, use_ld_path) {
+    let stamp_path: str = std.path.join_in(flavor, bin_dir, "ld-bfd.used")
+    let script: str = match ci_clean_room_bfd_wrapper(real_cc, ld_target, use_ld_path, .Some(stamp_path.clone())) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -298,7 +351,7 @@ priv fn ci_clean_room_setup_bfd(bin_dir: str) -> Result<str, str> needs { std.sy
     if !cc_ver.spawned || cc_ver.code != 0u64 {
         return .Err("cc-bfd wrapper --version failed: ${ci_first_output(cc_ver.stderr, cc_ver.stdout)}")
     }
-    .Ok(wrapper)
+    .Ok((wrapper, stamp_path))
 }
 
 priv fn ci_clean_room_skip_name(name: str) -> bool {
@@ -565,39 +618,37 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
         return ci_clean_room_finish(tmp, keep_temp, 2u8)
     }
 
-    let unsets: Vec<str> = [
-        "BLOOD_DB", "BLOOD_PKG_CACHE", "BLOOD_TOOLCHAIN_REPO", "BLOOD_TOOLCHAIN_ACTIVE",
-        "BLOOD_STD_STORE", "BLOOD_OBJ_CACHE", "FORCE_COLOR", "CLICOLOR_FORCE",
-        "BLOOD_LD", "BLOOD_LINKER", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD",
-    ]
-    let keys: Vec<str> = [
-        "HOME", "USERPROFILE", "XDG_CACHE_HOME", "BLOOD_TOOLCHAIN",
-        "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_PKG_OFFICIAL_REPO", "NO_COLOR",
-    ]
-    let vals: Vec<str> = [
-        home.clone(), home, xdg, "local",
-        "1", mirror_url, "1",
-    ]
-    if std_store_opt is .Some(sd) {
-        keys.push("BLOOD_STD_STORE")
-        vals.push(ci_resolve_abs(sd))
+    let std_store_abs: Option<str> = match std_store_opt {
+        .Some(sd) => .Some(ci_resolve_abs(sd)),
+        .None => .None,
     }
+    let bfd_wrapper_opt: Option<str> = .None
+    let bfd_stamp: Option<str> = .None
     if linker == "ld.bfd" {
-        let wrapper: str = match ci_clean_room_setup_bfd(bin_dir) {
-            .Ok(w) => w,
+        let (wrapper, stamp_path) = match ci_clean_room_setup_bfd(bin_dir) {
+            .Ok(pair) => pair,
             .Err(e) => {
                 std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
                 return ci_clean_room_finish(tmp, keep_temp, 2u8)
             },
         }
-        keys.push("BLOOD_CC")
-        vals.push(wrapper)
-        keys.push("BLOOD_DIRECT_LD")
-        vals.push("0")
-        keys.push("BLOOD_USE_MOLD")
-        vals.push("0")
+        bfd_wrapper_opt = .Some(wrapper)
+        bfd_stamp = .Some(stamp_path)
     }
-    let env: Vec<str> = env_with_overrides(unsets.view_of(), keys.view_of(), vals.view_of())
+    let cache_dir: str = std.path.join_in(flavor, xdg, "blood")
+    let inherited: Vec<str> = std.sys.inherited_env()
+    let env: Vec<str> = ci_clean_room_build_env_from(
+        inherited.view_of(),
+        host_env_case(),
+        CiCleanRoomEnv {
+            home,
+            xdg,
+            cache_dir,
+            mirror_url,
+            std_store: std_store_abs,
+            bfd_wrapper: bfd_wrapper_opt,
+        },
+    )
 
     for pkg in pkgs.view_of() {
         let add_args: Vec<str> = ["pkg", "add"]
@@ -625,7 +676,7 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
         return ci_clean_room_finish(tmp, keep_temp, if chk.spawned { 1u8 } else { 2u8 })
     }
     let out_bin: str = ci_clean_room_out_bin(tmp, flavor)
-    let bld: CiRun = ci_exec(blood_bin, ["build", "--dev", "consumer.main", "-o", out_bin], consumer, .Some(env.view_of()))
+    let bld: CiRun = ci_exec(blood_bin, ["build", "--dev", "consumer.main", "-o", out_bin.clone()], consumer, .Some(env.view_of()))
     if !bld.spawned || bld.code != 0u64 {
         std.sys.Stdio.eprintln("clean-room: `blood build --dev` failed (exit=${bld.code})")
         let detail: str = ci_first_output(bld.stderr, bld.stdout)
@@ -636,6 +687,20 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
         std.sys.Stdio.eprintln("clean-room: unexpected linker warning with --linker ld.bfd")
         std.sys.Stdio.eprintln(std.text.trim(bld.stderr))
         return ci_clean_room_finish(tmp, keep_temp, 1u8)
+    }
+    if bfd_stamp is .Some(sp) {
+        let stamped: bool = try { std.sys.Fs.exists(sp)? } catch { std.sys.IoError { .. } => false }
+        if !stamped {
+            std.sys.Stdio.eprintln("clean-room: --linker ld.bfd wrapper was not invoked during link")
+            return ci_clean_room_finish(tmp, keep_temp, 1u8)
+        }
+    }
+    let exec_bin: CiRun = ci_exec(out_bin, [], consumer, .Some(env.view_of()))
+    if !exec_bin.spawned || exec_bin.code != 0u64 {
+        std.sys.Stdio.eprintln("clean-room: compiled binary failed (exit=${exec_bin.code})")
+        let detail: str = ci_first_output(exec_bin.stderr, exec_bin.stdout)
+        if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
+        return ci_clean_room_finish(tmp, keep_temp, if exec_bin.spawned { 1u8 } else { 2u8 })
     }
     let joined: str = std.text.join(pkgs, ",")
     let _ = ci_write_out("clean-room: ok (tag=${tag}, pkgs=${joined}, linker=${linker})\n")

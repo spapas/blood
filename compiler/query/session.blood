@@ -44,7 +44,7 @@ pub struct ContractEffects {
     default_layer: Option<blood_core.DefId> = .None
 }
 
-@derive(bind.Pack)
+@derive(Eq, bind.Pack)
 pub struct LinkRequest {
     roots: RootSpec
     target: str
@@ -65,6 +65,18 @@ pub struct LinkInputs {
     /// Runtime-reachable unit ids for `Subject.Group` test cohorts, so subset slicing retains
     /// transitive runtime helpers even when also reached by an excluded sibling test.
     runtime: Vec<blood.link.UnitId> = []
+    /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`CloseTarget.native_callbacks`),
+    /// seeded as live roots by target-dead pruning even when no Blood instruction names them.
+    pub native_roots: Vec<blood.link.UnitId> = []
+    /// Native-callback-reachable unit ids for `Subject.Group` test cohorts, so subset slicing
+    /// retains C-only callbacks and their transitive helpers alongside `runtime`.
+    pub native_units: Vec<blood.link.UnitId> = []
+    /// Scalar-ABI property-test runtime helpers (`RT_PROP_HELPERS`) resolved lazily from
+    /// trusted `std` when a test link contains at least one taped test (empty otherwise).
+    pub prop_runtime: Vec<RuntimeRoot> = []
+    /// Transitive unit ids owned exclusively by `prop_runtime` for `Subject.Group` test cohorts,
+    /// retained only when a sliced subset includes a taped test.
+    pub prop_runtime_units: Vec<blood.link.UnitId> = []
 }
 
 /// Lightweight resolved metadata for one test in a cohort `.TestManifest` facet.
@@ -131,7 +143,6 @@ priv enum ReleaseFence {
 
 /// Compact live-fence and ledger state retained after `QuerySession.release_for_emit`
 /// drops the bulky query heap ahead of native emission.
-@derive(Copy)
 priv struct ReleasedSession {
     priv cursor_stamp: CacheStamp
     priv cache_pin: CacheStamp
@@ -174,14 +185,35 @@ priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest)
 }
 
 pub fn QuerySession.check(move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    QuerySession.check_with_commit(move owner, request) { _ => .None }?
+}
+
+/// Like `QuerySession.check`, invoking `on_commit` with [[CommitStep]] around a clean `.WhenClean`
+/// commit (including when the head is already at `pin` or no cache install follows). Skipped on
+/// non-clean and `.ReadOnly` runs; `.After` is skipped if the `k2/HEAD` commit fails.
+pub fn QuerySession.check_with_commit(
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let (publication, seed_parent) = query_check_policy(owner, request)?
     let reused = false
-    query_evaluate_in(move owner, request, publication, seed_parent, .None, mut reused)?
+    query_evaluate_in(move owner, request, publication, seed_parent, .None, mut reused, on_commit)?
 }
 
 /// Like `QuerySession.check`, reusing a matching retained cache from `state` when its live seal
 /// and packs on disk are still current and recording a cache hit or miss on `state.stats()`.
 pub fn QuerySession.check_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    QuerySession.check_resident_with_commit(mut state, move owner, request) { _ => .None }?
+}
+
+/// Like `QuerySession.check_resident`, with `on_commit` as in [[QuerySession.check_with_commit]].
+pub fn QuerySession.check_resident_with_commit(
+    mut state: ResidentState,
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let (publication, seed_parent) = query_check_policy(owner, request)?
     let can_write = !(publication is .ReadOnly) || seed_parent
     let resident: Option<ResidentCache> = if query_request_reads_cache(request) && resident_state_matches_store(state, owner.dir()) && (can_write || (query_can_replay(owner, request, publication) && resident_state_has_cache(state, request.cache_dir, request.index))) {
@@ -189,7 +221,9 @@ pub fn QuerySession.check_resident(mut state: ResidentState, move owner: blood.s
     } else { .None }
     let reused = false
     let cs = try {
-        query_evaluate_in(move owner, request, publication, seed_parent, move resident, mut reused)?
+        query_evaluate_in(
+            move owner, request, publication, seed_parent, move resident, mut reused, on_commit,
+        )?
     } catch {
         fault => {
             resident_state_record_cache_outcome(mut state, false)
@@ -211,7 +245,9 @@ pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood
     } else { .None }
     let reused = false
     let cs = try {
-        query_evaluate_in(move owner, request, .ReadOnly, false, move resident, mut reused)?
+        query_evaluate_in(
+            move owner, request, .ReadOnly, false, move resident, mut reused,
+        ) { _ => .None }?
     } catch {
         fault => {
             resident_state_record_cache_outcome(mut state, false)
@@ -254,16 +290,27 @@ pub fn QuerySession.into_resident(move cs: QuerySession, mut state: ResidentStat
 /// One evaluation under `publication`, refused when the owner moved under it.
 priv fn query_evaluate(move owner: blood.store_v2.Session, request: QueryRequest, publication: Publication) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let reused = false
-    query_evaluate_in(move owner, request, publication, false, .None, mut reused)?
+    query_evaluate_in(move owner, request, publication, false, .None, mut reused) { _ => .None }?
 }
 
-priv fn query_evaluate_in(move owner: blood.store_v2.Session, request: QueryRequest, publication: Publication, allow_seed_parent: bool, move resident: Option<ResidentCache>, mut reused: bool) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+priv fn query_evaluate_in(
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    publication: Publication,
+    allow_seed_parent: bool,
+    move resident: Option<ResidentCache>,
+    mut reused: bool,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     let before = owner.owner()
     let pin = CacheStamp.of(owner)
     let req_cache_dir = request.cache_dir.clone()
     let req_index_kind = request.index
     let stage = QueryStage<WaveRecorder> {}
-    let Evaluation { result, reader } = run_query_resident(move owner, stage, request, publication, allow_seed_parent, move resident, mut reused)?
+    let Evaluation { result, reader } = run_query_resident(
+        move owner, stage, request, publication, allow_seed_parent, move resident, mut reused,
+        on_commit,
+    )?
     let expected = match publication {
         .ReadOnly => before
         .WhenClean => if result.issues.len() == 0 { pin.fence } else { before }
@@ -278,12 +325,14 @@ priv fn query_evaluate_in(move owner: blood.store_v2.Session, request: QueryRequ
         .Default(_) => ()
     }
     let cache_dir = if reader.cache.mode is .Incremental && req_cache_dir != "" { req_cache_dir } else { "" }
-    let close_cache_writable = publication is .WhenClean && result.issues.len() == 0 &&
-        reader.wave.gap is .None && reader.cache.mode is .Incremental &&
-        !reader.cache.read_only && !reader.cache.foreign &&
-        reader.cache.parent is .Some(_) && reader.cache.stats.install_fault is .None &&
-        reader.cache.dirty.len() == 0 && cache_dir != ""
-    QuerySession { result, reader, selected, cache_dir, index_kind: req_index_kind, close_cache_writable }
+    let close_cache_writable =
+        owns_writable_local_seal(reader, publication, result, cache_dir) &&
+        reader.cache.stats.install_fault is .None && reader.cache.dirty.len() == 0
+    let cs = QuerySession {
+        result, reader, selected, cache_dir, index_kind: req_index_kind, close_cache_writable,
+    }
+    if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
+    cs
 }
 
 pub fn QuerySession.is_clean(cs: QuerySession) -> bool { cs.result.issues.len() == 0 }
@@ -302,9 +351,10 @@ pub fn QuerySession.retain_evidence_on_release(mut cs: QuerySession) {
 /// shortly after, avoiding ~9–19 ms of `malloc_trim(0)` teardown on every incremental compile,
 /// while large builds and self-builds continue trimming unchanged (and `emit_trim_before_compile`
 /// still trims before spawning many external `clang` children).
-priv const RELEASE_TRIM_MIN_RSS: u64 = 256u64 * 1024u64 * 1024u64
+pub const RELEASE_TRIM_MIN_RSS: u64 = 256 * 1024 * 1024
 
-priv fn release_should_trim(rss: Option<u64>) -> bool {
+/// Whether `rss` is at least [[RELEASE_TRIM_MIN_RSS]]; returns `true` when RSS is unknown (`.None`).
+pub fn release_should_trim(rss: Option<u64>) -> bool {
     match rss {
         .Some(bytes) => bytes >= RELEASE_TRIM_MIN_RSS
         .None => true
@@ -324,7 +374,7 @@ priv fn finalize_release(mut cs: QuerySession, fence: ReleaseFence, move evidenc
     cs.closed_full = Map.new()
     cs.closed_batch = Map.new()
     cs.saved_evidence = move evidence
-    cs.released = .Some(rel)
+    cs.released = .Some(move rel)
 }
 
 /// Drops the bulky query heap (owner store pages, cache tables/maps, wave state, and decoded
@@ -370,7 +420,9 @@ pub fn QuerySession.ledger(cs: QuerySession) -> QueryStats {
 @derive(Eq, std.Hash, bind.Pack, Copy)
 pub struct DevKey { id: blood_core.DefId, specialization: Option<blood_core.ContentDigest> = .None }
 /// A LinkInputs row locates a separately addressed, already verified unit.
-/// Only the planner consumes the private DevInput facets.
+/// `name` is the source-owning definition's `DefName` (matching `key.id`'s binding for ordinary
+/// units, and naming the declaring trait for inherited derived defaults whose CFG lives in the
+/// trait). Only the planner consumes the private DevInput facets.
 @derive(bind.Pack)
 pub struct DevRow {
     id: blood.link.UnitId, key: DevKey, name: blood_core.DefName, owner: str, memo: blood.Hash

@@ -546,10 +546,21 @@ test "SimNet tape choice 0 selects the healthy path while drop, reset, and conne
         } catch { e => e.kind == std.sys.IoKind.TimedOut };
         assert timed_out && std.sys.Clock.now() == 12_000_000;
 
-        // drop_one_in == 1 drops sent chunks on the wire.
-        NetCtrl.set_faults(NetFaults { drop_one_in: 1 });
-        net_send_str(client, "vanish")?;
-        assert std.sys.Net.readable(server)? == 0;
+        // drop_one_in == 2 with tape choice 0 stays healthy on UDP; drop_one_in == 1 drops datagrams.
+        let udp_addr = std.sys.SocketAddr.localhost(9301)
+        let udp_srv = std.sys.bind_udp(udp_addr)?
+        defer net_close_quiet(move udp_srv)
+        let udp_cli = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move udp_cli)
+        TapeCtrl.load([0, 0, 0, 0])
+        NetCtrl.set_faults(NetFaults { drop_one_in: 2 })
+        assert std.sys.Net.send_to(udp_cli, udp_addr, b"keep")? == 4
+        let udp_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(udp_srv, mut udp_rx, 32)?.len == 4
+        assert udp_rx.view_of().eq(b"keep")
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        assert std.sys.Net.send_to(udp_cli, udp_addr, b"vanish")? == 6
+        assert std.sys.Net.readable(udp_srv)? == 0
 
         // reset_one_in == 1 triggers ECONNRESET.
         NetCtrl.set_faults(NetFaults { reset_one_in: 1 });
@@ -558,6 +569,88 @@ test "SimNet tape choice 0 selects the healthy path while drop, reset, and conne
             0
         } catch { e => net_errno(e) };
         assert rst == std.os.ECONNRESET
+    }
+}
+
+test "SimNet drop_one_in leaves TCP streams intact and drops UDP datagrams" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(1)
+
+        // IPv4 TCP: immediate and delayed sends keep every byte in order under drop_one_in == 1.
+        let v4_tcp = std.sys.SocketAddr.localhost(9302)
+        let l4 = std.sys.Net.listen(v4_tcp, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move l4)
+        let c4 = std.sys.Net.connect(v4_tcp, .None)?
+        defer net_close_quiet(move c4)
+        let s4 = std.sys.Net.accept(l4)?
+        defer net_close_quiet(move s4)
+        std.sys.Net.send(c4, b"one ")?
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(c4, b"two ")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c4, b"three")?
+        let got4 = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s4, mut got4, 64)? == 13
+        assert got4.to_str()? == "one two three"
+
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000, drop_one_in: 1 })
+        std.sys.Net.send(c4, b" four")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c4, b" five")?
+        assert std.sys.Net.readable(s4)? == 0
+        NetCtrl.deliver_due(10_000_000)
+        got4.consume(got4.len())
+        assert std.sys.Net.recv_upto(s4, mut got4, 64)? == 10
+        assert got4.to_str()? == " four five"
+
+        // IPv6 TCP: drop_one_in == 1 also never removes a chunk from the stream.
+        let v6_tcp = std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9303)
+        let l6 = std.sys.Net.listen(v6_tcp, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move l6)
+        let c6 = std.sys.Net.connect(v6_tcp, .None)?
+        defer net_close_quiet(move c6)
+        let s6 = std.sys.Net.accept(l6)?
+        defer net_close_quiet(move s6)
+        std.sys.Net.send(c6, b"a")?
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(c6, b"b")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c6, b"c")?
+        let got6 = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s6, mut got6, 64)? == 3
+        assert got6.to_str()? == "abc"
+
+        // Connected IPv4 UDP and connected/unconnected IPv6 UDP still drop datagrams.
+        let u4_addr = std.sys.SocketAddr.localhost(9304)
+        let u4_srv = std.sys.bind_udp(u4_addr)?
+        defer net_close_quiet(move u4_srv)
+        let u4_cli = std.sys.dial_udp(u4_addr)?
+        defer net_close_quiet(move u4_cli)
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(u4_cli, b"lost4")?
+        assert std.sys.Net.readable(u4_srv)? == 0
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(u4_cli, b"ok4")?
+        let u4_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(u4_srv, mut u4_rx, 32)?.len == 3
+        assert u4_rx.view_of().eq(b"ok4")
+
+        let u6_addr = std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9305)
+        let u6_srv = std.sys.bind_udp(u6_addr)?
+        defer net_close_quiet(move u6_srv)
+        let u6_conn = std.sys.dial_udp(u6_addr)?
+        defer net_close_quiet(move u6_conn)
+        let u6_raw = std.sys.Net.socket(.V6, .Datagram)?
+        defer net_close_quiet(move u6_raw)
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(u6_conn, b"lost6c")?
+        assert std.sys.Net.send_to(u6_raw, u6_addr, b"lost6u")? == 6
+        assert std.sys.Net.readable(u6_srv)? == 0
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(u6_conn, b"ok6")?
+        let u6_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(u6_srv, mut u6_rx, 32)?.len == 3
+        assert u6_rx.view_of().eq(b"ok6")
     }
 }
 
@@ -1011,9 +1104,22 @@ test "SimNet TCP send_chunk avoids allocation on immediate or dropped sends and 
         assert std.sys.Net.recv(srv, mut rx)? == 16u64 && rx.view_of().eq(msg.view_of()[0..16u64]);
         rx.consume(rx.len());
 
-        let a_drop: u64 = std.perf.heap_allocs();
-        assert NetCtrl.send_chunk(cli.raw, msg, 0u64, NetDecision { drop_chunk: true })? == msg.len();
-        assert std.perf.heap_allocs() == a_drop && std.sys.Net.readable(srv)? == 0u64;
+        // drop_chunk is ignored on TCP streams and still delivers without allocating.
+        let a_drop = std.perf.heap_allocs()
+        assert NetCtrl.send_chunk(cli.raw, msg, 0, NetDecision { drop_chunk: true })? == msg.len()
+        assert std.perf.heap_allocs() == a_drop
+        assert std.sys.Net.recv(srv, mut rx)? == msg.len()
+        assert rx.view_of().eq(msg.view_of())
+        rx.consume(rx.len())
+
+        // Partitioned TCP sends still skip payload allocation when dropped on the wire.
+        let cli_port = std.sys.Net.local_port(cli)?
+        NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, cli_port), Endpoint.of(SIMNET_LOOPBACK, 9622))
+        let a_part = std.perf.heap_allocs()
+        assert NetCtrl.send_chunk(cli.raw, msg, 0, NetDecision {})? == msg.len()
+        assert std.perf.heap_allocs() == a_part
+        assert std.sys.Net.readable(srv)? == 0
+        NetCtrl.heal_all()
 
         // A zero-delay send behind a delayed send stays clamped behind it for FIFO ordering.
         let p1: Vec<u8> = std.bytes.of_str("first-");

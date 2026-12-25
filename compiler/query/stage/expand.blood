@@ -1,4 +1,4 @@
-namespace blood.query;
+namespace blood.query
 
 // Stratum 0 of the query spine: `@derive` expansion, the deriver program a trait publishes, and
 // the two membership questions. A producer observes its own `Binding` and `Form` first, on this
@@ -10,8 +10,6 @@ namespace blood.query;
 pub struct DeriverProgram {
     label: str
     wire: Vec<u8>
-    /// The linked symbols of its trusted `std` units (`CloseCone.std_syms`), for a native run.
-    std_syms: Vec<compiler.SymbolHash>
 }
 
 /// Expand, Behavior and Members are questions about one member.
@@ -52,6 +50,19 @@ priv fn expand_stub_trait(d: blood.Def) -> Option<std.meta.Def> {
     let blood.DefKind.Impl { target, ops, derive_site, .. } = d.kind else { return .None }
     if ops.len() != 0 || derive_site is .None { return .None }
     .Some(target)
+}
+
+/// Whether any declaration (public or private) is admitted under any `(ns, label)` fold of `full` in `pkg`.
+priv fn expand_has_pkg_decl<R: blood_core.Reads>(mut ctx: R, pkg: str, full: str) -> bool fails { blood_core.ReadFault } {
+    loop (cur: blood_core.DefName = companion_owner(pkg, full)) {
+        match blood_core.Reads.observe(mut ctx, .Input(blood.store_v2.candidate(cur)))? {
+            .Some(.Ready(_)) => break true
+            .None => ()
+            _ => fail blood_core.ReadFault.Inconsistent
+        }
+        let .Some(next) = companion_owner_fold(cur) else { break false }
+        continue(next)
+    }
 }
 
 /// The impl head a candidate bucket is keyed by: the trait and the self type, never a body.
@@ -236,7 +247,7 @@ priv fn reflect_docs(own: MemberInput, d: blood.Def) -> Vec<blood.eval.MemberDoc
     out
 }
 
-priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust, owner: ImplOwnership, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> blood_core.DefContent fails { blood_core.ReadFault } {
+priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust, batch: FormBatch, owner: ImplOwnership, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> blood_core.DefContent fails { blood_core.ReadFault } {
     let shown = blood.eval.names_decode(derived.def, derived.names) ?? fail blood_core.ReadFault.Inconsistent
     let sealed = blood.ingest.seal_bound_draft(blood.Draft { def: derived.def, open: [] }) ?? fail blood_core.ReadFault.Inconsistent
     let slots: Vec<blood_core.DefId> = []
@@ -253,13 +264,13 @@ priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust,
     let sidecar = FormSidecar {
         owner, kinds, locals: shown.locals, type_params: shown.type_params, op_params: shown.params
     }
-    let encoded = encode_form(visibility, trust, sealed.slot_form, sidecar) ?? fail blood_core.ReadFault.Inconsistent
+    let encoded = encode_form(visibility, trust, batch, sealed.slot_form, sidecar) ?? fail blood_core.ReadFault.Inconsistent
     let form = blood.store_v2.indexed_form(move encoded, move buckets) ?? fail blood_core.ReadFault.Inconsistent
     blood_core.DefContent { form, slots }
 }
 
 priv fn generated_content(stub: MemberInput, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> Vec<u8> fails { blood_core.ReadFault } {
-    blood_core.packed(generated_def_content(stub.visibility, stub.trust, stub.sidecar.owner, move derived, move buckets)?)
+    blood_core.packed(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move buckets)?)
 }
 
 priv fn expand_ref_hash(d: blood.Def, own_h: blood.Hash, r: std.meta.Def) -> Option<blood.Hash> {
@@ -330,6 +341,7 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
     target_ops: Option<Vec<str>>,
     outputs: Vec<blood.DeriveOutSpec>,
     move batch: blood.eval.DerivedBatch,
+    target_private: bool = false,
 ) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let exp_specs: Vec<ExpandOutSpec> = Vec.with_capacity<ExpandOutSpec>(outputs.len())
     for spec in outputs {
@@ -441,18 +453,49 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
             return expand_refuse(stub.name.label, "missing declared @deriver output at index $j")
         }
     }
-    // Fetch companion bindings in one pass so nominal origins match `MethodIndex.register`.
+    // Fetch companion bindings in one pass so nominal origins match `MethodIndex.register` and
+    // generated enum variants can be checked for qualified declaration collisions.
     let waiting: Option<blood_core.ReadFault> = .None
     let origins: Vec<Option<[u8; 16]>> = Vec.filled(n, Option<[u8; 16]>.None)
+    let enum_names: Vec<Option<blood_core.DefName>> = Vec.filled(n, Option<blood_core.DefName>.None)
     for i in 0..n {
-        if !is_default[i] && (batch.items[i].out_kind is blood.OutKind.Struct || batch.items[i].out_kind is blood.OutKind.Enum) {
+        let is_enum = batch.items[i].out_kind is blood.OutKind.Enum
+        let need_origin = !is_default[i] && (batch.items[i].out_kind is blood.OutKind.Struct || is_enum)
+        if need_origin || is_enum {
             try {
                 let cname = inst_binding(mut ctx, slot_ids[i])?
-                origins[i] = .Some(companion_origin_bytes(cname))
+                if need_origin { origins[i] = .Some(companion_origin_bytes(cname)) }
+                if is_enum { enum_names[i] = .Some(cname) }
             } catch { fault => record_need(mut ctx, mut waiting, fault)? }
         }
     }
     if waiting is .Some(fault) { fail fault }
+    let variant_clash: Option<str> = .None
+    for i in 0..n {
+        let .Some(cname) = enum_names[i] else { continue }
+        let blood.DefKind.Enum { variants, .. } = batch.items[i].derived.def.kind else { continue }
+        let base_lbl = blood.ingest.vis_label(cname.label)
+        if base_lbl == "" { continue }
+        let is_priv = target_private || blood.ingest.vis_is_private(cname.label)
+        let seen_v: Set<str> = Set.new()
+        for v in variants {
+            if v.name == "" || !seen_v.insert(v.name.clone()) { continue }
+            let v_lbl = "${base_lbl}.${v.name}"
+            let v_full = if cname.ns == "" { v_lbl } else { "${cname.ns}.${v_lbl}" }
+            try {
+                let hit_pkg = expand_has_pkg_decl(mut ctx, cname.pkg, v_full)?
+                let hit_pub = !hit_pkg && !is_priv && FrontReads.candidates(mut ctx, .PubMember { full: v_full.clone() })?.len() != 0
+                let hit_priv = !hit_pkg && !hit_pub && FrontReads.candidates(mut ctx, .PrivMember { pkg: cname.pkg.clone(), full: v_full.clone() })?.len() != 0
+                if (hit_pkg || hit_pub || hit_priv) && variant_clash is .None {
+                    variant_clash = .Some(v_full)
+                }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    if variant_clash is .Some(clash) {
+        return expand_refuse(stub.name.label, "generated enum variant `${clash}` collides with an existing declaration")
+    }
     let to_hashes: Vec<blood.Hash> = [sig_identity(did) for did in slot_ids]
     let primary: Option<blood_core.DefContent> = .None
     let entries: Vec<GeneratedEntry> = []
@@ -465,10 +508,10 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
         if origins[i] is .Some(orig) { expand_set_nominal_origin(mut derived.def, orig) }
         if is_default[i] {
             let pb = std.mem.replace(mut buckets, [])
-            primary = .Some(generated_def_content(stub.visibility, stub.trust, stub.sidecar.owner, move derived, move pb)?)
+            primary = .Some(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move pb)?)
         } else {
             let owner: ImplOwnership = if item.out_kind is blood.OutKind.Impl { .Marker } else { .Ordinary }
-            let content = generated_def_content(stub.visibility, stub.trust, owner, move derived, [])?
+            let content = generated_def_content(stub.visibility, stub.trust, stub.batch, owner, move derived, [])?
             entries.push(GeneratedEntry { index: out_indices[i], content })
         }
     }
@@ -478,6 +521,12 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
     entries.sort_unstable_by(|a: GeneratedEntry, b: GeneratedEntry| -> Ordering { a.index.cmp(b.index) })
     let encoded = encode_generated_batch(GeneratedBatch { primary, entries })?
     [blood_core.Output { facet: .Generated, answer: .Ready(encoded) }]
+}
+
+/// Whether `Contract(stub)` reads `Expand(stub)` for a derive attached to `target`.
+/// Shared with `front_run_sig` so `derive_impl` never reads `Contract(stub)` back into a cycle.
+priv fn derive_contract_reads_expand(target: blood.SigNode) -> bool {
+    target is .Fn | .Service
 }
 
 priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, stub: MemberInput, move self_def: blood.Def, trait_id: blood_core.DefId, target_id: blood_core.DefId, move buckets: Vec<blood_core.ContentDigest>) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
@@ -492,12 +541,21 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     try { tr_got = .Some(inst_front_contract(mut ctx, trait_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { let _ = required(mut ctx, .Output(output_key(member_product(trait_id, .Contract), .Effects)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { host_got = .Some(host_triple(mut ctx)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
-    try { comptime_mode_read(mut ctx)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { label_got = .Some(inst_binding(mut ctx, target_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { raw = required(mut ctx, .Input(blood.store_v2.member(target_id, .Form)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     if waiting is .Some(fault) { fail fault }
     let tr = tr_got ?? fail blood_core.ReadFault.Inconsistent
-    let .Trait { origin, .. } = tr.sig.node else { return expand_refuse(stub.name.label, "the derive claim does not name a trait") }
+    let .Trait { origin, .. } = tr.sig.node else {
+        // A warm wave can schedule a memoized `Expand(stub)` eagerly (via `wave_roots` or
+        // `wake_task`) before `Check(stub)` demands `Contract(stub)`. Yield to a refused
+        // `Contract(stub)` instead of reporting a second `[expand]` error, except where
+        // `front_run_sig` reads `Expand(stub)` itself.
+        let target_row = inst_front_contract(mut ctx, target_id)?
+        if !derive_contract_reads_expand(target_row.sig.node) {
+            let _ = inst_front_contract(mut ctx, id)?
+        }
+        return expand_refuse(stub.name.label, "the derive claim does not name a trait")
+    }
     let host = host_got ?? fail blood_core.ReadFault.Inconsistent
     let world = eval_world(host.triple)
     let target_h = sig_identity(target_id)
@@ -509,6 +567,7 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         target = resolve_companion_member(mut ctx, move target, comp_primary, comp_idx)?
         def = expand_hydrate(target) ?? fail blood_core.ReadFault.Inconsistent
     }
+    let target_private = target.visibility is .Private
     let target_short = blood.eval.schema_short(target.name.label)
     let is_fn = def.kind is .Fn { .. }
     let target_ops: Option<Vec<str>> = match def.kind {
@@ -526,6 +585,16 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     let primary_site: Option<blood.ingest.PrimaryOutputsSite> = match self_def.kind {
         .Impl { derive_site: .Some(site), .. } => blood.ingest.parse_primary_derive_site(site)
         _ => .None
+    }
+    let stub_bound_deps: Vec<blood_core.DefId> = []
+    if self_def.kind is .Impl { type_params, .. } {
+        for tp in type_params {
+            for b in tp.bounds {
+                if b.args.len() == 0 && expand_ref_id(self_def, b.target, stub.targets) is .Some(dep) && dep != id {
+                    stub_bound_deps.push(dep)
+                }
+            }
+        }
     }
     let self_row = try { reflect_declaration(stub, move self_def)? }
         catch { blood.eval.Gap { what } => return expand_refuse(stub.name.label, what) }
@@ -581,6 +650,19 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         if !world.defs.contains(sig_identity(dep)) {
             try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
         }
+    }
+    // Reflect only non-generic trait bounds so non-traits (e.g. tests) still reach Check for
+    // type_mismatch and generic traits stay out of world.defs (avoiding `generic instance` in
+    // schema_impl_ensure_state while failing closed symmetrically with Contract).
+    let seen_bounds = Set.new<blood_core.DefId>()
+    for dep in stub_bound_deps {
+        if !seen_bounds.insert(dep) || world.defs.contains(sig_identity(dep)) { continue }
+        try {
+            let row = expand_signature(mut ctx, dep)?
+            if row.sig.node is .Trait && row.sig.generics.len() == 0 {
+                reflect_member_cached(mut ctx, mut world, dep)?
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     }
     if waiting is .Some(fault) { fail fault }
     let _ = heads.insert(ImplHead.Wildcard)
@@ -649,7 +731,7 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     }
     let trait_h = sig_identity(trait_id)
     let trait_def = world.defs.get_view(trait_h) ?? fail blood_core.ReadFault.Inconsistent
-    expand_pack_batch(mut ctx, id, stub, move buckets, ps, trait_def, trait_h, target_h, target_short, target_kind, target_ops, trait_outputs, move generated)?
+    expand_pack_batch(mut ctx, id, stub, move buckets, ps, trait_def, trait_h, target_h, target_short, target_kind, target_ops, trait_outputs, move generated, target_private)?
 }
 
 pub fn stage_expand<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
@@ -681,8 +763,6 @@ pub fn stage_deriver<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
             catch { blood.eval.Gap { what } => return expand_refuse(own.name.label, what) }
         return [blood_core.Output { facet: .Behavior, answer: .Ready(blood_core.packed(header)) }]
     }
-    // A mode links a different program (`deriver_build_wire_for`), so the program answers one mode.
-    comptime_mode_read(mut ctx)?
     let program = match def.kind {
         .Trait { deriver_fn: .Some(df), .. } => {
             let source = expand_ref_id(def, df, own.targets) ?? fail blood_core.ReadFault.Inconsistent
@@ -696,15 +776,24 @@ pub fn stage_deriver<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
                 blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
                 blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
                 blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
-                InstBudgetExceeded { call, budget } => return expand_refuse(close_budget_item(mut ctx, call)?, close_budget_reason(budget))
+                InstLimit.Budget { call, budget } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, close_budget_reason(budget),
+                    )
+                }
+                InstLimit.ProviderCycle { call } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, provider_cycle_reason(),
+                    )
+                }
             }
             let name = display_name(own.name)
             let wire = try {
-                deriver_build_wire_for(blood.comptime.comptime_mode(), cone.units, cone.sigs, cone.constants, cone.bindings, target.triple, .Some(close_identity(id)), name)?
+                deriver_build_wire(cone.units, cone.sigs, cone.constants, cone.bindings, target.triple, .Some(close_identity(id)), name)?
             } catch {
                 error => return [blood_core.Output { facet: .Diagnostics, answer: .Failed(blood_core.packed(expand_fault_to_fault(error))) }]
             }
-            DeriverProgram { label: name, wire, std_syms: move cone.std_syms }
+            DeriverProgram { label: name, wire }
         }
         _ => return expand_refuse(own.name.label, "expected a trait with a deriver function")
     }

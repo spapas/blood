@@ -336,8 +336,9 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         float4 col = fill * fill_cov;
         if (lit.z > 0.0005) {
-            float ny = saturate((inp.pt.y - q.rect.y) / max(q.rect.w, 1.0));
-            float sheen = exp(-ny * 5.2) * lit.z * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0) / 5.2, 6.0);
+            float sheen = exp(-max(inp.pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
             col = float4(col.rgb + hi * sheen, saturate(col.a + sheen * 0.4));
         }
         if (rim.z > 0.0005) {

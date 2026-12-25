@@ -40,6 +40,35 @@ pub fn fn_symbol_labeled(h: SymbolHash, label: Option<str>) -> str {
     }
 }
 
+/// Decode the leading little-endian 64-bit word (`SymbolHash.a`) from the trailing
+/// `FN_HEX_DIGITS` lowercase hex suffix of a symbol shaped like [[fn_symbol]] or
+/// [[fn_symbol_labeled]], with or without its leading `@`. Returns `.None` when the `blood$`
+/// prefix is missing, a label segment is empty (`blood$$<hex>`), `$` does not immediately precede
+/// the suffix, or any suffix byte is not a lowercase ASCII hex digit. Does not validate label
+/// characters or allocate.
+pub fn fn_symbol_hash_word(sym: str) -> Option<u64> {
+    let n = sym.len()
+    let start = if n > 0 && sym.byte(0) == '@' { 1u64 } else { 0u64 }
+    let raw_prefix_len = FN_SYMBOL_PREFIX.len() - 1
+    if n - start < raw_prefix_len + FN_HEX_DIGITS { return .None }
+    for i in 0..raw_prefix_len {
+        if sym.byte(start + i) != FN_SYMBOL_PREFIX.byte(i + 1) { return .None }
+    }
+    let off = n - FN_HEX_DIGITS
+    if off == start + raw_prefix_len + 1 || sym.byte(off - 1) != '$' { return .None }
+    let word: u64 = 0
+    for i in 0..FN_HEX_DIGITS {
+        let b = sym.byte(off + i)
+        if b >= 'A' && b <= 'F' { return .None }
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        if i < 16 {
+            let shift = (i >> 1) * 8 + (if (i & 1) == 0 { 4u64 } else { 0u64 })
+            word = word | (nib.to_u64() << shift)
+        }
+    }
+    .Some(word)
+}
+
 pub fn struct_type_name(h: LayoutHash) -> str { "%S_${layout_hex(h, INTERNAL_HEX_DIGITS)}" }
 
 /// Struct LLVM typedef name: the unit's structural `LayoutHash` in per-unit mode (`memo.mode is
@@ -645,14 +674,17 @@ priv fn enum_head_typedef_row(e: TaggedEnum) -> EmitRow {
 pub fn enum_typedef_rows(m: BirModule, mut memo: EmitMemo, def: u32, e: TaggedEnum) -> Vec<EmitRow> {
     let rows: Vec<EmitRow> = [enum_head_typedef_row(e)]
     let at = memo_enum_row(memo.abi, def) ?? return rows
-    let vs = m.enums[at.to_u64()].variants
+    let ed = m.enums[at.to_u64()]
+    let vs = ed.variants
     for v in 0..vs.len() {
         if vs[v].fields.len() > 0 {
-            let vname = enum_variant_type_name(e, v.to_u32())
+            let vi = v.to_u32()
+            let vname = enum_variant_type_name(e, vi)
             let line = "$vname = type "
-            let idx = ensure_variant_plan(m, mut memo.abi, def, v.to_u32())
+            let idx = ensure_variant_plan(m, mut memo.abi, def, vi)
             let pm = plan_meta(memo.abi, PlanTable.Variant, idx)
-            push_cached_plan_members(mut line, m, mut memo, vs[v].fields, pm, BirRepr.Transparent)
+            let repr = variant_layout_repr(m, ed, vi)
+            push_cached_plan_members(mut line, m, mut memo, vs[v].fields, pm, repr)
             rows.push(named_row(vname, line))
         }
     }
@@ -752,6 +784,10 @@ pub fn render_param_aliased(pa: ParamAbi, site: AbiSite, alias: PtrAlias, escape
     }
 }
 
+/// Read-only non-`sret` signatures at or above this byte size omit `dereferenceable(N)` so LLVM
+/// does not speculatively hoist cold field loads across branches and spill them in the prologue.
+priv const READONLY_DEREF_LIMIT: u64 = 64
+
 @derive(Copy)
 priv enum PtrNullability { NonNull, Nullable }
 
@@ -762,20 +798,23 @@ priv fn ptr_param_attrs(align: u64, access: RefAccess, alias: PtrAlias, size: u6
     if !access.is_writable() { out.push(" readonly") }
     if site is AbiSite.Signature && escape is PtrEscape.Cannot { out.push(" nocapture") }
     out.push(" align "); out.push_u64(align)
-    if site is AbiSite.Signature && size > 0 { out.push(" dereferenceable("); out.push_u64(size); out.push(")") }
+    if site is .Signature && size > 0 && (access.is_writable() || size < READONLY_DEREF_LIMIT) {
+        out.push(" dereferenceable("); out.push_u64(size); out.push(")")
+    }
     out
 }
 
 /// One pointer to a place of the parameter's own type: `noalias` when the borrow is exclusive or
 /// the call site proved its argument disjoint, `readonly` unless the callee may write it, a
 /// signature's `nocapture` only where the body was proved to let no pointer out, and a signature's
-/// `dereferenceable` for a pointee with bytes to promise.
+/// `dereferenceable` for nonzero pointees that are writable or smaller than
+/// `READONLY_DEREF_LIMIT` (64) bytes.
 pub fn ref_ptr_attrs(align: u64, access: RefAccess, alias: PtrAlias, size: u64, escape: PtrEscape, site: AbiSite) -> str {
     ptr_param_attrs(align, access, alias, size, escape, site, PtrNullability.NonNull)
 }
 
-/// The spelling of `pa` at a call site with call-site alias override `alias` (from
-/// [[compiler.call_arg_aliases_at]]). In LLVM IR `noalias` is enforced on both the callee signature
+/// The spelling of `pa` at a call site with call-site alias override `alias`. In LLVM IR
+/// `noalias` is enforced on both the callee signature
 /// and the call site, so `PtrAlias.Shared` only omits a call-site annotation; it never revokes a
 /// `noalias` attribute declared on the callee's own signature.
 pub fn render_call_param(pa: ParamAbi, alias: PtrAlias) -> str { render_param_aliased(pa, AbiSite.Call, alias, PtrEscape.May) }
@@ -794,25 +833,38 @@ pub enum AbiNames { Omitted, Definition }
 /// Parameter `i`'s escape answer: a signature that states none promises none.
 pub fn escape_at(abi: FnAbi, i: u64) -> PtrEscape { if i < abi.escape.len() { abi.escape[i] } else { PtrEscape.May } }
 
-pub fn render_abi_params(abi: FnAbi, names: AbiNames, sret_ty: str) -> Vec<str> {
-    let args: Vec<str> = Vec.new()
-    let sret = match names { AbiNames.Omitted => "", AbiNames.Definition => "%__sret" }
-    if abi.ret is RetAbi.Sret { size, align, .. } { args.push(render_sret_sized(sret_ty, size, align, SretAccess.Blood, sret)) }
+/// Renders `abi`'s full parameter/argument list (`sret`, params, and optional `caller_site`)
+/// for either a signature (`.Signature`) or a direct forwarding call site (`.Call`).
+priv fn render_abi_params_at(abi: FnAbi, names: AbiNames, site: AbiSite, sret_ty: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let sret = match names { .Omitted => "", .Definition => "%__sret" }
+    if abi.ret is .Sret { size, align, .. } {
+        args.push(render_sret_sized(sret_ty, size, align, .Blood, sret))
+    }
     for i in 0..abi.params.len() {
+        let pa = abi.params[i]
         let value = match names {
-            AbiNames.Omitted => ""
-            AbiNames.Definition => if abi.params[i] is ParamAbi.UnpackedSlice { "%arg_${i}_ptr" } else { "%arg_$i" }
+            .Omitted => ""
+            .Definition => if pa is .UnpackedSlice { "%arg_${i}_ptr" } else { "%arg_$i" }
         }
-        let len = match names { AbiNames.Omitted => "", AbiNames.Definition => "%arg_${i}_len" }
-        render_param_abi(mut args, abi.params[i], AbiSite.Signature, escape_at(abi, i), value, len)
+        let len = match names { .Omitted => "", .Definition => "%arg_${i}_len" }
+        let esc: PtrEscape = match site { .Signature => escape_at(abi, i), .Call => .May }
+        render_param_abi(mut args, pa, site, esc, value, len)
     }
     if abi.caller_site {
-        let caller = match names { AbiNames.Omitted => "", AbiNames.Definition => "%__blame_fn" }
-        let origin = match names { AbiNames.Omitted => "", AbiNames.Definition => "%__blame_site" }
-        args.push(render_operand("ptr nonnull", caller))
-        args.push(render_operand("i32", origin))
+        match names {
+            .Omitted => {
+                args.push(render_operand("ptr nonnull", ""))
+                args.push(render_operand("i32", ""))
+            }
+            .Definition => push_caller_site(abi, mut args, "%__blame_fn", "%__blame_site")
+        }
     }
     args
+}
+
+pub fn render_abi_params(abi: FnAbi, names: AbiNames, sret_ty: str) -> Vec<str> {
+    render_abi_params_at(abi, names, .Signature, sret_ty)
 }
 
 /// The symbol a function, const or closure def links under. The caller names the role it reads,

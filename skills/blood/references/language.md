@@ -63,9 +63,9 @@ file that declares a private helper can use its qualified name. A private compan
 Inside a type, `priv` has a different job. If `p.Code` has `priv raw: u64`, keep construction,
 struct updates, struct patterns, writes and `mut` borrows at home: in the same package, bound
 directly in `p` or on `p.Code`. A companion on `p.Other` is outside that home. A test title
-starting with `Name.` can also put it outside. Plain reads of a user type's field can work
-elsewhere, but application code cannot read the private fields of standard library or compiler
-types.
+starting with `Name.` can also put it outside. Plain reads can cross namespaces in the
+declaring package, but cannot cross into another user package or between user and platform
+packages. The vouched standard library and compiler can read each other's private fields.
 
 ## Write Idiomatic Blood (Prefer → Avoid)
 
@@ -137,16 +137,15 @@ bytes inline. Heap storage has one owner; a deep clone makes independent storage
   so expose public constructors and consuming functions for other callers.
 - Copy only when there are two owners; a local's last use moves it for free. Never copy a
   read-only view "just in case".
-- Plain `<T>` on `fn`, `impl`, and `trait` requires `Discard`, rejecting linear arguments
-  (`type_argument`) and redundant bare `T: Discard` (except on `@derive` impls). Write
-  `fn pass<T: ?Discard>(move x: T) -> T { x }` to accept linear values; the body must consume or
-  return each owned `T` (`linear_not_consumed`), and generic `impl` blocks need their own
-  `impl<T: ?Discard>` relaxation. Data headers (`struct`, `enum`, and refined `type` signatures;
-  only `struct` and `enum` take `<T>` in source) carry no implicit `Discard`, so plain `<T>` already
-  allows linear arguments (such as `Option<std.os.Fd>`) and `?Discard` is rejected
-  (`type_argument`); write `<T: Discard>` to opt in, and do not pair `?Discard` with `Discard`,
-  `Clone`, or `Copy`. Failure types (`fails { E }`) must satisfy `Discard` (`invalid_error_type`)
-  because unwinding can drop them.
+- Plain `<T>` on `fn`, `impl`, and `trait` requires `Discard`, rejecting linear args
+  (`type_argument`) and redundant `T: Discard` (except `@derive` impls). Write
+  `fn pass<T: ?Discard>(move x: T) -> T { x }` for linear values (body must consume/return `T`,
+  `linear_not_consumed`); handwritten generic `impl`s need `impl<T: ?Discard>`, while full-arity
+  `@derive` impls and emitted companion `fn`/`impl`s relax target-phantom params unless bounded by
+  `Discard`/`Clone`/`Copy` or a generic/unverified bound. Data headers (`struct`, `enum`, `type`;
+  only `struct`/`enum` take `<T>`) carry no implicit `Discard` (plain `<T>` allows linear args,
+  `?Discard` fails `type_argument`, `<T: Discard>` opts in; never pair `?Discard` with
+  `Discard`/`Clone`/`Copy`). Failure types (`fails { E }`) need `Discard` (`invalid_error_type`).
 - `@interior_mut` (one bare marker on a non-`Copy` struct) is restricted to the `std` and
   compiler realms (`nominal_attrs` in `compiler/resolve/items.blood`); application code uses `std.sync` types
   instead.
@@ -258,7 +257,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
@@ -301,8 +300,9 @@ poisoned or locked, freeing a poisoned box first).
 
 ## Closures
 
-A closure is second-class: pass the literal directly as a call argument. It cannot be stored in a
-local or a field, and a closure literal cannot name a failure set (a closure *type* can only forward `fails E`).
+Pass a capturing closure straight to a call. Only a function or closure with no captures, `needs` or
+`fails` can be stored, as `fn(T) -> R` (call a field: `let run = job.run; run(2)`); wrap a generic one or
+one with `requires`: `{ x => f(x) }`. No literal can name a failure set (a type can only forward `fails E`).
 
 Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous legacy pipe literals
 (`|x| ...`), pipe/fat-arrow types (`|T| -> R`, `(T) => R`), and `ensures |r| cond` remain accepted.
@@ -314,8 +314,8 @@ Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous l
   use normal closure lowering rather than forced splicing. Struct literals (`Thing { a, b }`,
   `.{ a, b }`) have no depth-0 `=>`, so they stay distinct; a newline before `{` does not attach a
   trailing closure. Inside `if`, `while`, `match`, and `for` headers, parenthesize the callback or
-  call (`if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`; `if`, `while`,
-  and `for` emit a targeted `syntax_error` hint — see `traps.md`).
+  call (`if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`; each header
+  emits a targeted `syntax_error` hint; see `traps.md`).
 - **Zero-argument closures:** Prefer `retry() { refresh() }` (or `retry() {}`) for trailing calls;
   paren-free `retry { => refresh() }` also parses, and `{ => refresh() }` is required in argument
   position (`schedule({ => refresh() })`). `{ refresh() }` stays an ordinary eager block, and bare
@@ -329,15 +329,16 @@ Canonical syntax (`v0.0.17`+) uses brace closures and arrow types; unambiguous l
   (parenthesized headers without `-> R` such as `{ (x, y) => ... }` or `{ () => ... }`, and
   unparenthesized `{ x -> R => ... }`, are rejected). Inside brace-closure parameter types, `(A, B)`
   is always a tuple; use `->` for callback-typed parameters.
-- **Closure types:** Write `A -> B` for a single bare read-borrow parameter (right-associative:
-  `A -> B -> C` is `A -> (B -> C)`; use `(A -> B) -> C` to take a closure). Keep zero, multi, tuple,
-  and modified parameters parenthesized: `() -> R`, `(A, B) -> R`, `((A, B)) -> R`, `(mut T) -> R`,
-  `(move T) -> R`. Prefix `view` and `dyn` bind tighter than bare `->` (`view [T] -> R` is
-  `(view [T]) -> R`, `dyn Shape -> R` is `(dyn Shape) -> R`; write `view (A -> R)` to wrap the
-  closure), while `fn(A) -> B` is a function pointer (`fn(A) -> B -> C` is `fn(A) -> (B -> C)`).
-  Optional clauses appear in the order `from { ... }` then `fails E` (`A -> B from { x } fails E`),
-  attaching to the rightmost `->` without parens (write `A -> (B -> C) from { x } fails E` to attach
-  to the outer closure); unbraced `from x` remains on the enclosing `fn` signature.
+- **Closure types:** Write `A -> B` for one bare read-borrow parameter (right-associative:
+  `A -> B -> C` is `A -> (B -> C)`; `(A -> B) -> C` takes a closure). Parenthesize zero, multi,
+  tuple, and modified parameters: `() -> R`, `(A, B) -> R`, `((A, B)) -> R`, `(mut T) -> R`,
+  `(move T) -> R`. Prefix `view` binds tighter than bare `->` (`view [T] -> R` is
+  `(view [T]) -> R`; `view (A -> R)` wraps the closure); `dyn` parses tighter too (`dyn Shape -> R`
+  as `(dyn Shape) -> R`), but fails `unsupported_type` (no trait objects yet: use `enum`,
+  `<T: Trait>`, or `service` + `layer`). `fn(A) -> B` is a function pointer (`fn(A) -> B -> C` is
+  `fn(A) -> (B -> C)`). Optional `from { ... }` then `fails E` (`A -> B from { x } fails E`) bind
+  to the rightmost `->` (`A -> (B -> C) from { x } fails E` for the outer); unbraced `from x` stays
+  on the enclosing `fn`.
 
 When a callee accepts an inline callback forwarding `fails E` — such as
 `std.sync.Shared.with_mutex` (`-> R fails E`) or `try_with_mutex` (`-> Option<R> fails E`) — the
@@ -347,8 +348,7 @@ failing; `try_with_mutex` returns `.None` on contention and traps if poisoned. A
 callback parameter can also be passed directly to another compatible callback slot by view (for
 example,
 `fn ordered(mut xs: [u64], cmp: (u64, u64) -> std.Ordering fails E) fails E { xs.sort_by(cmp)? }`):
-pass `cmp` by view and forward `fails E` (propagating with `?`) through the wrapper. The
-restriction on storing a closure in a local or field still applies.
+pass `cmp` by view and forward `fails E` with `?`.
 
 ```blood
 fn twice<T>(x: T, f: T -> T from { f }) -> T { f(f(x)) }
@@ -384,7 +384,7 @@ remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`
 `is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
 `==` for plain value equality) and binds its payload for the true branch:
 `if d is Door.Open { d.since } else { 0 }`, `if x is .Some(v) { v } else { 0 }`, and
-`k is .Left | .Down`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
+`if k is .A(v) | .B(v) { v } else { 0 }`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
 caveats:
 - `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
 - Negated `||` patterns that try to bind a payload are rejected.
@@ -495,7 +495,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 
 ## Live today
 
-`skills/blood/check-examples` keeps the example programs checking and passing their tests.
+`blood-dev check-examples` keeps the example programs checking and passing their tests.
 
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.

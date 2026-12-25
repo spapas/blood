@@ -121,8 +121,20 @@ priv fn update_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
     got
 }
 
-/// Parse and validate the stable channel manifest JSON for target_key.
-pub fn update_parse_manifest(text: str, target_key: str) -> Result<UpdateReleaseInfo, str> {
+/// Whether `current_ver` is already equal to or newer than `release_ver`.
+priv fn update_is_current_or_newer(current_ver: str, release_ver: str) -> bool {
+    release_ver == current_ver
+        || (pkg_toolchain_version_ok(current_ver) && tc_ver_lt(release_ver, current_ver))
+}
+
+/// Parse and validate the stable channel manifest JSON for `target_key`. Skips the per-target
+/// archive lookup and leaves `sha256` empty when rollout is paused or `current_ver` is already
+/// at or ahead of the manifest version.
+pub fn update_parse_manifest(
+    text: str,
+    target_key: str,
+    current_ver: Option<str> = .None,
+) -> Result<UpdateReleaseInfo, str> {
     let root: std.json.Value = try {
         std.json.decode_value_bytes(std.bytes.of_str(text), 16u64)?
     } catch {
@@ -169,13 +181,9 @@ pub fn update_parse_manifest(text: str, target_key: str) -> Result<UpdateRelease
         }
         Option.None => UpdateRollout.Full,
     }
-    if rollout is UpdateRollout.Paused {
-        return Result.Ok(UpdateReleaseInfo {
-            version: version,
-            rollout: UpdateRollout.Paused,
-            sha256: "",
-            notes_url: notes_url,
-        })
+    let at_or_ahead = current_ver is .Some(cur) && update_is_current_or_newer(cur, version)
+    if rollout is .Paused || at_or_ahead {
+        return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
     }
     let Option.Some(targets) = update_json_get(release, "targets") else {
         return Result.Err("release $version has no prebuilt archive for $target_key")
@@ -454,13 +462,77 @@ priv fn update_manifest_paths_for(dir: str, style: PathStyle) -> (str, str) {
     (join_root_rel_for(dir, "headers.txt", style), join_root_rel_for(dir, "body.json", style))
 }
 
-/// Upgrade guide path under `<clean_root>/toolchains/v<version>/share/migrations/UPGRADE.md`
-/// for `style`, using the same verbatim-safe version directory join as toolchain installs.
-priv fn update_upgrade_guide_path_for(clean_root: str, version: str, style: PathStyle) -> str {
+priv const UPDATE_PKG_HINT: str = "Note: to update project dependencies, run 'blood pkg update'.\n"
+
+/// One-line migration hint for `os`; omits `blood rewrite` on Windows where it is unsupported.
+priv fn update_migrate_hint_for(os: std.os.Os) -> str {
+    if os is .Windows { return "Migrate: run 'blood lint --fix'.\n" }
+    "Migrate: preview changes with 'blood rewrite --pass <name>' (see 'blood rewrite --list'; pass --apply to write) and run 'blood lint --fix'.\n"
+}
+
+@derive(Copy, Eq)
+priv enum UpdateReleaseDoc { UpgradeGuide, ApiDiff, AgentSkill }
+
+priv fn update_release_doc_spec(doc: UpdateReleaseDoc) -> (str, str, str) {
+    match doc {
+        .UpgradeGuide => ("Upgrade guide", "migrations", "UPGRADE.md"),
+        .ApiDiff => ("API diff", "migrations", "api-diff.txt"),
+        .AgentSkill => ("Agent skill", "skill", "SKILL.md"),
+    }
+}
+
+/// Share root holding `migrations/` and `skill/` under `<clean_root>/toolchains/v<version>/`:
+/// `share` on POSIX, `share\blood` on Windows (matching `install.ps1` and Windows archives).
+priv fn update_share_root_for(clean_root: str, version: str, style: PathStyle) -> str {
+    let share_dir = join_root_rel_for(tc_version_dir_for(style, clean_root, version), "share", style)
+    if style is PathStyle.Windows { join_root_rel_for(share_dir, "blood", style) } else { share_dir }
+}
+
+/// Bundled release-doc path under `update_share_root_for`, using verbatim-safe joins.
+priv fn update_release_doc_path_for(clean_root: str, version: str, doc: UpdateReleaseDoc, style: PathStyle) -> str {
+    let (_, subdir, name) = update_release_doc_spec(doc)
+    let sub_dir = join_root_rel_for(update_share_root_for(clean_root, version, style), subdir, style)
+    join_root_rel_for(sub_dir, name, style)
+}
+
+/// Returns concise `Upgrade guide:` / `API diff:` / `Agent skill:` lines for installed release
+/// files that exist as regular files under non-symlink toolchain share directories.
+priv fn update_release_docs_lines(clean_root: str, version: str, style: PathStyle) -> str needs { std.os.Libc } {
+    let tcs_dir = tc_toolchains_dir_for(style, clean_root)
     let ver_dir = tc_version_dir_for(style, clean_root, version)
     let share_dir = join_root_rel_for(ver_dir, "share", style)
-    let migrations_dir = join_root_rel_for(share_dir, "migrations", style)
-    join_root_rel_for(migrations_dir, "UPGRADE.md", style)
+    if !tc_is_dir_nofollow(tcs_dir) || !tc_is_dir_nofollow(ver_dir) || !tc_is_dir_nofollow(share_dir) {
+        return ""
+    }
+    let doc_root = update_share_root_for(clean_root, version, style)
+    if (style is PathStyle.Windows) && !tc_is_dir_nofollow(doc_root) { return "" }
+    let out = ""
+    for doc in [UpdateReleaseDoc.UpgradeGuide, UpdateReleaseDoc.ApiDiff, UpdateReleaseDoc.AgentSkill] {
+        let (label, subdir, _) = update_release_doc_spec(doc)
+        if !tc_is_dir_nofollow(join_root_rel_for(doc_root, subdir, style)) { continue }
+        let file_path = update_release_doc_path_for(clean_root, version, doc, style)
+        if tc_is_regular_file_nofollow(file_path) {
+            out.push("$label: $file_path\n")
+        }
+    }
+    out
+}
+
+/// Whether jumping from `current_ver` to `target_ver` may skip one or more intermediate releases
+/// (a patch gap > 1, or any minor/major bump where the prior line's final patch is unknown).
+priv fn update_skips_release(current_ver: str, target_ver: str) -> bool {
+    let Option.Some(cur) = (try lock_semver(current_ver)).ok() else { return false }
+    let Option.Some(tgt) = (try lock_semver(target_ver)).ok() else { return false }
+    if cur.pre.len() != 0 || tgt.pre.len() != 0 { return false }
+    if tgt.major != cur.major { return tgt.major > cur.major }
+    if tgt.minor != cur.minor { return tgt.minor > cur.minor }
+    tgt.patch > cur.patch && tgt.patch - cur.patch > 1
+}
+
+/// One-line pointer to the releases index when `current_ver -> target_ver` may skip releases.
+priv fn update_skipped_notes_line(current_ver: str, target_ver: str, repo: str) -> str {
+    if !update_skips_release(current_ver, target_ver) { return "" }
+    "Older release notes: https://github.com/$repo/releases (notes above cover only v$target_ver)\n"
 }
 
 /// Cached manifest ETag recorded for current_ver and base_url, when the cache is present and valid.
@@ -585,24 +657,27 @@ priv fn update_write_etag_tmp_at(dir: std.os.BorrowedDirFd, pid: u64, body: str)
 }
 
 /// Best-effort, descriptor-anchored atomic write of the cached ETag line
-/// (`<ver> <base_url> <etag>`) to <tc_root>/update-stable.etag. Refuses a symlinked root, an
-/// existing non-regular target, or a symlink at the target, stages a fresh `O_EXCL` temp file
-/// beside it, and renames it into place leaving no temp file behind on any failure. On POSIX,
-/// publication uses `rename_at_bytes` directly on the pinned directory descriptor. On Windows
-/// and Wasm (where `rename_at_bytes` returns `ENOSYS`), the write re-verifies `clean`'s `FileId`
-/// via `open_dir_nofollow` immediately before falling back to path-based `std.os.rename`,
-/// skipping the write (and removing the temp file) if `FileId` is unavailable or changes.
+/// (`<ver> <base_url> <etag>`) to <tc_root>/update-stable.etag. Creates missing real directories
+/// along `tc_root` when needed, refusing a symlinked root, a symlink at the deepest existing
+/// ancestor of a missing tail, an existing non-regular target, or a symlink at the target, stages
+/// a fresh `O_EXCL` temp file beside it, and renames it into place leaving no temp file behind on
+/// any failure. On POSIX, directory creation and publication stay pinned to the directory
+/// descriptor (`tc_ensure_real_dir_fd` + `rename_at_bytes`). On Windows and Wasm (where
+/// `rename_at_bytes` returns `ENOSYS`), missing directories are created via `tc_ensure_real_dir`
+/// before opening `clean`, and publication re-verifies `clean`'s `FileId` via `open_dir_nofollow`
+/// immediately before falling back to path-based `std.os.rename`, skipping the write (and removing
+/// the temp file) if `FileId` is unavailable or changes.
 priv fn update_write_cached_etag(tc_root: str, ver: str, base_url: str, etag: str) needs { std.os.Libc } {
     if tc_root == "" || ver == "" || base_url == "" || !update_etag_ok(etag) { return }
-    let Result.Ok(clean) = tc_normalize_root_path(tc_root) else { return }
-    let root_open: Result<std.os.DirFd, std.os.Errno> = try {
-        Result.Ok(std.os.DirFd.open_dir_nofollow(clean)?)
-    } catch {
-        std.os.Errno { code } => Result.Err(std.os.Errno { code })
-    }
-    let root_fd = match root_open {
-        Result.Ok(fd) => fd
-        Result.Err(_) => return
+    let .Ok(clean) = tc_normalize_root_path(tc_root) else { return }
+    let win_or_wasm = std.os.target() is .Windows | .Wasm
+    let root_fd: std.os.DirFd = if win_or_wasm {
+        let .Ok(()) = tc_ensure_real_dir(clean, "toolchain root") else { return }
+        let .Some(fd) = (try std.os.DirFd.open_dir_nofollow(clean)).ok() else { return }
+        move fd
+    } else {
+        let .Ok(fd) = tc_ensure_real_dir_fd(clean, "toolchain root") else { return }
+        move fd
     }
     defer std.os.DirFd.close_quiet(move root_fd)
     let root_stat: Result<std.sys.CStat, std.os.Errno> = try {
@@ -616,8 +691,7 @@ priv fn update_write_cached_etag(tc_root: str, ver: str, base_url: str, etag: st
     }
     let root_meta = std.sys.stat_meta(cst)
     if !(root_meta.kind is std.sys.FileKind.Dir) { return }
-    let win_or_wasm = std.os.target() is .Windows | .Wasm
-    if win_or_wasm && root_meta.file_id() is Option.None { return }
+    if win_or_wasm && root_meta.file_id() is .None { return }
     let existing: Result<Option<std.sys.CStat>, std.os.Errno> = try {
         Result.Ok(Option<std.sys.CStat>.Some(root_fd.borrow_dir().fstatat("update-stable.etag", std.os.AT_SYMLINK_NOFOLLOW)?))
     } catch {
@@ -805,7 +879,7 @@ priv fn update_handle_body(
     text: str,
     etag: Option<str>,
 ) -> (str, u8) needs { std.os.Libc } {
-    let info = match update_parse_manifest(text, target_key) {
+    let info = match update_parse_manifest(text, target_key, .Some(current_ver.clone())) {
         Result.Ok(v) => v,
         Result.Err(msg) => return ("blood: $msg\n", 2u8),
     }
@@ -816,7 +890,7 @@ priv fn update_handle_body(
         }
         return ("blood $current_ver is up to date\n", 0u8)
     }
-    if pkg_toolchain_version_ok(current_ver) && tc_ver_lt(info.version, current_ver) {
+    if update_is_current_or_newer(current_ver, info.version) {
         return ("blood $current_ver is newer than stable (${info.version}); use 'blood toolchain install ${info.version}' and 'blood toolchain default ${info.version}' to downgrade\n", 0u8)
     }
     match info.rollout {
@@ -852,7 +926,12 @@ priv fn update_handle_body(
         Option.None => "https://github.com/$TOOLCHAIN_DEFAULT_REPO/releases/tag/v${info.version}",
     }
     if check_only {
-        let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n"
+        let notes_repo = match toolchain_release_repo() {
+            Result.Ok(r) => r,
+            Result.Err(_) => TOOLCHAIN_DEFAULT_REPO,
+        }
+        let skipped = update_skipped_notes_line(current_ver, info.version, notes_repo)
+        let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
         match update_read_manifest_pin(cwd) {
             Result.Ok(Option.Some(pair)) => {
                 let (pin, pin_path) = pair
@@ -874,7 +953,8 @@ priv fn update_handle_body(
             Result.Ok(g) => g,
             Result.Err(msg) => return ("blood: $msg\n", 2u8),
         }
-        return ("blood $current_ver -> ${info.version}\nNotes: $notes\n$guidance", 0u8)
+        let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+        return ("blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped$guidance", 0u8)
     }
     if tc_root == "" {
         return ("blood: cannot determine toolchain directory (HOME/LOCALAPPDATA is unset)\n", 2u8)
@@ -910,24 +990,27 @@ priv fn update_handle_body(
         Option.Some(et) => update_write_cached_etag(clean_root, info.version, base_url, et),
         Option.None => {}
     }
-    let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n"
-    let guide = update_upgrade_guide_path_for(clean_root, info.version, host_path_style())
-    if tc_is_regular_file_nofollow(guide) {
-        out.push("Upgrade guide: $guide\n")
-    }
+    let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+    let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
+    out.push(update_release_docs_lines(clean_root, info.version, host_path_style()))
     match update_read_manifest_pin(cwd) {
         Result.Ok(Option.Some(pair)) => {
             let (pin, pin_path) = pair
             if pin != info.version {
                 out.push(update_pin_notice(pin, pin_path, info.version))
             }
+            out.push(update_migrate_hint_for(os))
+            out.push(UPDATE_PKG_HINT)
         }
         Result.Ok(Option.None) => {
+            out.push(update_migrate_hint_for(os))
             if update_pkg_root_exists(cwd) {
-                out.push("Note: to update project dependencies, run 'blood pkg update'.\n")
+                out.push(UPDATE_PKG_HINT)
             }
         }
-        Result.Err(_) => {}
+        Result.Err(_) => {
+            out.push(update_migrate_hint_for(os))
+        }
     }
     (out, 0u8)
 }

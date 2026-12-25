@@ -187,35 +187,100 @@ pub fn bir_transparent_single_field(m: BirModule, s: BirStructDef) -> Option<u32
     Option.Some(fty)
 }
 
-/// Whether `s` is a `@repr(transparent)` struct whose single field is a private `u64`,
-/// matching `blood.check.foreign_transparent_handle` and `c_is_transparent_handle`.
-priv fn is_transparent_u64_row(m: BirModule, s: BirStructDef) -> bool {
-    match bir_transparent_single_field(m, s) {
-        Option.Some(fty) => s.fields[0].private && m.types[fty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
-        Option.None => false
-    }
+/// Structural classification of a `@repr(transparent)` struct as a C pointer handle in BIR.
+/// Matches `blood.check.foreign_transparent_handle` on non-generic wrappers; BIR is monomorphized,
+/// so concrete generic-wrapper instantiations also match here (while `blood.check` refuses generic
+/// intermediate wrappers at the C boundary).
+@derive(Copy)
+pub enum TransparentHandle {
+    /// Direct `@repr(transparent)` struct whose sole field is a private `u64`.
+    Direct,
+    /// `@repr(transparent)` chain (up to `TRANSPARENT_HANDLE_DEPTH` layers) around `Direct`.
+    Wrapped,
+    /// Walk reached a struct `def` absent from the module's struct table.
+    Missing,
+    /// Not a transparent `u64` handle, or exceeded `TRANSPARENT_HANDLE_DEPTH`.
+    NotHandle,
 }
 
-/// Indexed counterpart to [[is_transparent_u64_struct]] using `memo`'s first-wins struct-row index and private single-field rule.
+/// Walk a `@repr(transparent)` single-field chain starting at `m.structs[start_row]`.
+/// `Plain` also rejects `linear` or `interior_mut` structs at every layer for 32-bit C compaction.
+priv fn classify_transparent_handle_row(
+    m: BirModule, start_row: u64, filter: HandleFilter, lookup: u32 -> Option<u32>,
+) -> TransparentHandle {
+    let row = start_row
+    for step in 0..(TRANSPARENT_HANDLE_DEPTH + 1) {
+        if row >= m.structs.len() { return .Missing }
+        match transparent_handle_step(m.structs[row], m.types, filter) {
+            .Direct => return if step == 0 { .Direct } else { .Wrapped }
+            .Inner { def } => {
+                if step == TRANSPARENT_HANDLE_DEPTH { return .NotHandle }
+                let .Some(at) = lookup(def) else { return .Missing }
+                row = at.to_u64()
+            }
+            .Stop => return .NotHandle
+        }
+    }
+    .NotHandle
+}
+
+/// Classify struct `def` using `memo`'s first-wins struct-row index.
+pub fn classify_transparent_handle_in(m: BirModule, memo: AbiMemo, def: u32) -> TransparentHandle {
+    let .Some(at) = memo_struct_row(memo, def) else { return .Missing }
+    classify_transparent_handle_row(m, at.to_u64(), .Any, { d => memo_struct_row(memo, d) })
+}
+
+/// Classify struct `def` using first-wins `struct_at` lookup.
+pub fn classify_transparent_handle(m: BirModule, def: u32) -> TransparentHandle {
+    let .Some(at) = struct_at(m, def) else { return .Missing }
+    classify_transparent_handle_row(m, at.to_u64(), .Any, { d => struct_at(m, d) })
+}
+
+/// Whether struct `def` is a non-linear, non-`interior_mut` transparent `u64` handle at every
+/// wrapper layer, eligible for 4-byte storage in 32-bit C records.
+priv fn is_compact_transparent_handle_in(m: BirModule, memo: AbiMemo, def: u32) -> bool {
+    let .Some(at) = memo_struct_row(memo, def) else { return false }
+    classify_transparent_handle_row(m, at.to_u64(), .Plain, { d => memo_struct_row(memo, d) })
+        is .Direct | .Wrapped
+}
+
+/// Whether `m.structs[start_row]` is a direct or wrapped transparent `u64` handle, resolving
+/// intermediate wrapper hops through the caller's `ExportNominalIndex`.
+priv fn is_transparent_u64_at(m: BirModule, start_row: u64, mut idx: ExportNominalIndex) -> bool {
+    let row = start_row
+    for step in 0..(TRANSPARENT_HANDLE_DEPTH + 1) {
+        if row >= m.structs.len() { return false }
+        match transparent_handle_step(m.structs[row], m.types, .Any) {
+            .Direct => return true
+            .Inner { def } => {
+                if step == TRANSPARENT_HANDLE_DEPTH { return false }
+                let .Some(at) = export_struct_row(m, def, mut idx) else { return false }
+                row = at.to_u64()
+            }
+            .Stop => return false
+        }
+    }
+    false
+}
+
+/// Indexed counterpart to [[is_transparent_u64_struct]] using `memo`'s first-wins struct-row index.
 priv fn is_transparent_u64_struct_in(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
-    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return false }
-    let .Some(at) = memo_struct_row(memo, def) else { return false }
-    is_transparent_u64_row(m, m.structs[at.to_u64()])
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    classify_transparent_handle_in(m, memo, def) is .Direct | .Wrapped
 }
 
-/// Whether `ty` is a `@repr(transparent)` struct whose single field is a private `u64`.
+/// Whether `ty` is a direct or wrapped `@repr(transparent)` private-`u64` handle struct.
 pub fn is_transparent_u64_struct(m: BirModule, ty: u32) -> bool {
-    let .Some(at) = ty_struct_at(m, ty) else { return false }
-    is_transparent_u64_row(m, m.structs[at.to_u64()])
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    classify_transparent_handle(m, def) is .Direct | .Wrapped
 }
 
-/// Whether ty is std.ffi.Ctx (@repr(transparent) struct { priv ffi_ctx: u64 }).
+/// Whether `ty` is `std.ffi.Ctx` (authenticated by `STD_FFI_CTX_FIELD_RANGE`).
 pub fn is_ffi_ctx_ty(m: BirModule, ty: u32) -> bool {
-    if !is_transparent_u64_struct(m, ty) { return false }
     let .Some(at) = ty_struct_at(m, ty) else { return false }
-    let s = m.structs[at.to_u64()]
-    !s.linear && s.fields[0].name == "ffi_ctx"
+    is_std_ffi_ctx_struct(m.structs[at.to_u64()], m.types)
 }
 
 @derive(Copy)
@@ -354,7 +419,7 @@ priv fn is_bir_handle_ty(m: BirModule, ty: u32, mut idx: ExportNominalIndex) -> 
     if ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
         BirTypeNode.Struct { def } => match export_struct_row(m, def, mut idx) {
-            .Some(at) => is_transparent_u64_row(m, m.structs[at.to_u64()])
+            .Some(at) => is_transparent_u64_at(m, at.to_u64(), mut idx)
             .None => false
         }
         BirTypeNode.Enum { def } => match export_enum_row(m, def, mut idx) {
@@ -468,7 +533,7 @@ priv fn classify_export_option_param(m: BirModule, inner_ty: u32, conv: ParamCon
     match m.types[inner_ty.to_u64()] {
         BirTypeNode.Struct { def: sdef } => if export_struct_row(m, sdef, mut idx) is .Some(sat) {
             let s = m.structs[sat.to_u64()]
-            if is_transparent_u64_row(m, s) {
+            if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
                 if conv is ParamConvention.Inout { fail export_fault(c_name, "parameter $i handle option cannot be mut") }
                 return ExportParam.Handle { nullable: true }
             }
@@ -505,11 +570,13 @@ priv fn classify_export_param(m: BirModule, p: BirParam, c_name: str, i: u64, mu
             ExportParam.Slice { writable: p.convention is ParamConvention.Inout }
         }
         BirTypeNode.Struct { def } => {
-            let s = m.structs[(export_struct_row(m, def, mut idx) ?? fail export_fault(c_name, "parameter $i missing struct")).to_u64()]
+            let sat = export_struct_row(m, def, mut idx)
+                ?? fail export_fault(c_name, "parameter $i missing struct")
+            let s = m.structs[sat.to_u64()]
             if s.repr is BirRepr.TargetInt { kind, signed } {
                 if p.convention is ParamConvention.Inout { fail export_fault(c_name, "parameter $i target-sized C integer cannot be mut") }
                 ExportParam.TargetInt { kind, signed }
-            } else if is_transparent_u64_row(m, s) {
+            } else if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
                 if p.convention is ParamConvention.Inout { ExportParam.StructPtr { def, writable: true, nullable: false, tag: no_tag } } else { ExportParam.Handle { nullable: false } }
             } else if !bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) { fail export_fault(c_name, "parameter $i struct must be flat @repr(C), @repr(C, union) or @repr(transparent)") }
             else if p.convention is ParamConvention.Move || (s.repr is BirRepr.Transparent && p.convention is ParamConvention.Read) { ExportParam.StructVal { def, tag: no_tag } }
@@ -543,9 +610,13 @@ priv fn classify_export_ret(m: BirModule, ty: u32, c_name: str, mut idx: ExportN
         BirTypeNode.Bool => ExportRet.Bool
         BirTypeNode.Scalar { scalar } => ExportRet.Scalar { scalar }
         BirTypeNode.Struct { def } => {
-            let s = m.structs[(export_struct_row(m, def, mut idx) ?? fail export_fault(c_name, "return missing struct")).to_u64()]
+            let sat = export_struct_row(m, def, mut idx)
+                ?? fail export_fault(c_name, "return missing struct")
+            let s = m.structs[sat.to_u64()]
             if s.repr is BirRepr.TargetInt { kind, signed } { ExportRet.TargetInt { kind, signed } }
-            else if is_transparent_u64_row(m, s) { ExportRet.Handle { nullable: false } }
+            else if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
+                ExportRet.Handle { nullable: false }
+            }
             else if bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) { ExportRet.StructVal { def } }
             else { fail export_fault(c_name, "return struct must be flat @repr(C), @repr(C, union) or @repr(transparent)") }
         }

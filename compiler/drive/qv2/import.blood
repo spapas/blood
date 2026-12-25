@@ -1,4 +1,4 @@
-namespace blood.drive;
+namespace blood.drive
 
 /// The disk importer validates a rename against the last projected blob.
 /// A witnessed re-creation retires the old lineage even for identical bytes.
@@ -19,6 +19,8 @@ pub enum ImportFault {
 /// Source layout reaches none of them.
 priv const K2_STORE_LEAF: str = "k2"
 priv const K2_CACHE_LEAF: str = "k2-cache"
+/// Under `k2-cache`, one directory per cross target ([[qv2_target_cache_root]]).
+priv const K2_TARGETS_LEAF: str = "targets"
 priv const K2_BAN_EPOCH: u64 = 1u64
 
 priv fn k2_store_dir(db: str) -> str { "$db/${K2_STORE_LEAF}" }
@@ -62,6 +64,10 @@ struct ImportSites {
     reuse: Option<(blood_core.ContentDigest, Vec<blood.query.RuntimeRoot>)> = .None
     /// Payload slot `reuse` was loaded from (`Accepted` or `Staged`).
     reuse_slot: CatalogSlot = .Accepted
+    /// True when `registry` holds a filtered `V2Decl` subset (from `scoped-decls` or
+    /// `checkout_file_candidates`) rather than the full catalog, so callers skip re-caching it.
+    /// Kept `pub` because cross-namespace tests construct `ImportSites {}` directly.
+    pub registry_is_subset: bool = false
     /// Verified `b2.drive.catalog.v8` framed bytes retained when an accepting command reuses `Staged`,
     /// so publishing promotes them into `checkout.pack` without relying on `staged-checkout.pack`
     /// surviving a concurrent staged writer.
@@ -195,7 +201,7 @@ priv fn PkgMemo.number(mut memo: PkgMemo, name: str) -> u32 {
     k
 }
 
-priv fn ImportSites.context_with_origin(sites: ImportSites, name: blood_core.DefName) -> Option<(blood.diag.StoreSpanContext, ImportSiteOrigin)> {
+pub fn ImportSites.context(sites: ImportSites, name: blood_core.DefName) -> Option<blood.diag.StoreSpanContext> {
     let site = sites.names.get_view(name) ?? return .None
     let item_text = std.bytes.to_str(sites.payloads[site.text].view_of()) ?? return .None
     let smap = blood.codec.unpack<blood.ingest.SourceMap>(sites.payloads[site.map]) ?? return .None
@@ -203,14 +209,7 @@ priv fn ImportSites.context_with_origin(sites: ImportSites, name: blood_core.Def
         name: blood.declared_join(name.ns, name.label), docs: "", slots: []
         locals: smap.locals.clone(), type_params: smap.type_params.clone()
     }
-    .Some((blood.diag.StoreSpanContext { path: site.path.clone(), item_text: item_text.clone(), smap, anchor: sites.anchors.get_cloned(site.lineage), pres }, site.origin))
-}
-
-pub fn ImportSites.context(sites: ImportSites, name: blood_core.DefName) -> Option<blood.diag.StoreSpanContext> {
-    match sites.context_with_origin(name) {
-        .Some((ctx, _)) => .Some(ctx)
-        .None => .None
-    }
+    .Some(blood.diag.StoreSpanContext { path: site.path.clone(), item_text, smap, anchor: sites.anchors.get_cloned(site.lineage), pres })
 }
 
 fn restore_sites(mut sites: ImportSites, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64, packages: Map<blood.PackageId, str>) {
@@ -314,15 +313,28 @@ priv fn query_decode_form_opt(move name: blood_core.DefName, content: blood_core
     Option<blood.query.MemberInput>.Some { value: gen }
 }
 
-priv fn query_generated_content(mut cs: blood.query.QuerySession, id: blood_core.DefId, entry_idx: Option<u64>) -> Option<blood_core.DefContent> needs { std.sys.Fs } {
-    let raw = query_output_opt(mut cs, blood.query.member_product(id, .Expand), blood_core.Facet.Generated) ?? return .None
-    let content = blood_core.unpacked<blood_core.DefContent>(raw.view_of()) ?? return .None
+/// Decode one packed `.Generated` answer and return the item matching `entry_idx`.
+priv fn query_generated_content_raw(
+    raw: [u8],
+    entry_idx: Option<u64>,
+) -> Option<blood_core.DefContent> {
+    let content = blood.query.decode_answer<blood_core.DefContent>(raw) ?? return .None
     let contents = blood.query.decode_generated_contents(content) ?? return .None
     for row in move contents {
         let (idx, part) = move row
-        if idx == entry_idx { return Option<blood_core.DefContent>.Some { value: part } }
+        if idx == entry_idx { return .Some(part) }
     }
-    Option<blood_core.DefContent>.None
+    .None
+}
+
+priv fn query_generated_content(
+    mut cs: blood.query.QuerySession,
+    id: blood_core.DefId,
+    entry_idx: Option<u64>,
+) -> Option<blood_core.DefContent> needs { std.sys.Fs } {
+    let prod = blood.query.member_product(id, .Expand)
+    let raw = query_output_opt(mut cs, prod, blood_core.Facet.Generated) ?? return .None
+    query_generated_content_raw(raw.view_of(), entry_idx)
 }
 
 priv fn query_targets_to_slots(targets: Vec<blood.ingest.Target>) -> Vec<QuerySlotTarget> {
@@ -692,7 +704,7 @@ priv fn query_derive_hint(target_name: str, expand_only: bool) -> str {
 /// < `Check`/`Lower`/`Solve` < `Access`) when multiple issues share a `DefId`; only diagnostics
 /// at the winning rank populate `deep`. `Access` includes `closing` slots from
 /// `CheckCore.types.slot_lineages`. `type_mismatch` and callee-signature slot names resolve
-/// through `deep` (non-forwarded `slot_key` paths of length 2..4, each hop index `<= 255`, with a
+/// through `deep` (non-forwarded `slot_key` paths of length `2..=4`, with a
 /// `Pinned` fallback for trimmed or missing callee `row.edges`), and `origins` walks
 /// `CheckCore.types.slot_lineages` (falling back to direct expanded targets) up to 512 nodes only
 /// when `WorkerViolation` `unshared_extern` appears. `Stage.Check` hydration does not yet include
@@ -884,39 +896,89 @@ fn ItemSource.at(move s: ItemSource, request: blood.emit.SourceRequest) -> compi
     }
 }
 
-/// The one statement of an item's source coordinates. `query_source` serves live contexts
-/// from it, and `std_names` seals both lines into `std.sources`.
-fn item_source(ctx: blood.diag.StoreSpanContext) -> ItemSource {
-    let data = std.bytes.of_str(ctx.item_text)
-    let raw = data.view_of()
-    let prefix = ctx.smap.prefix_bytes.to_u64()
-    let (base_line, col) = if ctx.anchor is .Some(a) { (a.start_line, a.start_col) } else { (1u32, 1u32) }
-    let body = if prefix <= raw.len { raw[prefix..raw.len] } else { raw }
-    let traps = compiler.UnitSource {
-        file: compiler.sanitize_profile_path(ctx.path), name: ctx.pres.name.clone()
-        dir: ""
-        line: base_line
-        expr_locs: blood.emit.emit_sourcemap_expr_locs(body, ctx.smap, base_line.to_u64(), col.to_u64())
+/// The one statement of an item's source coordinates lives in `ItemSource.body`,
+/// `ItemSource.traps_for`, and `ItemSource.from_traps`, shared by `item_source`, `query_source`,
+/// and `query_unit_source_with_std`.
+priv fn ItemSource.body(raw: [u8], prefix_bytes: u32) -> [u8] from { raw } {
+    let prefix = prefix_bytes.to_u64()
+    if prefix <= raw.len() { raw[prefix..raw.len()] } else { raw }
+}
+
+priv fn ItemSource.traps_for(
+    path: str,
+    move name: str,
+    body: [u8],
+    smap: blood.ingest.SourceMap,
+    anchor: Option<blood.ingest.ItemAnchor>,
+) -> compiler.UnitSource {
+    let (base_line, col) = if anchor is .Some(a) { (a.start_line, a.start_col) } else { (1u32, 1u32) }
+    compiler.UnitSource {
+        file: compiler.sanitize_profile_path(path),
+        name,
+        dir: "",
+        line: base_line,
+        expr_locs: blood.emit.emit_sourcemap_expr_locs(body, smap, base_line.to_u64(), col.to_u64()),
     }
+}
+
+priv fn ItemSource.from_traps(
+    move traps: compiler.UnitSource,
+    body: [u8],
+    docs_len: u32,
+    move locals: Vec<str>,
+    move scopes: compiler.SourceScopes,
+    raw_layer_methods: [(str, u32, u32)],
+) -> ItemSource {
+    let base_line = traps.line
     let layer_methods: Vec<(str, u32, u32)> = []
-    for (name, offset, count) in ctx.smap.layer_methods {
+    for (name, offset, count) in raw_layer_methods {
         if offset <= std.u32.MAX - base_line { layer_methods.push((name.clone(), base_line + offset, count)) }
     }
-    ItemSource { traps, scopes: ctx.smap.scopes.clone(), locals: ctx.smap.locals.clone(), layer_methods, item_line: blood.emit.source_line(blood.emit.SourceRequest.Lines { dir: "" }, base_line, body, ctx.smap.docs_len) }
+    let item_line = blood.emit.source_line(.Lines { dir: "" }, base_line, body, docs_len)
+    ItemSource { traps, item_line, locals, scopes, layer_methods }
 }
 
-fn query_source(ctx: blood.diag.StoreSpanContext, request: blood.emit.SourceRequest) -> compiler.UnitSource {
-    ItemSource.at(item_source(ctx), request)
+/// Assemble a full `ItemSource` (both trap and line-table coordinates) from a live
+/// `StoreSpanContext` for `std_names` sealing into `std.sources` and `query_source` `.Lines`.
+priv fn item_source(ctx: blood.diag.StoreSpanContext) -> ItemSource {
+    let data = std.bytes.of_str(ctx.item_text)
+    let body = ItemSource.body(data.view_of(), ctx.smap.prefix_bytes)
+    let traps = ItemSource.traps_for(ctx.path, ctx.pres.name.clone(), body, ctx.smap, ctx.anchor)
+    ItemSource.from_traps(move traps, body, ctx.smap.docs_len, ctx.smap.locals.clone(), ctx.smap.scopes.clone(), ctx.smap.layer_methods.view_of())
 }
 
-/// The source for one link unit: fresh from the live capture, or the complete fact retained for
-/// this source request when a warm checkout reuses the accepted catalog without a context,
-/// applying `std_request` whenever the definition came from a mounted sealed `std-store`
-/// (either via `sites.library` or captured through the full importer with `ImportSiteOrigin.Mounted`).
+priv fn query_source(ctx: blood.diag.StoreSpanContext, request: blood.emit.SourceRequest) -> compiler.UnitSource {
+    match request {
+        .Traps => {
+            let data = std.bytes.of_str(ctx.item_text)
+            let body = ItemSource.body(data.view_of(), ctx.smap.prefix_bytes)
+            ItemSource.traps_for(ctx.path, ctx.pres.name.clone(), body, ctx.smap, ctx.anchor)
+        }
+        .Lines => ItemSource.at(item_source(ctx), request)
+    }
+}
+
+/// The source for one link unit: fresh from the live capture (validating UTF-8 directly over the
+/// stored payload without building a `StoreSpanContext`), or the complete fact retained for this
+/// source request when a warm checkout reuses the accepted catalog without a context, applying
+/// `std_request` whenever the definition came from a mounted sealed `std-store` (either via
+/// `sites.library` or captured through the full importer with `ImportSiteOrigin.Mounted`).
 priv fn query_unit_source_with_std(sites: ImportSites, name: blood_core.DefName, request: blood.emit.SourceRequest, std_request: blood.emit.SourceRequest) -> Option<compiler.UnitSource> {
-    if sites.context_with_origin(name) is .Some((ctx, origin)) {
-        let req = match origin { .Local => request, .Mounted => std_request }
-        return .Some(query_source(ctx, req))
+    if sites.names.get_view(name) is .Some(site) {
+        let raw = sites.payloads[site.text].view_of()
+        if std.bytes.is_valid_utf8(raw) && (try blood.codec.unpack<blood.ingest.SourceMap>(sites.payloads[site.map])).ok() is .Some(smap) {
+            let req = match site.origin { .Local => request, .Mounted => std_request }
+            let body = ItemSource.body(raw, smap.prefix_bytes)
+            let anchor = sites.anchors.get_cloned(site.lineage)
+            let traps = ItemSource.traps_for(site.path, blood.declared_join(name.ns, name.label), body, smap, anchor)
+            return .Some(match req {
+                .Traps => traps
+                .Lines => {
+                    let blood.ingest.SourceMap { docs_len, locals, scopes, layer_methods, .. } = move smap
+                    ItemSource.at(ItemSource.from_traps(move traps, body, docs_len, move locals, move scopes, layer_methods.view_of()), req)
+                }
+            })
+        }
     }
     if sites.sources.get_cloned(name) is .Some(held) { return .Some(held) }
     sites.library.source(name, std_request)
@@ -929,13 +991,45 @@ fn query_unit_source(sites: ImportSites, name: blood_core.DefName, request: bloo
 }
 
 priv struct ImportDecl {
-    name: blood_core.DefName
-    lexical: str
-    lineage: blood.ingest.Lineage
-    binding: blood.ingest.Binding
-    visibility: blood.query.Visibility
-    members: Map<str, str>
-    op_params: Vec<Vec<str>>
+    priv name: blood_core.DefName
+    priv lexical: str
+    priv lineage: blood.ingest.Lineage
+    priv binding: blood.ingest.Binding
+    priv visibility: blood.query.Visibility
+    priv batch: blood.query.FormBatch = .Ordinary
+    priv members: Map<str, str>
+    priv op_params: Vec<Vec<str>>
+}
+
+priv fn qv2_form_batch(test_paths: Set<str>, path: str) -> blood.query.FormBatch {
+    if test_paths.len() != 0 && test_paths.contains(path) { .Test } else { .Ordinary }
+}
+
+/// Subset `test_paths` to the unit paths carried by `ops` (empty without scanning when `test_paths` is empty).
+priv fn qv2_filter_test_paths(test_paths: Set<str>, ops: [blood.ingest.DeltaOp]) -> Set<str> {
+    let out = Set.new<str>()
+    if test_paths.len() == 0 { return out }
+    for op in ops {
+        if op is .Upsert { unit } && test_paths.contains(unit.path) {
+            let _ = out.insert(unit.path.clone())
+        }
+    }
+    out
+}
+
+/// Collect the paths in `ops` marked `.Test` in `units`, reusing `CheckoutUnit.is_test`.
+priv fn qv2_checkout_test_paths(units: [CheckoutUnit], ops: [blood.ingest.DeltaOp]) -> Set<str> {
+    let out = Set.new<str>()
+    if ops.len() == 0 { return out }
+    let wanted = Set.with_capacity<str>(ops.len())
+    for op in ops {
+        if op is .Upsert { unit } { let _ = wanted.insert(unit.path.clone()) }
+    }
+    if wanted.len() == 0 { return out }
+    for u in units {
+        if u.is_test && wanted.contains(u.path) { let _ = out.insert(u.path.clone()) }
+    }
+    out
 }
 
 /// One declaration's sort row (24 bytes): the first 8 bytes of its namespace and label
@@ -1214,6 +1308,7 @@ priv fn qv2_draft(d: ImportDecl, move sealed: blood.ingest.SealedDraft, cand: bl
         form: shape,
         visibility: d.visibility,
         trust: b.realm,
+        batch: d.batch,
         owner: ownership,
         targets: drafts,
         buckets,
@@ -1229,12 +1324,12 @@ priv fn qv2_draft(d: ImportDecl, move sealed: blood.ingest.SealedDraft, cand: bl
 /// Only a logical batch may leave it; a refused claim leaves the branch untouched. `packages`
 /// names the manifest each binder `PackageId` belongs to, and `registry` collects the logical
 /// declarations the host resolves roots against (`qv2_host_roots`, `qv2_runtime`).
-pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let index = blood.query.MethodIndex {}
-    import_query_batch(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None)?
+    import_query_batch(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, test_paths)?
 }
 
-fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let pkgs = delta.pkgs.clone()
 
     // ---- the branch this batch is judged against --------------------------------------------
@@ -1307,12 +1402,13 @@ fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: b
                     Option.None if pkgs.len() == 0 => memo.number("main")
                     Option.None => fail ImportFault.Malformed("no owning package for ${binding.path}")
                 }
+                let batch = qv2_form_batch(test_paths, binding.path)
                 pkg_of.push(k)
                 decls.push(ImportDecl {
                     name: blood_core.DefName { pkg: memo.names[k.to_u64()].clone(), ns: final_ns, label }, lexical,
                     lineage: binding.lineage,
                     binding,
-                    visibility, members, op_params,
+                    visibility, batch, members, op_params,
                 })
             }
         }

@@ -975,3 +975,92 @@ test "Client.Redirects is shareable across PoolTasks fork workers" {
         assert ClientStubCtrl.open_body_count() == 0u64
     }
 }
+
+/// Clock that records requested sleeps and delegates waiting to `std.tasks.sleep` so an enclosing
+/// `with_timeout` wakes the wait promptly on scope cancellation.
+priv layer RetryWakingClock: std.sys.Clock needs { MwClockCtl, std.tasks.Tasks } {
+    fn now() -> u64 { MwClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 {
+            MwClockCtl.record_sleep(d.ns.to_u64())
+            let _ = try std.tasks.sleep(d)
+        }
+    }
+}
+
+test "Client.Retry and client_open_capped send nothing in a cancelled scope" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    assert retry_test_pre_cancelled_requests(.Layer) == 0
+}
+
+test "Client.Retry stops after cancellation during retry wait on 503, 429, and Transport" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    let base_wall_ns: i64 = 1_798_113_600_000_000_000
+    let retry_at = format_date(std.time.Timestamp { ns: base_wall_ns + 3_000_000_000 })
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        retry_test_assert_wait_cancel(.Layer, [
+            (0, mw_reply_text(503, "busy"), 100, schedule.ms(100)),
+            // 429 with Retry-After delta-seconds and HTTP-date (3 s, not base_ms 10 ms).
+            (0, mw_reply_header(429, "Retry-After", "3", "slow")?, 10, schedule.secs(3)),
+            (
+                base_wall_ns, mw_reply_header(429, "Retry-After", retry_at, "slow")?,
+                10, schedule.secs(3),
+            ),
+            (0, StubReply.Err { kind: .Transport { detail: "reset" } }, 100, schedule.ms(100)),
+        ])
+    }
+}
+
+@timeout(ms: 10_000)
+test "Client.Retry under with_timeout returns promptly with a waking clock wrapper" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    let started = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        Client.Stub(ClientStubConfig.empty()), MwClockCtlMem, RetryWakingClock,
+    } {
+        ClientStubCtrl.on_get("/busy", 503, "busy")
+        let timed_out = provide { Client.Retry(retry_test_backoff(30_000)) } {
+            try {
+                let _ = with_timeout(std.time.millis(250)) {
+                    try Client.execute(ClientRequest.get("https://example.test/busy"))
+                }
+                false
+            } catch {
+                std.tasks.Timeout {} => true,
+            }
+        }
+        assert timed_out
+        // Under load, 250 ms can expire before the first attempt or sleep starts;
+        // RetryHeldClock deterministically pins request_count() == 1 and exact sleeps.
+        assert ClientStubCtrl.request_count() <= 1
+        assert ClientStubCtrl.open_body_count() == 0
+        let sleeps = MwClockCtl.sleeps()
+        assert sleeps.len() <= 1
+        if sleeps.len() == 1 { assert sleeps[0] == schedule.secs(30) }
+    }
+    let finished = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+    assert std.u64.saturating_sub(finished, started) < 10_000_000_000
+}
+
+test "Client.Retry keeps first outcome before sleep and cancels on close_body" {
+    if std.perf.steps() != 0 { return } // A scope never reads as cancelled under the VM.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        retry_test_assert_keeps_first_outcome(.Layer)?
+        // Cancellation while closing a discarded 503 body beats a deadline expired during close.
+        let config = RetryConfig.backoff(BackoffOptions {
+            attempts: 3, base_ms: 100, deadline_ms: .Some(500), jitter: false,
+        })
+        let outcome = retry_test_held_client(
+            .Layer, .CloseBody { advance_ns: schedule.secs(1) },
+            mw_reply_text(503, "busy"), move config,
+        )
+        assert retry_test_is_cancelled(outcome, "https://example.test/item")
+    }
+}
+
+test "Client.Retry still exhausts 503 and Transport inside an uncancelled scope" {
+    retry_test_assert_exhausts(.Layer)?
+}

@@ -1321,6 +1321,47 @@ mode_stage() {
         "$bdev" release-diff --check "$_upgrade_bdev" --max-bytes 4096 || die "release-diff validation failed for placeholder UPGRADE.md"
     fi
 
+    _mig_src=$_root/releases/migrations
+    if [ -e "$_mig_src" ] || [ -L "$_mig_src" ]; then
+        [ -d "$_mig_src" ] && [ ! -L "$_mig_src" ] || die "releases/migrations is not a regular directory: $_mig_src"
+        assert_no_symlink_components "$_mig_src"
+        _mig_nl=$work/mig-nl
+        rm -f -- "$_mig_nl"
+        find "$_mig_src" -exec sh -c '
+            flag=$1; nl=$2; cr=$3; shift 3
+            for p in "$@"; do
+                case $p in
+                    *"$nl"*|*"$cr"*) : > "$flag"; exit 0 ;;
+                esac
+            done
+        ' sh "$_mig_nl" "$nl" "$cr" {} + || die "find failed"
+        [ ! -e "$_mig_nl" ] || die "refusing newline or carriage return in releases/migrations entry name"
+        find "$_mig_src" -print > "$work/mig-raw" || die "find failed"
+        LC_ALL=C sort < "$work/mig-raw" > "$work/mig-entries" || die "sort failed"
+        while IFS= read -r _mp || [ -n "$_mp" ]; do
+            if [ "$_mp" = "$_mig_src" ]; then continue; fi
+            case $_mp in
+                "$_mig_src"/*) _mname=${_mp#"$_mig_src"/} ;;
+                *) die "unexpected path outside releases/migrations: $_mp" ;;
+            esac
+            [ -f "$_mp" ] && [ ! -L "$_mp" ] || die "release migration is not a regular file: $_mp"
+            case $_mname in
+                */*) die "unexpected nested entry under releases/migrations: $_mname" ;;
+                to-*.blood)
+                    _mver=${_mname#to-}
+                    _mver=${_mver%.blood}
+                    is_version "$_mver" || die "invalid release migration filename (expected to-X.Y.Z.blood): $_mname"
+                    ;;
+                *) die "unexpected file under releases/migrations (expected to-X.Y.Z.blood): $_mname" ;;
+            esac
+            [ -s "$_mp" ] || die "release migration is empty: $_mp"
+            file_has_no_nul "$_mp" || die "release migration contains NUL bytes: $_mp"
+            _mp_bdev=$(to_bdev_path "$_mp") || die "cannot convert path for bdev"
+            "$bdev" release-diff --check "$_mp_bdev" --max-bytes 16777216 || die "leak check failed for $_mp"
+            copy_file_atomic "$_mp" "$share_out/migrations/$_mname"
+        done < "$work/mig-entries"
+    fi
+
     _api_diff=$share_out/migrations/api-diff.txt
     _made_diff=0
     if [ -n "$_prev_dir" ]; then

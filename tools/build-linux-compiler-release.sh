@@ -46,7 +46,8 @@
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
 #   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
 #                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
-#   SOURCE_DATE_EPOCH  mtime of every file (default: 0).
+#   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
+#                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
 #
 # Zero Python. POSIX sh.
 set -eu
@@ -154,6 +155,15 @@ case $require_upgrade in
     0 | 1) ;;
     *) die "BLOOD_REQUIRE_UPGRADE must be '0' or '1': '$require_upgrade'" ;;
 esac
+epoch=${SOURCE_DATE_EPOCH:-0}
+case $epoch in
+    0) ;;
+    '' | 0* | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a canonical non-negative integer (no leading zeros): '$epoch'" ;;
+esac
+# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching stage-compiler-share.sh.
+if [ "${#epoch}" -gt 10 ] || ! awk -v e="$epoch" 'BEGIN { exit (e + 0 <= 8589934591) ? 0 : 1 }'; then
+    die "SOURCE_DATE_EPOCH must be at most 8589934591 (ustar mtime limit): '$epoch'"
+fi
 nl='
 '
 cr=$(printf '\r')
@@ -469,10 +479,6 @@ case $jobs in
     '' | *[!0-9]*) die "BLOOD_JOBS must be a positive integer: '$jobs'" ;;
 esac
 [ "$jobs" -ge 1 ] || die "BLOOD_JOBS must be a positive integer: '$jobs'"
-epoch=${SOURCE_DATE_EPOCH:-0}
-case $epoch in
-    '' | *[!0-9]*) die "SOURCE_DATE_EPOCH must be an integer: '$epoch'" ;;
-esac
 
 mkdir -p "$out" || die "cannot create output directory: $out"
 out=$(CDPATH='' cd "$out" && pwd) || die "cannot enter output directory: $out"
@@ -596,7 +602,7 @@ if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
 if [ "$shared" = 1 ]; then
-  # Transient in-process native comptime shared libraries run on the builder host and have no
+  # Shared libraries linked on the builder host have no
   # .note.ABI-tag for the executable ISA linker script.
   exec "$real" "$@"
 fi
@@ -640,18 +646,15 @@ WRAPPER
 chmod 0755 "$wrapper"
 
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE BLOOD_COMPTIME_NATIVE BLOOD_COMPTIME_DIFF BLOOD_COMPTIME_OPT 2>/dev/null || true
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
+unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
 export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
 export BLOOD_CPU="$blood_cpu" BLOOD_NO_RELR=1 BLOOD_DIRECT_LD=0
-if [ "$cross" = 1 ]; then
-    # Keep host comptime on the BIR VM so the host compiler never invokes the cross BLOOD_CC wrapper for host code.
-    export BLOOD_COMPTIME_NATIVE=0
-fi
 
 run_target() {
     if [ "$cross" = 1 ]; then

@@ -60,6 +60,10 @@ priv struct Scope {
     priv tracking: bool = false,
     priv resolved: Vec<BoundUse> = [],
     priv fts_plans: Vec<FtsSourcePlan> = [],
+    priv schema_trust: SchemaTrust = .Trusted,
+    priv trust_check: TrustCheck = .Enforce,
+    priv saw_untrusted: bool = false,
+    priv trust_rejected: bool = false,
     priv hash_key: std.crypto.SipKey,
 }
 
@@ -100,10 +104,29 @@ priv fn store_table(mut env: Scope, move rel: Relation) -> u64 fails { Error } {
     id
 }
 
+/// Promote integral values to `REAL` in materialized derived, CTE, and view
+/// columns carrying `REAL` affinity, matching SQLite's `OP_RealAffinity` when
+/// reading a subquery or view without altering top-level or scalar compounds.
+priv fn apply_relation_real_affinity(mut rel: Relation) {
+    let has_real = for c in rel.cols {
+        if c.affinity is .Real { break true }
+    } else { false }
+    if !has_real { return }
+    for row in mut rel.rows {
+        let n = std.num.min(row.vals.len(), rel.cols.len())
+        for k in 0..n {
+            if rel.cols[k].affinity is .Real && row.vals[k] is .Int(v) {
+                row.vals[k] = .Real(v.to_f64())
+            }
+        }
+    }
+}
+
 priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q: Query) -> Relation needs { std.sys.Fs } fails { Error } {
     let rel: Relation = relation()
     let sink = Output.memory()
     let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth }, mut rel, mut sink)?
+    apply_relation_real_affinity(mut rel)
     rel
 }
 
@@ -137,6 +160,7 @@ priv struct SpecScopeSnapshot {
     priv view_stack_len: u64,
     priv retained: u64,
     priv statements: u64,
+    priv trust_rejected: bool,
 }
 
 priv fn save_spec_scope(env: Scope) -> SpecScopeSnapshot {
@@ -158,6 +182,7 @@ priv fn save_spec_scope(env: Scope) -> SpecScopeSnapshot {
         view_stack_len: env.view_stack.len(),
         retained: env.retained,
         statements: env.statements,
+        trust_rejected: env.trust_rejected,
     }
 }
 
@@ -181,6 +206,7 @@ priv fn restore_spec_scope(mut env: Scope, snap: SpecScopeSnapshot) {
     charge_spec_work(mut env, used_stmts)
     env.retained = snap.retained
     env.statements = snap.statements
+    env.trust_rejected = snap.trust_rejected
 }
 
 priv fn charge_spec_work(mut env: Scope, delta: u64) {
@@ -408,6 +434,16 @@ priv fn prepare_nested(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, de
     prepare_nested_mode(mut p, mut q, s, mut env, depth, false)?
 }
 
+/// Propagate a nested subquery's outer-column usage onto `q` and its `Subquery` slot.
+priv fn record_sub_outer(mut q: Query, i: u64, min_non_trig: u32, min_outer: u32) {
+    if min_non_trig != std.u32.MAX {
+        if min_non_trig < q.min_non_trig_depth { q.min_non_trig_depth = min_non_trig }
+        q.subqueries[i].scope_ref = .Outer
+    }
+    q.uses_outer = true
+    if min_outer < q.min_outer_depth { q.min_outer_depth = min_outer }
+}
+
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.subqueries.len() {
         let pre_snap = save_nested_scope(env)
@@ -518,6 +554,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let after_with: bool = q.subqueries[i].after_with
         let had_ctes: bool = child.ctes.len() > 0
         let saved_desc: bool = env.describe_only
+        let saved_orefs: u64 = env.outer_refs.len()
         let saved_nvm: bool = env.no_values_merge
         let saved_floor: u64 = env.cte_cache_floor
         let saved_stmts: u64 = env.statements
@@ -535,32 +572,42 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             }
         }
         if after_with { env.no_values_merge = true }
+        let saved_used = env.used_outer
+        let saved_min_nt = env.min_non_trig_depth
+        let saved_min_d = env.min_outer_depth
+        env.used_outer = false
+        env.min_non_trig_depth = std.u32.MAX
+        env.min_outer_depth = std.u32.MAX
         let rel: Relation = relation()
         let sink = Output.memory()
         let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)? }
+        let run_used_outer = child.uses_outer || env.used_outer
+        let run_min_nt = std.num.min(child.min_non_trig_depth, env.min_non_trig_depth)
+        let run_min_d = std.num.min(child.min_outer_depth, env.min_outer_depth)
+        env.used_outer = saved_used || env.used_outer
+        env.min_non_trig_depth = std.num.min(saved_min_nt, env.min_non_trig_depth)
+        env.min_outer_depth = std.num.min(saved_min_d, env.min_outer_depth)
         child.outer = .None
         child.outer_extra = []
         env.retained -= outer_charge
         outer_charge = 0
         env.describe_only = saved_desc
+        if !saved_desc { truncate_outer_refs(mut env, saved_orefs) }
         env.no_values_merge = saved_nvm
         env.cte_cache_floor = saved_floor
         match run_res {
             .Ok(sub_out) => {
                 if sub_out.used_outer {
-                    if sub_out.used_non_trig_outer {
-                        if outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
-                            restore_spec_pending(mut env, spec_pending.view_of())
-                            if allow_per_row {
-                                defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
-                                continue
-                            }
-                            fail Error.Unsupported
+                    if sub_out.used_non_trig_outer &&
+                        outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
+                        restore_spec_pending(mut env, spec_pending.view_of())
+                        if allow_per_row {
+                            defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+                            continue
                         }
-                        if child.min_non_trig_depth < q.min_non_trig_depth { q.min_non_trig_depth = child.min_non_trig_depth }
+                        fail Error.Unsupported
                     }
-                    q.uses_outer = true
-                    if child.min_outer_depth < q.min_outer_depth { q.min_outer_depth = child.min_outer_depth }
+                    record_sub_outer(mut q, i, child.min_non_trig_depth, child.min_outer_depth)
                 }
             }
             .Err(Error.NotFound) => {
@@ -574,7 +621,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             }
             .Err(err) => {
                 restore_spec_pending(mut env, spec_pending.view_of())
-                if outer && kind is .Membership && !saved_desc && !(env.pass is .Describe) &&
+                if !env.trust_rejected && outer && kind is .Membership && !saved_desc && !(env.pass is .Describe) &&
                     is_deferrable_sub_err(err) {
                     fail Error.Unsupported
                 }
@@ -585,7 +632,10 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 // still fail eagerly and output width/affinity are preserved.
                 let try_per_row_desc: bool = allow_per_row && !has_outer_ref && !(env.pass is .Describe)
                 let need_defer_desc: bool = can_defer_err && (rel.cols.len() == 0 || (had_ctes && !(env.pass is .Execute)))
-                if !saved_desc && is_deferrable_sub_err(err) && (need_defer_desc || try_per_row_desc) {
+                let defer_used_outer = run_used_outer
+                let defer_min_nt = run_min_nt
+                let defer_min_d = run_min_d
+                if !env.trust_rejected && !saved_desc && is_deferrable_sub_err(err) && (need_defer_desc || try_per_row_desc) {
                     if spec_work_exhausted(env) { fail Error.ResourceLimit }
                     let saved_track: bool = env.tracking
                     let saved_orefs_d: u64 = env.outer_refs.len()
@@ -612,7 +662,11 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                             dchild.outer_extra = move ce
                             d_charge = ob
                         }
-                        run_query(mut p, mut dchild, s, mut env, Run { destination: .Typed, depth, exists_only }, mut drel, mut dsink)?
+                        let dout = run_query(
+                            mut p, mut dchild, s, mut env,
+                            Run { destination: .Typed, depth, exists_only }, mut drel, mut dsink,
+                        )?
+                        (dout, dchild.min_non_trig_depth, dchild.min_outer_depth)
                     }
                     if saved_td_err is .Some(st) { restore_temp_desc(mut env, move st) }
                     env.describe_only = saved_desc
@@ -620,7 +674,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                     env.cte_cache_floor = saved_floor
                     env.tracking = saved_track
                     let retry_shadowed: bool = try_per_row_desc && match dres {
-                        .Ok(sub_out) => sub_out.used_outer && sub_out.used_non_trig_outer &&
+                        .Ok((sub_out, _, _)) => sub_out.used_outer && sub_out.used_non_trig_outer &&
                             outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth),
                         _ => false,
                     }
@@ -638,15 +692,25 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                     env.used_nondet = saved_nondet_d
                     env.min_non_trig_depth = saved_min_nt_d
                     env.min_outer_depth = saved_min_d_d
-                    if need_defer_desc {
-                        if dres is .Ok {
-                            rel = move drel
-                        } else if dres is .Err(derr) {
-                            fail derr
+                    if dres is .Ok((dout, d_min_nt, d_min_d)) {
+                        if dout.used_outer {
+                            defer_used_outer = true
+                            defer_min_nt = std.num.min(defer_min_nt, d_min_nt)
+                            defer_min_d = std.num.min(defer_min_d, d_min_d)
                         }
+                        if need_defer_desc { rel = move drel }
+                    } else if need_defer_desc && dres is .Err(derr) {
+                        fail derr
                     }
                 }
-                if can_defer_err && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
+                if !env.trust_rejected && can_defer_err && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
+                    if defer_used_outer {
+                        if defer_min_nt != std.u32.MAX &&
+                            outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
+                            fail Error.Unsupported
+                        }
+                        record_sub_outer(mut q, i, defer_min_nt, defer_min_d)
+                    }
                     let sub_meta = q.subqueries[i]
                     if sub_meta.row_pair == 1 {
                         let sid: u32 = q.sets.len().to_u32()
@@ -1107,6 +1171,8 @@ priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, d
             q.sources[i].is_main_table = is_main
             sid
         }
+        // Only base tables have a scan pending here. Materialization replaces the relation.
+        q.sources[i].is_base_table = env.tables[id].outer is .Some(_)
         if q.arms.len() == 0 {
             for has_ep in env.tables[id].in_agg_ep {
                 if has_ep { fail Error.Unsupported }

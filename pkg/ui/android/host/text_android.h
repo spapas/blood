@@ -1,9 +1,9 @@
-// C23 Android JNI text measurement, font metrics, and alpha rasterization backend.
+// C23 Android JNI text measurement, font metrics, and color rasterization backend.
 //
 // Targets Android API 28+ using `android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`
 // over JNI (backed by Minikin/HarfBuzz/Skia). No `-ljnigraphics` link dependency is
-// required; rasterized bitmaps are allocated as `ARGB_8888` and read back in fixed
-// chunks via `Bitmap.getPixels` to extract tightly packed R8 alpha coverage.
+// required; rasterized bitmaps are allocated as `ARGB_8888` and read back
+// via `Bitmap.getPixels` as straight sRGB pixels.
 //
 // Threading, lifetime, and JNI exception contract:
 // - All operations on a `BloodAndroidText` handle are thread-safe (serialized by an
@@ -46,12 +46,21 @@ typedef struct BloodAndroidTextBitmap {
     int32_t offset_x;    // Horizontal bearing from pen origin x=0 to left edge (px; may be < 0).
     int32_t baseline_y;  // Distance from top edge y=0 down to baseline (px; >= 0).
     float advance_dp;    // Horizontal advance in logical dp.
-    uint8_t *alpha;      // Tightly packed `width * height` R8 coverage (0..255).
+    uint32_t *argb;      // Android Color ints (straight sRGB, AARRGGBB).
+    uint8_t *alpha;      // Plain text uses only this mask; exactly one pointer is set.
 } BloodAndroidTextBitmap;
+
+// Bind before rendering. Resolve fonts on the host UI thread. A native editor
+// may borrow the same global Typeface until fonts_close; NULL means use its
+// ordinary system face. Never delete the returned reference.
+struct BloodAndroidFonts;
+void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts);
+jobject blood_android_typeface(JNIEnv *env, struct BloodAndroidFonts *fonts, uint32_t face);
 
 // Create a text backend bound to `vm` (API 28+). Caches class, method, field, and
 // default typeface references. Returns `NULL` on failure or pending JNI exception.
 BLOOD_ANDROID_EXPORT BloodAndroidText *blood_android_text_create(JavaVM *vm);
+BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded);
 
 // Release all cached JNI global references, synchronization state, and memory for `t`.
 // Must only be called while `vm` is attachable (or from an already-attached thread)
@@ -81,8 +90,10 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_font_metrics(
     uint32_t face,
     float out[4]);
 
+// `ink` is opaque Android Color. Use the actual foreground for Android coverage,
+// or probe with white to share a mask across colors in the linear renderer.
 // Rasterize UTF-8 `text` at `size_pt * scale` physical pixels into `out` (zeroed on
-// entry). On success returns `true` and transfers ownership of `out->alpha` to the
+// entry). On success returns `true` and transfers ownership of the pixels to the
 // caller until `blood_android_text_free_bitmap` is called.
 BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize(
     BloodAndroidText *t,
@@ -93,9 +104,29 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize(
     const uint8_t *family,
     uint64_t family_len,
     float scale,
+    uint32_t ink,
     BloodAndroidTextBitmap *out);
 
-// Free `bmp->alpha` and zero `*bmp`. Safe to call with `NULL` or an empty bitmap.
+// Like `blood_android_text_rasterize`, shaping with the BCP-47 `locale` tag
+// (e.g. "ja", "zh-Hans") via `Paint.setTextLocales` when `locale_len > 0`.
+// When `locale_len == 0`, uses the default `LocaleList` with zero extra JNI
+// calls while `Paint` is already at default. Returns `false` if `locale_len > 0`
+// and `locale == NULL`.
+BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize_locale(
+    BloodAndroidText *t,
+    const uint8_t *text,
+    uint64_t text_len,
+    float size_pt,
+    uint32_t face,
+    const uint8_t *family,
+    uint64_t family_len,
+    const uint8_t *locale,
+    uint64_t locale_len,
+    float scale,
+    uint32_t ink,
+    BloodAndroidTextBitmap *out);
+
+// Free the pixels and zero `*bmp`. Safe to call with `NULL` or an empty bitmap.
 BLOOD_ANDROID_EXPORT void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp);
 
 #ifdef __cplusplus
