@@ -68,15 +68,15 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `f1ec247a` Run stdio programs in standalone Win64 PE
 - `af47fd7c` Grow Win64 buffers for any element size
 - `8440c05b` Support fallible main in standalone Win64 PE
-- Lower Win64 `std.rt` string reserve helpers inline
+- `9d9c8328` Lower Win64 `std.rt` string reserve helpers inline
 
-Verified manually without `LLVM-C.dll` (renamed): string interpolation, `str.push`/`show`,
-`std.text.trim`/`contains`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`,
-`std.sys.SystemStdio` output, simple `main() -> u8` programs, and the existing `hello` project
-(fallible `main` with `needs Stdio` and `fails IoError`, prints and exits 0). Fallible stub
-failure paths exit 1; fallible `main() -> u8` returns its Ok exit code. String builders exercise
-`with_capacity`, `reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static
-origins.
+Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
+`f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `Bytes.to_str`/`into_str`,
+`Vec<u8/u16/u64/bool/str/Big>`, `std.sys.SystemStdio` output, simple `main() -> u8` programs, and
+the existing `hello` project (fallible `main` with `needs Stdio` and `fails IoError`, prints and
+exits 0). Fallible stub failure paths exit 1; fallible `main() -> u8` returns its Ok exit code.
+String builders exercise `with_capacity`, `reserve`, `push_utf8`, `clear`, and `zeroize` with
+heap, SSO, and static origins.
 
 ## Open work
 
