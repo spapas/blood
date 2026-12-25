@@ -1,0 +1,90 @@
+# Standalone Win64 backend (fork work log)
+
+Goal: build and run Blood programs on Windows x86-64 without Visual Studio Build Tools, an
+SDK, Clang, LLVM-C.dll, or an external linker.
+
+## Current design
+
+- `compiler/asm/native` lowers direct BIR to native x64 machine code. Fastcc follows the Win64
+  ABI: four positional GP/XMM slots, 32-byte shadow space, stack arguments after the slots, one
+  to three words returned in `rax, rdx, rcx`, and larger results through a hidden `sret` pointer
+  in `rcx`. C calls use the Win64 C ABI and generated `jmp [rip+IAT]` thunks for `.System`
+  imports.
+- Standalone Windows executables are native `DevUnit`s packed directly into PE32+ images by
+  `compiler/dev_x64/pe.blood` and `pkg/binfmt`. There is no COFF link step on this path. The COFF
+  object writer and native linker remain available for `--emit obj` and Linux probes.
+- `compiler/emit/dev/x64.blood` accepts standalone output only when the graph has no companion
+  units, uses only supported type glue, and the entry function is a simple `main` (`()` or `u8`,
+  no parameters/caller site) or a Windows fallible `main` (unit or `u8` Ok result) whose Result
+  ABI is scalar, word-pair, or sret (alignment <= 16, size <= 64 KiB). The fallible entry ABI
+  rides in a reserved `__blood_entry_abi` const so warm snapshots invalidate with the consts;
+  the PE entry stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok, loads the
+  `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure.
+- Runtime state needs no external provider module.
+- Runtime helpers are staged through SysV-style `.A0..A5` lanes. On Win64 `call_sym` remaps them
+  into Win64 argument registers and stack slots. The callee-saved GP mask includes `rdi`/`rsi`;
+  FP allocation is limited to volatile `xmm2..xmm5`.
+- On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
+  `std.rt.win_opt_ptr*` and `std.rt.win_u32_out*` helpers. `std.rt` stays optimized for the
+  `qfnthunk_*` glue.
+- The PE image has four sections: `.text`, `.rdata`, `.data`, `.idata`. Writable runtime state
+  lives in `.data`:
+  - TLS block at offset 64 (512 bytes), initialized with `TLS_FLAG_EXT_512`
+  - `RtRoot` at offset 576
+  - `tid` at offset 1600 (`standalone_state_bytes() == 1616`)
+  - runtime state cells for heap/copy/step/arena counters via address getter stubs
+- Standalone stubs:
+  - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`) and `__blood_blame` are no-ops
+  - `std.rt.block_token_none` and `std.rt.enter_blocking` return zero tokens
+  - `std.rt.exit_blocking` returns
+  - synthetic aligned zero blob `__blood_buf_empty`
+- Native string and buffer lowering:
+  - UTF-8 validation inline (RFC 3629)
+  - owned string copy, borrowed slices, characters, concatenation, pushes, interpolation
+  - guarded heap allocation/growth for any element size using constant division for
+    non-power-of-two strides; supports `Vec<str>` and 24-byte structs
+  - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str` work standalone when their
+    budgeted runtime state is available
+
+## Completed commits
+
+- `86bcc98b` Publish standalone Win64 PE images
+- `21f8ffdc` Resolve system imports in standalone PE images
+- `702dbe7a` Stub static Win64 type glue in standalone PE
+- `fe080439` Remap Win64 C helper call arguments
+- `6621e3b9` Lower Win64 string slices natively
+- `61f4fea4` Lower Win64 string pushes natively
+- `b5b629cd` Lower Win64 string constructors natively
+- `6aff92af` Grow Win64 buffers without runtime helpers
+- `49353122` Lower std units and byte growth on Win64
+- `192de2a9` Lower Win64 buffer growth for item sizes
+- `83d2ed6c` Validate UTF-8 and seed empty buffers on Win64
+- `3f4cd9d0` Add runtime state cells to standalone Win64 PE
+- `f1ec247a` Run stdio programs in standalone Win64 PE
+- `af47fd7c` Grow Win64 buffers for any element size
+
+Verified manually without `LLVM-C.dll` (renamed): string interpolation, `str.push`/`show`,
+`std.text.trim`/`contains`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`,
+`std.sys.SystemStdio` output, simple `main() -> u8` programs, and the existing `hello` project
+(fallible `main` with `needs Stdio` and `fails IoError`, prints and exits 0). Fallible stub
+failure paths exit 1; fallible `main() -> u8` returns its Ok exit code.
+
+## Open work
+
+1. Native lowering or stubs for `std.rt` helpers: `str_reserve`, `str_with_capacity`,
+   `str_clear`, `str_zeroize`, arena/free helpers, and allocator accounting.
+2. Run `blood test` batches without LLVM (test dispatch entry path).
+3. Proper deallocation/retain/copy semantics and arena teardown (current stubs leak and do not
+   update counters).
+4. Remaining type glue families: drop/dispose slices, closures, disposed cells, aligned buffers
+   with alignment above 16 bytes.
+5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
+6. Fallible `main` failure reporting: standalone currently exits 1 without printing the error.
+
+## Checks
+
+- Linux Docker: `blood check` and `blood test` for `compiler/asm/obj_coff64_tests.blood` (and
+  changed compiler test files), using a fresh DB and `BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0`.
+- Windows: `F:\blood-work\dist-b2\bin\blood.exe --db <fresh> test compiler\asm\obj_coff64_tests.blood`.
+- Rebuild B2 compiler and std-store after compiler source changes (see session workflow).
+- Run `hello` test/build/run, including with `LLVM-C.dll` renamed for standalone verification.

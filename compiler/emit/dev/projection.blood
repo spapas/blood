@@ -14,6 +14,50 @@ priv struct DevClosure {
     priv simple_main: bool = false
     priv simple_main_ret_u8: bool = false
     priv simple_main_no_site: bool = false
+    priv standalone_entry: Option<blood.dev_x64.StandaloneEntryAbi> = Option.None
+    priv standalone_main_ok: bool = false
+}
+
+priv fn dev_tag_width(scalar: compiler.BirScalar) -> Option<u8> {
+    if scalar is compiler.BirScalar.U8 { return .Some(1u8) }
+    if scalar is compiler.BirScalar.U16 { return .Some(2u8) }
+    if scalar is compiler.BirScalar.U32 { return .Some(4u8) }
+    .None
+}
+
+/// Standalone PE entry ABI for a fallible `main`, or `None` when the result is unsupported.
+priv fn dev_fallible_entry_abi(m: compiler.BirModule, f: compiler.BirFunction) -> Option<blood.dev_x64.StandaloneEntryAbi> fails { EmitFault } {
+    let Option.Some(fen) = f.fails.clone() else { return Option.None }
+    if fen.variants.len() < 2u64 || fen.variants[0].fields.len() == 0u64 { return Option.None }
+    let ok_ty = fen.variants[0].fields[0].ty
+    if ok_ty.to_u64() >= m.types.len() { return Option.None }
+    let ok_u8 = match m.types[ok_ty.to_u64()] {
+        .Unit => false
+        .Scalar { scalar } => if scalar is compiler.BirScalar.U8 { true } else { return Option.None }
+        _ => return Option.None
+    }
+    let result = try { compiler.entry_result_abi(m, f.def)? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "entry", reason }
+    }
+    match result {
+        compiler.EntryTestResult.FallibleScalar { tag } => {
+            if ok_u8 { return Option.None }
+            let w = dev_tag_width(tag) ?? return Option.None
+            Option.Some(blood.dev_x64.StandaloneEntryAbi { kind: .FallibleScalar, tag_width: w })
+        }
+        compiler.EntryTestResult.FallibleCoerced { tag, ok_offset, .. } => {
+            let w = dev_tag_width(tag) ?? return Option.None
+            if ok_u8 && ok_offset >= 16u64 { return Option.None }
+            Option.Some(blood.dev_x64.StandaloneEntryAbi { kind: .FallibleCoerced, ok_u8, tag_width: w, ok_offset, size: 16u64, align: 8u64 })
+        }
+        compiler.EntryTestResult.FallibleSret { tag, size, align, ok_offset, .. } => {
+            let w = dev_tag_width(tag) ?? return Option.None
+            if size == 0u64 || size > 65536u64 || align == 0u64 || align > 16u64 { return Option.None }
+            if ok_u8 && ok_offset >= size { return Option.None }
+            Option.Some(blood.dev_x64.StandaloneEntryAbi { kind: .FallibleSret, ok_u8, tag_width: w, ok_offset, size, align })
+        }
+        _ => Option.None
+    }
 }
 
 priv const DEV_VERIFIED_UNIT_DOMAIN: str = "b2.emit.dev-verified-unit.v1"
@@ -141,6 +185,7 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
     }
     let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
     for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+    let is_windows = compiler.target_from_triple(prog.target) is .Some(.X86_64Windows)
     // link_bir_named moves the entry to slot zero and preserves all other
     // rows in order. Ownership and the relocation frame must agree per row.
     let vbuf: Vec<u8> = []
@@ -152,17 +197,21 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
             let label = check.owner.get(unit.id) ?? ""
             fail EmitFault.BodyGap { item: label, reason: "missing solved function frame" }
         }
-        if i == 0 && abi is .Program && f.params.len() == 0u64 && f.fails is .None && f.return_type.to_u64() < m.types.len() {
-            match m.types[f.return_type.to_u64()] {
-                .Unit => {
-                    check.simple_main = true
-                    check.simple_main_ret_u8 = false
+        if i == 0 && abi is .Program && f.params.len() == 0u64 {
+            if f.fails is .None && f.return_type.to_u64() < m.types.len() {
+                match m.types[f.return_type.to_u64()] {
+                    .Unit => {
+                        check.simple_main = true
+                        check.simple_main_ret_u8 = false
+                    }
+                    .Scalar { scalar: .U8 } => {
+                        check.simple_main = true
+                        check.simple_main_ret_u8 = true
+                    }
+                    _ => ()
                 }
-                .Scalar { scalar: .U8 } => {
-                    check.simple_main = true
-                    check.simple_main_ret_u8 = true
-                }
-                _ => ()
+            } else if f.fails is .Some && is_windows {
+                check.standalone_entry = dev_fallible_entry_abi(m, f)?
             }
         }
         if dev_route_gap(f) is .Some(why) {
@@ -177,10 +226,14 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
             let _ = check.verified.insert(unit.content, dev_verified_unit_digest_into(unit.id, unit.content, unit.unit.unit, unit.unit.refs, refs, mut vbuf))
         }
     }
-    if check.simple_main {
+    if check.simple_main || check.standalone_entry is .Some {
         let rc_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
         let rc = emit_resolve_callee_with(prog, first, const_by_hash, mut rc_cache)?
-        check.simple_main_no_site = !rc.abi.caller_site && rc.abi.params.len() == 0u64 && rc.failure is .None
+        let callable = !rc.abi.caller_site && rc.abi.params.len() == 0u64
+        check.standalone_main_ok = callable
+        if check.simple_main {
+            check.simple_main_no_site = callable && rc.failure is .None
+        }
     }
     check
 }
@@ -995,7 +1048,7 @@ priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSe
     let native = std.rt.monotonic_ns()
     let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
     if units.objects.len() == 0 { fail blood.dev.Fallback { reason: "no direct functions: $extra" } }
-    let consts = match x64_standalone_check(prep.prog, inp, units, prep.checked.simple_main) {
+    let consts = match x64_standalone_check(prep.prog, inp, units, prep.checked) {
         .Ok(blobs) => blobs
         .Err(why) => return .Declined { reason: "standalone x64: $why", reused: .Some((ctx, inp, units, lower, native)) }
     }
