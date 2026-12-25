@@ -34,7 +34,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - `tid` at offset 1600 (`standalone_state_bytes() == 1616`)
   - runtime state cells for heap/copy/step/arena counters via address getter stubs
 - Standalone stubs:
-  - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`) and `__blood_blame` are no-ops
+  - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
+    `dispose_cell_t`) and `__blood_blame` are no-ops
   - `std.rt.block_token_none` and `std.rt.enter_blocking` return zero tokens
   - `std.rt.exit_blocking` returns
   - synthetic aligned zero blob `__blood_buf_empty`
@@ -69,14 +70,16 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `af47fd7c` Grow Win64 buffers for any element size
 - `8440c05b` Support fallible main in standalone Win64 PE
 - `9d9c8328` Lower Win64 `std.rt` string reserve helpers inline
+- Accept `dispose_t` / `dispose_cell_t` static glue stubs in standalone PE
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
-`f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `Bytes.to_str`/`into_str`,
-`Vec<u8/u16/u64/bool/str/Big>`, `std.sys.SystemStdio` output, simple `main() -> u8` programs, and
-the existing `hello` project (fallible `main` with `needs Stdio` and `fails IoError`, prints and
-exits 0). Fallible stub failure paths exit 1; fallible `main() -> u8` returns its Ok exit code.
-String builders exercise `with_capacity`, `reserve`, `push_utf8`, `clear`, and `zeroize` with
-heap, SSO, and static origins.
+`f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
+`repeat`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`, `Map<str, u64>`,
+`std.json.decode<std.json.Value>` / `std.json.encode`, `std.sys.SystemStdio` output, simple
+`main() -> u8` programs, and the existing `hello` project (fallible `main` with `needs Stdio` and
+`fails IoError`, prints and exits 0). Fallible stub failure paths exit 1; fallible `main() -> u8`
+returns its Ok exit code. String builders exercise `with_capacity`, `reserve`, `push_utf8`,
+`clear`, and `zeroize` with heap, SSO, and static origins.
 
 ## Open work
 
