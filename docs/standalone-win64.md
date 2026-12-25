@@ -28,9 +28,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
   the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
-  plus clock, wipe, and argument helpers (`crypto_volatile_zero_vec_u8`, `monotonic_ns`,
-  `wall_ns`, `arg_at`, and their argument/env internals). `std.rt` otherwise stays optimized for
-  the `qfnthunk_*` glue that still needs LLVM.
+  plus clock, wipe, mutex, TLS, `divmod_u128`, and argument helpers. Only units reachable from the
+  entry through direct bodies are lowered; other `std.rt` units stay boundaries, so unreachable
+  `std.tasks` helpers pulled into the closed graph by a provider body do not enter the direct cut
+  and do not require their provider symbols. `std.rt` otherwise stays optimized for the
+  `qfnthunk_*` glue that still needs LLVM.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
   captured non-forwarding closures without `requires` or task-packet shape emit local native
   `qfnthunk_*` adapters. Requires checks, failing-forwarding closures, and task packets keep using
@@ -52,16 +54,18 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Standalone stubs:
   - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
-  - `std.rt.block_token_none`, `std.rt.enter_blocking`, and `std.rt.win_closesocket`
-    return zero tokens
-  - `std.rt.exit_blocking`, `blood_dev_arena_restore`,
-    `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
+  - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
+    `std.rt.pool_host_wait_slice_ns`, `std.rt.lockdep_*`, and `std.rt.win_closesocket` return
+    zero tokens
+  - `std.rt.exit_blocking`, `std.rt.pool_block_hint`, `std.rt.poll_cancel_wake`,
+    `blood_dev_arena_restore`, `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
   - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
     calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
   - synthetic aligned zero blob `__blood_buf_empty`
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
   `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, treats futex park/wake calls as
   single-threaded no-ops, and computes `std.rt.root_at` from `blood_dev_rt_root_address`.
+  `std.rt.cpu_count` calls `GetActiveProcessorCount(0xffff)` and falls back to `1`.
   `std.rt.win_fls_io_event` and `win_fls_waitable_timer` cache handles in state slots 18/19 via
   `CreateEventW` / `CreateWaitableTimerExW`, and `win_fls_discard_timer` closes and clears the
   timer handle.
@@ -115,6 +119,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `8387bdba` Decline native crypto intrinsics on Win64
 - `13c2f56c` Lower CRC-32 updates natively on Win64
 - `872cde06` Implement FLS event and timer cache on Win64
+- `47a001f3` Support standalone Win64 time sleep
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -123,8 +128,8 @@ Verified manually without `LLVM-C.dll` (renamed): string interpolation (includin
 `main() -> u8` programs, captured `u64`/`bool` closure probes, `std.sys.Fs.exists`/`stat`/
 `write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree` and descriptor
 I/O via `Fs.open`/`write_all`/`sync`/`read_at`/`write_at`/`truncate`/`close`, captured
-`std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting,
-`std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.crypto.sha512`, `std.crypto.sha1`,
+`std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting and
+`std.time.sleep(50ms)` timing through the `Clock.Live` waitable timer, `std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.crypto.sha512`, `std.crypto.sha1`,
 `std.crypto.aes_gcm_seal`/`aes_gcm_open`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
 `std.hash.crc32` short/long/continued inputs,
 `std.path`, `std.os.mmap_ro`/`ReadMap.close`, `std.sys.Process.pid`/`self_path`/`run` with captured
