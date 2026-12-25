@@ -26,8 +26,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   FP allocation is limited to volatile `xmm2..xmm5`.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
-  and the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`.
-  `std.rt` stays optimized for the `qfnthunk_*` glue that still needs LLVM.
+  the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
+  plus clock, wipe, and argument helpers (`crypto_volatile_zero_vec_u8`, `monotonic_ns`,
+  `wall_ns`, `arg_at`, and their argument/env internals). `std.rt` otherwise stays optimized for
+  the `qfnthunk_*` glue that still needs LLVM.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
   captured non-forwarding closures without `requires` or task-packet shape emit local native
   `qfnthunk_*` adapters. Requires checks, failing-forwarding closures, and task packets keep using
@@ -41,6 +43,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - contiguous 18-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1760`),
     shared by address getters and `__blood_rt_state_get`/`__blood_rt_state_set`; heap and copy
     deadlines initialize to `u64.MAX`
+  - the PE entry stub runs UCRT `_set_app_type(_crt_console_app)`, `_configure_narrow_argv(1)`,
+    `_initialize_narrow_environment`, then mirrors `__p___argc`, `__p___argv`, and
+    `_get_initial_narrow_environment` into state slots `ARGC`, `ARGV`, and `ENVIRON` before
+    calling `main`
 - Standalone stubs:
   - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
@@ -90,14 +96,18 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `b4855d59` Name missing glue in standalone decline
 - `83f41ef6` Emit native Win64 closure adapters
 - `aeec50fc` Support Fs I/O in standalone Win64 PE
+- `4036f2f7` Lower clock and wipe helpers on Win64
+- `b80fbbf3` Support arguments in standalone Win64 PE
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
 `repeat`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`, `Map<str, u64>`,
 `std.json.decode<std.json.Value>` / `std.json.encode`, `std.sys.SystemStdio` output, simple
 `main() -> u8` programs, captured `u64`/`bool` closure probes, `std.sys.Fs.exists`/`stat`/
-`write_atomic`/`read_text` on a probe file, and the existing `hello` project (fallible `main` with
-`needs Stdio` and `fails IoError`, prints and exits 0). Fallible stub failure paths exit 1;
+`write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree`, captured
+`std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting,
+`std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
+`std.path`, and `std.f64.sqrt`. Fallible stub failure paths exit 1;
 fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
 `reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins.
 
