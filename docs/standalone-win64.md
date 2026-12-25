@@ -25,20 +25,35 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   into Win64 argument registers and stack slots. The callee-saved GP mask includes `rdi`/`rsi`;
   FP allocation is limited to volatile `xmm2..xmm5`.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
-  `std.rt.win_opt_ptr*` and `std.rt.win_u32_out*` helpers. `std.rt` stays optimized for the
-  `qfnthunk_*` glue.
+  `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
+  and the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`.
+  `std.rt` stays optimized for the `qfnthunk_*` glue that still needs LLVM.
+- On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
+  captured non-forwarding closures without `requires` or task-packet shape emit local native
+  `qfnthunk_*` adapters. Requires checks, failing-forwarding closures, and task packets keep using
+  LLVM glue.
 - The PE image has four sections: `.text`, `.rdata`, `.data`, `.idata`. Writable runtime state
   lives in `.data`:
+  - compiler step counter at offset 32
   - TLS block at offset 64 (512 bytes), initialized with `TLS_FLAG_EXT_512`
   - `RtRoot` at offset 576
-  - `tid` at offset 1600 (`standalone_state_bytes() == 1616`)
-  - runtime state cells for heap/copy/step/arena counters via address getter stubs
+  - `tid` at offset 1600
+  - contiguous 18-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1760`),
+    shared by address getters and `__blood_rt_state_get`/`__blood_rt_state_set`; heap and copy
+    deadlines initialize to `u64.MAX`
 - Standalone stubs:
   - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
-  - `std.rt.block_token_none` and `std.rt.enter_blocking` return zero tokens
-  - `std.rt.exit_blocking` returns
+  - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.win_closesocket`,
+    `std.rt.win_fls_waitable_timer`, and `std.rt.win_fls_io_event` return zero tokens
+  - `std.rt.exit_blocking`, `std.rt.win_fls_discard_timer`, `blood_dev_arena_restore`,
+    `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
+  - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
+    calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
   - synthetic aligned zero blob `__blood_buf_empty`
+- Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
+  `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, treats futex park/wake calls as
+  single-threaded no-ops, and computes `std.rt.root_at` from `blood_dev_rt_root_address`.
 - Native string and buffer lowering:
   - UTF-8 validation inline (RFC 3629)
   - owned string copy, borrowed slices, characters, concatenation, pushes, interpolation
@@ -70,26 +85,32 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `af47fd7c` Grow Win64 buffers for any element size
 - `8440c05b` Support fallible main in standalone Win64 PE
 - `9d9c8328` Lower Win64 `std.rt` string reserve helpers inline
-- Accept `dispose_t` / `dispose_cell_t` static glue stubs in standalone PE
+- `420289f2` Record latest standalone Win64 progress
+- `e7bf33de` Stub dispose glue in standalone Win64 PE
+- `b4855d59` Name missing glue in standalone decline
+- `83f41ef6` Emit native Win64 closure adapters
+- `aeec50fc` Support Fs I/O in standalone Win64 PE
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
 `repeat`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`, `Map<str, u64>`,
 `std.json.decode<std.json.Value>` / `std.json.encode`, `std.sys.SystemStdio` output, simple
-`main() -> u8` programs, and the existing `hello` project (fallible `main` with `needs Stdio` and
-`fails IoError`, prints and exits 0). Fallible stub failure paths exit 1; fallible `main() -> u8`
-returns its Ok exit code. String builders exercise `with_capacity`, `reserve`, `push_utf8`,
-`clear`, and `zeroize` with heap, SSO, and static origins.
+`main() -> u8` programs, captured `u64`/`bool` closure probes, `std.sys.Fs.exists`/`stat`/
+`write_atomic`/`read_text` on a probe file, and the existing `hello` project (fallible `main` with
+`needs Stdio` and `fails IoError`, prints and exits 0). Fallible stub failure paths exit 1;
+fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
+`reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins.
 
 ## Open work
 
-1. Native lowering or stubs for the remaining `std.rt` helpers: allocator/arena/free helpers,
-   counters, and other string helpers beyond the four reserve/clear/zeroize ones.
+1. Native lowering or stubs for the remaining `std.rt` helpers: free/allocator counters, remaining
+   string helpers beyond reserve/with_capacity/clear/zeroize, and real Win32 file I/O paths still
+   stubbed for unsupported operations.
 2. Run `blood test` batches without LLVM (test dispatch entry path).
 3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
-4. Remaining type glue families: drop/dispose slices, closures, disposed cells, aligned buffers
-   with alignment above 16 bytes.
+4. Remaining type glue families: drop/dispose slices, disposed cells, closures with `requires` or
+   forwarding failures, task packets, and aligned buffers with alignment above 16 bytes.
 5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
 6. Fallible `main` failure reporting: standalone currently exits 1 without printing the error.
 
