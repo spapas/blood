@@ -40,12 +40,15 @@ priv fn NativeCode.init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32
     match thunk {
         .Adapter(name) => c.address(.Acc, move name)
         .Tail(name) => {
-            if c.x86() { fail NativeGap.Call(.MissingClosureAdapter) }
-            let done = c.label()
-            require_arm64_fit(adr_offset(mut c.a, .X9, 8))
-            c.jump(done)
-            jump_sym(mut c.a, move name)
-            c.bind(done)
+            if c.win64() { c.address(.Acc, move name) }
+            else if c.x86() { fail NativeGap.Call(.MissingClosureAdapter) }
+            else {
+                let done = c.label()
+                require_arm64_fit(adr_offset(mut c.a, .X9, 8))
+                c.jump(done)
+                jump_sym(mut c.a, move name)
+                c.bind(done)
+            }
         }
     }
     c.st(.Fp, b.reg(dst), .Acc)
@@ -311,4 +314,230 @@ fn NativeCode.check_call(mut c: NativeCode, b: NativeBody, site: u32, ok: u32) f
     c.call_sym("__blood_dev_check")
     if c.x86() { ud2(mut c.x) } else { brk(mut c.a, 1) }
     c.bind(pass)
+}
+
+priv struct Win64ClosureFrame {
+    frame: u64
+    save_gp: u64
+    save_fp: u64
+    env_off: u64
+    tmp_off: u64
+    scratch: Vec<u64> = []
+}
+
+priv fn win64_off(n: u64) -> i32 fails { NativeGap } {
+    if n > 0x7fff_ffffu64 { fail NativeGap.Extent(n) }
+    n.to_i32()
+}
+
+priv fn Win64ClosureFrame.load_lane(p: Win64ClosureFrame, mut c: NativeCode, loc: NativeLoc, dst: G) fails { NativeGap } {
+    match loc {
+        .Gp(i) => c.ld(dst, .Sp, win64_off(p.save_gp + i * 8u64)?)
+        .Fp(i) => c.ld(dst, .Sp, win64_off(p.save_fp + i * 8u64)?)
+        .Stack(at) => c.ld(dst, .Sp, win64_off(p.frame + 40u64 + at)?)
+    }
+}
+
+priv fn win64_sig_off(p: NativeSig, loc: NativeLoc) -> i32 fails { NativeGap } {
+    let off = p.offset(loc)
+    if off < 0 { fail NativeGap.Extent(off.to_u64()) }
+    off
+}
+
+priv fn win64_stage_off(body: NativeSig, loc: NativeLoc) -> i32 fails { NativeGap } {
+    win64_sig_off(body, loc)?
+}
+
+priv fn win64_zero_stage(mut c: NativeCode, off: i32) {
+    c.imm(.Acc, 0u64)
+    c.st(.Sp, off, .Acc)
+}
+
+priv fn win64_closure_ret_ok(m: BirModule, a: RetAbi, b: RetAbi) -> bool {
+    match a {
+        .Sret { ty: aty, size: asz, align: aal } => match b {
+            .Sret { ty: bty, size: bsz, align: bal } => asz == bsz && aal == bal && same_bir_ty(m, aty, bty)
+            _ => false
+        }
+        .Coerced => b is .Coerced
+        .Scalar { value: av } => match b {
+            .Scalar { value: bv } => av == bv
+            _ => false
+        }
+    }
+}
+
+priv fn win64_copy_cell_bytes(mut c: NativeCode, total: u64, n: u64, body: NativeSig, arg: NativeArg) fails { NativeGap } {
+    if arg.lanes.len() != n { fail NativeGap.Call(.ClosureLayout) }
+    for k in 0..n {
+        let off = win64_stage_off(body, arg.lanes[k])?
+        win64_zero_stage(mut c, off)
+        let at = k * 8u64
+        if total > at {
+            let rem = total - at
+            let w = if rem >= 8u64 { 8u64 } else { rem }
+            c.copy_bytes(.Sp, off, .Ptr, win64_off(at)?, w)
+        }
+    }
+}
+
+priv fn win64_emit_capture(mut c: NativeCode, m: BirModule, plan: Win64ClosureFrame, body: NativeSig, body_arg: NativeArg, formal: BirParam, pa: ParamAbi, cap_ty: u32, index: u64) fails { NativeGap } {
+    c.ld(.Ptr, .Sp, win64_off(plan.env_off)?)
+    c.addr(.Acc, .Ptr, win64_off(index * 8u64)?)
+    c.ld(.Ptr, .Acc, 0)
+    match pa {
+        .Scalar { .. } => {
+            let sa = type_layout(m, mut c.memo, formal.ty) ?? fail NativeGap.Layout(formal.ty)
+            win64_copy_cell_bytes(mut c, sa.size, body_arg.lanes.len(), body, body_arg)?
+        }
+        .Coerced => {
+            let sa = type_layout(m, mut c.memo, formal.ty) ?? fail NativeGap.Layout(formal.ty)
+            win64_copy_cell_bytes(mut c, sa.size, 2u64, body, body_arg)?
+        }
+        .UnpackedSlice { .. } => {
+            if body_arg.lanes.len() != 2u64 { fail NativeGap.Call(.ClosureLayout) }
+            if m.types[cap_ty.to_u64()] is .Str {
+                c.parts(true)
+                c.st(.Sp, win64_stage_off(body, body_arg.lanes[0])?, .Acc)
+                c.st(.Sp, win64_stage_off(body, body_arg.lanes[1])?, .A3)
+            } else {
+                c.ld(.Acc, .Ptr, 0)
+                c.st(.Sp, win64_stage_off(body, body_arg.lanes[0])?, .Acc)
+                c.ld(.Acc, .Ptr, 8)
+                c.st(.Sp, win64_stage_off(body, body_arg.lanes[1])?, .Acc)
+            }
+        }
+        .RefPtr { via, .. } => {
+            if body_arg.lanes.len() != 1u64 { fail NativeGap.Call(.ClosureLayout) }
+            let off = win64_stage_off(body, body_arg.lanes[0])?
+            if via is .ThinView {
+                c.ld(.Acc, .Ptr, 0)
+                c.st(.Sp, off, .Acc)
+            } else {
+                c.st(.Sp, off, .Ptr)
+            }
+        }
+        .AggregateByMovePtr { size, align, .. } => {
+            if body_arg.lanes.len() != 1u64 { fail NativeGap.Call(.ClosureLayout) }
+            if index >= plan.scratch.len() { fail NativeGap.Call(.ClosureLayout) }
+            let at = plan.scratch[index]
+            if align > 16u64 {
+                if (align & (align - 1u64)) != 0u64 { fail NativeGap.Call(.ClosureLayout) }
+                c.addr(.Acc, .Sp, win64_off(at)?)
+                c.imm(.Tmp, align - 1u64)
+                c.add(.Acc, .Tmp)
+                c.mask(.Acc, 0u64.wrapping_sub(align))
+            } else {
+                c.addr(.Acc, .Sp, win64_off(at)?)
+            }
+            c.st(.Sp, win64_off(plan.tmp_off)?, .Acc)
+            c.ld(.A0, .Sp, win64_off(plan.tmp_off)?)
+            if size > 0u64 { c.copy_bytes(.A0, 0, .Ptr, 0, size) }
+            c.ld(.Acc, .Sp, win64_off(plan.tmp_off)?)
+            c.st(.Sp, win64_stage_off(body, body_arg.lanes[0])?, .Acc)
+        }
+    }
+}
+
+priv fn win64_closure_adapter(mut c: NativeCode, m: BirModule, syms: Vec<AsmSymbol>, code: u32, env: ClosureGlue) fails { NativeGap } {
+    if !c.win64() { fail NativeGap.Target(.LinuxX64Only) }
+    let body_row = fn_row(c.memo.functions, code) ?? fail NativeGap.Call(.CalleeNotInModule)
+    let body_fn = m.functions[body_row].function
+    if checks_requires(body_fn) { fail NativeGap.Call(.MissingClosureAdapter) }
+    let np = env.params.len()
+    let nc = env.caps.len()
+    if body_fn.params.len() != np + nc { fail NativeGap.Call(.ClosureLayout) }
+    if np + nc > body_fn.params.len() { fail NativeGap.Call(.ClosureLayout) }
+    let thunk_abi = for_fn_type(m, mut c.memo, env.params.clone(), env.ret)
+    let body_abi = for_function(m, mut c.memo, body_fn)
+    if !win64_closure_ret_ok(m, thunk_abi.ret, body_abi.ret) { fail NativeGap.Call(.ClosureLayout) }
+    let param_tys: Vec<u32> = [p.ty for p in env.params]
+    let asig = c.signature(m, thunk_abi, param_tys, env.ret, .Closure)?
+    let bsig = c.fn_sig(m, body_fn)?
+    if asig.ret.sret != bsig.ret.sret || asig.ret.n != bsig.ret.n || asig.ret.fp != bsig.ret.fp || asig.ret.fp_pair != bsig.ret.fp_pair {
+        fail NativeGap.Call(.ClosureLayout)
+    }
+    if asig.args.len() != np || bsig.args.len() != np + nc { fail NativeGap.Call(.ClosureLayout) }
+    for i in 0..np {
+        if !same_bir_ty(m, env.params[i].ty, body_fn.params[i].ty) { fail NativeGap.Call(.ClosureLayout) }
+        if !(thunk_abi.params[i] == body_abi.params[i]) { fail NativeGap.Call(.ClosureLayout) }
+        if asig.args[i].lanes.len() != bsig.args[i].lanes.len() { fail NativeGap.Call(.ClosureLayout) }
+    }
+    for i in 0..nc {
+        let formal = body_fn.params[np + i]
+        if !same_bir_ty(m, env.caps[i], formal.ty) { fail NativeGap.Call(.ClosureLayout) }
+        if formal.convention is .Move && owns_buf(m, formal.ty, mut c.memo) {
+            fail NativeGap.Call(.MovingStackClosureCapture)
+        }
+    }
+    let env_loc = asig.env ?? fail NativeGap.Call(.ClosureLayout)
+    let body_sym = x64_symbol(m, native_lookup_sym(mut c, syms, code), code)
+    let plan = Win64ClosureFrame { frame: 0u64, save_gp: 0u64, save_fp: 0u64, env_off: 0u64, tmp_off: 0u64 }
+    let body_area = bsig.area()
+    let cursor: u64 = align_up(body_area, 16u64) ?? fail NativeGap.Extent(body_area)
+    plan.save_gp = cursor
+    cursor = checked_add(cursor, 32u64) ?? fail NativeGap.Extent(cursor)
+    plan.save_fp = cursor
+    cursor = checked_add(cursor, 32u64) ?? fail NativeGap.Extent(cursor)
+    plan.env_off = cursor
+    cursor = checked_add(cursor, 8u64) ?? fail NativeGap.Extent(cursor)
+    plan.tmp_off = cursor
+    cursor = checked_add(cursor, 8u64) ?? fail NativeGap.Extent(cursor)
+    plan.scratch = Vec.with_capacity(nc)
+    for i in 0..nc {
+        let formal = body_fn.params[np + i]
+        let pa = param_abi(m, mut c.memo, formal.ty, formal.convention)
+        match pa {
+            .AggregateByMovePtr { size, align, .. } => {
+                let al = if align < 1u64 { 1u64 } else { align }
+                let step = if al > 16u64 { 16u64 } else { al }
+                cursor = align_up(cursor, step) ?? fail NativeGap.Extent(cursor)
+                plan.scratch.push(cursor)
+                let extra = if al > 16u64 { al } else { 0u64 }
+                let total = checked_add(size, extra) ?? fail NativeGap.Extent(size)
+                cursor = checked_add(cursor, total) ?? fail NativeGap.Extent(cursor)
+            }
+            _ => plan.scratch.push(0u64)
+        }
+    }
+    let local_end = align_up(cursor, 16u64) ?? fail NativeGap.Extent(cursor)
+    plan.frame = checked_add(local_end, 8u64) ?? fail NativeGap.Extent(local_end)
+    if plan.frame > 0x7fff_ffffu64 { fail NativeGap.Extent(plan.frame) }
+    let _ = win64_off(plan.frame)?
+    c.reserve(plan.frame)
+    c.st(.Sp, win64_off(plan.save_gp)?, .A3)
+    c.st(.Sp, win64_off(plan.save_gp + 8u64)?, .A2)
+    c.st(.Sp, win64_off(plan.save_gp + 16u64)?, .A4)
+    c.st(.Sp, win64_off(plan.save_gp + 24u64)?, .A5)
+    movsd_mem_r(mut c.x, mem_operand(.Rsp, win64_off(plan.save_fp)?), .Xmm0)
+    movsd_mem_r(mut c.x, mem_operand(.Rsp, win64_off(plan.save_fp + 8u64)?), .Xmm1)
+    movsd_mem_r(mut c.x, mem_operand(.Rsp, win64_off(plan.save_fp + 16u64)?), .Xmm2)
+    movsd_mem_r(mut c.x, mem_operand(.Rsp, win64_off(plan.save_fp + 24u64)?), .Xmm3)
+    plan.load_lane(mut c, env_loc, .Acc)?
+    c.st(.Sp, win64_off(plan.env_off)?, .Acc)
+    for i in 0..np {
+        for k in 0..asig.args[i].lanes.len() {
+            plan.load_lane(mut c, asig.args[i].lanes[k], .Acc)?
+            c.st(.Sp, win64_stage_off(bsig, bsig.args[i].lanes[k])?, .Acc)
+        }
+    }
+    for i in 0..nc {
+        let formal = body_fn.params[np + i]
+        let pa = param_abi(m, mut c.memo, formal.ty, formal.convention)
+        win64_emit_capture(mut c, m, plan, bsig, bsig.args[np + i], formal, pa, env.caps[i], i)?
+    }
+    c.ld(.A3, .Sp, win64_sig_off(bsig, .Gp(0))?)
+    c.ld(.A2, .Sp, win64_sig_off(bsig, .Gp(1))?)
+    c.ld(.A4, .Sp, win64_sig_off(bsig, .Gp(2))?)
+    c.ld(.A5, .Sp, win64_sig_off(bsig, .Gp(3))?)
+    movsd_r_mem(mut c.x, .Xmm0, mem_operand(.Rsp, win64_sig_off(bsig, .Fp(0))?))
+    movsd_r_mem(mut c.x, .Xmm1, mem_operand(.Rsp, win64_sig_off(bsig, .Fp(1))?))
+    movsd_r_mem(mut c.x, .Xmm2, mem_operand(.Rsp, win64_sig_off(bsig, .Fp(2))?))
+    movsd_r_mem(mut c.x, .Xmm3, mem_operand(.Rsp, win64_sig_off(bsig, .Fp(3))?))
+    if bsig.ret.sret {
+        c.ld(.A3, .Sp, win64_off(plan.save_gp)?)
+    }
+    x64_call_rel(mut c.x, move body_sym)
+    c.release(plan.frame)
+    ret(mut c.x)
 }
