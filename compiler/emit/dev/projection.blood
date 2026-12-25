@@ -112,6 +112,7 @@ priv fn dev_closure_labels(prog: blood.query.ClosedBundle) -> DevClosure fails {
 priv fn dev_win_rt_direct(label: str) -> bool {
     if dev_win_args_label(label) { return true }
     if label.starts_with("std.rt.read_map_") || label.starts_with("std.rt.ReadMap.") { return true }
+    if label.starts_with("std.rt.mutex_") { return true }
     for name in ["std.rt.raw_read_into", "std.rt.raw_read_le", "std.rt.low_bytes_mask", "std.rt.munmap_pages", "std.rt.rt_posix_errno"] {
         if label == name { return true }
     }
@@ -135,20 +136,91 @@ priv fn dev_win_args_label(label: str) -> bool {
         "std.rt.rt_lossy_step", "std.rt.rt_lossy_decode", "std.rt.rt_utf8_valid",
         "std.rt.rt_utf8_second_bounds", "std.rt.rt_utf8_cont", "std.rt.rt_utf8_step",
         "std.rt.rt_load_u16_le", "std.rt.rt_use_win_cmdline",
+        "std.rt.divmod_u128", "std.rt.tls_get", "std.rt.tls_set", "std.rt.tls_flags_merge",
+        "std.rt.task_tls_read", "std.rt.task_tls_write",
     ] {
         if label == name { return true }
     }
     false
 }
 
+/// Win64 standalone has no provider for `std.rt`, so it lowers non-runtime `std` units and the
+/// runtime helpers it implements itself directly. Other `std.rt` units stay boundaries: their
+/// callees must not be pulled into the direct cut through a provider body.
+priv fn dev_win_demote_label(label: str) -> bool {
+    let simple_rt = label == "std.rt.win_opt_ptr" || label == "std.rt.win_opt_ptr_raw"
+        || label == "std.rt.win_opt_ptr_uncounted" || label == "std.rt.win_opt_ptr_raw_uncounted"
+        || label == "std.rt.win_u32_out_some" || label == "std.rt.win_u32_out_none" || label == "std.rt.win_u32_out_value"
+        || label == "std.rt.crypto_volatile_zero_vec_u8"
+        || label == "std.rt.monotonic_ns" || label == "std.rt.wall_ns"
+    let wfd_rt = label.starts_with("std.rt.wfd_") || label.starts_with("std.rt.win_fd_") || label.starts_with("std.rt.win_nt_")
+        || (label.starts_with("priv.std_") && (label.contains("wfd_") || label.contains("win_fd_") || label.contains("win_nt_")))
+    let win_pal_rt = label.starts_with("std.rt.win_") && !label.starts_with("std.rt.win_fls_") && label != "std.rt.win_closesocket"
+    (!label.starts_with("std.rt") && !label.starts_with("priv.std_rt")) || simple_rt || wfd_rt || win_pal_rt || dev_win_rt_direct(label)
+}
+
+/// Units reachable from the entry through directly lowered bodies, stopping at `std.rt` provider
+/// boundaries. A helper pulled into the closed graph only through such a provider body is dead in
+/// the standalone cut and must not be lowered directly.
+priv fn dev_win_reachable(prog: blood.query.ClosedBundle, labels: Map<blood.link.UnitId, str>, roots: Set<blood.link.UnitId>) -> Set<blood.link.UnitId> {
+    let out = Set.new<blood.link.UnitId>()
+    let n = prog.graph_nodes.len()
+    if n == 0u64 {
+        for u in prog.units { let _ = out.insert(u.id) }
+        return out
+    }
+    let by_node = Map.with_capacity<blood.query.CloseNode, u64>(n)
+    for i in 0..n { by_node.insert(prog.graph_nodes[i].node, i) }
+    let seen = Vec.filled<bool>(n, false)
+    let work: Vec<u64> = []
+    for i in 0..n {
+        if roots.contains(prog.graph_nodes[i].summary.id) {
+            seen[i] = true
+            work.push(i)
+        }
+    }
+    while work.len() > 0u64 {
+        let cur = work.pop() ?? break
+        let s = prog.graph_nodes[cur].summary
+        let uid = s.id
+        let _ = out.insert(uid)
+        let provider = if !roots.contains(uid) && labels.get_cloned(uid) is .Some(label) {
+            (label.starts_with("std.") || label.starts_with("priv.std_")) && !dev_win_demote_label(label)
+        } else { false }
+        if provider { continue }
+        for edge in s.callees {
+            let target: Option<blood.query.CloseNode> = match edge {
+                .Concrete { def } => .Some(.Member { def })
+                .Inst { req } => .Some(.Inst { memo: req.memo })
+                .Runtime { .. } => .None
+            }
+            if target is .Some(node) {
+                if by_node.get_cloned(node) is .Some(j) && !seen[j] {
+                    seen[j] = true
+                    work.push(j)
+                }
+            }
+        }
+        for c in s.consts {
+            if by_node.get_cloned(.Member { def: c }) is .Some(j) && !seen[j] {
+                seen[j] = true
+                work.push(j)
+            }
+        }
+    }
+    out
+}
+
 priv fn dev_closure_labels_with(prog: blood.query.ClosedBundle, layer1: Option<Layer1Index>) -> DevClosure fails { EmitFault } {
     if prog.entry is .Main { entry_unit, .. } && entry_unit >= prog.units.len() {
         fail EmitFault.BodyGap { item: "entry", reason: "unknown entry unit" }
     }
+    let is_win = compiler.target_from_triple(prog.target) is .Some(.X86_64Windows)
     let labels = emit_program_label_map(prog)
     let roots = dev_test_roots(prog)
     let blames = emit_entry_blames(prog, labels)?
     let check = DevClosure { owner: Map.with_capacity(prog.units.len()) }
+    let win_reachable = if is_win { dev_win_reachable(prog, labels, roots) } else { Set.new<blood.link.UnitId>() }
     let label_vals = labels.values_view()
     for i in 0..prog.units.len() {
         let u = prog.units[i]
@@ -156,17 +228,7 @@ priv fn dev_closure_labels_with(prog: blood.query.ClosedBundle, layer1: Option<L
         check.owner.insert(id, blames[i].text.clone())
         if !roots.contains(id) && labels.index_of_opt(id) is .Some(li) && (label_vals[li].starts_with("std.") || label_vals[li].starts_with("priv.std_")) {
             let label = label_vals[li]
-            // Win64 standalone has no provider, so lower non-runtime std units directly.
-            let simple_rt = label == "std.rt.win_opt_ptr" || label == "std.rt.win_opt_ptr_raw"
-                || label == "std.rt.win_opt_ptr_uncounted" || label == "std.rt.win_opt_ptr_raw_uncounted"
-                || label == "std.rt.win_u32_out_some" || label == "std.rt.win_u32_out_none" || label == "std.rt.win_u32_out_value"
-                || label == "std.rt.crypto_volatile_zero_vec_u8"
-                || label == "std.rt.monotonic_ns" || label == "std.rt.wall_ns"
-            let wfd_rt = label.starts_with("std.rt.wfd_") || label.starts_with("std.rt.win_fd_") || label.starts_with("std.rt.win_nt_")
-                || (label.starts_with("priv.std_") && (label.contains("wfd_") || label.contains("win_fd_") || label.contains("win_nt_")))
-            let win_pal_rt = label.starts_with("std.rt.win_") && !label.starts_with("std.rt.win_fls_") && label != "std.rt.win_closesocket"
-            let demote = compiler.target_from_triple(prog.target) is .Some(.X86_64Windows) && ((!label.starts_with("std.rt") && !label.starts_with("priv.std_rt")) || simple_rt || wfd_rt || win_pal_rt || dev_win_rt_direct(label))
-            if demote { continue }
+            if is_win && win_reachable.contains(id) && dev_win_demote_label(label) { continue }
             match layer1 {
                 .None => { let _ = check.optimized.insert(id) }
                 .Some(l1) => {
