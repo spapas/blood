@@ -28,11 +28,12 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
   the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
-  plus clock, wipe, mutex, TLS, `divmod_u128`, and argument helpers. Only units reachable from the
-  entry through direct bodies are lowered; other `std.rt` units stay boundaries, so unreachable
-  `std.tasks` helpers pulled into the closed graph by a provider body do not enter the direct cut
-  and do not require their provider symbols. `std.rt` otherwise stays optimized for the
-  `qfnthunk_*` glue that still needs LLVM.
+  plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating arithmetic,
+  DNS read and host CPU word helpers. Only units reachable from the entry through direct bodies,
+  explicit runtime units seeded from the bundle, and resolved unit refs are lowered; traversal
+  stops at provider boundaries, so unreachable `std.tasks` helpers pulled into the closed graph
+  by a provider body do not enter the direct cut and do not require their provider symbols.
+  `std.rt` otherwise stays optimized for the `qfnthunk_*` glue that still needs LLVM.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
   captured non-forwarding closures without `requires` or task-packet shape emit local native
   `qfnthunk_*` adapters. Requires checks, failing-forwarding closures, and task packets keep using
@@ -79,7 +80,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - guarded heap allocation/growth for any element size using constant division for
     non-power-of-two strides; supports `Vec<str>` and 24-byte structs
   - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
-    `str_with_capacity`, `str_clear`, `str_zeroize`, and `str_copy_bytes`; allocation uses
+    `str_with_capacity`, `str_clear`, `str_zeroize`, `str_copy_bytes`, and the `str_spare_*`
+    and `str_slot_addr`/`str_place_parts` spare-buffer helpers; allocation uses
     `_aligned_malloc` with the 8-byte guard word, copies use `memcpy`, and old blocks are
     intentionally leaked until drop/free glue exists
   - `std.rt.read_map_*` and `std.rt.ReadMap.close` lower directly using the Windows mapping
@@ -120,6 +122,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `13c2f56c` Lower CRC-32 updates natively on Win64
 - `872cde06` Implement FLS event and timer cache on Win64
 - `47a001f3` Support standalone Win64 time sleep
+- `37aa7fc4` Pull runtime helpers into Win64 direct cut
+- `23b85abb` Support Win64 standalone string spare helpers
+- `4c33b3ea` Support Win64 standalone network runtime helpers
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -133,7 +138,10 @@ I/O via `Fs.open`/`write_all`/`sync`/`read_at`/`write_at`/`truncate`/`close`, ca
 `std.crypto.aes_gcm_seal`/`aes_gcm_open`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
 `std.hash.crc32` short/long/continued inputs,
 `std.path`, `std.os.mmap_ro`/`ReadMap.close`, `std.sys.Process.pid`/`self_path`/`run` with captured
-stdout, and `std.f64.sqrt`. Fallible stub failure paths exit 1;
+stdout, `std.sys.Net` TCP and UDP sockets with `local_addrs`, `std.compress.gzip`/`zstd`
+compression and decompression, `std.bigint` parse/add/format, `std.enc` push helpers,
+`std.text` split/join/replace/repeat and `std.json`, and `std.f64.sqrt`. Fallible stub failure
+paths exit 1;
 fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
 `reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins.
 
