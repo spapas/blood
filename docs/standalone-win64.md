@@ -61,6 +61,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
   `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, treats futex park/wake calls as
   single-threaded no-ops, and computes `std.rt.root_at` from `blood_dev_rt_root_address`.
+- Native Win64 lowering accepts `try_crypto_sha512_blocks`, `try_crypto_sha1_blocks`,
+  `try_crypto_aes_ctr_xor`, and `try_crypto_ghash_blocks` after checking their bounds, returning
+  false so `std.crypto` takes its pure-Blood fallback paths.
 - Native string and buffer lowering:
   - UTF-8 validation inline (RFC 3629)
   - owned string copy, borrowed slices, characters, concatenation, pushes, interpolation
@@ -104,6 +107,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `43ac6b33` Lower str_copy_bytes natively on Win64
 - `a117a508` Lower read-map helpers on Win64
 - `bfd234d6` Stage Win64 allocations through C ABI
+- `8387bdba` Decline native crypto intrinsics on Win64
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -112,7 +116,8 @@ Verified manually without `LLVM-C.dll` (renamed): string interpolation (includin
 `main() -> u8` programs, captured `u64`/`bool` closure probes, `std.sys.Fs.exists`/`stat`/
 `write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree`, captured
 `std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting,
-`std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
+`std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.crypto.sha512`, `std.crypto.sha1`,
+`std.crypto.aes_gcm_seal`/`aes_gcm_open`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
 `std.path`, `std.os.mmap_ro`/`ReadMap.close`, `std.sys.Process.pid`/`self_path`/`run` with captured
 stdout, and `std.f64.sqrt`. Fallible stub failure paths exit 1;
 fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
