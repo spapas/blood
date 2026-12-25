@@ -22,7 +22,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure.
 - Runtime state needs no external provider module.
 - Runtime helpers are staged through SysV-style `.A0..A5` lanes. On Win64 `call_sym` remaps them
-  into Win64 argument registers and stack slots. The callee-saved GP mask includes `rdi`/`rsi`;
+  into Win64 argument registers and stack slots, and `RtAlloc`/`RtFree` use the same staged call
+  path before `malloc`/`free`. The callee-saved GP mask includes `rdi`/`rsi`;
   FP allocation is limited to volatile `xmm2..xmm5`.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
@@ -66,9 +67,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - guarded heap allocation/growth for any element size using constant division for
     non-power-of-two strides; supports `Vec<str>` and 24-byte structs
   - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
-    `str_with_capacity`, `str_clear`, and `str_zeroize`; allocation uses `_aligned_malloc`
-    with the 8-byte guard word, copies use `memcpy`, and old blocks are intentionally
-    leaked until drop/free glue exists
+    `str_with_capacity`, `str_clear`, `str_zeroize`, and `str_copy_bytes`; allocation uses
+    `_aligned_malloc` with the 8-byte guard word, copies use `memcpy`, and old blocks are
+    intentionally leaked until drop/free glue exists
+  - `std.rt.read_map_*` and `std.rt.ReadMap.close` lower directly using the Windows mapping
+    helpers
   - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str`, `std.text.with_capacity`
     / `reserve` / `clear` / `zeroize` / `push_utf8` work standalone when their budgeted
     runtime state is available
@@ -98,6 +101,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `aeec50fc` Support Fs I/O in standalone Win64 PE
 - `4036f2f7` Lower clock and wipe helpers on Win64
 - `b80fbbf3` Support arguments in standalone Win64 PE
+- `43ac6b33` Lower str_copy_bytes natively on Win64
+- `a117a508` Lower read-map helpers on Win64
+- `bfd234d6` Stage Win64 allocations through C ABI
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -107,15 +113,16 @@ Verified manually without `LLVM-C.dll` (renamed): string interpolation (includin
 `write_atomic`/`read_text`/`list`/`make_dir_all`/`rename`/`remove`/`remove_tree`, captured
 `std.os.args` and `argv0_bytes` (including quoted arguments), `std.time` wall/timer formatting,
 `std.Uuid.v4`, `std.rand`, `std.crypto.sha256`, `std.enc.hex_32`/`base64_str`, `std.hash.xxh64`,
-`std.path`, and `std.f64.sqrt`. Fallible stub failure paths exit 1;
+`std.path`, `std.os.mmap_ro`/`ReadMap.close`, `std.sys.Process.pid`/`self_path`/`run` with captured
+stdout, and `std.f64.sqrt`. Fallible stub failure paths exit 1;
 fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
 `reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: free/allocator counters, remaining
-   string helpers beyond reserve/with_capacity/clear/zeroize, and real Win32 file I/O paths still
-   stubbed for unsupported operations.
+   string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32 file I/O
+   paths still stubbed for unsupported operations.
 2. Run `blood test` batches without LLVM (test dispatch entry path).
 3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
