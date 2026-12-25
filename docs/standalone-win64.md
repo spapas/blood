@@ -43,8 +43,13 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - owned string copy, borrowed slices, characters, concatenation, pushes, interpolation
   - guarded heap allocation/growth for any element size using constant division for
     non-power-of-two strides; supports `Vec<str>` and 24-byte structs
-  - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str` work standalone when their
-    budgeted runtime state is available
+  - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
+    `str_with_capacity`, `str_clear`, and `str_zeroize`; allocation uses `_aligned_malloc`
+    with the 8-byte guard word, copies use `memcpy`, and old blocks are intentionally
+    leaked until drop/free glue exists
+  - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str`, `std.text.with_capacity`
+    / `reserve` / `clear` / `zeroize` / `push_utf8` work standalone when their budgeted
+    runtime state is available
 
 ## Completed commits
 
@@ -62,20 +67,24 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `3f4cd9d0` Add runtime state cells to standalone Win64 PE
 - `f1ec247a` Run stdio programs in standalone Win64 PE
 - `af47fd7c` Grow Win64 buffers for any element size
+- `8440c05b` Support fallible main in standalone Win64 PE
+- Lower Win64 `std.rt` string reserve helpers inline
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation, `str.push`/`show`,
 `std.text.trim`/`contains`, `Bytes.to_str`/`into_str`, `Vec<u8/u16/u64/bool/str/Big>`,
 `std.sys.SystemStdio` output, simple `main() -> u8` programs, and the existing `hello` project
 (fallible `main` with `needs Stdio` and `fails IoError`, prints and exits 0). Fallible stub
-failure paths exit 1; fallible `main() -> u8` returns its Ok exit code.
+failure paths exit 1; fallible `main() -> u8` returns its Ok exit code. String builders exercise
+`with_capacity`, `reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static
+origins.
 
 ## Open work
 
-1. Native lowering or stubs for `std.rt` helpers: `str_reserve`, `str_with_capacity`,
-   `str_clear`, `str_zeroize`, arena/free helpers, and allocator accounting.
+1. Native lowering or stubs for the remaining `std.rt` helpers: allocator/arena/free helpers,
+   counters, and other string helpers beyond the four reserve/clear/zeroize ones.
 2. Run `blood test` batches without LLVM (test dispatch entry path).
-3. Proper deallocation/retain/copy semantics and arena teardown (current stubs leak and do not
-   update counters).
+3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
+   reserve leak old blocks and do not update heap counters).
 4. Remaining type glue families: drop/dispose slices, closures, disposed cells, aligned buffers
    with alignment above 16 bytes.
 5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
