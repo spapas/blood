@@ -28,15 +28,18 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
   the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
-  plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating arithmetic,
-  DNS read and host CPU word helpers. Only units reachable from the entry through direct bodies,
-  explicit runtime units seeded from the bundle, and resolved unit refs are lowered; traversal
-  stops at provider boundaries, so unreachable `std.tasks` helpers pulled into the closed graph
-  by a provider body do not enter the direct cut and do not require their provider symbols.
+  plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
+  arithmetic, DNS read, host CPU word, slab/arena, and hot-cell helpers (`hot_*` except
+  `hot_cell_wipe`, plus the derived `Eq_for_HotCellHeader` impl). Only units reachable from the
+  entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
+  refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
+  pulled into the closed graph by a provider body do not enter the direct cut and do not require
+  their provider symbols.
   `std.rt` otherwise stays optimized for the `qfnthunk_*` glue that still needs LLVM.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
-  captured non-forwarding closures without `requires` or task-packet shape emit local native
-  `qfnthunk_*` adapters. Requires checks, failing-forwarding closures, and task packets keep using
+  captured closures without `requires` or task-packet shape, including failing-forwarding closures
+  (whose trailing publish bool and `CallbackResult` return use the ordinary parameter and return
+  ABI), emit local native `qfnthunk_*` adapters. Requires checks and task packets keep using
   LLVM glue.
 - The PE image has four sections: `.text`, `.rdata`, `.data`, `.idata`. Writable runtime state
   lives in `.data`:
@@ -64,8 +67,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
   - synthetic aligned zero blob `__blood_buf_empty`
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
-  `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, treats futex park/wake calls as
-  single-threaded no-ops, and computes `std.rt.root_at` from `blood_dev_rt_root_address`.
+  `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, `rt_host_alloc_aligned` /
+  `block_fresh` with `_aligned_malloc`, `arena_block_free` with `_aligned_free`, guard/scrub/
+  profiler calls as no-ops, `rt_sanitize_flags` as `0`, `hot_cell_wipe` with `memset`, treats
+  futex park/wake calls as single-threaded no-ops, and computes `std.rt.root_at` from
+  `blood_dev_rt_root_address`.
   `std.rt.cpu_count` calls `GetActiveProcessorCount(0xffff)` and falls back to `1`.
   `std.rt.win_fls_io_event` and `win_fls_waitable_timer` cache handles in state slots 18/19 via
   `CreateEventW` / `CreateWaitableTimerExW`, and `win_fls_discard_timer` closes and clears the
@@ -125,6 +131,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `37aa7fc4` Pull runtime helpers into Win64 direct cut
 - `23b85abb` Support Win64 standalone string spare helpers
 - `4c33b3ea` Support Win64 standalone network runtime helpers
+- `97d7e37b` Merge upstream `dev` into fork `dev`
+- `e84da103` Lower Win64 slab and hot runtime helpers
+- `abf63c98` Emit Win64 forwarding closure adapters
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -143,7 +152,10 @@ compression and decompression, `std.bigint` parse/add/format, `std.enc` push hel
 `std.text` split/join/replace/repeat and `std.json`, and `std.f64.sqrt`. Fallible stub failure
 paths exit 1;
 fallible `main() -> u8` returns its Ok exit code. String builders exercise `with_capacity`,
-`reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins.
+`reserve`, `push_utf8`, `clear`, and `zeroize` with heap, SSO, and static origins. Slab/arena
+allocation, growth, reset, release and aligned allocations pass standalone (`slabprobe`,
+`arenaprobe`), as do `std.hot` box create/take/put/drop (`hotprobe`). Stdio probes exercise the
+native Win64 forwarding-closure adapter through the console-write path without `LLVM-C.dll`.
 
 ## Open work
 
@@ -153,8 +165,8 @@ fallible `main() -> u8` returns its Ok exit code. String builders exercise `with
 2. Run `blood test` batches without LLVM (test dispatch entry path).
 3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
-4. Remaining type glue families: drop/dispose slices, disposed cells, closures with `requires` or
-   forwarding failures, task packets, and aligned buffers with alignment above 16 bytes.
+4. Remaining type glue families: drop/dispose slices, disposed cells, closures with `requires`,
+   and task packets.
 5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
 6. Fallible `main` failure reporting: standalone currently exits 1 without printing the error.
 
