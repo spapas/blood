@@ -1371,6 +1371,177 @@ priv fn NativeCode.win64_zst_push_grow(mut c: NativeCode, b: NativeBody, l: Type
     c.st(.Ptr, 16, .A0)
 }
 
+/// Win64 `buf_regrow_u8_val[_aligned]`: allocate a guarded block, copy kept bytes,
+/// free an owned old block, and write `(data, len, cap)` into `dst`.
+priv fn NativeCode.win64_buf_regrow(
+    mut c: NativeCode,
+    b: NativeBody,
+    dst: u32,
+    args: Vec<BirCallArg>,
+    aligned: bool,
+) fails { NativeGap } {
+    let want_args: u64 = if aligned { 8u64 } else { 7u64 }
+    if args.len() != want_args { fail NativeGap.Call(.ArgCountMismatch) }
+    let save = b.frame.saved
+    let oom = c.failure(b, .Kind(.ArenaOutOfMemory))
+    let s_data = save
+    let s_raw = save + 8
+    let s_old_cap = save + 16
+    let s_used = save + 24
+    let s_cap = save + 32
+    let s_elem = save + 40
+    let s_align = save + 48
+    let s_len = save + 56
+    c.win64_runtime_arg(b, .A0, args[0])?; c.st(.Fp, s_data, .A0)
+    c.win64_runtime_arg(b, .A0, args[1])?; c.st(.Fp, s_raw, .A0)
+    c.win64_runtime_arg(b, .A0, args[2])?; c.st(.Fp, s_old_cap, .A0)
+    c.win64_runtime_arg(b, .A0, args[3])?; c.st(.Fp, s_used, .A0)
+    c.win64_runtime_arg(b, .A0, args[4])?; c.st(.Fp, s_cap, .A0)
+    c.win64_runtime_arg(b, .A0, args[5])?; c.st(.Fp, s_elem, .A0)
+    if aligned { c.win64_runtime_arg(b, .A0, args[6])?; c.st(.Fp, s_align, .A0) }
+    // flag = Bytes: elem_size=1, used_bytes=used, wanted_len=target. Items: elem_size=used,
+    // used_bytes=old_len*elem_size, wanted_len=old_len.
+    let bytes_mode = c.label()
+    let decoded = c.label()
+    c.ld(.A0, .Fp, s_elem)
+    c.zero_flags(.A0)
+    c.branch(.Ne, bytes_mode)
+    // Items mode (flag == false)
+    c.ld(.A0, .Fp, s_used)
+    c.st(.Fp, s_elem, .A0)
+    c.ld(.A0, .Fp, s_raw)
+    c.st(.Fp, s_len, .A0)
+    c.ld(.A1, .Fp, s_elem)
+    c.product(.A0, .A1)
+    c.st(.Fp, s_used, .A0)
+    c.jump(decoded)
+    c.bind(bytes_mode)
+    c.imm(.A0, 1)
+    c.st(.Fp, s_elem, .A0)
+    c.ld(.A0, .Fp, s_cap)
+    c.st(.Fp, s_len, .A0)
+    c.bind(decoded)
+    if !aligned {
+        c.ld(.A0, .Fp, s_elem)
+        c.mov(.A1, .A0)
+        c.imm(.Tmp, 0)
+        c.sub(.Tmp, .A1)
+        c.and_bits(.A1, .Tmp)
+        let use16 = c.label()
+        let use64 = c.label()
+        let align_done = c.label()
+        c.imm(.Tmp, 16)
+        c.cmp(.A1, .Tmp)
+        c.branch(.Ls, use16)
+        c.imm(.Tmp, 64)
+        c.cmp(.A1, .Tmp)
+        c.branch(.Hs, use64)
+        c.st(.Fp, s_align, .A1)
+        c.jump(align_done)
+        c.bind(use16)
+        c.imm(.A1, 16)
+        c.st(.Fp, s_align, .A1)
+        c.jump(align_done)
+        c.bind(use64)
+        c.imm(.A1, 64)
+        c.st(.Fp, s_align, .A1)
+        c.bind(align_done)
+    }
+    // want_cap = target if non-zero; else 1, or old_len when ZST holds >1 items.
+    c.ld(.A0, .Fp, s_cap)
+    c.zero_flags(.A0)
+    let have_target = c.label()
+    let cap_ready = c.label()
+    c.branch(.Ne, have_target)
+    c.imm(.A0, 1)
+    c.ld(.A1, .Fp, s_elem)
+    c.zero_flags(.A1)
+    c.branch(.Ne, cap_ready)
+    c.ld(.A1, .Fp, s_len)
+    c.imm(.Tmp, 1)
+    c.cmp(.A1, .Tmp)
+    c.take_if(.Hi, .A0, .A1)
+    c.jump(cap_ready)
+    c.bind(have_target)
+    c.bind(cap_ready)
+    c.st(.Fp, s_cap, .A0)
+    c.ld(.A1, .Fp, s_len)
+    c.cmp(.A1, .A0)
+    c.take_if(.Hi, .A1, .A0)
+    c.st(.Fp, s_len, .A1)
+    c.imm(.Tmp, CAP_LIMIT)
+    c.cmp(.A0, .Tmp)
+    c.branch(.Hs, oom)
+    // Allocate: ZST takes a class-0 guard block; sized items take cap*elem + guard.
+    c.ld(.A0, .Fp, s_elem)
+    c.zero_flags(.A0)
+    let zero_elem = c.label()
+    let alloc_call = c.label()
+    c.branch(.Eq, zero_elem)
+    c.ld(.A0, .Fp, s_cap)
+    c.ld(.A1, .Fp, s_elem)
+    c.product(.A0, .A1)
+    c.addr(.A0, .A0, std.rt.BUF_GUARD_BYTES.to_i32())
+    c.jump(alloc_call)
+    c.bind(zero_elem)
+    c.imm(.A0, std.rt.BUF_CACHE_MIN)
+    c.bind(alloc_call)
+    c.ld(.A1, .Fp, s_align)
+    c.call_c_staged(b, "_aligned_malloc")
+    let raw = c.result()
+    c.zero_flags(raw)
+    c.branch(.Eq, oom)
+    c.st(.Fp, s_raw, raw)
+    // Zero the trailing guard word.
+    c.ld(.A0, .Fp, s_raw)
+    c.ld(.A1, .Fp, s_elem)
+    c.zero_flags(.A1)
+    let guard_ready = c.label()
+    c.branch(.Eq, guard_ready)
+    c.ld(.A2, .Fp, s_cap)
+    c.product(.A2, .A1)
+    c.add(.A0, .A2)
+    c.bind(guard_ready)
+    c.zero(.A0, 0, 8)
+    // Copy the kept prefix for sized elements.
+    let copy_done = c.label()
+    c.ld(.A2, .Fp, s_elem)
+    c.zero_flags(.A2)
+    c.branch(.Eq, copy_done)
+    c.ld(.A1, .Fp, s_data)
+    c.zero_flags(.A1)
+    c.branch(.Eq, copy_done)
+    c.ld(.A2, .Fp, s_used)
+    c.zero_flags(.A2)
+    c.branch(.Eq, copy_done)
+    c.ld(.A3, .Fp, s_cap)
+    c.ld(.A4, .Fp, s_elem)
+    c.product(.A3, .A4)
+    c.cmp(.A2, .A3)
+    c.take_if(.Hi, .A2, .A3)
+    c.ld(.A0, .Fp, s_raw)
+    c.call_c_staged(b, "memcpy")
+    c.bind(copy_done)
+    // Free an owned old block (static cap == 0 is borrowed).
+    let no_free = c.label()
+    c.ld(.A1, .Fp, s_data)
+    c.zero_flags(.A1)
+    c.branch(.Eq, no_free)
+    c.ld(.A2, .Fp, s_old_cap)
+    c.zero_flags(.A2)
+    c.branch(.Eq, no_free)
+    c.mov(.A0, .A1)
+    c.call_c_staged(b, "_aligned_free")
+    c.bind(no_free)
+    let base = b.reg(dst)
+    c.ld(.A0, .Fp, s_raw)
+    c.st(.Fp, base, .A0)
+    c.ld(.A0, .Fp, s_len)
+    c.st(.Fp, base + 8, .A0)
+    c.ld(.A0, .Fp, s_cap)
+    c.st(.Fp, base + 16, .A0)
+}
+
 /// Win64 ZST reserve growth: keep `len`, take requested capacity `A5`, and
 /// install a fresh guard-only class-0 block.
 priv fn NativeCode.win64_zst_reserve_grow(mut c: NativeCode, b: NativeBody, l: TypeLayout) {
@@ -1835,6 +2006,25 @@ pub fn NativeCode.win64_rt_call(
         if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
         c.win64_runtime_arg(b, .A0, args[0])?
         c.call_c_staged(b, "free")
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.buf_free_sized$$") || sym.starts_with("blood$$std.rt.buf_free_bytes$$") {
+        let want: u64 = if sym.starts_with("blood$$std.rt.buf_free_sized$$") { 3u64 } else { 2u64 }
+        if args.len() != want { fail NativeGap.Call(.ArgCountMismatch) }
+        let done = c.label()
+        c.win64_runtime_arg(b, .A0, args[0])?
+        c.zero_flags(.A0)
+        c.branch(.Eq, done)
+        c.call_c_staged(b, "_aligned_free")
+        c.bind(done)
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.buf_regrow_u8_val$$") {
+        c.win64_buf_regrow(b, dst, args, false)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.buf_regrow_u8_val_aligned$$") {
+        c.win64_buf_regrow(b, dst, args, true)?
         return true
     }
     if sym.starts_with("blood$$std.rt.rt_host_alloc_aligned$$") || sym.starts_with("blood$$std.rt.block_fresh$$") {
