@@ -142,6 +142,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `e84da103` Lower Win64 slab and hot runtime helpers
 - `abf63c98` Emit Win64 forwarding closure adapters
 - `6560662f` Stub Win64 cancel scope state helper
+- `b938be5c` Support standalone Win64 blood test dispatch
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
