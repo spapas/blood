@@ -98,6 +98,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     8-byte guard word, and `_aligned_malloc` with the element alignment (`> 16` honored);
     `BufGrowU8`/`BufPush` pass wide alignment the same way, and ZST push/reserve growth
     allocate guard-only class-0 blocks and round capacity inline without runtime helpers
+  - `std.rt.buf_free_sized`/`buf_free_bytes` free non-null blocks with `_aligned_free`;
+    `std.rt.buf_regrow_u8_val[_aligned]` allocates guarded blocks with exact requested capacity
+    (class-0 32-byte blocks for ZST), copies the kept prefix, frees owned old blocks, and writes
+    `(data, len, cap)`
   - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
     `str_with_capacity`, `str_clear`, `str_zeroize`, `str_copy_bytes`, and the `str_spare_*`
     and `str_slot_addr`/`str_place_parts` spare-buffer helpers; allocation uses
@@ -151,6 +155,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `b938be5c` Support standalone Win64 blood test dispatch
 - `1c8785cb` Lower Win64 buffer fill and growth for all layouts
 - `bd39bdbe` Lower Win64 cell and Shared offset helpers
+- `537373f0` Lower Win64 buffer free and regrow helpers
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -176,8 +181,9 @@ native Win64 forwarding-closure adapter through the console-write path without `
 Standalone `blood test` runs plain, multi-test cohort, failing (exit `101`), and `-r` seeded
 tests without Clang/LLVM (`testprobe`, `hello`, and multiprobe/failtest/seedprobe fixtures);
 `obj_coff64_tests` covers the test batch entry ABI/stub imports and `native_dev_tests` covers
-the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 33/33
-and `native_dev_tests` passes 24/24 on Windows without Clang/LLVM provider symbols.
+the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 35/35,
+`native_dev_tests` passes 24/24, and `native_zst_buf_tests` passes 3/3 on Windows without
+Clang/LLVM provider symbols.
 
 ## Open work
 
