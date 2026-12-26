@@ -36,9 +36,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
   the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
   plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
-  arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, and hot-cell
-  helpers (`hot_*` except `hot_cell_wipe`, plus the derived `Eq_for_HotCellHeader` and
-  `Eq_for_WinFlockState` impls). Only units reachable from the
+  arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
+  shared-offset, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
+  `Eq_for_HotCellHeader` and `Eq_for_WinFlockState` impls). Only units reachable from the
   entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
   refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
   pulled into the closed graph by a provider body do not enter the direct cut and do not require
@@ -150,6 +150,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `6560662f` Stub Win64 cancel scope state helper
 - `b938be5c` Support standalone Win64 blood test dispatch
 - `1c8785cb` Lower Win64 buffer fill and growth for all layouts
+- `bd39bdbe` Lower Win64 cell and Shared offset helpers
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -176,7 +177,7 @@ Standalone `blood test` runs plain, multi-test cohort, failing (exit `101`), and
 tests without Clang/LLVM (`testprobe`, `hello`, and multiprobe/failtest/seedprobe fixtures);
 `obj_coff64_tests` covers the test batch entry ABI/stub imports and `native_dev_tests` covers
 the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 33/33
-on Windows without Clang/LLVM provider symbols.
+and `native_dev_tests` passes 24/24 on Windows without Clang/LLVM provider symbols.
 
 ## Open work
 
