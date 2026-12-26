@@ -15,11 +15,18 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   object writer and native linker remain available for `--emit obj` and Linux probes.
 - `compiler/emit/dev/x64.blood` accepts standalone output only when the graph has no companion
   units, uses only supported type glue, and the entry function is a simple `main` (`()` or `u8`,
-  no parameters/caller site) or a Windows fallible `main` (unit or `u8` Ok result) whose Result
-  ABI is scalar, word-pair, or sret (alignment <= 16, size <= 64 KiB). The fallible entry ABI
-  rides in a reserved `__blood_entry_abi` const so warm snapshots invalidate with the consts;
-  the PE entry stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok, loads the
-  `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure.
+  no parameters/caller site), a Windows fallible `main` (unit or `u8` Ok result) whose Result
+  ABI is scalar, word-pair, or sret (alignment <= 16, size <= 64 KiB), or a Windows test batch
+  dispatch unit `(idx: u64, words: u64...) -> Unit`. The fallible or test entry ABI rides in a
+  reserved `__blood_entry_abi` const so warm snapshots invalidate with the consts; the PE entry
+  stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok, loads the `u8` Ok
+  payload when present, and exits `0` on Ok, the Ok code, or `1` on failure. For a test batch the
+  stub parses decimal `argv[1..]` into the Win64 argument slots (`rcx, rdx, r8, r9` plus stack
+  words), supports `-r <dispatch> <start> <count>` seed ranges, calls the dispatch unit, writes
+  the `BLOOD_TEST_DONE1` sentinel through UCRT `getenv`/`_open`/`_write`/`_close` on exit `0`,
+  and maps `__blood_dev_check` to the trap stub (exit `101`). Windows K2 tests route standalone
+  publications directly to `K2Exec.Binary(dest)`; the default Windows x86-64 test backend is
+  direct `x64`.
 - Runtime state needs no external provider module.
 - Runtime helpers are staged through SysV-style `.A0..A5` lanes. On Win64 `call_sym` remaps them
   into Win64 argument registers and stack slots, and `RtAlloc`/`RtFree` use the same staged call
@@ -157,13 +164,18 @@ fallible `main() -> u8` returns its Ok exit code. String builders exercise `with
 allocation, growth, reset, release and aligned allocations pass standalone (`slabprobe`,
 `arenaprobe`), as do `std.hot` box create/take/put/drop (`hotprobe`). Stdio probes exercise the
 native Win64 forwarding-closure adapter through the console-write path without `LLVM-C.dll`.
+Standalone `blood test` runs plain, multi-test cohort, failing (exit `101`), and `-r` seeded
+tests without Clang/LLVM (`testprobe`, `hello`, and multiprobe/failtest/seedprobe fixtures);
+`obj_coff64_tests` covers the test batch entry ABI/stub imports and `native_dev_tests` covers
+the Windows default direct test backend.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: free/allocator counters, remaining
    string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32 file I/O
    paths still stubbed for unsupported operations.
-2. Run `blood test` batches without LLVM (test dispatch entry path).
+2. Standalone test batches cover plain and `-r` seeded tests; `-b` multi-dispatch, `-p` property
+   iterations, and `std.Tape` test parameter dispatch still need entry-stub support.
 3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
 4. Remaining type glue families: drop/dispose slices, disposed cells, closures with `requires`,

@@ -60,6 +60,20 @@ priv fn dev_fallible_entry_abi(m: compiler.BirModule, f: compiler.BirFunction) -
     }
 }
 
+/// Standalone PE entry ABI for the dispatch unit of a test batch, or `None` when its report
+/// signature is not `(idx: u64, words: u64...) -> Unit`.
+priv fn dev_test_batch_entry_abi(m: compiler.BirModule, f: compiler.BirFunction) -> Option<blood.dev_x64.StandaloneEntryAbi> {
+    if f.fails is .Some { return Option.None }
+    if f.return_type.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is compiler.BirTypeNode.Unit) { return Option.None }
+    if f.params.len() == 0u64 || f.params.len() - 1u64 > blood.TEST_DISPATCH_MAX_WORDS.to_u64() { return Option.None }
+    for p in f.params {
+        if !(p.convention is compiler.ParamConvention.Read) || p.ty.to_u64() >= m.types.len() { return Option.None }
+        let .Scalar { scalar } = m.types[p.ty.to_u64()] else { return Option.None }
+        if !(scalar is compiler.BirScalar.U64) { return Option.None }
+    }
+    Option.Some(blood.dev_x64.StandaloneEntryAbi { kind: .TestBatch, words: (f.params.len() - 1u64).to_u32() })
+}
+
 priv const DEV_VERIFIED_UNIT_DOMAIN: str = "b2.emit.dev-verified-unit.v1"
 priv const DEV_VERIFIED_UNIT_CV: [u32; 8] = std.hash.derive_key_cv_short(DEV_VERIFIED_UNIT_DOMAIN)
 
@@ -92,7 +106,10 @@ priv fn dev_test_roots(prog: blood.query.ClosedBundle) -> Set<blood.link.UnitId>
     let roots = Set.new<blood.link.UnitId>()
     match prog.entry {
         .Main { entry_unit, .. } => { roots.insert(prog.units[entry_unit].id); () }
-        .Tests { cases, .. } => for test_case in cases { roots.insert(test_case.unit_id); () }
+        .Tests { cases, dispatch_unit } => {
+            roots.insert(prog.units[dispatch_unit].id)
+            for test_case in cases { roots.insert(test_case.unit_id); () }
+        }
         .Exports => ()
     }
     roots
@@ -355,6 +372,8 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
             } else if f.fails is .Some && is_windows {
                 check.standalone_entry = dev_fallible_entry_abi(m, f)?
             }
+        } else if i == 0 && abi is .Report && is_windows {
+            check.standalone_entry = dev_test_batch_entry_abi(m, f)
         }
         if dev_route_gap(f) is .Some(why) {
             let label = check.owner.get(unit.id) ?? ""
@@ -369,12 +388,20 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
         }
     }
     if check.simple_main || check.standalone_entry is .Some {
-        let rc_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
-        let rc = emit_resolve_callee_with(prog, first, const_by_hash, mut rc_cache)?
-        let callable = !rc.abi.caller_site && rc.abi.params.len() == 0u64
-        check.standalone_main_ok = callable
-        if check.simple_main {
-            check.simple_main_no_site = callable && rc.failure is .None
+        let batch_entry = match check.standalone_entry {
+            .Some(abi) => abi.kind is .TestBatch
+            .None => false
+        }
+        if batch_entry {
+            check.standalone_main_ok = true
+        } else {
+            let rc_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+            let rc = emit_resolve_callee_with(prog, first, const_by_hash, mut rc_cache)?
+            let callable = !rc.abi.caller_site && rc.abi.params.len() == 0u64
+            check.standalone_main_ok = callable
+            if check.simple_main {
+                check.simple_main_no_site = callable && rc.failure is .None
+            }
         }
     }
     check
@@ -1153,7 +1180,7 @@ priv enum DevPublish {
     Selection(Map<blood.Hash, (compiler.UnitInput, bool)>)
 }
 
-priv enum DevRoots { Main(blood.Hash), Tests(Vec<blood.Hash>) }
+priv enum DevRoots { Main(blood.Hash), Tests { dispatch: blood.Hash, tests: Vec<blood.Hash> } }
 
 priv struct DevPreparedSelection {
     priv prog: blood.query.ClosedBundle
@@ -1204,13 +1231,13 @@ priv fn dev_cc_same_codegen(target: compiler.LlvmTarget, a: CcIdentity, b: CcIde
 
 priv fn dev_roots(prog: blood.query.ClosedBundle) -> DevRoots fails { EmitFault } {
     if prog.entry is .Main { entry_unit, .. } { return .Main(prog.units[entry_unit].content) }
-    if prog.entry is .Tests { cases, .. } {
+    if prog.entry is .Tests { cases, dispatch_unit } {
         let ids: Vec<blood.Hash> = Vec.with_capacity(cases.len())
         for c in cases {
             let idx = prog.unit_by_id.lookup(c.unit_id) ?? fail EmitFault.BodyGap { item: "test", reason: "missing root" }
             ids.push(prog.units[idx].content)
         }
-        return .Tests(ids)
+        return .Tests { dispatch: prog.units[dispatch_unit].content, tests: ids }
     }
     fail EmitFault.BodyGap { item: "dev", reason: "unknown entry" }
 }
@@ -1264,7 +1291,11 @@ priv fn dev_prepare_selection_with(mut cs: blood.query.QuerySession, mut selecti
 /// whenever the real provider `CcIdentity` shares the same CPU/SIMD codegen attributes.
 priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSelection, scc: CcIdentity, host_cache: Option<str>, host_cache_access: HostCacheAccess, base_dir: DevDirectory, start: u64) -> DevStandaloneAttempt needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
     let c = selection.contract.clone()
-    let (_, inp, _, _) = emit_build_direct_input(prep.prog.clone(), c.purpose, c.clang, scc, c.cache, c.emitter, c.jobs, host_cache)?
+    let dispatch: Option<blood.Hash> = match prep.prog.entry {
+        .Tests { dispatch_unit, .. } => .Some(prep.prog.units[dispatch_unit].content)
+        _ => .None
+    }
+    let (_, inp, _, _) = emit_build_direct_input(prep.prog.clone(), c.purpose, c.clang, scc, c.cache, c.emitter, c.jobs, host_cache, true)?
     inp.host_cache_access = host_cache_access
     selection_full_export_cones(mut inp.fn_units)
     let ctx = emit_direct_worker_ctx_take(mut inp.table)?
@@ -1281,6 +1312,10 @@ priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSe
     // so they never write into a shared provider cache or tie receipts to `host_cache`.
     let root = blood.dev_x64.cache_root("${inp.objs_dir}/$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF")?
     let sdir = base_dir.clone()
+    if dispatch is .Some(id) {
+        let entry_owner = "entry.report"
+        sdir.bodies.insert(id, DevBody { symbol: "", owner: entry_owner, stamp: blood.zero_hash(), signature: blood.zero_hash(), uses: 0 })
+    }
     let direct = dev_bind_symbols(mut sdir, units.direct, units.inlined_deps)
     if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }
     let rendered = std.rt.monotonic_ns()

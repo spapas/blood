@@ -3,13 +3,18 @@ namespace blood.dev_x64;
 
 const PE_STANDALONE_IMAGE_BASE: u64 = 0x1_4000_0000u64
 const PE_STANDALONE_PAGE: u64 = 0x1000u64
-const PE_START_STUB_BYTES: u64 = 160u64
 const PE_TRAP_STUB_BYTES: u64 = 17u64
 const PE_SYSTEM_THUNK_BYTES: u64 = 6u64
 const PE_GLUE_STUB_BYTES: u64 = 1u64
 const PE_STATE_STUB_BYTES: u64 = 7u64
 const PE_RT_STUB_BYTES: u64 = 64u64
 const PE_STANDALONE_TEXT_RVA: u64 = 0x1000u64
+/// UCRT test-done sentinel: success magic, exclusive-create CRT flags and default mode.
+const TEST_DONE_KEY: str = "BLOOD_TEST_DONE"
+const TEST_DONE_MAGIC0: u64 = 0x4554_5F44_4F4F_4C42u64
+const TEST_DONE_MAGIC1: u64 = 0x3145_4E4F_445F_5453u64
+const TEST_OPEN_FLAGS: u32 = 0x8501u32
+const TEST_OPEN_MODE: u32 = 0x180u32
 
 priv struct PeLayout {
     priv text_rva: u64
@@ -48,13 +53,24 @@ priv struct PeStartImports {
     priv p_argv_iat: u64
     priv initial_environment_iat: u64
     priv state_table_va: u64
+    priv getenv_iat: u64 = 0u64
+    priv open_iat: u64 = 0u64
+    priv write_iat: u64 = 0u64
+    priv close_iat: u64 = 0u64
 }
 
-priv fn pe_standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, entry_slot: u32) -> PeLayout fails { blood.dev.Fallback } {
+priv struct PeTestImports {
+    priv getenv: u64 = 0u64
+    priv open: u64 = 0u64
+    priv write: u64 = 0u64
+    priv close: u64 = 0u64
+}
+
+priv fn pe_standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, entry_slot: u32, entry_abi: StandaloneEntryAbi) -> PeLayout fails { blood.dev.Fallback } {
     let n = units.len()
     if entry_slot.to_u64() >= n { fail decline("standalone PE: invalid entry slot") }
     let text_rva: u64 = PE_STANDALONE_TEXT_RVA
-    let text_cursor: u64 = PE_START_STUB_BYTES
+    let text_cursor: u64 = pe_entry_stub_len(entry_abi)?
     let code_offs: Vec<u64> = Vec.with_capacity(n)
     let code_vaddrs: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
@@ -281,6 +297,290 @@ priv fn pe_push_store_r10_rax(mut text: std.bytes.Bytes, disp: u32) {
     text.push_u32_le(disp)
 }
 
+/// `mov reg64, [r10 + disp32]`.
+priv fn pe_push_mov_reg_r10(mut text: std.bytes.Bytes, reg: u8, disp: u32) {
+    let rex = 0x48u8 | (if reg >= 8u8 { 4u8 } else { 0u8 }) | 1u8
+    text.push_byte(rex)
+    text.push_byte(0x8Bu8)
+    text.push_byte(0x80u8 | ((reg & 7u8) * 8u8) | 2u8)
+    text.push_u32_le(disp)
+}
+
+/// `mov reg64, imm64` (REX.W + B8+rd).
+priv fn pe_push_mov_imm64(mut text: std.bytes.Bytes, reg: u8, value: u64) {
+    let rex = 0x48u8 | (if reg >= 8u8 { 1u8 } else { 0u8 })
+    text.push_byte(rex)
+    text.push_byte(0xB8u8 + (reg & 7u8))
+    text.push_u64_le(value)
+}
+
+/// `lea reg64, [rsp + disp]`.
+priv fn pe_push_lea_reg_rsp(mut text: std.bytes.Bytes, reg: u8, disp: u64) {
+    let rex = 0x48u8 | (if reg >= 8u8 { 4u8 } else { 0u8 })
+    let mod = if disp <= 127u64 { 0x40u8 } else { 0x80u8 }
+    text.push_byte(rex)
+    text.push_byte(0x8Du8)
+    text.push_byte(mod | ((reg & 7u8) * 8u8) | 4u8)
+    text.push_byte(0x24u8)
+    if disp <= 127u64 { text.push_byte(disp.to_u8()) } else { text.push_u32_le(disp.to_u32()) }
+}
+
+/// `jmp rel32` to a label offset measured from the start of the entry stub.
+priv fn pe_push_jmp_to(mut text: std.bytes.Bytes, text_va: u64, target: u64) fails { blood.dev.Fallback } {
+    text.push_byte(0xE9u8)
+    let at = text.len()
+    text.push_u32_le(rel32(text_va + target, text_va + at + 4u64)?)
+}
+
+/// `jcc rel32` with a full `0F 8x` condition byte, to a stub-relative label offset.
+priv fn pe_push_jcc_to(mut text: std.bytes.Bytes, text_va: u64, opcode: u8, target: u64) fails { blood.dev.Fallback } {
+    text.push_byte(0x0Fu8)
+    text.push_byte(opcode)
+    let at = text.len()
+    text.push_u32_le(rel32(text_va + target, text_va + at + 4u64)?)
+}
+
+priv fn pe_patch_rel32(mut text: std.bytes.Bytes, at: u64, text_va: u64, target: u64) fails { blood.dev.Fallback } {
+    text.put_u32_le(at, rel32(text_va + target, text_va + at + 4u64)?)
+}
+
+/// Parse the decimal u64 at `argv[argv_disp / 8]` (argv pointer in rbx) into `dst_reg`.
+priv fn pe_push_parse_argv_u64(
+    mut text: std.bytes.Bytes,
+    text_va: u64,
+    argv_disp: u32,
+    dst_reg: u8,
+    bad: u64,
+) fails { blood.dev.Fallback } {
+    // rax = argv[argv_disp/8]
+    text.push_byte(0x48u8); text.push_byte(0x8Bu8); text.push_byte(0x83u8); text.push_u32_le(argv_disp)
+    text.push_byte(0x31u8); text.push_byte(0xD2u8)
+    let loop_at = text.len()
+    text.push_byte(0x0Fu8); text.push_byte(0xB6u8); text.push_byte(0x08u8)
+    text.push_byte(0x84u8); text.push_byte(0xC9u8)
+    text.push_byte(0x0Fu8); text.push_byte(0x84u8)
+    let jz_at = text.len()
+    text.push_u32_le(0u32)
+    text.push_byte(0x83u8); text.push_byte(0xE9u8); text.push_byte(0x30u8)
+    text.push_byte(0x83u8); text.push_byte(0xF9u8); text.push_byte(0x09u8)
+    pe_push_jcc_to(mut text, text_va, 0x87u8, bad)?
+    text.push_byte(0x48u8); text.push_byte(0x8Du8); text.push_byte(0x14u8); text.push_byte(0x92u8)
+    text.push_byte(0x48u8); text.push_byte(0x01u8); text.push_byte(0xD2u8)
+    text.push_byte(0x48u8); text.push_byte(0x01u8); text.push_byte(0xCAu8)
+    text.push_byte(0x48u8); text.push_byte(0xFFu8); text.push_byte(0xC0u8)
+    pe_push_jmp_to(mut text, text_va, loop_at)?
+    let done = text.len()
+    pe_patch_rel32(mut text, jz_at, text_va, done)?
+    let rex = 0x48u8 | (if dst_reg >= 8u8 { 1u8 } else { 0u8 })
+    text.push_byte(rex)
+    text.push_byte(0x89u8)
+    text.push_byte(0xC0u8 | (2u8 * 8u8) | (dst_reg & 7u8))
+}
+
+/// Emit the Win64 local fastcc test-batch entry: parse `argv[1..]` as decimal u64 words into the
+/// Win64 argument slots (`rcx, rdx, r8, r9` and stack words at `[rsp+32..]`), call the dispatch
+/// unit, then write the harness completion sentinel and exit 0. `-r <dispatch> <start> <count>`
+/// runs the seed range in-process.
+priv fn pe_push_test_batch_stub(
+    mut text: std.bytes.Bytes,
+    text_va: u64,
+    entry_va: u64,
+    start: PeStartImports,
+    abi: StandaloneEntryAbi,
+) fails { blood.dev.Fallback } {
+    if abi.words > blood.TEST_DISPATCH_MAX_WORDS {
+        fail decline("standalone PE: invalid test batch entry ABI")
+    }
+    let n = abi.words.to_u64() + 1u64
+    let slots_bytes = n * 8u64
+    let slots_need = if slots_bytes < 32u64 { 32u64 } else { slots_bytes }
+    let magic_off = elf_align_up(slots_need, 16u64)
+    // Shadow space plus stack arguments, then 16 bytes for the sentinel magic, then 8 bytes
+    // to keep RSP 16-byte aligned before calls (frame % 16 == 8 at function entry).
+    let frame = magic_off + 16u64 + 8u64
+    pe_push_sub_rsp(mut text, frame)
+
+    // Zero the shadow slots; the parsed words overwrite the slots they need.
+    text.push_byte(0x31u8); text.push_byte(0xC0u8)
+    pe_push_store_rsp(mut text, 0u64, 0u8)
+    pe_push_store_rsp(mut text, 8u64, 0u8)
+    pe_push_store_rsp(mut text, 16u64, 0u8)
+    pe_push_store_rsp(mut text, 24u64, 0u8)
+
+    // The parse-error path exits 2 (a failed child, never a pass).
+    text.push_byte(0xE9u8)
+    let skip_bad_at = text.len()
+    text.push_u32_le(0u32)
+    let bad = text.len()
+    text.push_byte(0xB9u8); text.push_u32_le(2u32)
+    pe_push_call_iat(mut text, start.exit_iat, text_va)?
+    text.push_byte(0x0Fu8); text.push_byte(0x0Bu8)
+    let after_bad = text.len()
+    pe_patch_rel32(mut text, skip_bad_at, text_va, after_bad)?
+
+    // r12 = argc, rbx = argv (both mirrored by `pe_push_entry_init`).
+    pe_push_lea_r10(mut text, start.state_table_va, text_va)?
+    pe_push_mov_reg_r10(mut text, 12u8, (STATE_SLOT_ARGC * 8u64).to_u32())
+    pe_push_mov_reg_r10(mut text, 3u8, (STATE_SLOT_ARGV * 8u64).to_u32())
+
+    // Range mode: `argc == 5 && argv[1] == "-r"` runs seeds `[argv[3], argv[3] + argv[4])`
+    // for dispatch `argv[2]`, with words after the seed zero-filled.
+    let check_jumps: Vec<u64> = []
+    let after_jumps: Vec<u64> = []
+    text.push_byte(0x49u8); text.push_byte(0x81u8); text.push_byte(0xFCu8); text.push_u32_le(5u32)
+    text.push_byte(0x0Fu8); text.push_byte(0x85u8); let c0 = text.len(); text.push_u32_le(0u32); check_jumps.push(c0)
+    text.push_byte(0x48u8); text.push_byte(0x8Bu8); text.push_byte(0x43u8); text.push_byte(0x08u8)
+    text.push_byte(0x80u8); text.push_byte(0x38u8); text.push_byte(0x2Du8)
+    text.push_byte(0x0Fu8); text.push_byte(0x85u8); let c1 = text.len(); text.push_u32_le(0u32); check_jumps.push(c1)
+    text.push_byte(0x80u8); text.push_byte(0x78u8); text.push_byte(0x01u8); text.push_byte(0x72u8)
+    text.push_byte(0x0Fu8); text.push_byte(0x85u8); let c2 = text.len(); text.push_u32_le(0u32); check_jumps.push(c2)
+    text.push_byte(0x80u8); text.push_byte(0x78u8); text.push_byte(0x02u8); text.push_byte(0x00u8)
+    text.push_byte(0x0Fu8); text.push_byte(0x85u8); let c3 = text.len(); text.push_u32_le(0u32); check_jumps.push(c3)
+    pe_push_parse_argv_u64(mut text, text_va, 16u32, 13u8, bad)?
+    pe_push_parse_argv_u64(mut text, text_va, 24u32, 14u8, bad)?
+    pe_push_parse_argv_u64(mut text, text_va, 32u32, 15u8, bad)?
+    // Zero every argument slot once for the stack words; the register words ride r13..r15.
+    text.push_byte(0x31u8); text.push_byte(0xC0u8)
+    text.push_byte(0x48u8); text.push_byte(0x89u8); text.push_byte(0xE7u8)
+    text.push_byte(0xB9u8); text.push_u32_le(n.to_u32())
+    text.push_byte(0xF3u8); text.push_byte(0x48u8); text.push_byte(0xABu8)
+    text.push_byte(0x4Du8); text.push_byte(0x85u8); text.push_byte(0xFFu8)
+    text.push_byte(0x0Fu8); text.push_byte(0x84u8)
+    let range_skip_at = text.len(); text.push_u32_le(0u32); after_jumps.push(range_skip_at)
+    let range_loop = text.len()
+    text.push_byte(0x4Cu8); text.push_byte(0x89u8); text.push_byte(0xE9u8) // mov rcx, r13
+    text.push_byte(0x4Cu8); text.push_byte(0x89u8); text.push_byte(0xF2u8) // mov rdx, r14
+    text.push_byte(0x45u8); text.push_byte(0x31u8); text.push_byte(0xC0u8) // xor r8d, r8d
+    text.push_byte(0x45u8); text.push_byte(0x31u8); text.push_byte(0xC9u8) // xor r9d, r9d
+    pe_push_rel_call(mut text, entry_va, text_va)?
+    text.push_byte(0x49u8); text.push_byte(0xFFu8); text.push_byte(0xC6u8)
+    text.push_byte(0x49u8); text.push_byte(0xFFu8); text.push_byte(0xCFu8)
+    pe_push_jcc_to(mut text, text_va, 0x85u8, range_loop)?
+    text.push_byte(0xE9u8)
+    let range_jump_at = text.len(); text.push_u32_le(0u32); after_jumps.push(range_jump_at)
+
+    let normal = text.len()
+    for at in check_jumps { pe_patch_rel32(mut text, at, text_va, normal)? }
+
+    for i in 0u64..n {
+        let idx = 1u64 + i
+        // if argc <= idx: missing -> 0
+        text.push_byte(0x49u8); text.push_byte(0x81u8); text.push_byte(0xFCu8)
+        text.push_u32_le(idx.to_u32())
+        text.push_byte(0x0Fu8); text.push_byte(0x86u8)
+        let jbe_at = text.len()
+        text.push_u32_le(0u32)
+
+        // rax = argv[idx]
+        text.push_byte(0x48u8); text.push_byte(0x8Bu8); text.push_byte(0x83u8)
+        text.push_u32_le((idx * 8u64).to_u32())
+        // rdx = 0
+        text.push_byte(0x31u8); text.push_byte(0xD2u8)
+        let loop_at = text.len()
+        // cl = *rax; if 0 -> store; digit check; rdx = rdx * 10 + digit
+        text.push_byte(0x0Fu8); text.push_byte(0xB6u8); text.push_byte(0x08u8)
+        text.push_byte(0x84u8); text.push_byte(0xC9u8)
+        text.push_byte(0x0Fu8); text.push_byte(0x84u8)
+        let jz_at = text.len()
+        text.push_u32_le(0u32)
+        text.push_byte(0x83u8); text.push_byte(0xE9u8); text.push_byte(0x30u8)
+        text.push_byte(0x83u8); text.push_byte(0xF9u8); text.push_byte(0x09u8)
+        pe_push_jcc_to(mut text, text_va, 0x87u8, bad)?
+        // lea rdx, [rdx + rdx*4]; add rdx, rdx; add rdx, rcx
+        text.push_byte(0x48u8); text.push_byte(0x8Du8); text.push_byte(0x14u8); text.push_byte(0x92u8)
+        text.push_byte(0x48u8); text.push_byte(0x01u8); text.push_byte(0xD2u8)
+        text.push_byte(0x48u8); text.push_byte(0x01u8); text.push_byte(0xCAu8)
+        text.push_byte(0x48u8); text.push_byte(0xFFu8); text.push_byte(0xC0u8)
+        pe_push_jmp_to(mut text, text_va, loop_at)?
+
+        let missing = text.len()
+        text.push_byte(0x31u8); text.push_byte(0xD2u8)
+        let store = text.len()
+        pe_patch_rel32(mut text, jbe_at, text_va, missing)?
+        pe_patch_rel32(mut text, jz_at, text_va, store)?
+        pe_push_store_rsp(mut text, i * 8u64, 2u8)
+    }
+
+    // Load the register words; stack words already sit at [rsp+32..].
+    text.push_byte(0x48u8); text.push_byte(0x8Bu8); text.push_byte(0x0Cu8); text.push_byte(0x24u8)
+    text.push_byte(0x48u8); text.push_byte(0x8Bu8); text.push_byte(0x54u8); text.push_byte(0x24u8); text.push_byte(0x08u8)
+    text.push_byte(0x4Cu8); text.push_byte(0x8Bu8); text.push_byte(0x44u8); text.push_byte(0x24u8); text.push_byte(0x10u8)
+    text.push_byte(0x4Cu8); text.push_byte(0x8Bu8); text.push_byte(0x4Cu8); text.push_byte(0x24u8); text.push_byte(0x18u8)
+    pe_push_rel_call(mut text, entry_va, text_va)?
+    let after_dispatch = text.len()
+    for at in after_jumps { pe_patch_rel32(mut text, at, text_va, after_dispatch)? }
+
+    // Test completion sentinel: path = getenv("BLOOD_TEST_DONE"); _open(O_WRONLY|O_CREAT|O_EXCL|O_BINARY)
+    // and write TEST_DONE_MAGIC before a clean exit 0.
+    text.push_byte(0x48u8); text.push_byte(0x8Du8); text.push_byte(0x0Du8)
+    let key_disp_at = text.len()
+    text.push_u32_le(0u32)
+    pe_push_call_iat(mut text, start.getenv_iat, text_va)?
+    text.push_byte(0x48u8); text.push_byte(0x85u8); text.push_byte(0xC0u8)
+    text.push_byte(0x0Fu8); text.push_byte(0x84u8)
+    let no_env_at = text.len()
+    text.push_u32_le(0u32)
+
+    text.push_byte(0x48u8); text.push_byte(0x89u8); text.push_byte(0xC6u8) // mov rsi, rax
+    text.push_byte(0x48u8); text.push_byte(0x89u8); text.push_byte(0xF1u8) // mov rcx, rsi
+    text.push_byte(0xBAu8); text.push_u32_le(TEST_OPEN_FLAGS)
+    text.push_byte(0x41u8); text.push_byte(0xB8u8); text.push_u32_le(TEST_OPEN_MODE)
+    pe_push_call_iat(mut text, start.open_iat, text_va)?
+    text.push_byte(0x85u8); text.push_byte(0xC0u8)
+    text.push_byte(0x0Fu8); text.push_byte(0x88u8)
+    let open_fail_at = text.len()
+    text.push_u32_le(0u32)
+
+    text.push_byte(0x41u8); text.push_byte(0x89u8); text.push_byte(0xC6u8) // mov r14d, eax (fd)
+    pe_push_mov_imm64(mut text, 0u8, TEST_DONE_MAGIC0)
+    pe_push_store_rsp(mut text, magic_off, 0u8)
+    pe_push_mov_imm64(mut text, 0u8, TEST_DONE_MAGIC1)
+    pe_push_store_rsp(mut text, magic_off + 8u64, 0u8)
+
+    text.push_byte(0x44u8); text.push_byte(0x89u8); text.push_byte(0xF1u8) // mov ecx, r14d
+    pe_push_lea_reg_rsp(mut text, 2u8, magic_off)
+    text.push_byte(0x41u8); text.push_byte(0xB8u8); text.push_u32_le(16u32)
+    pe_push_call_iat(mut text, start.write_iat, text_va)?
+    text.push_byte(0x44u8); text.push_byte(0x89u8); text.push_byte(0xF1u8)
+    pe_push_call_iat(mut text, start.close_iat, text_va)?
+
+    let exit0 = text.len()
+    pe_patch_rel32(mut text, no_env_at, text_va, exit0)?
+    pe_patch_rel32(mut text, open_fail_at, text_va, exit0)?
+    text.push_byte(0x31u8); text.push_byte(0xC9u8)
+    pe_push_call_iat(mut text, start.exit_iat, text_va)?
+    text.push_byte(0x0Fu8); text.push_byte(0x0Bu8)
+
+    let key_off = text.len()
+    for i in 0u64..TEST_DONE_KEY.len {
+        text.push_byte(TEST_DONE_KEY.byte(i))
+    }
+    text.push_byte(0u8)
+    pe_patch_rel32(mut text, key_disp_at, text_va, key_off)?
+}
+
+/// Measure the entry stub once with placeholder addresses so layout can reserve exactly its bytes.
+priv fn pe_entry_stub_len(abi: StandaloneEntryAbi) -> u64 fails { blood.dev.Fallback } {
+    let text_va = PE_STANDALONE_IMAGE_BASE + PE_STANDALONE_TEXT_RVA
+    let dummy = PeStartImports {
+        exit_iat: text_va + 0x10000u64,
+        set_app_type_iat: text_va + 0x10008u64,
+        configure_argv_iat: text_va + 0x10010u64,
+        init_environment_iat: text_va + 0x10018u64,
+        p_argc_iat: text_va + 0x10020u64,
+        p_argv_iat: text_va + 0x10028u64,
+        initial_environment_iat: text_va + 0x10030u64,
+        state_table_va: text_va + 0x20000u64,
+        getenv_iat: text_va + 0x10038u64,
+        open_iat: text_va + 0x10040u64,
+        write_iat: text_va + 0x10048u64,
+        close_iat: text_va + 0x10050u64,
+    }
+    let probe = std.bytes.Bytes.with_capacity(1024u64)
+    pe_push_entry_stub(mut probe, text_va, text_va + 0x4000u64, dummy, abi)?
+    probe.len()
+}
+
 /// UCRT narrow-argv/environment init matching `coff_link.blood`'s startup object, then mirror
 /// argc, argv, and envp into the standalone state table slots read by `std.rt`.
 priv fn pe_push_entry_init(mut text: std.bytes.Bytes, text_va: u64, start: PeStartImports) fails { blood.dev.Fallback } {
@@ -304,10 +604,13 @@ priv fn pe_push_entry_init(mut text: std.bytes.Bytes, text_va: u64, start: PeSta
     text.push_byte(0x48u8); text.push_byte(0x83u8); text.push_byte(0xC4u8); text.push_byte(0x28u8)
 }
 
-priv fn pe_push_entry_stub(mut text: std.bytes.Bytes, layout: PeLayout, entry_va: u64, start: PeStartImports, abi: StandaloneEntryAbi) fails { blood.dev.Fallback } {
-    let text_va = PE_STANDALONE_IMAGE_BASE + layout.text_rva
+priv fn pe_push_entry_stub(mut text: std.bytes.Bytes, text_va: u64, entry_va: u64, start: PeStartImports, abi: StandaloneEntryAbi) fails { blood.dev.Fallback } {
     pe_push_entry_init(mut text, text_va, start)?
     let iat_va = start.exit_iat
+    if abi.kind is .TestBatch {
+        pe_push_test_batch_stub(mut text, text_va, entry_va, start, abi)?
+        return
+    }
     if abi.kind is .Unit || abi.kind is .ExitU8 {
         pe_push_sub_rsp(mut text, 0x28u64)
         pe_push_rel_call(mut text, entry_va, text_va)?
@@ -428,6 +731,7 @@ priv fn pe_standalone_fill(
     entry_abi: StandaloneEntryAbi,
     exit_iat_va: u64,
     system_iat_vaddrs: Vec<u64>,
+    test_imports: PeTestImports,
 ) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
     let n = units.len()
     let ro_buf = std.bytes.Bytes.with_capacity(layout.rdata_len)
@@ -465,9 +769,13 @@ priv fn pe_standalone_fill(
         p_argv_iat: system_iat_vaddrs[plan.system_index.lookup("__p___argv") ?? fail decline("standalone PE: missing __p___argv")],
         initial_environment_iat: system_iat_vaddrs[plan.system_index.lookup("_get_initial_narrow_environment") ?? fail decline("standalone PE: missing _get_initial_narrow_environment")],
         state_table_va: PE_STANDALONE_IMAGE_BASE + layout.data_rva + STATE_TABLE_OFFSET,
+        getenv_iat: test_imports.getenv,
+        open_iat: test_imports.open,
+        write_iat: test_imports.write,
+        close_iat: test_imports.close,
     }
     let text_buf = std.bytes.Bytes.with_capacity(layout.text_size)
-    pe_push_entry_stub(mut text_buf, layout, layout.code_vaddrs[entry_slot.to_u64()], start, entry_abi)?
+    pe_push_entry_stub(mut text_buf, PE_STANDALONE_IMAGE_BASE + layout.text_rva, layout.code_vaddrs[entry_slot.to_u64()], start, entry_abi)?
     for i in 0..n {
         pad_bytes(mut text_buf, layout.code_offs[i] - text_buf.len(), 0xCCu8)
         text_buf.push_bytes(units[i].code.view_of())
@@ -599,11 +907,17 @@ pub fn standalone_pe_with_system(
 ) -> Vec<u8> fails { blood.dev.Fallback } {
     let entry_abi = standalone_entry_abi(consts)?
     let plan = standalone_plan_with(units, consts, entry_slot, true)?
-    let layout = pe_standalone_layout(units, consts, plan, entry_slot)?
+    let layout = pe_standalone_layout(units, consts, plan, entry_slot, entry_abi)?
     let required: Vec<str> = Vec.with_capacity(1u64 + plan.system_names.len())
     required.push("ExitProcess")
     for name in plan.system_names {
         if name != "ExitProcess" { required.push(name.clone()) }
+    }
+    if entry_abi.kind is .TestBatch {
+        for name in PE_TEST_CRT_IMPORTS {
+            let present = name == "ExitProcess" || for s in plan.system_names { if s == name { break true } } else { false }
+            if !present { required.push(name.clone()) }
+        }
     }
     let imports = binfmt.pe64_plan_imports(required.clone(), dlls)
     let Option.Some(table) = binfmt.pe64_import_table(imports.clone(), layout.idata_rva) else {
@@ -619,7 +933,15 @@ pub fn standalone_pe_with_system(
     for name in plan.system_names {
         system_iat_vaddrs.push(iat_by_name.get_cloned(name) ?? fail decline("standalone PE: unresolved system import $name"))
     }
-    let (ro_buf, text_buf) = pe_standalone_fill(units, consts, plan, layout, entry_slot, entry_abi, exit_iat_va, system_iat_vaddrs)?
+    let test_imports: PeTestImports = if entry_abi.kind is .TestBatch {
+        PeTestImports {
+            getenv: iat_by_name.get_cloned("getenv") ?? fail decline("standalone PE: missing getenv slot"),
+            open: iat_by_name.get_cloned("_open") ?? fail decline("standalone PE: missing _open slot"),
+            write: iat_by_name.get_cloned("_write") ?? fail decline("standalone PE: missing _write slot"),
+            close: iat_by_name.get_cloned("_close") ?? fail decline("standalone PE: missing _close slot"),
+        }
+    } else { PeTestImports {} }
+    let (ro_buf, text_buf) = pe_standalone_fill(units, consts, plan, layout, entry_slot, entry_abi, exit_iat_va, system_iat_vaddrs, test_imports)?
     let data_buf = std.bytes.Bytes.with_capacity(layout.data_len)
     pad_bytes(mut data_buf, layout.data_len, 0u8)
     data_buf.put_u64_le(standalone_state_table_offset(STATE_SLOT_HEAP_DEADLINE), std.u64.MAX)
@@ -671,8 +993,9 @@ pub fn windows_system_dlls() -> Vec<binfmt.Pe64DllExports> needs { std.os.Libc }
 /// Encode `units` plus read-only `consts` as a self-contained static Windows x86-64 PE32+
 /// executable entering `units[entry_slot]`, with only the default `ExitProcess` import.
 pub fn standalone_pe_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> Vec<u8> fails { blood.dev.Fallback } {
-    let ucrt: Vec<str> = Vec.with_capacity(PE_START_CRT_IMPORTS.len)
+    let ucrt: Vec<str> = Vec.with_capacity(PE_START_CRT_IMPORTS.len + PE_TEST_CRT_IMPORTS.len)
     for name in PE_START_CRT_IMPORTS { ucrt.push(name.clone()) }
+    for name in PE_TEST_CRT_IMPORTS { ucrt.push(name.clone()) }
     let dlls: Vec<binfmt.Pe64DllExports> = [
         binfmt.Pe64DllExports { dll: "KERNEL32.dll", names: ["ExitProcess"] },
         binfmt.Pe64DllExports { dll: "ucrtbase.dll", names: ucrt },
