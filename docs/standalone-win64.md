@@ -59,8 +59,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
-    `std.rt.pool_host_wait_slice_ns`, `std.rt.lockdep_*`, and `std.rt.win_closesocket` return
-    zero tokens
+    `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, `std.rt.lockdep_*`, and
+    `std.rt.win_closesocket` return zero tokens
   - `std.rt.exit_blocking`, `std.rt.pool_block_hint`, `std.rt.poll_cancel_wake`,
     `blood_dev_arena_restore`, `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
   - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
@@ -134,6 +134,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `97d7e37b` Merge upstream `dev` into fork `dev`
 - `e84da103` Lower Win64 slab and hot runtime helpers
 - `abf63c98` Emit Win64 forwarding closure adapters
+- `6560662f` Stub Win64 cancel scope state helper
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
