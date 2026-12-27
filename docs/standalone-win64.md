@@ -64,7 +64,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     `_get_initial_narrow_environment` into state slots `ARGC`, `ARGV`, and `ENVIRON` before
     calling `main`
 - Standalone stubs:
-  - static type glue (`drop_t`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
+  - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, `std.rt.lockdep_*`, and
@@ -156,6 +156,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `1c8785cb` Lower Win64 buffer fill and growth for all layouts
 - `bd39bdbe` Lower Win64 cell and Shared offset helpers
 - `537373f0` Lower Win64 buffer free and regrow helpers
+- `6d7583aa` Accept Win64 slice drop glue stubs
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -194,8 +195,8 @@ Clang/LLVM provider symbols.
    iterations, and `std.Tape` test parameter dispatch still need entry-stub support.
 3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
-4. Remaining type glue families: drop/dispose slices, disposed cells, closures with `requires`,
-   and task packets.
+4. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
+   `requires`, and task packets.
 5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
 6. Fallible `main` failure reporting: standalone currently exits 1 without printing the error.
 
