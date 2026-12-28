@@ -39,7 +39,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
   arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
   shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
-  `wsa_err_to_errno`, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
+  `wsa_err_to_errno`, `std.rt.splitmix_mix`, `std.rt.net_wait_slice_ns`, `std.rt.cancel_poll_node`,
+  pure wake-cell helpers, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
   `Eq_for_HotCellHeader` and `Eq_for_WinFlockState` impls). Only units reachable from the
   entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
   refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
@@ -72,8 +73,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, `std.rt.lockdep_*`, and
     `std.rt.win_closesocket` return zero tokens
   - `std.rt.exit_blocking`, `std.rt.pool_block_hint`, `std.rt.poll_cancel_wake`,
-    `std.rt.park_point`, `blood_dev_arena_restore`, `blood_dev_arena_link_drop`, and
-    `blood_dev_arena_release` return
+    `std.rt.park_point`, `std.rt.cancel_wait_unregister`, `std.rt.net_wake_discard_mode`,
+    `std.rt.net_wake_tls_install`, `std.rt.wake_cell_dec`, `std.rt.wake_check_live`,
+    `blood_dev_arena_restore`, `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
+  - `std.rt.cancel_poll_arm`, `std.rt.cancel_wait_register`, and `std.rt.cancel_poll_trackable`
+    return `true` (no task cancellation scope in standalone)
   - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
     calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
   - synthetic aligned zero blob `__blood_buf_empty`
@@ -160,6 +164,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `537373f0` Lower Win64 buffer free and regrow helpers
 - `6d7583aa` Accept Win64 slice drop glue stubs
 - `83efc09a` Merge upstream `dev` into fork `dev`
+- `1e552034` Restore Win64 standalone hot and net probes
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -190,7 +195,7 @@ the Windows default direct test backend. Strict standalone `obj_coff64_tests` pa
 `native_unwind_tests` 3/3, and `elf_tests` 8/8 on Windows without Clang/LLVM provider symbols.
 After merging upstream `dev` the compiler and sealed `std-store` (388 source files) rebuild on
 Windows, and standalone probes (`hello`, `miscprobe`, `fsops`, `strslice`, `encprobe`,
-`crcprobe`, `cryptoprobe`) and `blood test` (`hello`, `testprobe`) pass.
+`crcprobe`, `cryptoprobe`, `hotprobe`, `netprobe`) and `blood test` (`hello`, `testprobe`) pass.
 
 ## Open work
 
