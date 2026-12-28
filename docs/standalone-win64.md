@@ -20,11 +20,13 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   dispatch unit `(idx: u64, words: u64...) -> u64` (0 pass, else error tag). The fallible or test
   entry ABI rides in a reserved `__blood_entry_abi` const so warm snapshots invalidate with the
   consts; the PE entry stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok,
-  loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure. For
-  a test batch the stub parses decimal `argv[1..]` into the Win64 argument slots (`rcx, rdx,
-  r8, r9` plus stack words), supports `-r <dispatch> <start> <count>` seed ranges, calls the
-  dispatch unit, exits `1` on a nonzero returned error tag, writes the `BLOOD_TEST_DONE1`
-  sentinel through UCRT `getenv`/`_open`/`_write`/`_close` on exit `0`, and maps
+  loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure.
+  A fallible `main` failure prints `blood failure: <error type>\n` to stderr via UCRT `_write`
+  using the reserved `__blood_entry_errors` name table (`error_count` in the entry ABI), then
+  exits `1`. For a test batch the stub parses decimal `argv[1..]` into the Win64 argument slots
+  (`rcx, rdx, r8, r9` plus stack words), supports `-r <dispatch> <start> <count>` seed ranges,
+  calls the dispatch unit, exits `1` on a nonzero returned error tag, writes the
+  `BLOOD_TEST_DONE1` sentinel through UCRT `getenv`/`_open`/`_write`/`_close` on exit `0`, and maps
   `__blood_dev_check` to the trap stub (exit `101`). Windows K2 tests route standalone
   publications directly to `K2Exec.Binary(dest)`; the default Windows x86-64 test backend is
   direct `x64`.
@@ -165,6 +167,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `6d7583aa` Accept Win64 slice drop glue stubs
 - `83efc09a` Merge upstream `dev` into fork `dev`
 - `1e552034` Restore Win64 standalone hot and net probes
+- `d0f480913` Report fallible main errors in Win64 PE
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -190,12 +193,13 @@ native Win64 forwarding-closure adapter through the console-write path without `
 Standalone `blood test` runs plain, multi-test cohort, failing (exit `101`), and `-r` seeded
 tests without Clang/LLVM (`testprobe`, `hello`, and multiprobe/failtest/seedprobe fixtures);
 `obj_coff64_tests` covers the test batch entry ABI/stub imports and `native_dev_tests` covers
-the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 35/35,
+the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 36/36,
 `native_dev_tests` passes 24/24, `native_zst_buf_tests` 3/3, `native_fast_tests` 17/17,
 `native_unwind_tests` 3/3, and `elf_tests` 8/8 on Windows without Clang/LLVM provider symbols.
 After merging upstream `dev` the compiler and sealed `std-store` (388 source files) rebuild on
 Windows, and standalone probes (`hello`, `miscprobe`, `fsops`, `strslice`, `encprobe`,
-`crcprobe`, `cryptoprobe`, `hotprobe`, `netprobe`) and `blood test` (`hello`, `testprobe`) pass.
+`crcprobe`, `cryptoprobe`, `hotprobe`, `netprobe`, `sleeponly`) and `blood test` (`hello`,
+`testprobe`) pass. `failprobe` prints `blood failure: failprobe.Boom` and exits `1`.
 
 ## Open work
 
@@ -209,7 +213,6 @@ Windows, and standalone probes (`hello`, `miscprobe`, `fsops`, `strslice`, `encp
 4. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
 5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
-6. Fallible `main` failure reporting: standalone currently exits 1 without printing the error.
 
 ## Checks
 
