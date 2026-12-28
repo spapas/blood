@@ -358,20 +358,6 @@ int main(int argc, char **argv) {
 #include "blood_sqlite.h"
 #include "bsqlite_ext.h"
 
-extern int32_t bsqlite_trusted_schema(uint64_t db, int32_t val, uint32_t force_expire, uint32_t *out);
-extern int32_t bsqlite_prepare_next_quiet(uint64_t db, const uint8_t *sql_ptr, size_t sql_len,
-                                          uint32_t expire, uint64_t *stmt, uint64_t *tail,
-                                          uint32_t *is_empty);
-extern int32_t bsqlite_drain_rows(uint64_t stmt, uint32_t ncol, uint32_t max_rows, uint32_t advance,
-                                  uint8_t *tags_ptr, size_t tags_len,
-                                  uint64_t *vals_ptr, size_t vals_len,
-                                  uint8_t *bytes_ptr, size_t bytes_len,
-                                  uint32_t *out_rows, uint32_t *out_bytes, int32_t *out_status);
-extern int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
-                                     const uint8_t *binds_ptr, size_t binds_len,
-                                     uint32_t *out_applied);
-extern int32_t bsqlite_format_real(uint64_t bits, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
-extern int32_t bsqlite_parse_real(const uint8_t *bytes_ptr, size_t bytes_len, double *out);
 void *bs_test_calloc(size_t nmemb, size_t size);
 
 #include <sqlite3.h>

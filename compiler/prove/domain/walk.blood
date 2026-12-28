@@ -519,7 +519,7 @@ priv fn vb_finish_join(cfg: BirCfg, at: u64, mut st: BirWalkState) {
 priv fn vb_mark_subtree_dead(cfg: BirCfg, mode: Mode, at: u64, mut st: BirWalkState) {
     let stack: Vec<u64> = [at]
     let nb = cfg.nb.to_u64()
-    if mode is Mode.Infer { compiler.ensure_vec(mut st.dead_block, nb, false) } else { compiler.ensure_vec(mut st.infeasible_block, nb, false) }
+    if mode is .Infer { compiler.ensure_vec(mut st.dead_block, nb, false) } else { compiler.ensure_vec(mut st.infeasible_block, nb, false); st.pool.in_infeasible = true }
     while stack.len() > 0 {
         let cur = stack[stack.len() - 1]; stack.truncate(stack.len() - 1)
         if cur >= nb { continue }
@@ -544,6 +544,7 @@ priv fn vb_commit(mut env: BirEnv, m: BirMark) {
         env.sb_undo.truncate(m.sb)
         env.re_undo.truncate(m.re)
         env.se_undo.truncate(m.se)
+        env.sg_undo.truncate(m.sg)
         env.tracking = false
         env.facts.tracking = false
         env.facts.settled = false
@@ -570,7 +571,135 @@ priv fn vb_is_single_pred(cfg: BirCfg, child: u64, p: u64) -> bool {
     cfg.pred_off.get(child + 1).to_u64() == p0 + 1 && cfg.pred_from.get(p0).to_u64() == p
 }
 
-priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, caps: VbCapMap, wi: VbWriteInfo, mode: Mode, parent: Option<u64>, at: u64, mut env: BirEnv, mut st: BirWalkState) fails { ProofInvalid } {
+@derive(Copy)
+priv enum VbWalkSave {
+    Keep,
+    Rewind,
+}
+
+@derive(Copy)
+priv enum VbWalkStep {
+    Direct { parent: Option<u64>, at: u64, save: VbWalkSave },
+    Joined { parent: u64, at: u64, save: VbWalkSave },
+    Rewind,
+}
+
+/// Walk the dominator subtree rooted at `root` with an explicit heap stack so deep chains of
+/// sequential loops or branches cannot overflow the call stack. `BirMark` snapshots stay on a
+/// separate stack so queued sibling steps remain small; each non-last child is marked right before
+/// entry and rewound after its subtree finishes, preserving the DFS visitation order.
+priv fn vb_walk_block(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    caps: VbCapMap,
+    wi: VbWriteInfo,
+    mode: Mode,
+    root_parent: Option<u64>,
+    root: u64,
+    mut env: BirEnv,
+    mut st: BirWalkState,
+) fails { ProofInvalid } {
+    let stack: Vec<VbWalkStep> = [.Direct { parent: root_parent, at: root, save: .Keep }]
+    let marks: Vec<BirMark> = []
+    loop {
+        let step = stack.pop() ?? break
+        let (parent, at) = match step {
+            .Rewind => {
+                let m = marks.pop() ?? continue
+                vb_rewind(mut env, m)
+                continue
+            }
+            .Direct { parent, at, save } => {
+                if save is .Rewind {
+                    marks.push(vb_mark(mut env))
+                    stack.push(.Rewind)
+                }
+                (parent, at)
+            }
+            .Joined { parent, at, save } => {
+                if save is .Rewind {
+                    marks.push(vb_mark(mut env))
+                    stack.push(.Rewind)
+                }
+                if !vb_walk_joined(types, f, cfg, caps, wi, mode, parent, at, mut env, mut st) {
+                    continue
+                }
+                (Option.Some(parent), at)
+            }
+        }
+        if !vb_walk_block_body(types, f, cfg, caps, wi, mode, parent, at, mut env, mut st)? {
+            continue
+        }
+        vb_push_walk_kids(cfg, at, mut env, mut st, mut stack)
+    }
+}
+
+priv fn vb_push_walk_kids(
+    cfg: BirCfg,
+    at: u64,
+    mut env: BirEnv,
+    mut st: BirWalkState,
+    mut stack: Vec<VbWalkStep>,
+) {
+    let k0 = cfg.kid_off.get(at).to_u64()
+    let k1 = cfg.kid_off.get(at + 1).to_u64()
+    if k0 == k1 { return () }
+    if k0 + 1 == k1 {
+        let child = cfg.kid_to.get(k0).to_u64()
+        if vb_is_single_pred(cfg, child, at) {
+            stack.push(.Direct { parent: .Some(at), at: child, save: .Keep })
+        } else {
+            stack.push(.Joined { parent: at, at: child, save: .Keep })
+        }
+        return ()
+    }
+    let direct: Vec<u64> = []
+    let joined: Vec<u64> = []
+    for ki: u64 in k0..k1 {
+        let c = cfg.kid_to.get(ki).to_u64()
+        if vb_is_single_pred(cfg, c, at) { direct.push(c) } else { joined.push(c) }
+    }
+    let ordered = sort_rpo(joined, cfg.rank)
+    let nd = direct.len()
+    let no = ordered.len()
+    if no > 0 && at < st.dom_valid.len() {
+        env.tracking = true
+        env.facts.tracking = true
+        st.dom_ne[at] = env.facts.edges.len()
+        st.dom_eu[at] = env.facts.edge_undo.len()
+        st.dom_nsr[at] = env.facts.sub_rels.len()
+        st.dom_valid[at] = true
+    }
+    // Push in reverse so direct children run in kid_to order, then joined children in RPO order,
+    // and only the final child reuses `env` without a mark/rewind pair.
+    let oi = no
+    while oi > 0 {
+        oi -= 1
+        let save: VbWalkSave = if oi + 1 == no { .Keep } else { .Rewind }
+        stack.push(.Joined { parent: at, at: ordered[oi], save })
+    }
+    let di = nd
+    while di > 0 {
+        di -= 1
+        let save: VbWalkSave = if di + 1 == nd && no == 0 { .Keep } else { .Rewind }
+        stack.push(.Direct { parent: .Some(at), at: direct[di], save })
+    }
+}
+
+priv fn vb_walk_block_body(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    caps: VbCapMap,
+    wi: VbWriteInfo,
+    mode: Mode,
+    parent: Option<u64>,
+    at: u64,
+    mut env: BirEnv,
+    mut st: BirWalkState,
+) -> bool fails { ProofInvalid } {
+    st.pool.in_infeasible = at < st.infeasible_block.len() && st.infeasible_block[at]
     vb_finish_join(cfg, at, mut st)
     vb_sync_ranges(st.pool, mut env)
     if parent is Option.Some { value: p } {
@@ -580,7 +709,7 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
                 vb_sync_ranges(st.pool, mut env)
                 if vb_edge_guard(mut env, mut st.pool, gid) {
                     vb_mark_subtree_dead(cfg, mode, at, mut st)
-                    if mode is Mode.Infer { return () }
+                    if mode is Mode.Infer { return false }
                 }
             }
         }
@@ -588,7 +717,10 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
         let _ = dom_between_with(f.blocks.len(), cfg.pred_off, cfg.pred_from, Option.None, at, mut st.pool.sc)
         let (_, haz) = vb_writes_in_with(f.slots.len(), wi, mut st.pool.sc)
         let nw = st.pool.sc.written_list.len()
-        for wi_i: u64 in 0..nw { vb_fresh_slot(types, f, mut st.pool, mut env, st.pool.sc.written_list.items.get(wi_i).to_u32()) }
+        if nw > 0 {
+            let cgen = vb_next_clear_gen(mut st.pool)
+            for wi_i: u64 in 0..nw { vb_clear_slot(st.pool, mut env, st.pool.sc.written_list.items.get(wi_i).to_u32(), cgen) }
+        }
         if haz { vb_new_field_epoch(mut st.pool, mut env) }
     }
     let block = f.blocks[at]
@@ -736,36 +868,22 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
             }
         } }
     }
-    let k0 = cfg.kid_off.get(at).to_u64(); let k1 = cfg.kid_off.get(at + 1).to_u64()
-    if k0 == k1 { return () }
-    if k0 + 1 == k1 {
-        let child = cfg.kid_to.get(k0).to_u64()
-        if vb_is_single_pred(cfg, child, at) { vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, child, mut env, mut st)? }
-        else { vb_walk_joined(types, f, cfg, caps, wi, mode, at, child, mut env, mut st)? }
-        return ()
-    }
-    let direct: Vec<u64> = []; let joined: Vec<u64> = []
-    for ki: u64 in k0..k1 { let c = cfg.kid_to.get(ki).to_u64(); if vb_is_single_pred(cfg, c, at) { direct.push(c) } else { joined.push(c) } }
-    let ordered = sort_rpo(joined, cfg.rank)
-    let nd = direct.len(); let no = ordered.len()
-    if no > 0 && at < st.dom_valid.len() {
-        env.tracking = true; env.facts.tracking = true
-        st.dom_ne[at] = env.facts.edges.len()
-        st.dom_eu[at] = env.facts.edge_undo.len()
-        st.dom_nsr[at] = env.facts.sub_rels.len()
-        st.dom_valid[at] = true
-    }
-    for di: u64 in 0..nd {
-        if di + 1 == nd && no == 0 { vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, direct[di], mut env, mut st)? }
-        else { let m = vb_mark(mut env); vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, direct[di], mut env, mut st)?; vb_rewind(mut env, m) }
-    }
-    for oi: u64 in 0..no {
-        if oi + 1 == no { vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)? }
-        else { let m = vb_mark(mut env); vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)?; vb_rewind(mut env, m) }
-    }
+    true
 }
 
-priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, caps: VbCapMap, wi: VbWriteInfo, mode: Mode, at: u64, child: u64, mut j_env: BirEnv, mut st: BirWalkState) fails { ProofInvalid } {
+priv fn vb_walk_joined(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    caps: VbCapMap,
+    wi: VbWriteInfo,
+    mode: Mode,
+    at: u64,
+    child: u64,
+    mut j_env: BirEnv,
+    mut st: BirWalkState,
+) -> bool {
+    st.pool.in_infeasible = child < st.infeasible_block.len() && st.infeasible_block[child]
     let nb = f.blocks.len(); let ns = f.slots.len()
     let dmark = dom_between_with(nb, cfg.pred_off, cfg.pred_from, Option.Some { value: at }, child, mut st.pool.sc)
     let is_cycle = child < nb && st.pool.sc.dom_stamp.get(child) == dmark
@@ -779,7 +897,7 @@ priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
             vb_sync_ranges(st.pool, mut j_env)
             if vb_edge_guard(mut j_env, mut st.pool, gid) {
                 vb_mark_subtree_dead(cfg, mode, child, mut st)
-                if mode is Mode.Infer { return () }
+                if mode is Mode.Infer { return false }
             }
         }
         if st.pool.sc.written_list.len() == 0 {
@@ -792,23 +910,44 @@ priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
             let lw = vb_loop_scan(f, cfg, caps, wi, between, child)
             let any_c = lw.stores.len() > 0 && (for si: u64 in 0..ns { if written[si] && si < lw.store_cnt.len() && lw.store_cnt[si] > 0 && !lw.bad_write[si] { break true } } else { false })
             if any_c {
-                let init_vals = j_env.slot_val.clone()
-                let init_spans = [match a { Option.Some { value } => FlowFacts.aff_span(j_env.facts, value), Option.None => Option<Span>.None } for a in j_env.slot_val]
+                let init_vals: Vec<Option<Aff>> = if st.pool.lazy_roots.len() == 0 {
+                    j_env.slot_val.clone()
+                } else {
+                    [vb_slot_val_peek(st.pool, j_env, si.to_u32()) for si: u64 in 0..j_env.slot_val.len()]
+                }
+                let init_spans: Vec<Option<Span>> = [match init_vals[si] {
+                    .Some(value) => FlowFacts.aff_span(j_env.facts, value)
+                    .None => if si < ns { vb_ty_span(types, f.slots[si].ty) } else { .None }
+                } for si: u64 in 0..init_vals.len()]
                 let init_facts = FlowFacts { spans: j_env.facts.spans.clone(), edges: j_env.facts.edges.clone(), scaled_edges: j_env.facts.scaled_edges.clone(), sub_rels: j_env.facts.sub_rels.clone() }
-                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                let cgen = vb_next_clear_gen(mut st.pool)
+                for si: u64 in 0..ns {
+                    if written[si] {
+                        if si < lw.bad_write.len() && lw.bad_write[si] {
+                            vb_clear_slot(st.pool, mut j_env, si.to_u32(), cgen)
+                        } else {
+                            vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32())
+                        }
+                    }
+                }
                 if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
                 vb_loop_refine(
                     types, f, cfg, between, child, written, mut lw,
                     init_vals, init_spans, init_facts, haz, mut st.pool, mut j_env,
                 )
             } else {
-                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                let cgen = vb_next_clear_gen(mut st.pool)
+                for si: u64 in 0..ns { if written[si] { vb_clear_slot(st.pool, mut j_env, si.to_u32(), cgen) } }
                 if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
             }
         }
     } else {
-        for wi_i: u64 in 0..st.pool.sc.written_list.len() {
-            vb_fresh_slot(types, f, mut st.pool, mut j_env, st.pool.sc.written_list.items.get(wi_i).to_u32())
+        let nw = st.pool.sc.written_list.len()
+        if nw > 0 {
+            let cgen = vb_next_clear_gen(mut st.pool)
+            for wi_i: u64 in 0..nw {
+                vb_clear_slot(st.pool, mut j_env, st.pool.sc.written_list.items.get(wi_i).to_u32(), cgen)
+            }
         }
         if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
         if p1 - p0 >= 2 {
@@ -822,7 +961,7 @@ priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
                     // infeasible so downstream joins drop it like Mode.Infer, while still walking
                     // `child` to reject forged claims.
                     vb_mark_subtree_dead(cfg, mode, child, mut st)
-                    if mode is Mode.Infer { return () }
+                    if mode is Mode.Infer { return false }
                 }
                 if live_p.len() > 0 && all_ready {
                     vb_join_preds(types, f, mut st.pool, cfg, st.block_guard, at, child, live_p, st.pred_envs, ns, wmark, haz, mut j_env)
@@ -830,7 +969,7 @@ priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
             }
         }
     }
-    vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, child, mut j_env, mut st)?
+    true
 }
 
 priv fn walk_apply_edits(mut f: compiler.BirFunction, edits: Vec<(u64, u64, compiler.BirInst)>) {
@@ -1395,6 +1534,7 @@ priv fn walk_bir_cfg_once(
     }
     if cfg.read_clean_tys.len() > 0 { pool.read_clean_tys = cfg.read_clean_tys.clone() }
     if cfg.slot_field_local.len() > 0 { pool.slot_field_local = cfg.slot_field_local.clone() }
+    if cfg.non_empty_vec_defs.len() > 0 { pool.non_empty_vec_defs = cfg.non_empty_vec_defs.clone() }
     let facts = FlowFacts.new()
     if init_vars > 0 { facts.spans = Vec.with_capacity(init_vars) }
     let env = BirEnv {
@@ -1556,15 +1696,25 @@ priv fn walk_bir_cfg_pass(
     // checking it). Replay `Mode.Check` on the candidate and step down wrap upgrades / element spans
     // so every emitted claim checks cleanly.
     let need_verify = st.edits.len() > 0u64 && (any_tight || !use_elem_span || (allow_wrap_upgrade && st.saw_cycle && has_wrap))
-    if need_verify {
+    // `Mode.Infer` skips infeasible subtrees that `Mode.Check` still checks; replay `Mode.Check`
+    // when any skipped block holds a `NonEmptyBuf` obligation so both modes give the same verdict.
+    let dead_neb = vb_dead_has_non_empty_vec(types, f, cfg.non_empty_vec_defs, st.dead_block)
+    if need_verify || dead_neb {
         let cand = f.clone()
-        walk_apply_edits(mut cand, st.edits)
+        if st.edits.len() > 0u64 { walk_apply_edits(mut cand, st.edits) }
         let ok = try {
             let _ = walk_bir_cfg_pass(
                 types, cand, cfg, .Check, st.pool.const_vals.clone(), true, true,
             )?
             true
-        } catch { ProofInvalid { .. } => false }
+        } catch {
+            ProofInvalid { block, inst, kind, origin } => {
+                if kind is ProofSite.NonEmptyBuf || !need_verify {
+                    fail ProofInvalid { block, inst, kind, origin }
+                }
+                false
+            }
+        }
         if !ok {
             if use_elem_span {
                 if allow_wrap_upgrade && has_wrap {
@@ -1583,9 +1733,24 @@ priv fn walk_bir_cfg_pass(
                         types, f, cfg, .Infer, move st.pool.const_vals, false, false,
                     )?
                 }
+                if dead_neb {
+                    let _ = walk_bir_cfg_pass(types, f, cfg, .Check, move st.pool.const_vals, true, true)?
+                }
                 return []
             }
         }
     }
     move st.edits
+}
+
+priv fn vb_dead_has_non_empty_vec(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, defs: Set<u32>, dead_block: Vec<bool>) -> bool {
+    if defs.len() == 0 || dead_block.len() == 0 { return false }
+    let n = std.num.min(dead_block.len(), f.blocks.len())
+    for bi: u64 in 0..n {
+        if !dead_block[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            if vb_op_checks_non_empty_vec(types, f, defs, inst.op) { return true }
+        }
+    }
+    false
 }

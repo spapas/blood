@@ -36,10 +36,21 @@ priv struct CcStage {
     /// Resolved portable backing object paths keyed by the local `o<hex>.o` basename so hits are
     /// never copied into `objs_dir` or `host_cache` under the host `CcIdentity` hash.
     priv backing_paths: Map<str, str> = Map.new()
+    /// Resolved shared host-cache object paths keyed by the `o<hex>.o` basename for hits and
+    /// direct publishes that live in `objs/` rather than `objs_dir`.
+    priv host_paths: Map<str, str> = Map.new()
 }
 
-@derive(Copy)
-priv enum HostCacheDirState { Unchecked, Ready, Failed }
+/// Where `compile_objects_backed` may direct-publish freshly compiled objects.
+priv enum HostPublish {
+    /// Use `cfg.host_cache` when `cfg.host_cache_access` is `.ReadWrite`.
+    FromConfig
+    /// Publish directly into `dir` (even when `cfg.host_cache` is `.None` to skip corrupt reads).
+    /// `replace` controls whether a failed replace may accept a byte-identical existing entry.
+    To { dir: str, replace: HostReplace }
+    /// Keep every freshly compiled object in `objs_dir`.
+    Disabled
+}
 
 priv const EMIT_CC_BASE_FLAGS: [str; 6] = [
     "-ffp-contract=off",
@@ -51,7 +62,7 @@ priv const EMIT_CC_BASE_FLAGS: [str; 6] = [
 ]
 
 /// What a `blood profile` compile adds to those: line tables and clang's own optimization
-/// records for the five passes a hot row attributes. A comma list is one pass name on clang 18,
+/// records for the six passes a hot row attributes. A comma list is one pass name on clang 18,
 /// so the passes are one regex. `emit_cc_profile_identity` folds them into `CcIdentity.flags`, so
 /// a profile object key never equals a clean one.
 priv const EMIT_CC_PROFILE_FLAGS: [str; 5] = [
@@ -59,13 +70,13 @@ priv const EMIT_CC_PROFILE_FLAGS: [str; 5] = [
     "-fno-omit-frame-pointer",
     "-mno-omit-leaf-frame-pointer",
     "-fsave-optimization-record=yaml",
-    "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc",
+    "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc|prolog-?epilog",
 ]
 
 priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
     let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
     if cc_target_resolved(target) is Option.Some { value: pt } {
-        for f in coff_target_flags(pt.profile()) { out.push(f.clone()) }
+        for f in target_forward_flags(pt.profile()) { out.push(f.clone()) }
         if pt.is_elf() { out.push("-fPIC") }
     }
     out
@@ -179,21 +190,55 @@ priv fn cc_effective_target_flag(target: blood.drive_core.Target) -> str needs {
     cc_effective_target_flag_with(target, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
 }
 
-/// The last validated `--target=<arch>-apple-macosx<ver>` flag in `cc.flags` when `cc` already
+/// Pack `v` into Mach-O `LC_BUILD_VERSION`'s `XXXX.YY.ZZ` encoding.
+priv fn cc_pack_macos_version(v: MacOsVersion) -> u32 {
+    (v.major.to_u32() << 16) | (v.minor.to_u32() << 8) | v.patch.to_u32()
+}
+
+/// The last validated `--target=<arch>-apple-macosx<ver>` version in `cc.flags` when `cc` already
 /// compiles for macOS `target` (never borrowed across a cross-target identity).
-priv fn cc_identity_macos_target_flag(cc: CcIdentity, target: blood.drive_core.Target) -> Option<str> {
-    let Option.Some { value: prefix } = cc_macos_triple_prefix(target) else { return Option<str>.None }
+priv fn cc_identity_macos_version(cc: CcIdentity, target: blood.drive_core.Target) -> Option<MacOsVersion> {
+    let .Some(prefix) = cc_macos_triple_prefix(target) else { return .None }
     let tcc = cc_identity_for_target(cc, target)
-    let found: Option<str> = Option<str>.None
+    let found: Option<MacOsVersion> = .None
     for f in tcc.flags {
         if f.starts_with(prefix) {
-            let suffix = f[prefix.len..f.len].clone()
-            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix) is Option.Some { value: ver } {
-                found = Option.Some { value: "${prefix}${cc_macos_deployment_target_text(ver)}" }
+            let suffix = f[prefix.len()..f.len()].clone()
+            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix) is .Some(ver) {
+                found = .Some(ver)
             }
         }
     }
     found
+}
+
+/// The last validated `--target=<arch>-apple-macosx<ver>` flag in `cc.flags` when `cc` already
+/// compiles for macOS `target` (never borrowed across a cross-target identity).
+priv fn cc_identity_macos_target_flag(cc: CcIdentity, target: blood.drive_core.Target) -> Option<str> {
+    let .Some(prefix) = cc_macos_triple_prefix(target) else { return .None }
+    let .Some(ver) = cc_identity_macos_version(cc, target) else { return .None }
+    .Some("${prefix}${cc_macos_deployment_target_text(ver)}")
+}
+
+/// Packed Mach-O `LC_BUILD_VERSION` `minos` for a macOS link of `target`: prefers `cc`'s own
+/// `--target=<arch>-apple-macosx<ver>` pin, then an explicit `plan_minos`, then a validated
+/// `deployment_target` (`MACOSX_DEPLOYMENT_TARGET`). Returns `None` for non-macOS targets or when
+/// unset, leaving `link_static_archive` on the canonical deployment floor.
+priv fn cc_macos_minos_for_with(
+    cc: CcIdentity,
+    target: blood.drive_core.Target,
+    plan_minos: Option<u32>,
+    deployment_target: str,
+) -> Option<u32> {
+    if cc_macos_triple_prefix(target) is .None { return .None }
+    if cc_identity_macos_version(cc, target) is .Some(ver) {
+        return .Some(cc_pack_macos_version(ver))
+    }
+    if plan_minos is .Some(minos) { return .Some(minos) }
+    if cc_parse_macos_deployment_target(deployment_target) is .Some(ver) {
+        return .Some(cc_pack_macos_version(ver))
+    }
+    .None
 }
 
 /// The `--target=` flag native C compilation and linking use for `target`: preserves `cc`'s own
@@ -250,11 +295,19 @@ priv fn cc_compile_target_flag(target: str) -> str {
 /// with how many `clang` children that took (zero on a warm cache). No `c_sources` answers the
 /// inputs untouched: no native plan, no header walk, no disk read, no `clang`, so a package with
 /// no C source pays nothing for the seam.
-priv fn link_inputs_native(spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, target: blood.drive_core.Target, objs_dir: str, cc_path: str, cc: CcIdentity, mut disk: blood.drive_core.Disk) -> (blood.drive_core.LinkInputs, u64) needs { std.os.Libc } fails { NativeFault, std.NotFound, blood.drive_core.IoFailed } {
+priv fn link_inputs_native(
+    spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, target: blood.drive_core.Target,
+    objs_dir: str, cc_path: str, cc: CcIdentity, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkInputs, u64) needs { std.os.Libc } fails {
+    NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
     let inputs = spec.inputs.clone()
     if spec.c_sources.len() == 0 { return (inputs, 0) }
     let eff_cc = native_prepare_cc(spec, cc_path, target)?
     let plan = native_plan_for_target(spec, objs_dir, eff_cc, cc, target, purpose)?
+    plan.host_cache = host_cache.clone()
+    plan.host_cache_access = host_cache_access
     let receipt = emit_native_objs(plan, mut disk)?
     for o: str in receipt.objects { inputs.native_objs.push(o.clone()) }
     (inputs, receipt.spawned)
@@ -350,20 +403,40 @@ pub fn link_spec_for_identity(spec: NativeLinkSpec, kind: blood.drive_core.LinkK
 /// objects, declared libs and frameworks handed to `link_objects_with` in one call, so a caller
 /// cannot link a package and forget the C its manifest names. A package with no `c_sources` links
 /// exactly the objects `plan` names (no compiler started, no disk read).
-pub fn link_package(plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str, cc: CcIdentity, mut disk: blood.drive_core.Disk) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed } {
+/// When `host_cache` is set (non-empty), `c_sources` objects may be reused or direct-published
+/// there; `host_cache_access` defaults to `.ReadOnly`, and callers sharing a pruned cache must
+/// hold the shared `objs/` reader lease across compile, link, and `dsymutil`.
+pub fn link_package(
+    plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str,
+    cc: CcIdentity, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails {
+    std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
     link_package_with_host(
         plan, spec, objs_dir, cc_path, cc, blood.drive_core.physical_host_target(), mut disk,
+        host_cache, host_cache_access,
     )?
 }
 
 priv fn link_package_with_host(
     plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str,
     cc: CcIdentity, host: blood.drive_core.Target, mut disk: blood.drive_core.Disk,
-) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails { std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed } {
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails {
+    std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
     let eff_spec = link_spec_for_identity(spec, plan.kind, plan.target.triple(), cc)
-    let (inputs, spawned) = link_inputs_native(eff_spec, plan.purpose, plan.target, objs_dir, cc_path, cc, mut disk)?
-    let eff_inputs = cc_link_inputs_for_target(inputs, plan.target, plan.kind, cc_target_flag_for_identity(cc, plan.target))
+    let (inputs, spawned) = link_inputs_native(
+        eff_spec, plan.purpose, plan.target, objs_dir, cc_path, cc, mut disk,
+        host_cache, host_cache_access,
+    )?
+    let deploy_env = blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV)
+    let target_flag = cc_identity_macos_target_flag(cc, plan.target)
+        ?? cc_effective_target_flag_with(plan.target, deploy_env)
+    let eff_inputs = cc_link_inputs_for_target(inputs, plan.target, plan.kind, target_flag)
     let eff_plan = link_plan_for(plan, cc, objs_dir, blood.drive_core.link_emit_relocs())
+    eff_plan.macos_minos = cc_macos_minos_for_with(cc, plan.target, plan.macos_minos, deploy_env)
     // A shared ThinLTO root that aliases the build's own object directory must never fall back
     // to the unlocked per-DB `<objs_dir>/thinlto/<hex>` inside that same shared tree, even when
     // the shared path is skipped (unsafe inputs, static archive or non-Clang driver).
@@ -622,7 +695,9 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         lto_features,
         knobs,
         rt_prefix: plan.rt_prefix.clone(),
+        macos_minos: plan.macos_minos,
         output_mode: plan.output_mode,
+        header: plan.header.clone(),
     }
 }
 

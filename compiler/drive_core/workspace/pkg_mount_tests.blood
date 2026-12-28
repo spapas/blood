@@ -973,3 +973,145 @@ test "pkg_tree_at and pkg_tree_scan_into hash executable and non-executable file
         }
     }
 }
+
+test "pkg_cached_status returns Missing only on initial absent root and keeps faults" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("pkg-cached-status")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write("$src/package.blood", std.bytes.of_str("Package { name: \"demo\" }\n"))?
+        std.sys.Fs.write("$src/lib.blood", std.bytes.of_str("namespace demo\npub fn ok() -> u64 { 1 }\n"))?
+        let hash = "blake3:${pkg_tree_at(src)?.hex()}"
+        let hex = hash[7u64..hash.len()].clone()
+        let cache = "$root/cache"
+        let cached = "$cache/$hex"
+
+        // Empty cache and invalid hash fail instead of reporting Missing.
+        assert (try pkg_cached_status("", hash)) is .Err(_)
+        assert (try pkg_cached_status(cache, "blake3:bad")) is .Err(_)
+
+        // Strictly absent entry reports Missing, and pkg_cached turns it into PkgFault.
+        let miss_why = match pkg_cached_status(cache, hash)? {
+            .Missing { why } => why
+            .Ready { .. } => ""
+        }
+        assert miss_why != ""
+        let cached_miss = try { let _ = pkg_cached(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert cached_miss == miss_why
+
+        // Valid staged entry reports Ready.
+        std.sys.Fs.make_dir_all(cached)?
+        let scans: u64 = 0u64
+        let _ = pkg_tree_scan_into(src, Option<str>.Some(cached.clone()), mut scans)?
+        assert pkg_cached_status(cache, hash)? == PkgCacheEntry.Ready { path: cached.clone() }
+
+        // Hash mismatch fails with PkgFault.
+        std.sys.Fs.write("$cached/extra.txt", std.bytes.of_str("x"))?
+        let mm_why = try { let _ = pkg_cached_status(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert mm_why.contains("package hash mismatch")
+
+        // Nested package directory fails with the restage hint.
+        std.sys.Fs.make_dir_all("$cached/sub")?
+        std.sys.Fs.write("$cached/sub/package.blood", std.bytes.of_str("Package { name: \"sub\" }\n"))?
+        let nested_why = try { let _ = pkg_cached_status(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert nested_why.contains("run blood pkg fetch")
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            // Scanning an already-opened root descriptor still reports the fault even after the
+            // original cache path is moved away (so lstat on `cached` returns ENOENT).
+            let moved = "$root/moved"
+            let root_fd = pkg_tree_open_root(cached)?
+            let renamed = try std.sys.Fs.rename(cached, moved)
+            let st = std.sys.zero_stat()
+            let after_code = std.os.lstat_code(cached, mut st)
+            let open_why = try {
+                let _ = pkg_tree_scan_open_dirfd(cached, move root_fd, Option<str>.None, 64u64, 64u64, false)?
+                ""
+            } catch { PkgFault { why } => why }
+            assert renamed is .Ok(_)
+            assert after_code == std.os.ENOENT
+            assert open_why == "nested package directory in staged package: sub"
+
+            // Symlinks (valid and dangling) and a file-valued cache root fail with PkgFault.
+            std.sys.Fs.symlink(moved, cached)?
+            assert (try pkg_cached_status(cache, hash)) is .Err(_)
+            std.sys.Fs.remove(cached)?
+            std.sys.Fs.symlink("$root/does-not-exist", cached)?
+            assert (try pkg_cached_status(cache, hash)) is .Err(_)
+            std.sys.Fs.remove(cached)?
+            let file_cache = "$root/file-cache"
+            std.sys.Fs.write(file_cache, std.bytes.of_str("not a dir"))?
+            assert (try pkg_cached_status(file_cache, hash)) is .Err(_)
+        } else {
+            std.os.remove_all(cached)?
+        }
+
+        // Regular file at the cached entry path fails with PkgFault.
+        std.sys.Fs.write(cached, std.bytes.of_str("not a dir"))?
+        assert (try pkg_cached_status(cache, hash)) is .Err(_)
+    }
+}
+
+test "pkg_verify_receipt rejects prior v2 receipts for 40-hex and 64-hex commit OIDs" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-rcpt-sha256")?
+        defer { let _ = try std.os.remove_all(root) }
+        let url = "https://example.test/mylib"
+        let hex64 = "b".repeat(64)
+        let hash = blood.drive_core.LOCK_H1
+        let app = blood.drive_core.PackageManifest { name: "app" }
+
+        // Simulate a prior v2 receipt written when `hex64` was treated as a symbolic ref.
+        let v2_parts: Vec<str> = [url.clone(), hex64.clone(), "", hash.clone()]
+        let v2_raw = blood.codec.pack(v2_parts)
+        let v2_id = blood.digest("blood.pkg.git.v2", v2_raw.view_of()).hex()
+        std.sys.Fs.write("$root/.git-$v2_id", std.bytes.of_str(v2_id))?
+
+        let direct = blood.drive_core.LockedDep {
+            name: "mylib", url: url.clone(), rev: hex64.clone(),
+            commit: hex64.clone(), hash: hash.clone(),
+        }
+        let direct_err = try { let _ = pkg_verify_receipt(root, app, direct)?; "" } catch {
+            PkgFault { why } => why
+        }
+        assert direct_err.contains("missing or invalid package provenance receipt")
+
+        let sym = blood.drive_core.LockedDep {
+            name: "mylib", url: url.clone(), rev: "v1",
+            commit: hex64.clone(), hash: hash.clone(),
+        }
+        let (sp, sid) = pkg_fetch_git_receipt(root, sym)
+        std.sys.Fs.write(sp, std.bytes.of_str(sid))?
+        let sym_err = try { let _ = pkg_verify_receipt(root, app, sym)?; "" } catch {
+            PkgFault { why } => why
+        }
+        assert sym_err.contains("missing or invalid package provenance receipt")
+
+        // Writing the current (v3-domain) receipt satisfies both direct and secondary checks.
+        let (p3, id3) = pkg_fetch_git_receipt(root, direct)
+        assert id3 == blood.digest("blood.pkg.git.v3", v2_raw.view_of()).hex()
+        assert id3 != v2_id
+        std.sys.Fs.write(p3, std.bytes.of_str(id3))?
+        let _ = pkg_verify_receipt(root, app, direct)?
+        let _ = pkg_verify_receipt(root, app, sym)?
+
+        // Prior 40-hex SHA-1 v2 receipts are also rejected; v3 receipts are accepted.
+        let sha1 = "a".repeat(40)
+        let d1 = blood.drive_core.LockedDep {
+            name: "mylib", url: url.clone(), rev: sha1.clone(), hash: hash.clone(),
+        }
+        let s1_parts: Vec<str> = [url, sha1, "", hash]
+        let s1_raw = blood.codec.pack(s1_parts)
+        let s1_v2 = blood.digest("blood.pkg.git.v2", s1_raw.view_of()).hex()
+        std.sys.Fs.write("$root/.git-$s1_v2", std.bytes.of_str(s1_v2))?
+        let s1_err = try { let _ = pkg_verify_receipt(root, app, d1)?; "" } catch {
+            PkgFault { why } => why
+        }
+        assert s1_err.contains("missing or invalid package provenance receipt")
+        let (s1_p3, s1_id3) = pkg_fetch_git_receipt(root, d1)
+        assert s1_id3 == blood.digest("blood.pkg.git.v3", s1_raw.view_of()).hex()
+        std.sys.Fs.write(s1_p3, std.bytes.of_str(s1_id3))?
+        let _ = pkg_verify_receipt(root, app, d1)?
+    }
+}

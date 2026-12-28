@@ -206,6 +206,100 @@ pub fn emit_clmul_u64(mut out: str, mut fe: FnEmitter, l: str, r: str, d: str) {
     inst_ir4(mut out, fe, "  ~0 = call fastcc i64 ~1(i64 ~2, i64 ~3)", d, helper, l, r)
 }
 
+/// Emits LLVM intrinsic declarations for `CompressBits` / `ExpandBits` when BMI2 is active.
+priv fn push_bit_permute_decls(
+    target: LlvmTarget,
+    attrs: TargetCpuAttrs,
+    scalar: BirScalar,
+    op: BirBinOp,
+    mut set: Vec<EmitRow>,
+) {
+    if !(scalar is .U32 | .U64) || !target_has_bmi2(target, attrs) { return }
+    let bw = bit_width(scalar)
+    let ity = llvm_scalar(scalar)
+    let name = if op is .CompressBits { "pext" } else { "pdep" }
+    let sym = "@llvm.x86.bmi.${name}.${bw}"
+    set.push(decl_row(sym, "declare ${ity} ${sym}(${ity}, ${ity}) nounwind readnone"))
+}
+
+/// Emits LLVM intrinsic declarations for `Crc32cRawU64` when static hardware CRC-32C is active.
+priv fn push_crc32c_raw_u64_decls(
+    target: LlvmTarget,
+    attrs: TargetCpuAttrs,
+    mut set: Vec<EmitRow>,
+) {
+    if !target_has_crc32c(target, attrs) { return }
+    if is_x86_64_target(target) {
+        let sym = "@llvm.x86.sse42.crc32.64.64"
+        set.push(decl_row(sym, "declare i64 ${sym}(i64, i64) nounwind readnone"))
+    } else if target_is_arm64(target) {
+        let sym = "@llvm.aarch64.crc32cx"
+        set.push(decl_row(sym, "declare i32 ${sym}(i32, i64) nounwind readnone"))
+    }
+}
+
+priv fn compress_bits_sw_ir(sym: str, ty: str) -> str {
+    "define internal fastcc ${ty} ${sym}(${ty} %x, ${ty} %mask) nofree nosync nounwind willreturn memory(none) #0 {\nentry:\n  %nz0 = icmp ne ${ty} %mask, 0\n  br i1 %nz0, label %loop, label %done\nloop:\n  %m = phi ${ty} [ %mask, %entry ], [ %m_next, %loop ]\n  %bit = phi ${ty} [ 1, %entry ], [ %bit_next, %loop ]\n  %acc = phi ${ty} [ 0, %entry ], [ %acc_next, %loop ]\n  %neg = sub ${ty} 0, %m\n  %lsb = and ${ty} %m, %neg\n  %sel = and ${ty} %x, %lsb\n  %hit = icmp ne ${ty} %sel, 0\n  %add = select i1 %hit, ${ty} %bit, ${ty} 0\n  %acc_next = or ${ty} %acc, %add\n  %m_next = xor ${ty} %m, %lsb\n  %bit_next = shl ${ty} %bit, 1\n  %more = icmp ne ${ty} %m_next, 0\n  br i1 %more, label %loop, label %done\ndone:\n  %res = phi ${ty} [ 0, %entry ], [ %acc_next, %loop ]\n  ret ${ty} %res\n}\n"
+}
+
+priv fn expand_bits_sw_ir(sym: str, ty: str) -> str {
+    "define internal fastcc ${ty} ${sym}(${ty} %x, ${ty} %mask) nofree nosync nounwind willreturn memory(none) #0 {\nentry:\n  %nz0 = icmp ne ${ty} %mask, 0\n  br i1 %nz0, label %loop, label %done\nloop:\n  %m = phi ${ty} [ %mask, %entry ], [ %m_next, %loop ]\n  %v = phi ${ty} [ %x, %entry ], [ %v_next, %loop ]\n  %acc = phi ${ty} [ 0, %entry ], [ %acc_next, %loop ]\n  %neg = sub ${ty} 0, %m\n  %lsb = and ${ty} %m, %neg\n  %low = and ${ty} %v, 1\n  %hit = icmp ne ${ty} %low, 0\n  %add = select i1 %hit, ${ty} %lsb, ${ty} 0\n  %acc_next = or ${ty} %acc, %add\n  %v_next = lshr ${ty} %v, 1\n  %m_next = xor ${ty} %m, %lsb\n  %more = icmp ne ${ty} %m_next, 0\n  br i1 %more, label %loop, label %done\ndone:\n  %res = phi ${ty} [ 0, %entry ], [ %acc_next, %loop ]\n  ret ${ty} %res\n}\n"
+}
+
+priv fn crc32c_raw_u64_sw_ir() -> str {
+    "define internal fastcc i64 @__blood_crc32c_raw_u64(i64 %state, i64 %word) nofree nosync nounwind willreturn memory(none) #0 {\nentry:\n  %s = and i64 %state, 4294967295\n  %c0 = xor i64 %s, %word\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %i_next, %loop ]\n  %c = phi i64 [ %c0, %entry ], [ %c_next, %loop ]\n  %low = and i64 %c, 1\n  %shr = lshr i64 %c, 1\n  %nz = icmp ne i64 %low, 0\n  %poly = select i1 %nz, i64 2197175160, i64 0\n  %c_next = xor i64 %shr, %poly\n  %i_next = add nuw nsw i64 %i, 1\n  %more = icmp ne i64 %i_next, 64\n  br i1 %more, label %loop, label %done\ndone:\n  ret i64 %c_next\n}\n"
+}
+
+/// Lowers `CompressBits` / `ExpandBits` (`u32` or `u64`) to inline BMI2 `pext`/`pdep` when
+/// statically enabled, or a deduplicated pure `memory(none)` internal helper otherwise.
+priv fn emit_bit_permute(
+    mut out: str,
+    mut fe: FnEmitter,
+    op: BirBinOp,
+    ty: str,
+    bw: u64,
+    l: str,
+    r: str,
+    d: str,
+) {
+    let is_compress = op is .CompressBits
+    if target_has_bmi2(fe.target, fe.target_attrs) {
+        let name = if is_compress { "pext" } else { "pdep" }
+        out.push("  ${d} = call ${ty} @llvm.x86.bmi.${name}.${bw}(${ty} ${l}, ${ty} ${r})")
+        push_inst_end(mut out, fe)
+        return
+    }
+    let kind = if is_compress { "compress" } else { "expand" }
+    let sym = "@__blood_${kind}_bits_u${bw}"
+    let body = if is_compress { compress_bits_sw_ir(sym, ty) } else { expand_bits_sw_ir(sym, ty) }
+    fe.traps.allocs.push(text_def_row(sym, body, true))
+    out.push("  ${d} = call fastcc ${ty} ${sym}(${ty} ${l}, ${ty} ${r})")
+    push_inst_end(mut out, fe)
+}
+
+/// Lowers `Crc32cRawU64` to inline `crc32q` (x86-64 `+crc32`) or `crc32cx` (AArch64 `+crc`) when
+/// statically enabled, or a deduplicated pure `memory(none)` internal helper otherwise. Always
+/// masks `state` to its low 32 bits and returns the 32-bit result zero-extended to `u64`.
+priv fn emit_crc32c_raw_u64(mut out: str, mut fe: FnEmitter, l: str, r: str, d: str) {
+    if target_has_crc32c(fe.target, fe.target_attrs) {
+        let n = fresh_tmp(mut fe)
+        if is_x86_64_target(fe.target) {
+            emit_ir1(mut out, fe, "  %crc_s_~n = and i64 ~0, 4294967295\n", n, l)
+            emit_ir2(mut out, fe, "  ~0 = call i64 @llvm.x86.sse42.crc32.64.64(i64 %crc_s_~n, i64 ~1)\n", n, d, r)
+            return
+        }
+        if target_is_arm64(fe.target) {
+            emit_ir1(mut out, fe, "  %crc_s_~n = trunc i64 ~0 to i32\n", n, l)
+            emit_ir1(mut out, fe, "  %crc_r_~n = call i32 @llvm.aarch64.crc32cx(i32 %crc_s_~n, i64 ~0)\n", n, r)
+            emit_ir1(mut out, fe, "  ~0 = zext i32 %crc_r_~n to i64\n", n, d)
+            return
+        }
+    }
+    let sym = "@__blood_crc32c_raw_u64"
+    fe.traps.allocs.push(text_def_row(sym, crc32c_raw_u64_sw_ir(), true))
+    inst_ir4(mut out, fe, "  ~0 = call fastcc i64 ~1(i64 ~2, i64 ~3)", d, sym, l, r)
+}
+
 /// A zero key cannot match a live divisor. Only the miss edge fills the
 /// cache. Both cells promote to SSA; a new invocation starts empty.
 pub fn division_entry(mut out: str, mut fe: FnEmitter, f: BirFunction, m: BirModule) {
@@ -336,6 +430,8 @@ pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands
             emit_mul_high(mut out, fe, ty, bw, l, r, d, n)
         }
         BirBinOp.Clmul => emit_clmul_u64(mut out, mut fe, l, r, d)
+        .CompressBits | .ExpandBits => emit_bit_permute(mut out, mut fe, op, ty, bw, l, r, d)
+        .Crc32cRawU64 => emit_crc32c_raw_u64(mut out, mut fe, l, r, d)
         BirBinOp.RotateRight | BirBinOp.RotateLeft => {
             let n: u64 = fresh_tmp(mut fe)
             let inst: str = if op is BirBinOp.RotateRight { "fshr" } else { "fshl" }
@@ -554,13 +650,13 @@ pub fn lane_arr_into(mut out: str, mut fe: FnEmitter, spec: LaneArrSpec, w: u64,
 /// is named: a cell is at least ABI-aligned, which is the alignment a bare store already assumes.
 pub fn load_lane_arr(mut out: str, mut fe: FnEmitter, reg: u32, at: str) -> str {
     let n: u64 = fresh_tmp(mut fe)
-    emit_ir2(mut out, fe, "  %lnl_~n = load ~0, ptr %areg_~1\n", n, at, "${reg}")
+    emit_ir2(mut out, fe, "  %lnl_~n = load ~0, ptr ~1\n", n, at, reg_cell(fe, reg))
     "%lnl_$n"
 }
 
 /// `load_lane_arr`'s other direction: the array value `val` into `reg`'s cell.
 pub fn store_lane_arr(mut out: str, fe: FnEmitter, reg: u32, at: str, val: str) {
-    emit_ir3(mut out, fe, "  store ~0 ~1, ptr %areg_~2\n", 0, at, val, "${reg}")
+    emit_ir3(mut out, fe, "  store ~0 ~1, ptr ~2\n", 0, at, val, reg_cell(fe, reg))
 }
 
 @derive(Copy)
@@ -633,7 +729,7 @@ pub fn emit_lane_get(mut out: str, mut fe: FnEmitter, parts: LaneEmit, d: str, s
     if !is_const_lane_index(idx, w) {
         let n: u64 = fresh_tmp(mut fe)
         let gep: str = "%lng_p_$n"
-        emit_unsigned_gep(mut out, fe, gep, "%lng_i_$n", t, "%areg_$src", idx)
+        emit_unsigned_gep(mut out, fe, gep, "%lng_i_$n", t, reg_cell(fe, src), idx)
         if parts.bool_lane {
             emit_ir2(mut out, fe, "  ~0.b8 = load i8, ptr ~1, align 1\n  ~0 = trunc i8 ~0.b8 to i1\n", 0, d, gep)
         } else {
@@ -711,14 +807,24 @@ pub struct CastOperands {
     pub d: view str,
 }
 
+priv fn cast_is_identity(kind: BirCastKind, sty: str, dty: str) -> bool {
+    kind is BirCastKind.Bitcast && sty == dty
+}
+
+priv fn cast_op_is_identity(m: BirModule, mut memo: EmitMemo, kind: BirCastKind, src_ty: u32, dst_ty: u32) -> bool {
+    if !(kind is BirCastKind.Bitcast) { return false }
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return false }
+    src_ty == dst_ty || cast_is_identity(kind, llvm_ty(m, mut memo, src_ty), llvm_ty(m, mut memo, dst_ty))
+}
+
 pub fn emit_cast(mut out: str, fe: FnEmitter, kind: BirCastKind, sc: BirScalar, ops: CastOperands) {
     let CastOperands { sty, dty, s, d } = ops
     if kind is BirCastKind.FloatToIntSatSigned || kind is BirCastKind.FloatToIntSatUnsigned {
         let name: str = if kind is BirCastKind.FloatToIntSatSigned { "fptosi" } else { "fptoui" }
         emit_ir4(mut out, fe, "  ~0 = call ~1 @llvm.~2.sat.~1.~3", 0, d, dty, name, "${float_suffix(sc)}")
         emit_ir2(mut out, fe, "(~0 ~1)\n", 0, sty, s)
-    } else if kind is BirCastKind.Bitcast && sty == dty {
-        emit_ir3(mut out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, sty, s)
+    } else if cast_is_identity(kind, sty, dty) {
+        push_select(mut out, fe, d, sty, s)
     } else {
         let inst: str = match kind {
             BirCastKind.IntExtendSigned => "sext"

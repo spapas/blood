@@ -165,6 +165,206 @@ test "projected dot calls and sibling mutating forms invalidate variant narrowin
     }
 }
 
+test "variant narrowing ignores writes outside the narrowed region and rejects writes inside it" {
+    let hdr = "namespace t;\nenum Door { Open { since: u64 }, Closed }\nfn shut(mut d: Door) { d = Door.Closed }\nfn run(f: () -> ()) { f() }\n"
+    for body in [
+        "fn probe() -> u64 { { let d: u64 = 0u64; d = 1u64; let _ = d }; let d = Door.Open { since: 42u64 }; if d is .Open { d.since } else { 0u64 } }",
+        "fn probe() -> u64 { let d = Door.Closed; d = Door.Open { since: 42u64 }; if d is .Open { d.since } else { 0u64 } }",
+        "fn probe(c: bool) -> u64 { let d = if c { Door.Open { since: 42u64 } } else { Door.Closed }; if d is .Open { d.since } else { d = Door.Closed; 0u64 } }",
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; let n = if d is .Open { d.since } else { 0u64 }; d = Door.Closed; n }",
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; if d is .Open { { let d: u64 = 0u64; d = 1u64; let _ = d }; d.since } else { 0u64 } }",
+        "fn probe() -> bool { let d = Door.Closed; d = Door.Open { since: 42u64 }; d is .Open && d.since == 42u64 }",
+        "fn probe() -> bool { let d = Door.Closed; d = Door.Open { since: 42u64 }; !(d is .Open) || d.since == 42u64 }",
+    ] {
+        assert ob_check_program("${hdr}${body}")?.cfg.ops.rows.len() != 0
+    }
+    for body in [
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; if d is .Open { d = Door.Closed; d.since } else { 0u64 } }",
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; if d is .Open { shut(mut d); d.since } else { 0u64 } }",
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; if d is .Open { run() { d = Door.Closed }; d.since } else { 0u64 } }",
+        "fn probe() -> u64 { let d = Door.Open { since: 42u64 }; if d is .Open && ({ d = Door.Closed; true }) { d.since } else { 0u64 } }",
+        "fn probe() -> bool { let d = Door.Open { since: 42u64 }; d is .Open && ({ d = Door.Closed; d.since == 42u64 }) }",
+        "fn probe() -> bool { let d = Door.Open { since: 42u64 }; !(d is .Open) || ({ d = Door.Closed; d.since == 42u64 }) }",
+    ] {
+        let diag = ris_check_rejected("${hdr}${body}")?
+        assert diag.code is blood.Code.UnknownField
+    }
+}
+
+test "variant narrowing ignores field reads in closed scopes and positional pattern bindings" {
+    let pos_diag = ris_check_rejected("namespace t;\nenum Opt { Some { value: u64 }, None }\nfn probe(o: Opt) -> u64 { if o is .Some(v) { v + o.value } else { 0u64 } }")?
+    assert pos_diag.code is blood.Code.UnknownField
+    let src = """
+namespace app;
+struct Entry { value: u64, other: u64 }
+struct Item { s: str, n: u64 }
+enum Opt { Some { value: Item }, None }
+enum Pair { Both { a: Item, other: Item }, Empty }
+fn take(move it: Item) -> u64 { it.s.len + it.n }
+fn carry(flag: bool, move init: Item) -> u64 {
+    let seen = 0u64
+    {
+        let entry = Entry { value: 1u64, other: 2u64 }
+        seen = entry.value
+    }
+    let carried: Opt = .Some(move init)
+    if flag {
+        let .Some(x) = move carried else { return 0u64 }
+        carried = .None
+        return seen + take(move x)
+    }
+    if carried is .Some(rem) { seen + take(move rem) } else { 0u64 }
+}
+fn rebind(move init: Item) -> u64 {
+    let seen = 0u64
+    {
+        let f = Entry { value: 3u64, other: 4u64 }
+        seen = f.value
+    }
+    let opt: Opt = .None
+    opt = .Some(move init)
+    if opt is .Some(d0) {
+        let d: Item = d0
+        d.n = 10u64
+        seen + take(move d)
+    } else { 0u64 }
+}
+fn partial(move a0: Item, move b0: Item) -> u64 {
+    let seen = 0u64
+    {
+        let f = Entry { value: 0u64, other: 5u64 }
+        seen = f.other
+    }
+    let p: Pair = .Empty
+    p = .Both { a: move a0, other: move b0 }
+    if p is .Both { a, .. } { seen + take(move a) } else { 0u64 }
+}
+pub fn entry() -> u64 {
+    carry(false, Item { s: "hi", n: 1u64 }) + rebind(Item { s: "x", n: 0u64 }) + partial(Item { s: "ab", n: 0u64 }, Item { s: "z", n: 0u64 })
+}
+"""
+    assert ris_run_status(src) == "ok 25"
+}
+
+priv fn quote_live_reads(move tree: std.meta.QuoteTree) -> Option<Vec<u64>> {
+    let env = flow_fx_env([
+        .Local { name: "v" },
+        .Field { field: "f", base: fx_e(0) },
+        .Assign { place: fx_e(0), value: fx_e(0) },
+        .Lit { lit: .Unit },
+        .Quote { quote: std.meta.Quote { builder: "v0", builders: [], tree: move tree } },
+    ])
+    ref_live_field_reads(env, fx_e(0), [fx_e(4)])
+}
+
+priv fn wrap_quote_fields(move leaf: std.meta.QuoteTree, depth: u64) -> std.meta.QuoteTree {
+    let cur = move leaf
+    for _ in 0..depth {
+        cur = .Field { base: move cur, field: .Ident { name: "f" } }
+    }
+    cur
+}
+
+test "variant narrowing stays active across read-only quote and rejects mutating quote splices" {
+    let meta = """
+namespace std; pub struct Vec<T> {}
+namespace std.meta;
+pub struct Builder {} pub struct Expr {} pub struct Ty {} pub struct Def {}
+pub struct CallArg {} pub struct FieldInit {} pub struct MatchArm {} pub enum BinOp { Eq }
+pub fn quote_site(mut b: Builder, e: Expr, s: str) -> Expr { Expr {} }
+pub fn bin(mut b: Builder, op: BinOp, l: Expr, r: Expr) -> Expr { Expr {} }
+pub fn field_expr(mut b: Builder, e: Expr, s: str) -> Expr { Expr {} }
+pub fn trait_call(mut b: Builder, d: Def, s: str, a: std.Vec<CallArg>) -> Expr { Expr {} }
+pub fn fn_call(mut b: Builder, d: Def, a: std.Vec<CallArg>) -> Expr { Expr {} }
+pub fn quote_record(mut b: Builder, d: Def, f: std.Vec<FieldInit>) -> Expr { Expr {} }
+pub fn block_stmts(mut b: Builder, s: std.Vec<Expr>) -> Expr { Expr {} }
+pub fn match_expr(mut b: Builder, e: Expr, a: std.Vec<MatchArm>) -> Expr { Expr {} }
+pub fn quote_let(mut b: Builder, s: Expr, t: Ty, v: Expr, body: Expr) -> Expr { Expr {} }
+pub fn quote_read(mut b: Builder, s: Expr) -> Expr { Expr {} }
+pub fn unit(mut b: Builder) -> Expr { Expr {} }
+pub fn bool_lit(mut b: Builder, v: bool) -> Expr { Expr {} }
+pub fn str_lit(mut b: Builder, v: str) -> Expr { Expr {} }
+pub fn uint_lit(mut b: Builder, v: u64) -> Expr { Expr {} }
+pub fn u64_lit(mut b: Builder, v: u64) -> Expr { Expr {} }
+pub fn enum_unit(mut b: Builder, d: Def, s: str) -> Expr { Expr {} }
+"""
+    let std_files: Vec<(str, str)> = [("meta.blood", meta), ("rt.blood", FX_STD_RT)]
+    let hdr = "namespace t; enum Door { Open { since: u64 }, Closed }"
+    let tail = "else { quote { false } }"
+    let ro_entry = """
+pub fn entry() -> u64 {
+    let b = std.meta.Builder {}
+    let _ = probe(mut b, Door.Open { since: 1u64 })
+    1u64
+}
+"""
+    let ro_sig = "fn probe(mut b: std.meta.Builder, d: Door) -> std.meta.Expr"
+    let ro_body = "if d is .Open { let _ = d.since; quote { true } } ${tail}"
+    let ro_src = "${hdr}\n${ro_sig} { ${ro_body} }\n${ro_entry}"
+    assert dfp_status(std_files, ro_src, "t.entry") == "ok 1"
+    let sig = "fn probe(mut b: std.meta.Builder, mut d: Door, x: std.meta.Expr) -> std.meta.Expr"
+    let entry = """
+pub fn entry() -> u64 {
+    let b = std.meta.Builder {}
+    let d = Door.Open { since: 1u64 }
+    let _ = probe(mut b, mut d, std.meta.Expr {})
+    1u64
+}
+"""
+    for body in [
+        "if d is .Open { let _ = d.since; quote { $$x } } ${tail}",
+        "if d is .Open { let _ = d.since; quote { $$x.$$({ \"a\" }) } } ${tail}",
+        "if d is .Open { quote { $$({ let _ = d.since; x }) } } ${tail}",
+    ] {
+        assert dfp_status(std_files, "${hdr}\n${sig} { ${body} }\n${entry}", "t.entry") == "ok 1"
+    }
+    for body in [
+        "if d is .Open { let _ = d.since; quote { $$({ d = Door.Closed; x }) } } ${tail}",
+        "if d is .Open { let _ = d.since; quote { $$x.$$({ d = Door.Closed; \"a\" }) } } ${tail}",
+    ] {
+        let got = dfp_status(std_files, "${hdr}\n${sig} { ${body} }\n${entry}", "t.entry")
+        assert got == "rejected unknown_field (since) in t.probe"
+    }
+    assert quote_live_reads(wrap_quote_fields(.Lit { literal: .Unit }, 128)) == .Some([])
+    assert quote_live_reads(wrap_quote_fields(.Splice { expr: fx_e(1) }, 128)) == .Some([1u64])
+    assert quote_live_reads(wrap_quote_fields(.Lit { literal: .Unit }, 129)) is .None
+    assert quote_live_reads(.Local { name: "v" }) == .Some([])
+    let inert = fx_e(3)
+    for (target, want) in [(fx_e(1), Option<Vec<u64>>.Some([1u64])), (fx_e(2), .None)] {
+        let trees: Vec<std.meta.QuoteTree> = [
+            .Binary { op: .Eq, lhs: .Splice { expr: target }, rhs: .Lit { literal: .Unit } },
+            .Binary { op: .Eq, lhs: .Lit { literal: .Unit }, rhs: .Splice { expr: target } },
+            .Method { base: .Splice { expr: target }, member: .Ident { name: "m" }, args: inert },
+            .Method {
+                base: .Lit { literal: .Unit }, member: .Splice { expr: target }, args: inert,
+            },
+            .Method { base: .Lit { literal: .Unit }, member: .Ident { name: "m" }, args: target },
+            .Call { callee: target, args: inert },
+            .Call { callee: inert, args: target },
+            .Record { ty: target, fields: inert },
+            .Record { ty: inert, fields: target },
+            .Block { stmts: target },
+            .Match { scrutinee: .Splice { expr: target }, arms: inert },
+            .Match { scrutinee: .Lit { literal: .Unit }, arms: target },
+            .Let {
+                name: "v", ty: target, value: .Lit { literal: .Unit },
+                body: .Lit { literal: .Unit },
+            },
+            .Let {
+                name: "v", ty: inert, value: .Splice { expr: target },
+                body: .Lit { literal: .Unit },
+            },
+            .Let {
+                name: "v", ty: inert, value: .Lit { literal: .Unit },
+                body: .Splice { expr: target },
+            },
+        ]
+        for tree in move trees {
+            assert quote_live_reads(move tree) == want
+        }
+    }
+}
+
 priv fn ris_check_rejected(src: str) -> blood.Diag fails { blood.Unsupported } {
     try {
         let _ = ob_check_program(src)?
@@ -184,19 +384,8 @@ namespace std.test;
 pub service Asserts { fn check(site: u64, ok: bool); }
 """
 
-priv const RIS_RT_EXTRA: str = """
-namespace std.rt;
-pub fn str_equal(a: str, b: str) -> bool { false }
-pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str { "" }
-pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str { "" }
-pub fn str_copy_bytes(p: u64, n: u64, site: u64) -> str { "" }
-pub fn str_slice_v2(s: str, start: u64, end: u64, borrowed: bool, site: u64) -> str { "" }
-pub fn str_reserve(place: u64, add: u64, site: u64) {}
-pub fn str_char(cp: u32, site: u64) -> str { "" }
-"""
-
 priv fn ris_run_status(source: str) -> str {
-    try { "ok ${check_k2_run([("text.blood", RIS_STD), ("rt.blood", "${LEL_RT}${RIS_RT_EXTRA}")], source, "app.entry", 200000)?}" } catch {
+    try { "ok ${check_k2_run([("text.blood", RIS_STD), ("rt.blood", FX_STD_RT)], source, "app.entry", 200000)?}" } catch {
         blood.drive.CloseFault.Check { fault } => match fault.why {
             blood.drive.Why.Unsupported { gap } => "unsupported ${blood.feature_name(gap.feature)} rule ${gap.rule} in ${fault.item}"
             blood.drive.Why.Rejected { diags } => if diags.len() != 0 {

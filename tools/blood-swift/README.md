@@ -6,20 +6,24 @@ built by Apple's own `xcodebuild`. Nothing in the generated API is hand-written 
 schema names the surface, the compiler's header proves the ABI, and the generator emits both.
 
 This directory is an **opt-in workspace**, not a root-workspace member. The compiler resolves
-`std` from a workspace member, so build the tool from a disposable checkout layout that keeps
-`std` beside it:
+`std` and `pkg/abi` from workspace members, so build the tool from a disposable checkout layout
+that keeps `std` and `pkg/abi` beside it:
 
 ```sh
 ROOT=/path/to/fresh/blood-checkout
 WORK=$ROOT/target/apple-bindings/work/checkout
-mkdir -p "$WORK/tools"
+mkdir -p "$WORK/pkg" "$WORK/tools"
 cp -R "$ROOT/std" "$WORK/std"
+cp -R "$ROOT/pkg/abi" "$WORK/pkg/abi"
 cp -R "$ROOT/tools/blood-swift" "$WORK/tools/blood-swift"
-printf 'Workspace { members: ["std", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
+printf 'Workspace { members: ["std", "pkg/abi", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
 
 BLOOD=/path/to/blood
-$BLOOD --db $ROOT/target/db-apple load "$WORK"
-$BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+(
+  cd "$WORK"
+  $BLOOD --db $ROOT/target/db-apple load .
+  $BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+)
 ```
 
 A sealed std store (`blood build --std-store DIR`) can be passed later with
@@ -284,7 +288,7 @@ declared repr.
 cd /path/to/my_package
 ROOT=/path/to/checkout
 BLOOD=/path/to/blood
-BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-apple \
+BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-my-package \
   build my_package.c_entry --staticlib --emit-header $ROOT/target/apple-bindings/build/include/mymodule.h \
   -o $ROOT/target/apple-bindings/build/libmymodule-macos.a --target arm64-apple-macos15.0
 # repeat with each triple from `blood_swift targets`, writing the same header path

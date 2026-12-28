@@ -477,6 +477,213 @@ test "cc_pgo_snapshot names a rewritten .profdata apart, keeps each snapshot's b
     }
 }
 
+/// `cc_pgo_snapshot` creates missing `<cache>`, `toolchain`, and `pgo` directories as `0700` even
+/// under a permissive `umask` (`0002`), so all three pass `is_cache_dir_usable`.
+@target(os: "linux", os: "macos")
+test "cc_pgo_snapshot creates missing cache directories with mode 0700" {
+    provide { std.os.Libc } {
+        let root = blood.drive_core.scratch_work_dir("cc-pgo-mode")?
+        defer { std.os.remove_all(root) ?? () }
+        let cache_root = "$root/blood"
+        let store = "$cache_root/toolchain"
+        let path = "$root/merged.profdata"
+        let disk = blood.drive_core.system_disk()
+        let bytes: Vec<u8> = [0x6c, 0x70, 0x72, 0x6f, 0x01]
+        blood.drive_core.disk_replace_fast(mut disk, path, bytes)?
+        let _ = provide { L1tUmaskSys } {
+            let prev = L1tUmaskSys.umask(0o002) & 0o777
+            defer { let _ = L1tUmaskSys.umask(prev) }
+            cc_pgo_snapshot(store, .Use { profdata: path })?
+        }
+        for dir in [cache_root.clone(), store.clone(), "$store/pgo"] {
+            assert (std.sys.stat_mode(std.os.lstat(dir)?) & 0o777) == 0o700
+        }
+        assert blood.drive_core.is_cache_dir_usable(cache_root, ["toolchain", "pgo"], .ReadWrite)
+        assert blood.drive_core.cache_dir_unusable_reason(cache_root, ["toolchain", "pgo"], .ReadWrite) is .None
+    }
+}
+
+/// Direct `cc_pgo_snapshot` callers fail closed on a pre-existing group-writable or symlinked `pgo`
+/// leaf (including when a generation memo matches) and surface the cache-directory rejection
+/// reason instead of a bare errno, without modifying permissions or writing through the leaf.
+@target(os: "linux", os: "macos")
+test "cc_pgo_snapshot rejects pre-existing group-writable and symlinked pgo directories with reason" {
+    provide { std.os.Libc } {
+        let root = blood.drive_core.scratch_work_dir("cc-pgo-reject")?
+        defer { std.os.remove_all(root) ?? () }
+        let path = "$root/merged.profdata"
+        let disk = blood.drive_core.system_disk()
+        let bytes: Vec<u8> = [0x6c, 0x70, 0x72, 0x6f, 0x03]
+        blood.drive_core.disk_replace_fast(mut disk, path, bytes)?
+
+        let store = "$root/blood/toolchain"
+        let pgo_dir = "$store/pgo"
+        blood.drive_core.ensure_cache_dir(store)?
+        std.os.mkdir(pgo_dir, 0o700)?
+        emit_cc_test_dir_mode(pgo_dir, 0o775)?
+        let loose_res = try cc_pgo_snapshot(store, .Use { profdata: path.clone() })
+        assert loose_res is .Err(.BodyGap { item, reason })
+            && item == pgo_dir
+            && reason.contains("chmod go-w")
+        assert (std.sys.stat_mode(std.os.lstat(pgo_dir)?) & 0o777) == 0o775
+        assert std.os.list_dir(pgo_dir)?.is_empty()
+
+        // A matching generation memo must not bypass the `pgo` directory check.
+        let memo_store = "$root/memo/toolchain"
+        let memo_pgo = "$memo_store/pgo"
+        tool_test_age_file_clock(path)?
+        let _ = cc_pgo_snapshot(memo_store, .Use { profdata: path.clone() })?
+        assert std.os.exists("$memo_store/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/pgo-profdata.blake3")?
+        emit_cc_test_dir_mode(memo_pgo, 0o775)?
+        let memo_res = try cc_pgo_snapshot(memo_store, .Use { profdata: path.clone() })
+        assert memo_res is .Err(.BodyGap { item, reason })
+            && item == memo_pgo
+            && reason.contains("chmod go-w")
+        assert (std.sys.stat_mode(std.os.lstat(memo_pgo)?) & 0o777) == 0o775
+
+        // Live and dangling symlinks at `pgo` fail closed without touching or creating targets.
+        // `openat` with `O_DIRECTORY | O_NOFOLLOW` reports `ENOTDIR` or `ELOOP` depending on OS.
+        let sym_store = "$root/sym/toolchain"
+        let sym_target = "$root/sym-target"
+        blood.drive_core.ensure_cache_dir(sym_store)?
+        std.os.mkdir(sym_target, 0o700)?
+        cc_test_symlink(sym_store, "pgo", sym_target)?
+        let sym_res = try cc_pgo_snapshot(sym_store, .Use { profdata: path.clone() })
+        assert sym_res is .Err(.BodyGap { item, reason })
+            && item == "$sym_store/pgo"
+            && (reason.contains("is a symlink") || reason.contains("is not a directory"))
+        assert std.os.list_dir(sym_target)?.is_empty()
+
+        let dang_store = "$root/dang/toolchain"
+        let dang_target = "$root/dang-target"
+        blood.drive_core.ensure_cache_dir(dang_store)?
+        cc_test_symlink(dang_store, "pgo", dang_target)?
+        let dang_res = try cc_pgo_snapshot(dang_store, .Use { profdata: path })
+        assert dang_res is .Err(.BodyGap { item, reason })
+            && item == "$dang_store/pgo"
+            && (reason.contains("is a symlink") || reason.contains("is not a directory"))
+        assert !std.os.exists(dang_target)?
+    }
+}
+
+priv fn isolate_pgo_cache_test_env(xdg: str) needs { std.os.Libc } {
+    std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_COMPILER_WARN_ONCE), 0, .Release)
+    for name in [
+        "BLOOD_CACHE_DIR", "LOCALAPPDATA", "USERPROFILE", "HOME",
+        "BLOOD_CC", "BLOOD_CPU", "BLOOD_LTO", "BLOOD_NO_LTO",
+        "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE",
+    ] {
+        blood.drive_core.host_unsetenv(name)
+    }
+    blood.drive_core.host_setenv("XDG_CACHE_HOME", xdg)
+}
+
+/// `emit_cc_clang_identity_with` validates `["toolchain", "pgo"]` only for `PgoMode.Use`, warning
+/// once and falling back to the private temporary cache when an existing `pgo` leaf is
+/// group-writable or a symlink while keeping unrelated toolchain probes in `<cache>/toolchain`.
+@target(os: "linux", os: "macos")
+test "emit_cc_clang_identity_with warns and falls back on unusable existing toolchain/pgo" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        let raw_root = blood.drive_core.scratch_work_dir("cc-pgo-fallback")?
+        defer { std.os.remove_all(raw_root) ?? () }
+        let root = provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw_root) ?? raw_root.clone() }
+
+        let xdg = "$root/xdg"
+        let store = "$xdg/blood/toolchain"
+        let pgo_dir = "$store/pgo"
+        blood.drive_core.ensure_cache_dir(store)?
+        std.os.mkdir(pgo_dir, 0o700)?
+        emit_cc_test_dir_mode(pgo_dir, 0o775)?
+
+        let tag = "lpro-$root"
+        let bytes: Vec<u8> = []
+        for i in 0..tag.len() { bytes.push(tag.byte(i)) }
+        let path = "$root/merged.profdata"
+        let disk = blood.drive_core.system_disk()
+        let want_hex = blood.digest(CC_PGO_PROFDATA_DOMAIN, bytes.view_of()).hex()
+
+        let clang_named = "$root/clang-18"
+        let clang_stub = "#!/bin/sh\ncase \"$$1\" in\n  --version) echo 'Ubuntu clang version 18.1.3' ;;\n  -dumpmachine) echo 'x86_64-unknown-linux-gnu' ;;\nesac\n"
+        cc_test_write_script(clang_named, clang_stub, true)?
+
+        let fb_root = blood.dev.private_worker_dir_path("blood-cache")?
+        let fb_store = "$fb_root/toolchain"
+        let fb_snap = "$fb_store/pgo/$want_hex.profdata"
+        defer { std.os.unlink_quiet(fb_snap) }
+
+        let target = "x86_64-unknown-linux-gnu"
+        let (off_status, off_err) = std.test.child_report({ =>
+            provide { std.os.Libc } {
+                isolate_pgo_cache_test_env(xdg)
+                assert emit_toolchain_cache_dir() == store
+                let res = try emit_cc_clang_identity_with(
+                    clang_named, target, .Release, .Executable,
+                    blood.drive_core.BuildKnobs { pgo: .Some(.Off) },
+                )
+                assert res is .Ok(_)
+            }
+        })?
+        assert std.sys.wait_exit(off_status) is .Code(0)
+        assert !off_err.contains("ignoring cache directory")
+
+        // Write the profile immediately before the `.Use` child to keep its ctime fresh and
+        // minimize the chance of updating the shared fallback directory's generation memo.
+        blood.drive_core.disk_replace_fast(mut disk, path, bytes)?
+        let (use_status, use_err) = std.test.child_report({ =>
+            provide { std.os.Libc } {
+                isolate_pgo_cache_test_env(xdg)
+                let res = try emit_cc_clang_identity_with(
+                    clang_named, target, .Release, .Executable,
+                    blood.drive_core.BuildKnobs { pgo: .Some(.Use { profdata: path.clone() }) },
+                )
+                let .Ok(id) = res else { assert false; return }
+                assert id.flags.contains("-fprofile-use=$fb_snap")
+                assert emit_toolchain_cache_dir() == store
+                // A second resolution in the same process stays on the fallback and does not re-warn.
+                assert (try emit_pgo_toolchain_cache_dir()) is .Ok(again) && again == fb_store
+            }
+        })?
+        assert std.sys.wait_exit(use_status) is .Code(0)
+        assert std.text.split(use_err, "ignoring cache directory").len() == 2
+        assert use_err.contains(std.text.fmt_quoted(pgo_dir)) && use_err.contains("chmod go-w")
+        assert blood.drive_core.is_cache_dir_usable(fb_root, ["toolchain", "pgo"], .ReadWrite)
+        let held = blood.drive_core.disk_read(mut disk, fb_snap)?
+        assert held == bytes
+        assert (std.sys.stat_mode(std.os.lstat(pgo_dir)?) & 0o777) == 0o775
+        assert std.os.list_dir(pgo_dir)?.is_empty()
+
+        let sym_xdg = "$root/sym-xdg"
+        let sym_store = "$sym_xdg/blood/toolchain"
+        let sym_target = "$root/sym-target"
+        blood.drive_core.ensure_cache_dir(sym_store)?
+        std.os.mkdir(sym_target, 0o700)?
+        cc_test_symlink(sym_store, "pgo", sym_target)?
+        let (sym_status, sym_err) = std.test.child_report({ =>
+            provide { std.os.Libc } {
+                isolate_pgo_cache_test_env(sym_xdg)
+                assert (try emit_pgo_toolchain_cache_dir()) is .Ok(dir) && dir == fb_store
+            }
+        })?
+        assert std.sys.wait_exit(sym_status) is .Code(0)
+        assert sym_err.contains("ignoring cache directory")
+            && sym_err.contains(std.text.fmt_quoted("$sym_store/pgo"))
+            && (sym_err.contains("is a symlink") || sym_err.contains("is not a directory"))
+        assert std.os.list_dir(sym_target)?.is_empty()
+
+        let ok_xdg = "$root/ok-xdg"
+        let ok_store = "$ok_xdg/blood/toolchain"
+        blood.drive_core.ensure_cache_dir("$ok_store/pgo")?
+        let (ok_status, ok_err) = std.test.child_report({ =>
+            provide { std.os.Libc } {
+                isolate_pgo_cache_test_env(ok_xdg)
+                assert (try emit_pgo_toolchain_cache_dir()) is .Ok(dir) && dir == ok_store
+            }
+        })?
+        assert std.sys.wait_exit(ok_status) is .Code(0)
+        assert !ok_err.contains("ignoring cache directory")
+    }
+}
+
 /// A snapshot is trusted by its bytes, not its length: a same-length file that someone overwrote
 /// at `<store>/pgo/<hash>.profdata` is re-hashed on the next fresh read and replaced with the
 /// profile's real bytes, so clang never optimizes against a file its name lies about.
@@ -639,7 +846,9 @@ test "a profile build keys its objects apart from a clean build and emit_cc_argv
     assert !cc_identity_digest(clean.clone()).eq(cc_identity_digest(prof.clone()))
     assert cc_is_profile(prof.clone()) && !cc_is_profile(clean.clone())
     assert prof.flags.contains("-gline-tables-only") && prof.flags.contains("-fno-omit-frame-pointer") && prof.flags.contains("-mno-omit-leaf-frame-pointer")
-    assert prof.flags.contains("-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc")
+    assert prof.flags.contains(
+        "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc|prolog-?epilog",
+    )
     assert prof.flags.len() == clean.flags.len() + EMIT_CC_PROFILE_FLAGS.len
     for i: u64 in 0..clean.flags.len() { assert prof.flags[i] == clean.flags[i] }
     for i: u64 in 0..EMIT_CC_PROFILE_FLAGS.len { assert prof.flags[clean.flags.len() + i] == EMIT_CC_PROFILE_FLAGS[i] }
@@ -692,7 +901,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
     assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx15.0" && !intel.contains("-faddrsig")
     assert !cc_identity_flags(.Test, "arm64-apple-ios17.4", "", .Off).contains("-faddrsig")
     let linux = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin)
-    assert linux.len() == 11 && linux[0] == "-O0" && linux[1] == "-gline-tables-only" && linux[2] == "-march=x86-64-v3" && linux[linux.len() - 1] == "--target=x86_64-unknown-linux-gnu"
+    assert linux.len() == 13 && linux[0] == "-O0" && linux[1] == "-gline-tables-only" && linux[2] == "-march=x86-64-v3" && linux[linux.len() - 1] == "--target=x86_64-unknown-linux-gnu"
     assert linux.contains("-fPIC") && linux.contains("-faddrsig") && linux.contains("-Werror=frame-larger-than")
     let linux_arm64 = cc_identity_flags(blood.drive_core.EmitPurpose.Release, " aarch64-unknown-linux-gnu\n", "", blood.drive_core.LtoMode.Thin)
     assert linux_arm64[0] == "-O3" && linux_arm64[linux_arm64.len() - 1] == "--target=aarch64-unknown-linux-gnu"
@@ -700,7 +909,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
     let empty_target = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "  ", "", blood.drive_core.LtoMode.Thin)
     let (host_extra, host_addrsig): (u64, bool) = match cc_target_resolved("") {
         .Some(pt) => {
-            let extra = coff_target_flags(pt.profile()).len()
+            let extra = target_forward_flags(pt.profile()).len()
             if pt.is_elf() { (extra + 1, true) }
             else { (extra, !(blood.drive_core.link_apple_os(pt) is .Some(_))) }
         }
@@ -720,19 +929,21 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
     assert cc_target_normalized(" x86_64-pc-linux-gnu ") == "x86_64-pc-linux-gnu"
 }
 
-/// The dynamic UCRT is Windows' own; the reproducible-build flags follow COFF.
-test "cc_identity_flags gives the UCRT flag to Windows, reproducible-build flags to COFF and -fPIC to ELF" {
+/// Compilation-dir flags apply to every resolved target; UCRT is Windows' own and the zeroed
+/// timestamp flag follows COFF.
+test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Windows, timestamp flag to COFF and -fPIC to ELF" {
     for p in compiler.TARGET_PROFILES {
         let purposes: [blood.drive_core.EmitPurpose; 3] = [.Dev, .Test, .Release]
         for purpose in purposes {
             let flags = cc_identity_flags(purpose, p.triple(), "", .Off)
             assert flags.contains(WINDOWS_UCRT_FLAG) == p.is_windows()
-            for rf in COFF_REPRO_FLAGS { assert flags.contains(rf) == p.is_coff() }
+            for rf in REPRO_COMP_DIR_FLAGS { assert flags.contains(rf) }
+            assert flags.contains(COFF_ZERO_TIMESTAMP_FLAG) == p.is_coff()
             assert flags.contains("-fPIC") == (p.obj_format is .Elf)
             if p.is_windows() {
-                let k = COFF_NATIVE_FORWARD_FLAGS.len()
+                let k = TARGET_NATIVE_FORWARD_FLAGS.len()
                 let n = flags.len()
-                for i in 0..k { assert flags[n - 1 - k + i] == COFF_NATIVE_FORWARD_FLAGS[i] }
+                for i in 0..k { assert flags[n - 1 - k + i] == TARGET_NATIVE_FORWARD_FLAGS[i] }
             }
         }
     }
@@ -915,24 +1126,27 @@ test "compile_objects populates its EmitConfig host cache, serves another objs_d
         let (plan, bytes_hex) = emit_cc_test_plan(cc.target.clone())
         let cached_cfg = emit_cc_test_cfg_with_cache(cc_path.clone(), cc.clone(), Option<str>.Some { value: cache_dir.clone() })?
 
-        let n1 = compile_objects(plan.clone(), cached_cfg.clone(), objs1.clone())?.compiled
-        assert n1 == 1
-        let obj1 = emit_obj_path(objs1, cc.clone(), bytes_hex.clone())
-        let cached = emit_obj_path(cache_dir.clone(), cc.clone(), bytes_hex.clone())
-        assert std.os.exists(obj1)?
+        let obj_name = emit_shard_obj_name(cc, bytes_hex)
+        let r1 = compile_objects(plan, cached_cfg, objs1)?
+        assert r1.compiled == 1
+        let obj1 = emit_obj_path(objs1, cc, bytes_hex)
+        let cached = emit_obj_path(cache_dir, cc, bytes_hex)
+        assert !std.os.exists(obj1)?
         assert std.os.exists(cached)?
-
-        let n2 = compile_objects(plan.clone(), emit_cc_test_cfg_with_cache("/nonexistent-clang", cc.clone(), Option<str>.Some { value: cache_dir.clone() })?, objs2.clone())?.compiled
-        assert n2 == 0
-        let obj2 = emit_obj_path(objs2, cc.clone(), bytes_hex.clone())
-        assert std.os.exists(obj2)?
-        {
-            let b1 = std.bytes.Bytes.new()
-            let b2 = std.bytes.Bytes.new()
-            std.os.read_file(obj1, mut b1)?
-            std.os.read_file(obj2, mut b2)?
-            assert b1.len() > 0 && cc_bytes_eq(b1.view_of(), b2.view_of())
+        assert r1.host_paths.get_cloned(obj_name) == .Some(cached.clone())
+        if !(std.os.target() is .Wasm) {
+            let cst = std.os.lstat(cached)?
+            assert std.sys.stat_nlink(cst) == 1u64
+            assert (std.sys.stat_mode(cst) & 0o222u16) == 0u16
         }
+
+        let nocc = emit_cc_test_cfg_with_cache("/nonexistent-clang", cc, .Some(cache_dir.clone()))?
+        let r2 = compile_objects(plan, nocc, objs2)?
+        assert r2.compiled == 0
+        let obj2 = emit_obj_path(objs2, cc, bytes_hex)
+        assert !std.os.exists(obj2)?
+        assert r2.host_paths.get_cloned(obj_name) == .Some(cached.clone())
+        assert cc_test_file_bytes(cached)?.len() > 0
 
         let bypassed: bool = try {
             let _ = compile_objects(plan, emit_cc_test_cfg("/nonexistent-clang", cc)?, objs3)?
@@ -963,7 +1177,11 @@ test "compile_objects counts host-cache and on-disk skips as reused, not compile
         let served = compile_objects(plan.clone(), emit_cc_test_cfg_with_cache("/nonexistent-clang", cc.clone(), Option<str>.Some { value: cache_dir.clone() })?, "$dir/objs2")?
         assert served.compiled == 0u64 && served.reused == 1u64
         assert served.host_hits == 1u64 && served.host_misses == 0u64 && served.local_hits == 0u64
-        let present = compile_objects(plan.clone(), emit_cc_test_cfg("/nonexistent-clang", cc.clone())?, "$dir/objs1")?
+        let local_cold = compile_objects(plan, emit_cc_test_cfg(cc_path, cc)?, "$dir/objs-local")?
+        assert local_cold.compiled == 1u64
+        let present = compile_objects(
+            plan, emit_cc_test_cfg("/nonexistent-clang", cc)?, "$dir/objs-local",
+        )?
         assert present.compiled == 0u64 && present.reused == 1u64
         assert present.local_hits == 1u64 && present.host_hits == 0u64 && present.host_misses == 0u64
         // Read-only backing object dir is probed by portable `b<hex>.o` key without compiling
@@ -973,7 +1191,7 @@ test "compile_objects counts host-cache and on-disk skips as reused, not compile
         let backed_cfg = emit_cc_test_cfg("/nonexistent-clang", cc)?
         let bpath = emit_backing_obj_path(backing_dir, backed_cfg.cc, backed_cfg.purpose, backed_cfg.emitter, backed_cfg.remarks, bytes_hex)
         let raw_obj = std.bytes.Bytes.new()
-        std.os.read_file(emit_obj_path("$dir/objs1", cc, bytes_hex), mut raw_obj)?
+        std.os.read_file(emit_obj_path(cache_dir, cc, bytes_hex), mut raw_obj)?
         std.os.replace_file(bpath, raw_obj.view_of(), std.os.Durability.RenameOnly)?
         let backed = compile_objects_backed(plan, backed_cfg, "$dir/objs3", false, Option<str>.Some { value: backing_dir })?
         assert backed.compiled == 0u64 && backed.reused == 1u64 && backed.backing_hits == 1u64
@@ -992,7 +1210,7 @@ priv fn emit_cc_test_dir_mode(dir: str, mode: u32) needs { std.os.Libc } fails {
     std.os.fchmod(fd.raw_fd(), mode)?
 }
 
-/// `--frozen` reads the host cache as an immutable artifact store: a hit is linked with no clang,
+/// `ReadOnly` reads the host cache as an immutable artifact store: a hit is reused in place with
 /// and a miss compiles into the build's own `objs_dir` without creating, writing or publishing
 /// anything in the cache, even when the cache directory is absent or unwritable.
 test "compile_objects with a ReadOnly host cache reuses hits and never publishes a miss" {
@@ -1017,27 +1235,24 @@ test "compile_objects with a ReadOnly host cache reuses hits and never publishes
         assert miss2.compiled == 1u64 && miss2.reused == 0u64 && miss2.host_misses == 1u64
         assert std.os.list_dir(cache_dir.clone())?.len() == 0u64
 
-        // A planted entry is a hit: linked into a fresh objs_dir with zero clang spawns, the cache
-        // left holding exactly that entry.
-        emit_cc_test_dir_mode(cache_dir.clone(), 493u32)?
-        let obj1 = emit_obj_path("$dir/objs1", cc.clone(), bytes_hex.clone())
-        let planted = emit_obj_path(cache_dir.clone(), cc.clone(), bytes_hex.clone())
-        assert emit_publish_obj(obj1.clone(), planted.clone())
-        let before = std.bytes.Bytes.new()
-        std.os.read_file(planted.clone(), mut before)?
-        assert before.len() > 0
-        emit_cc_test_dir_mode(cache_dir.clone(), 365u32)?
+        // A planted entry is a hit: returned in `host_paths` with zero clang spawns and no local
+        // copy, leaving the cache holding exactly that entry.
+        emit_cc_test_dir_mode(cache_dir, 493u32)?
+        let obj1 = emit_obj_path("$dir/objs1", cc, bytes_hex)
+        let planted = emit_obj_path(cache_dir, cc, bytes_hex)
+        let obj1_bytes = cc_test_file_bytes(obj1)?
+        assert emit_replace_file_mode(planted, obj1_bytes.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        assert obj1_bytes.len() > 0
+        emit_cc_test_dir_mode(cache_dir, 365u32)?
         let ro_nocc = EmitConfig { cc_path: "/nonexistent-clang", ..ro_cfg.clone() }
         let hit = compile_objects(plan, ro_nocc, "$dir/objs3")?
         assert hit.compiled == 0u64 && hit.reused == 1u64 && hit.host_hits == 1u64 && hit.host_misses == 0u64
-        let obj3 = emit_obj_path("$dir/objs3", cc.clone(), bytes_hex.clone())
-        {
-            let after_p = std.bytes.Bytes.new()
-            let b3 = std.bytes.Bytes.new()
-            std.os.read_file(planted.clone(), mut after_p)?
-            std.os.read_file(obj3, mut b3)?
-            assert cc_bytes_eq(before.view_of(), after_p.view_of()) && cc_bytes_eq(before.view_of(), b3.view_of())
-        }
+        let obj3 = emit_obj_path("$dir/objs3", cc, bytes_hex)
+        assert !std.os.exists(obj3)?
+        let hit_name = emit_shard_obj_name(cc, bytes_hex)
+        assert hit.host_paths.get_cloned(hit_name) == .Some(planted.clone())
+        let after_p = cc_test_file_bytes(planted)?
+        assert cc_bytes_eq(obj1_bytes.view_of(), after_p.view_of())
         let left = std.os.list_dir(cache_dir.clone())?
         assert left.len() == 1u64 && "$cache_dir/${left[0].name}" == planted
     }
@@ -1199,8 +1414,10 @@ test "a remarks build compiles past a host cache hit so every object gets its op
         assert compile_objects(plan.clone(), cfg.clone(), "$dir/objs1")?.compiled == 1u64
         let planted = emit_obj_path(cache_dir.clone(), prof.clone(), bytes_hex.clone())
         assert !std.os.exists(planted.clone())?
-        let hcs = HostCacheDirState.Unchecked
-        emit_populate_host_cache(emit_obj_path("$dir/objs1", prof.clone(), bytes_hex.clone()), planted.clone(), cache_dir.clone(), mut hcs); assert std.os.exists(planted)?
+        blood.drive_core.ensure_cache_dir(cache_dir)?
+        let raw1 = cc_test_file_bytes(emit_obj_path("$dir/objs1", prof, bytes_hex))?
+        assert emit_replace_file_mode(planted, raw1.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        assert std.os.exists(planted)?
         assert compile_objects(plan.clone(), cfg, "$dir/objs2")?.compiled == 1u64
         let obj2 = emit_obj_path("$dir/objs2", prof.clone(), bytes_hex.clone())
         assert std.os.exists(obj2)? && std.os.exists("$obj2.opt.yaml")?
@@ -1874,10 +2091,11 @@ test "parallel libLLVM compiles multi-shard batches deterministically (B1 == B2)
             let p1 = emit_obj_path("$dir/objs1", cc, hexes[i])
             let p2 = emit_obj_path("$dir/objs2", cc, hexes[i])
             let pc = emit_obj_path(cache_dir, cc, hexes[i])
-            let b1 = cc_test_file_bytes(p1)?
+            assert !std.os.exists(p1)?
+            assert r1.host_paths.get_cloned(emit_shard_obj_name(cc, hexes[i])) == .Some(pc.clone())
             let b2 = cc_test_file_bytes(p2)?
             let bc = cc_test_file_bytes(pc)?
-            assert b1.len() > 32u64 && cc_bytes_eq(b1.view_of(), b2.view_of()) && cc_bytes_eq(b1.view_of(), bc.view_of())
+            assert b2.len() > 32u64 && cc_bytes_eq(b2.view_of(), bc.view_of())
         }
 
         let r3 = compile_objects_keeping(plan, cfg_cached, "$dir/objs3", false)?
@@ -1948,22 +2166,28 @@ test "obj_digests carries (len, CAS) for fresh unshared in-process objects inclu
             // The fstat the move skips would have answered exactly this length, on one link.
             if !std.os.windows() { assert (emit_unshared_obj_len(path) ?? 0u64) == len }
         }
-        // Populating the host cache writes in-RAM bytes onto a separate inode: every fresh object
-        // stays unshared (`nlink == 1`) and keeps its `(len, CAS)` digest.
-        let cached_cfg = emit_cc_test_cfg_with_cache("/nonexistent-clang", cc.clone(), Option<str>.Some { value: cache_dir.clone() })?
-        let published = compile_objects_keeping(plan.clone(), cached_cfg.clone(), "$dir/published", false)?
+        // Direct-publishing into the host cache writes once at 0o400 with no local copy, keeping
+        // each fresh unshared (`nlink == 1`) object's `(len, CAS)` digest and `host_paths` entry.
+        let cached_cfg = emit_cc_test_cfg_with_cache(
+            "/nonexistent-clang", cc, .Some(cache_dir.clone()),
+        )?
+        let published = compile_objects_keeping(plan, cached_cfg, "$dir/published", false)?
         assert published.compiled == 4u64 && published.obj_digests.len() == 4u64
         for i: u64 in 0..4u64 {
+            let oname = emit_shard_obj_name(cc, hexes[i])
             let path = emit_obj_path("$dir/published", cc, hexes[i])
             let cpath = emit_obj_path(cache_dir, cc, hexes[i])
-            let .Some((len, dig)) = published.obj_digests.lookup(emit_shard_obj_name(cc, hexes[i])) else { assert false; return }
-            let disk = cc_test_file_bytes(path)?
+            assert !std.os.exists(path)?
+            assert published.host_paths.get_cloned(oname) == .Some(cpath.clone())
+            let .Some((len, dig)) = published.obj_digests.lookup(oname) else {
+                assert false; return
+            }
             let cached = cc_test_file_bytes(cpath)?
-            assert disk.len() == len && emit_obj_cas_digest(disk.view_of()).eq(dig) && cc_bytes_eq(disk.view_of(), cached.view_of())
+            assert cached.len() == len && emit_obj_cas_digest(cached.view_of()).eq(dig)
             if !std.os.windows() {
-                assert (emit_unshared_obj_len(path) ?? 0u64) == len
-                assert std.sys.stat_ino(std.os.lstat(path)?) != std.sys.stat_ino(std.os.lstat(cpath)?)
-                assert std.sys.stat_nlink(std.os.lstat(cpath)?) == 1u64
+                let cst = std.os.lstat(cpath)?
+                assert std.sys.stat_nlink(cst) == 1u64
+                assert (std.sys.stat_mode(cst) & 0o777u16) == 0o400u16
             }
         }
         // A host-cache hit compiles nothing and names no digest.
@@ -1972,7 +2196,7 @@ test "obj_digests carries (len, CAS) for fresh unshared in-process objects inclu
     }
 }
 
-test "Windows MSVC targets pass compilation-dir and COFF timestamp flags for .ll and C" {
+test "all targets pass compilation-dir flags and Windows MSVC adds UCRT and COFF timestamp flags" {
     let no_inc = "-mno-incremental-linker-compatible"
     for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
         for purpose in [
@@ -1991,8 +2215,8 @@ test "Windows MSVC targets pass compilation-dir and COFF timestamp flags for .ll
     for non_win in ["x86_64-unknown-linux-gnu", "arm64-apple-darwin", "wasm32-unknown-unknown"] {
         let flags = cc_identity_flags(.Test, non_win, "", .Thin)
         assert !flags.contains("-fms-runtime-lib=dll")
-        assert !flags.contains("-ffile-compilation-dir=.")
-        assert !flags.contains("-fdebug-compilation-dir=.")
+        assert flags.contains("-ffile-compilation-dir=.")
+        assert flags.contains("-fdebug-compilation-dir=.")
         assert !flags.contains(no_inc)
     }
     let win_cc = cc_identity_probed(
@@ -2007,7 +2231,74 @@ test "Windows MSVC targets pass compilation-dir and COFF timestamp flags for .ll
     assert plan.c_flags.contains("-fdebug-compilation-dir=.")
     assert plan.c_flags.contains(no_inc)
     let ir_flags = emit_ir_native_cflags("x86_64-pc-windows-msvc", win_cc, [], [])?
-    for wf in COFF_NATIVE_FORWARD_FLAGS { assert cc_test_count_flag(ir_flags, wf) == 1 }
+    for wf in TARGET_NATIVE_FORWARD_FLAGS { assert cc_test_count_flag(ir_flags, wf) == 1 }
+    let lin_cc = cc_identity_probed("clang version 23.1.0", "x86_64-unknown-linux-gnu", .Release, "", .Thin)
+    let lin_ir_flags = emit_ir_native_cflags("x86_64-unknown-linux-gnu", lin_cc, [], [])?
+    for rf in REPRO_COMP_DIR_FLAGS { assert cc_test_count_flag(lin_ir_flags, rf) == 1 }
+    assert !lin_ir_flags.contains(no_inc) && !lin_ir_flags.contains("-fms-runtime-lib=dll")
+}
+
+test "non-COFF compilation-dir flags and library_metadata source_filename stay path-independent" {
+    let lx = "x86_64-unknown-linux-gnu"
+    let blames: Vec<compiler.EntryBlame> = [compiler.EntryBlame { sym: compiler.unit_sym("@.fn_repro_blame")?, text: "repro-blame" }]
+    for ir in [
+        compiler.unit_library_metadata(lx, .X86_64Linux, blames, false),
+        compiler.unit_library_metadata_weak(lx, .X86_64Linux, blames),
+        compiler.unit_shared_windows_library_metadata("x86_64-pc-windows-msvc", .X86_64Windows, blames),
+    ] {
+        assert ir.starts_with("source_filename = \"blood\"\n")
+    }
+    let lx_cc = cc_identity_probed("clang version 23.1.0", lx, .Release, "generic", .Off)
+    let lx_no_dir = CcIdentity {
+        flags: [f.clone() for f in lx_cc.flags if f != REPRO_FILE_COMP_DIR_FLAG && f != REPRO_DEBUG_COMP_DIR_FLAG],
+        ..lx_cc.clone()
+    }
+    assert !cc_identity_digest(lx_cc).eq(cc_identity_digest(lx_no_dir))
+    assert emit_backing_spec_eligible(emit_backing_spec_from_cc(lx_cc, .Release, false))
+
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let cc_path = blood.drive_core.cc_program()
+        if !blood.drive_core.link_cc_is_clang(cc_path) { return }
+        let host_triple = blood.drive_core.physical_host_target().triple()
+        let host_lt = compiler.target_from_triple(host_triple) ?? fail NotFound {}
+        let dir = blood.drive_core.scratch_work_dir("cc-repro-comp-dir")?
+        defer { std.os.remove_all(dir) ?? () }
+        let host_meta = compiler.unit_library_metadata(host_triple, host_lt, blames, false)
+        let thin_cc = cc_identity_probed("clang", host_triple, .Release, "generic", .Thin)
+        let c_plan = NativePlan.for_spec(
+            NativeLinkSpec { c_sources: ["shim.c"], c_flags: ["-g"] },
+            "$dir/objs", cc_path, thin_cc, cc_compile_target_flag(host_triple), .Release,
+        )
+        assert c_plan.c_flags.contains("-g")
+        for rf in REPRO_COMP_DIR_FLAGS { assert c_plan.c_flags.contains(rf) }
+        // Use the same relative output name in each working dir so Windows MSVC CodeView
+        // S_OBJNAME and LF_BUILDINFO (-o/-MF/-MT) do not differ on the output filename.
+        let c_argv = native_obj_argv(cc_path, c_plan.target_flag, c_plan.c_flags, [], "shim.c", "shim.o", "")
+        let env = native_cc_env()
+        let cmds: Vec<std.sys.Command> = []
+        for (wt, stage) in [("wt1", "tmp-111-222"), ("wt2", "tmp-333-444")] {
+            let wd = "$dir/$wt"
+            let ll = "$wd/$stage/meta.ll"
+            std.os.mkdir_all("$wd/$stage")?
+            emit_write_exclusive(ll, host_meta)?
+            emit_write_exclusive("$wd/shim.c", "int repro_c_fn(int x) { return x + 2; }\n")?
+            let mcmd = native_cc_command(emit_cc_argv(cc_path, thin_cc, ll, "$wd/meta.o", .None), env)
+            mcmd.cwd = "$dir/$wt"
+            let ccmd = native_cc_command(c_argv, env)
+            ccmd.cwd = wd
+            cmds.push(move mcmd)
+            cmds.push(move ccmd)
+        }
+        let outs = emit_run_batch_leased(cmds, 4)?
+        assert outs.len() == 4
+        for o in outs { assert blood.drive_core.exit_code(o.status) == 0 }
+        for name in ["meta.o", "shim.o"] {
+            let b1 = emit_read_regular_obj("$dir/wt1/$name") ?? fail NotFound {}
+            let b2 = emit_read_regular_obj("$dir/wt2/$name") ?? fail NotFound {}
+            assert std.bytes.eq(b1.view_of(), b2.view_of())
+        }
+    }
 }
 
 test "Windows COFF flag keys compiler identity, keeps backing eligible, and zeros TimeDateStamp" {
@@ -2142,7 +2433,10 @@ test "Windows ARM64 baseline uses -march=armv8-a+lse+crypto and cross-target emi
     // -march=armv8.<N>-a and -march=armv9-a translate to +v8.<N>a / +v9a target features for libLLVM.
     assert emit_armv_feature_attrs("-march=armv8-a") is Option.None
     assert emit_armv_feature_attrs("-march=armv8.2-a") == Option.Some { value: "+v8.2a" }
-    assert emit_armv_feature_attrs("-march=armv8.4-a+crypto+nosha2") == Option.Some { value: "+v8.4a,+crypto,+aes,+sha2,+sha3,+sm4,-sha2" }
+    assert emit_armv_feature_attrs("-march=armv8.4-a+crypto+nosha2")
+        == Option.Some {
+            value: "+v8.4a,+crypto,+aes,+sha2,+sha3,+sm4,-crypto,-aes,-sha2,-sha3,-sm4",
+        }
     assert emit_armv_feature_attrs("-march=armv9-a") == Option.Some { value: "+v9a" }
     assert emit_armv_feature_attrs("-march=armv9.2-a+lse") == Option.Some { value: "+v9.2a,+lse" }
     let v9_o = emit_llvm_options(CcIdentity {
@@ -2785,10 +3079,10 @@ test "native target features isolate digests, flow to IR/LTO/native C, preserve 
 
         // Native C compiles inherit masked features unless c_flags sets an explicit CPU, and cross-targeting strips them.
         let c_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["a.c"] }, "/objs", "clang", masked_z4.clone(), "", rel)
-        assert cc_flags_eq(c_plan.c_flags.clone(), ["-O3", "-march=znver4", "-Xclang", "-target-feature", "-Xclang", "+avx2", "-Xclang", "-target-feature", "-Xclang", "+avx512f", "-Xclang", "-target-feature", "-Xclang", "-avx512f", "-Xclang", "-target-feature", "-Xclang", "-amx-tile"])
+        assert cc_flags_eq(c_plan.c_flags.clone(), ["-O3", "-march=znver4", "-Xclang", "-target-feature", "-Xclang", "+avx2", "-Xclang", "-target-feature", "-Xclang", "+avx512f", "-Xclang", "-target-feature", "-Xclang", "-avx512f", "-Xclang", "-target-feature", "-Xclang", "-amx-tile", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
         assert native_flags_hazard(c_plan.c_flags) is Option.None
         let c_ovr = NativePlan.for_spec(NativeLinkSpec { c_sources: ["a.c"], c_flags: ["-march=x86-64-v2"] }, "/objs", "clang", masked_z4.clone(), "", rel)
-        assert cc_flags_eq(c_ovr.c_flags, ["-O3", "-march=x86-64-v2"])
+        assert cc_flags_eq(c_ovr.c_flags, ["-O3", "-march=x86-64-v2", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
         let cross_arm = cc_identity_for_target(masked_z4.clone(), blood.drive_core.LINUX_ARM64)
         assert !cross_arm.flags.contains("-march=znver4") && !cross_arm.flags.contains("-Xclang") && !cross_arm.flags.contains("-avx512f")
         assert emit_llvm_options(cross_arm).features == ""
@@ -3348,9 +3642,9 @@ test "probe_cc_cached hashes, probes, and caches the resolved executable past sh
     }
 }
 
-priv fn cc_test_py_cmd(script: str, dir: str, serial: str) -> std.sys.Command {
-    let cmd = std.sys.command("python3")
-    cmd.args = ["-c", script.clone(), dir.clone(), serial.clone()]
+priv fn cc_test_probe_cmd(probe_bin: str, dir: str, serial: str) -> std.sys.Command {
+    let cmd = std.sys.command(probe_bin)
+    cmd.args = [dir.clone(), serial.clone()]
     cmd
 }
 
@@ -3361,17 +3655,27 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
     assert emit_clamped_width(4u64, 4u64) == 4u64
     if std.os.target() is .Wasm || std.os.target() is .Windows { return () }
     provide { std.os.Libc, std.sys.SystemProcess } {
-        let probe = (try std.sys.run_argvs([["python3", "-c", "import fcntl"]], 1u64)).ok()
-        let has_py: bool = match probe {
-            .Some(outs) => outs.len() == 1u64 && outs[0].status is std.sys.Exit.Code { code: 0 }
-            .None => false
-        }
-        if !has_py { return () }
-
         let base = std.os.temp_dir("/tmp", "emit-cc-js")?
         defer { let _ = try std.os.remove_all(base.clone()) }
         let dir = "$base/slots"
         let serial = "$base/serial"
+        let probe_c = "$base/slot_probe.c"
+        let probe_bin = "$base/slot_probe"
+
+        // Compile a tiny POSIX flock probe with the test C compiler instead of spawning python3:
+        // writes the count of exclusively locked slot.{0..3} files to stderr using LOCK_SH so
+        // concurrent probes never contend on unlocked slots, and when argv[2] is non-empty holds
+        // an exclusive lock there for 50 ms so overlapping children fail with exit code 42.
+        let c_src = "#define _DEFAULT_SOURCE\n#define _DARWIN_C_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/file.h>\n#include <time.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n  if (argc < 3) return 41;\n  const char *d = argv[1], *sp = argv[2];\n  int sfd = -1;\n  if (sp[0] != '\\0') {\n    sfd = open(sp, O_RDWR | O_CREAT, 0600);\n    if (sfd < 0) return 41;\n    if (flock(sfd, LOCK_EX | LOCK_NB) != 0) { close(sfd); return 42; }\n  }\n  int n = 0;\n  for (int i = 0; i < 4; i++) {\n    char p[4096];\n    int len = snprintf(p, sizeof(p), \"%s/slot.%d\", d, i);\n    if (len < 0 || (size_t)len >= sizeof(p)) { if (sfd >= 0) close(sfd); return 43; }\n    int fd = open(p, O_RDONLY);\n    if (fd < 0) { if (errno == ENOENT) continue; if (sfd >= 0) close(sfd); return 43; }\n    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {\n      (void)flock(fd, LOCK_UN);\n    } else if (errno == EAGAIN || errno == EACCES || errno == EWOULDBLOCK) {\n      n++;\n    } else {\n      close(fd); if (sfd >= 0) close(sfd); return 43;\n    }\n    close(fd);\n  }\n  if (sp[0] != '\\0') { struct timespec ts = { 0, 50000000L }; (void)nanosleep(&ts, NULL); }\n  fprintf(stderr, \"%d\\n\", n);\n  if (sfd >= 0) close(sfd);\n  return 0;\n}\n"
+        {
+            let fd = std.os.open(probe_c, std.os.O_CREAT | std.os.O_WRONLY | std.os.O_TRUNC, 0o644u32)?
+            defer { std.os.close_quiet(move fd) }
+            std.os.write_all(fd, std.bytes.of_str(c_src).view_of())?
+        }
+        let cc_prog = blood.drive_core.cc_program()
+        let build_out = std.sys.Process.run_status(std.sys.argv_command([cc_prog, "-O0", probe_c, "-o", probe_bin.clone()]))?
+        assert build_out.status is std.sys.Exit.Code { code: 0 }
+
         let prev_js = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER") } ?? ""
         let prev_slots = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER_SLOTS") } ?? ""
         let prev_jobs = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBS") } ?? ""
@@ -3388,13 +3692,8 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
         assert emit_run_batch_leased([], 8u64)?.len() == 0u64
         assert (try std.os.lstat_bytes(dir.clone())).is_err()
 
-        // Writes count of exclusively locked slot files to stderr. Uses LOCK_SH so concurrent probes
-        // never contend on unlocked slots, re-raises unexpected flock errors, and when argv[2] is
-        // non-empty holds an exclusive lock there for 50 ms so overlapping children fail with exit code 42.
-        let count_py = "import errno,fcntl,os,sys,time\nd,sp=sys.argv[1],sys.argv[2]\nsfd=None\nif sp:\n sfd=os.open(sp,os.O_RDWR|os.O_CREAT,0o600)\n try:\n  fcntl.flock(sfd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n except OSError:\n  os.close(sfd); sys.exit(42)\ntry:\n n=0\n for i in range(4):\n  p=os.path.join(d,f'slot.{i}')\n  try:\n   fd=os.open(p,os.O_RDONLY)\n  except FileNotFoundError:\n   continue\n  try:\n   fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)\n   fcntl.flock(fd,fcntl.LOCK_UN)\n  except OSError as e:\n   if e.errno in (errno.EAGAIN,errno.EACCES,errno.EWOULDBLOCK): n+=1\n   else: raise\n  finally:\n   os.close(fd)\n if sp: time.sleep(0.05)\n sys.stderr.write(f'{n}\\n')\nfinally:\n if sfd is not None: os.close(sfd)\n"
-
         // Single-item batch with width=8 and cap=4 holds strictly 1 slot, not 4.
-        let a_outs = emit_run_batch_leased([cc_test_py_cmd(count_py, dir, "")], 8u64)?
+        let a_outs = emit_run_batch_leased([cc_test_probe_cmd(probe_bin, dir, "")], 8u64)?
         assert a_outs.len() == 1u64 && a_outs[0].status is std.sys.Exit.Code { code: 0 }
         assert std.text.trim(a_outs[0].stderr) == "1"
 
@@ -3406,7 +3705,7 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
         blood.drive_core.jobserver_release(mut check4)
 
         // Two-item run_batch with width=8 and cap=4 holds strictly 2 slots, then releases them.
-        let cmds: Vec<std.sys.Command> = [cc_test_py_cmd(count_py, dir, ""), cc_test_py_cmd(count_py, dir, "")]
+        let cmds: Vec<std.sys.Command> = [cc_test_probe_cmd(probe_bin, dir, ""), cc_test_probe_cmd(probe_bin, dir, "")]
         let b_outs = emit_run_batch_leased(cmds, 8u64)?
         assert b_outs.len() == 2u64
         assert b_outs[0].status is std.sys.Exit.Code { code: 0 } && std.text.trim(b_outs[0].stderr) == "2"
@@ -3417,7 +3716,7 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
         let full = blood.drive_core.jobserver_acquire(pool, 4u64)
         defer blood.drive_core.jobserver_release(mut full)
         assert full.fds.len() == 4u64
-        let c_cmds: Vec<std.sys.Command> = [cc_test_py_cmd(count_py, dir, serial), cc_test_py_cmd(count_py, dir, serial)]
+        let c_cmds: Vec<std.sys.Command> = [cc_test_probe_cmd(probe_bin, dir, serial), cc_test_probe_cmd(probe_bin, dir, serial)]
         let c_outs = emit_run_batch_leased(c_cmds, 8u64)?
         assert c_outs.len() == 2u64
         assert c_outs[0].status is std.sys.Exit.Code { code: 0 } && std.text.trim(c_outs[0].stderr) == "4"
@@ -4399,6 +4698,17 @@ test "MACOSX_DEPLOYMENT_TARGET flows to libLLVM, emit-ir, link argv, and cache k
     assert cc_identity_macos_target_flag(cc_1421.clone(), blood.drive_core.LINUX_X64) is Option.None
     let cc_bad_flag = CcIdentity { version: "clang-21", target: "arm64-apple-darwin", flags: ["--target=arm64-apple-macosx99999.0"] }
     assert cc_identity_macos_target_flag(cc_bad_flag, blood.drive_core.MACOS_ARM64) is Option.None
+    let cc_bare = CcIdentity { version: "clang-21", target: "arm64-apple-darwin", flags: ["-O3"] }
+    let v_144: u32 = (14 << 16) | (4 << 8)
+    let v_1451: u32 = (14 << 16) | (5 << 8) | 1
+    assert cc_macos_minos_for_with(cc_1421, blood.drive_core.MACOS_ARM64, .Some(v_144), "15.2") == .Some(v_1451)
+    assert cc_macos_minos_for_with(cc_1421, blood.drive_core.MACOS_X64, .None, "") is .None
+    assert cc_macos_minos_for_with(cc_bare, blood.drive_core.MACOS_ARM64, .Some(v_144), "15.2") == .Some(v_144)
+    assert cc_macos_minos_for_with(cc_bare, blood.drive_core.MACOS_ARM64, .None, "14.5") == .Some((14 << 16) | (5 << 8))
+    assert cc_macos_minos_for_with(cc_bare, blood.drive_core.MACOS_ARM64, .None, "14.3") is .None
+    assert cc_macos_minos_for_with(cc_bare, blood.drive_core.LINUX_X64, .Some(v_144), "14.5") is .None
+    let lp_keep = link_plan_for(blood.drive_core.LinkPlan { objects: [], out_path: "liba.a", purpose: .Release, kind: .StaticLib, target: blood.drive_core.MACOS_ARM64, macos_minos: .Some(v_144) }, cc_bare, "/objs", false)
+    assert lp_keep.macos_minos == .Some(v_144)
 
     // emit_ir_native_cflags inherits the matching macOS pin and never leaks across targets.
     let nc_arm = emit_ir_native_cflags("arm64-apple-darwin", cc_1421.clone(), [], [])?
@@ -4644,7 +4954,7 @@ test "emit_write_objs_par writes more objects than its workers and answers each 
         for w in move writes {
             let obj = "$dir/o$j.o"
             let written: Option<blood.Hash> = match w {
-                .Ok(d) => d
+                .Ok(d) => d.digest
                 .Err(f) => fail f
             }
             if raw[slot_of_job[j]] is LlvmEmitResult.Ok { bytes } {
@@ -4750,17 +5060,18 @@ test "compile_objects deduplicates identical units without double-counting and s
         assert cold.compiled == 1u64 && cold.reused == 0u64 && cold.host_misses == 1u64 && cold.host_hits == 0u64 && cold.local_hits == 0u64 && cold.backing_hits == 0u64
 
         // Warm local: counted once as reused/local_hits.
-        let local = compile_objects(dup_plan, nocc_cfg, "$dir/objs-cold")?
+        let plain_nocc = emit_cc_test_cfg("/nonexistent-clang", cc)?
+        let plain_cfg = emit_cc_test_cfg(cc_path, cc)?
+        assert compile_objects(dup_plan, plain_cfg, "$dir/objs-local")?.compiled == 1u64
+        let local = compile_objects(dup_plan, nocc_cfg, "$dir/objs-local")?
         assert local.compiled == 0u64 && local.reused == 1u64 && local.local_hits == 1u64 && local.host_hits == 0u64 && local.host_misses == 0u64 && local.backing_hits == 0u64
 
         // Backing hit: counted once as reused/backing_hits without populating `o<hex>.o`.
-        let plain_nocc = emit_cc_test_cfg("/nonexistent-clang", cc)?
-        let plain_cfg = emit_cc_test_cfg(cc_path, cc)?
         let backing_dir = "$dir/backing"
         std.os.mkdir_all(backing_dir)?
         let dup_bpath = emit_backing_obj_path(backing_dir, plain_nocc.cc, plain_nocc.purpose, plain_nocc.emitter, plain_nocc.remarks, u.bytes_hex)
         let dup_bytes = std.bytes.Bytes.new()
-        std.os.read_file(emit_obj_path("$dir/objs-cold", cc, u.bytes_hex), mut dup_bytes)?
+        std.os.read_file(emit_obj_path("$dir/objs-local", cc, u.bytes_hex), mut dup_bytes)?
         std.os.replace_file(dup_bpath, dup_bytes.view_of(), std.os.Durability.RenameOnly)?
         let backed = compile_objects_backed(dup_plan, plain_nocc, "$dir/objs-backed", false, Option<str>.Some { value: backing_dir })?
         assert backed.compiled == 0u64 && backed.reused == 1u64 && backed.backing_hits == 1u64 && backed.local_hits == 0u64 && backed.host_hits == 0u64 && backed.host_misses == 0u64
@@ -4864,16 +5175,20 @@ test "compile_objects pgo notes gate local and host reuse and fail closed when o
         cc_test_write_script(fake_cc.clone(), script, true)?
         let host_dir = "$dir/host-cache"
         let objs1 = "$dir/objs1"
-        // 1. Cold compile writes the sealed note beside the object and in the host cache.
-        let r1 = compile_objects(plan.clone(), emit_cc_test_cfg_with_cache(fake_cc.clone(), cc.clone(), Option<str>.Some { value: host_dir.clone() })?, objs1.clone())?
+        // 1. Cold compile direct-publishes read-only .pgo and .o into host_dir with no local copy.
+        let host_cfg = emit_cc_test_cfg_with_cache(fake_cc, cc, .Some(host_dir.clone()))?
+        let r1 = compile_objects(plan, host_cfg, objs1)?
         assert r1.compiled == 1u64
         assert r1.pgo.mismatches.len() == 1u64 && r1.pgo.unprofiled.len() == 1u64
-        assert cc_test_file_bytes("$objs1/$pgo_name")?.len() > 32u64
+        assert !std.os.exists("$objs1/$obj_name")? && !std.os.exists("$objs1/$pgo_name")?
+        assert r1.host_paths.get_cloned(obj_name) == .Some("$host_dir/$obj_name")
         assert cc_test_file_bytes("$host_dir/$pgo_name")?.len() > 32u64
-        assert emit_pgo_note_read("$objs1/$pgo_name", key_hash) is Option.Some { .. }
-        assert emit_pgo_note_read("$host_dir/$pgo_name", key_hash) is Option.Some { .. }
-        // 2. Warm local hit answers with no clang spawn and the identical report.
-        let r2 = compile_objects(plan.clone(), emit_cc_test_cfg("/nonexistent-clang", cc.clone())?, objs1.clone())?
+        assert emit_pgo_note_read("$host_dir/$pgo_name", key_hash) is .Some
+        assert (std.sys.stat_mode(std.os.lstat("$host_dir/$pgo_name")?) & 0o777u16) == 0o400u16
+        assert (std.sys.stat_mode(std.os.lstat("$host_dir/$obj_name")?) & 0o777u16) == 0o400u16
+        // 2. Warm local hit (without host cache) answers with no clang spawn and identical report.
+        assert compile_objects(plan, emit_cc_test_cfg(fake_cc, cc)?, objs1)?.compiled == 1u64
+        let r2 = compile_objects(plan, emit_cc_test_cfg("/nonexistent-clang", cc)?, objs1)?
         assert r2.compiled == 0u64 && r2.local_hits == 1u64 && r2.pgo == r1.pgo
         // 3. Missing local note without host cache recompiles and heals it.
         std.os.unlink_quiet("$objs1/$pgo_name")
@@ -4892,13 +5207,21 @@ test "compile_objects pgo notes gate local and host reuse and fail closed when o
         let r5 = compile_objects(plan.clone(), emit_cc_test_cfg_with_cache(fake_cc.clone(), cc.clone(), Option<str>.Some { value: host_dir.clone() })?, "$dir/objs3")?
         assert r5.compiled == 1u64 && r5.host_hits == 0u64
         assert emit_pgo_note_read("$host_dir/$pgo_name", key_hash) is Option.Some { .. }
-        // 6. Fresh object dir served from the host cache with no clang writes local .pgo and replays report.
+        // 6. Fresh object dir served from host cache reads .pgo in place (no local copy), replays
+        //    the report, and refreshes stale .pgo mtime under ReadWrite.
+        let stale_ns: i64 = (std.rt.wall_ns() / 1_000_000_000i64 - 7_200i64) * 1_000_000_000i64
+        cc_test_set_mtime("$host_dir/$pgo_name", stale_ns)?
         let objs4 = "$dir/objs4"
-        let r6 = compile_objects(plan.clone(), emit_cc_test_cfg_with_cache("/nonexistent-clang", cc.clone(), Option<str>.Some { value: host_dir.clone() })?, objs4.clone())?
+        let nocc_host = emit_cc_test_cfg_with_cache(
+            "/nonexistent-clang", cc, .Some(host_dir.clone()),
+        )?
+        let r6 = compile_objects(plan, nocc_host, objs4)?
         assert r6.compiled == 0u64 && r6.host_hits == 1u64
-        assert emit_regular_file_present("$objs4/$pgo_name", true)
-        assert emit_pgo_note_read("$objs4/$pgo_name", key_hash) is Option.Some { .. }
+        assert !std.os.exists("$objs4/$obj_name")? && !std.os.exists("$objs4/$pgo_name")?
+        assert r6.host_paths.get_cloned(obj_name) == .Some("$host_dir/$obj_name")
         assert r6.pgo == r1.pgo
+        let pgo_after = std.sys.stat_meta(std.os.lstat("$host_dir/$pgo_name")?).modified.ns
+        assert pgo_after > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
         // 7. An obstructing directory at the note path fails closed before publishing the object.
         let objs5 = "$dir/objs5"
         std.os.mkdir_all("$objs5/$pgo_name")?
@@ -4911,6 +5234,16 @@ test "compile_objects pgo notes gate local and host reuse and fail closed when o
             err => fail err
         }
         assert blocked && !std.os.exists("$objs5/$obj_name")?
+        // 8. An obstructing directory at the host .o path falls back cleanly to local objs_dir.
+        let bad_host = "$dir/bad-host"
+        blood.drive_core.ensure_cache_dir(bad_host)?
+        std.os.mkdir_all("$bad_host/$obj_name")?
+        let objs6 = "$dir/objs6"
+        let bad_cfg = emit_cc_test_cfg_with_cache(fake_cc, cc, .Some(bad_host.clone()))?
+        let r8 = compile_objects(plan, bad_cfg, objs6)?
+        assert r8.compiled == 1u64 && r8.host_paths.lookup(obj_name) is .None
+        assert emit_regular_file_present("$objs6/$obj_name", true)
+        assert emit_pgo_note_read("$objs6/$pgo_name", key_hash) is .Some
     }
 }
 
@@ -4947,193 +5280,148 @@ priv fn cc_test_count_flag(flags: Vec<str>, needle: str) -> u64 {
     n
 }
 
-test "emit_publish_obj replaces corrupt EEXIST entries and rejects symlink sources" {
+test "emit_try_write_host_obj and emit_promote_host_tmp_obj write 0o400 and reject bad entries" {
     provide { std.os.Libc } {
-        let dir = blood.drive_core.scratch_work_dir("emit-cc-publish-el07")?
+        let dir = blood.drive_core.scratch_work_dir("emit-cc-direct-pub")?
         defer { std.os.remove_all(dir) ?? () }
         let payload = std.bytes.of_str("\x7fELFgood")
         let winner = std.bytes.of_str("\x7fELFwin!")
         let victim_bytes = std.bytes.of_str("keep-victim")
         let empty: [u8; 0] = []
-        let src = "$dir/src.o"
-        std.os.replace_file(src, payload.view_of(), std.os.Durability.RenameOnly)?
 
-        // Empty destination is replaced atomically by both publish helpers.
-        let empty_dst_a = "$dir/empty-a.o"
-        let empty_dst_b = "$dir/empty-b.o"
-        std.os.replace_file(empty_dst_a, empty, std.os.Durability.RenameOnly)?
-        std.os.replace_file(empty_dst_b, empty, std.os.Durability.RenameOnly)?
-        assert emit_publish_obj(src, empty_dst_a)
-        assert emit_replace_obj(empty_dst_b, payload.view_of())
-        let Option.Some { value: got_a } = emit_read_regular_obj(empty_dst_a) else { assert false; return }
-        let Option.Some { value: got_b } = emit_read_regular_obj(empty_dst_b) else { assert false; return }
-        assert cc_bytes_eq(got_a.view_of(), payload.view_of()) && cc_bytes_eq(got_b.view_of(), payload.view_of())
+        // 1. Empty destination and existing read-only destination are atomically replaced at 0o400.
+        let emp = "$dir/empty.o"
+        std.os.replace_file(emp, empty, std.os.Durability.RenameOnly)?
+        let (ok_e, dig_e) = emit_try_write_host_obj(emp, payload.view_of(), .KeepIdentical)
+        assert ok_e && dig_e == .Some(emit_obj_cas_digest(payload.view_of()))
+        let (ok_r, dig_r) = emit_try_write_host_obj(emp, winner.view_of(), .ForceReplace)
+        assert ok_r && dig_r == .Some(emit_obj_cas_digest(winner.view_of()))
+        let .Some(got_e) = emit_read_host_obj(emp) else { assert false; return }
+        assert cc_bytes_eq(got_e.view_of(), winner.view_of())
+        assert !emit_try_write_host_obj("$dir/zero.o", empty, .KeepIdentical).0
 
-        // Existing valid non-empty regular destination (concurrent winner) is preserved by
-        // emit_publish_obj; emit_replace_obj atomically replaces it with the new bytes (callers
-        // such as emit_populate_host_cache_one skip existing entries up front).
-        let win_a = "$dir/win-a.o"
-        let win_b = "$dir/win-b.o"
-        std.os.replace_file(win_a, winner.view_of(), std.os.Durability.RenameOnly)?
-        std.os.replace_file(win_b, winner.view_of(), std.os.Durability.RenameOnly)?
-        assert emit_publish_obj(src, win_a)
-        assert emit_replace_obj(win_b, payload.view_of())
-        let Option.Some { value: kept_a } = emit_read_regular_obj(win_a) else { assert false; return }
-        let Option.Some { value: kept_b } = emit_read_regular_obj(win_b) else { assert false; return }
-        assert cc_bytes_eq(kept_a.view_of(), winner.view_of()) && cc_bytes_eq(kept_b.view_of(), payload.view_of())
-
-        // Obstructing directory fails cleanly (returns false instead of treating exists() as success).
-        let dir_dst = "$dir/dir.o"
-        std.os.mkdir_all(dir_dst)?
-        assert !emit_publish_obj(src, dir_dst)
-        assert !emit_replace_obj(dir_dst, payload.view_of())
-
-        // Empty source is refused in the fallback path.
-        let empty_src = "$dir/empty-src.o"
-        let empty_dst_c = "$dir/empty-c.o"
-        std.os.replace_file(empty_src, empty, std.os.Durability.RenameOnly)?
-        std.os.replace_file(empty_dst_c, empty, std.os.Durability.RenameOnly)?
-        assert !emit_publish_obj(empty_src, empty_dst_c)
-        assert !emit_regular_file_present(empty_dst_c, true)
-
-        // Direct in-memory publish creates a read-only single-link file and can replace an
-        // existing read-only destination (covering Windows READONLY source and target rename).
-        let direct_dst = "$dir/direct.o"
-        assert emit_replace_obj(direct_dst, payload.view_of())
-        let Option.Some { value: got_d } = emit_read_regular_obj(direct_dst) else { assert false; return }
-        assert cc_bytes_eq(got_d.view_of(), payload.view_of())
-        assert emit_replace_obj(direct_dst, winner.view_of())
-        let .Some(got_d2) = emit_read_regular_obj(direct_dst) else { assert false; return }
-        assert cc_bytes_eq(got_d2.view_of(), winner.view_of())
+        // 2. Local mode stays owner-writable; host mode is read-only and single-link.
         let local_dst = "$dir/local.o"
-        assert emit_publish_obj(src, local_dst, EMIT_LOCAL_BLOB_MODE)
+        assert emit_replace_file_mode(local_dst, payload.view_of(), EMIT_LOCAL_BLOB_MODE) == 0
+        let tmp_ok = "$dir/tmp-ok.o"
+        let prom = "$dir/prom.o"
+        std.os.replace_file(tmp_ok, payload.view_of(), std.os.Durability.RenameOnly)?
+        assert emit_promote_host_tmp_obj(tmp_ok, prom, .KeepIdentical)
+        assert !std.os.exists(tmp_ok)?
+        let .Some(got_p) = emit_read_host_obj(prom) else { assert false; return }
+        assert cc_bytes_eq(got_p.view_of(), payload.view_of())
         if !(std.os.target() is .Wasm) {
-            let dst_st = std.os.lstat(direct_dst)?
+            let dst_st = std.os.lstat(emp)?
+            let prom_st = std.os.lstat(prom)?
             let loc_st = std.os.lstat(local_dst)?
-            assert std.sys.stat_nlink(dst_st) == 1u64 && std.sys.stat_nlink(loc_st) == 1u64
+            assert std.sys.stat_nlink(dst_st) == 1u64 && std.sys.stat_nlink(prom_st) == 1u64
             assert (std.sys.stat_mode(dst_st) & 0o222u16) == 0u16
+            assert (std.sys.stat_mode(prom_st) & 0o222u16) == 0u16
             assert (std.sys.stat_mode(loc_st) & 0o200u16) != 0u16
             if std.os.target() is .Linux | .MacOs {
                 assert (std.sys.stat_mode(dst_st) & 0o777u16) == 0o400u16
+                assert (std.sys.stat_mode(prom_st) & 0o777u16) == 0o400u16
                 assert (std.sys.stat_mode(loc_st) & 0o777u16) == 0o600u16
-                assert std.sys.stat_ino(loc_st) != std.sys.stat_ino(std.os.lstat(src)?)
             }
         }
 
-        if std.os.target_os() <= 1u8 {
-            // Symlink destination is replaced without modifying its target.
+        // 3. Obstructing directory fails cleanly and leaves tmp_o intact for local fallback.
+        let dir_dst = "$dir/dir.o"
+        std.os.mkdir_all(dir_dst)?
+        assert !emit_try_write_host_obj(dir_dst, payload.view_of(), .KeepIdentical).0
+        let tmp_keep = "$dir/tmp-keep.o"
+        std.os.replace_file(tmp_keep, payload.view_of(), std.os.Durability.RenameOnly)?
+        assert !emit_promote_host_tmp_obj(tmp_keep, dir_dst, .KeepIdentical)
+        let .Some(got_k) = emit_read_regular_obj(tmp_keep) else { assert false; return }
+        assert cc_bytes_eq(got_k.view_of(), payload.view_of())
+        if std.os.target() is .Linux | .MacOs {
+            let km = std.sys.stat_mode(std.os.lstat(tmp_keep)?) & 0o777u16
+            assert km.to_u32() == EMIT_LOCAL_BLOB_MODE
+        }
+        // Cross-device rename fallback copies via emit_try_write_host_obj and unlinks tmp_o; on
+        // failure it restores EMIT_LOCAL_BLOB_MODE and leaves tmp_o intact for local rename.
+        let tmp_xdev = "$dir/tmp-xdev.o"
+        let xdev_dst = "$dir/xdev-out.o"
+        assert emit_replace_file_mode(tmp_xdev, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        assert !emit_promote_host_tmp_after_rename_err(
+            tmp_xdev, dir_dst, .KeepIdentical, std.os.EXDEV,
+        )
+        if std.os.target() is .Linux | .MacOs {
+            let xm = std.sys.stat_mode(std.os.lstat(tmp_xdev)?) & 0o777u16
+            assert xm.to_u32() == EMIT_LOCAL_BLOB_MODE
+        }
+        assert emit_replace_file_mode(tmp_xdev, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        assert emit_promote_host_tmp_after_rename_err(
+            tmp_xdev, xdev_dst, .KeepIdentical, std.os.EXDEV,
+        )
+        assert !std.os.exists(tmp_xdev)?
+        let .Some(got_x) = emit_read_host_obj(xdev_dst) else { assert false; return }
+        assert cc_bytes_eq(got_x.view_of(), payload.view_of())
+        if std.os.target() is .Linux | .MacOs {
+            let dm = std.sys.stat_mode(std.os.lstat(xdev_dst)?) & 0o777u16
+            assert dm.to_u32() == EMIT_HOST_BLOB_MODE
+        }
+
+        // 4. Empty staged temp is refused.
+        let empty_tmp = "$dir/empty-tmp.o"
+        std.os.replace_file(empty_tmp, empty, std.os.Durability.RenameOnly)?
+        assert !emit_promote_host_tmp_obj(empty_tmp, "$dir/empty-out.o", .KeepIdentical)
+        assert !std.os.exists("$dir/empty-out.o")?
+
+        if std.os.target() is .Linux | .MacOs {
+            // 5. Symlink destinations are replaced without modifying their target; symlink and
+            //    hard-linked staged temps are rejected; a 0o664 temp is tightened to 0o400.
             let victim = "$dir/victim.o"
             std.os.replace_file(victim, victim_bytes.view_of(), std.os.Durability.RenameOnly)?
             cc_test_symlink(dir, "sym-a.o", victim)?
             cc_test_symlink(dir, "sym-b.o", "$dir/dangling-target")?
-            assert emit_publish_obj(src, "$dir/sym-a.o")
-            assert emit_replace_obj("$dir/sym-b.o", payload.view_of())
-            let Option.Some { value: sym_a_raw } = emit_read_regular_obj("$dir/sym-a.o") else { assert false; return }
-            let Option.Some { value: sym_b_raw } = emit_read_regular_obj("$dir/sym-b.o") else { assert false; return }
-            let Option.Some { value: vic_raw } = emit_read_regular_obj(victim) else { assert false; return }
-            assert cc_bytes_eq(sym_a_raw.view_of(), payload.view_of()) && cc_bytes_eq(sym_b_raw.view_of(), payload.view_of())
-            assert cc_bytes_eq(vic_raw.view_of(), victim_bytes.view_of())
+            let tmp_sym_dst = "$dir/tmp-sym-dst.o"
+            std.os.replace_file(tmp_sym_dst, payload.view_of(), std.os.Durability.RenameOnly)?
+            {
+                let tfd = std.os.open(tmp_sym_dst, std.os.O_RDONLY, 0u32)?
+                defer std.os.close_quiet(move tfd)
+                std.os.fchmod(tfd.borrow().raw_fd(), 0o664u32)?
+            }
+            assert emit_promote_host_tmp_obj(tmp_sym_dst, "$dir/sym-a.o", .KeepIdentical)
+            assert (std.sys.stat_mode(std.os.lstat("$dir/sym-a.o")?) & 0o777u16) == 0o400u16
+            assert emit_try_write_host_obj("$dir/sym-b.o", payload.view_of(), .KeepIdentical).0
+            let .Some(got_sa) = emit_read_host_obj("$dir/sym-a.o") else { assert false; return }
+            let .Some(got_sb) = emit_read_host_obj("$dir/sym-b.o") else { assert false; return }
+            let .Some(got_v) = emit_read_regular_obj(victim) else { assert false; return }
+            assert cc_bytes_eq(got_sa.view_of(), payload.view_of())
+            assert cc_bytes_eq(got_sb.view_of(), payload.view_of())
+            assert cc_bytes_eq(got_v.view_of(), victim_bytes.view_of())
 
-            // Symlink source is rejected via O_NOFOLLOW for both existing and missing targets.
-            cc_test_symlink(dir, "src-sym.o", src)?
-            let sym_src_dst = "$dir/sym-src-dst.o"
-            std.os.replace_file(sym_src_dst, empty, std.os.Durability.RenameOnly)?
-            assert !emit_publish_obj("$dir/src-sym.o", sym_src_dst)
-            assert !emit_regular_file_present(sym_src_dst, true)
-            let sym_src_new = "$dir/sym-src-new.o"
-            assert !emit_publish_obj("$dir/src-sym.o", sym_src_new)
-            assert !std.os.exists(sym_src_new)?
+            cc_test_symlink(dir, "src-sym.o", tmp_keep)?
+            assert !emit_promote_host_tmp_obj(
+                "$dir/src-sym.o", "$dir/sym-src-new.o", .KeepIdentical,
+            )
+            assert !std.os.exists("$dir/sym-src-new.o")?
+            std.os.link(tmp_keep, "$dir/tmp-hl.o")?
+            assert !emit_promote_host_tmp_obj("$dir/tmp-hl.o", "$dir/hl-new.o", .KeepIdentical)
+            assert !emit_host_obj_ok("$dir/tmp-hl.o")
 
-            // Failed replace over an empty file in a read-only dir returns false, while an
-            // existing non-empty regular file (concurrent winner) returns true and stays intact
-            // (skip as root, which bypasses directory write-mode bits).
+            // 6. On failed replace in a read-only dir, only a byte-identical winner is accepted
+            //    and only under `.KeepIdentical` (skip as root).
             if blood.drive_core.host_geteuid() != 0u32 {
                 let ro_dir = "$dir/ro"
-                std.os.mkdir_all(ro_dir)?
-                defer { let _ = try emit_cc_test_dir_mode(ro_dir, 493u32) }
+                blood.drive_core.ensure_cache_dir(ro_dir)?
+                defer { let _ = try emit_cc_test_dir_mode(ro_dir, 0o700u32) }
                 let ro_empty = "$ro_dir/empty.o"
                 let ro_win = "$ro_dir/win.o"
                 std.os.replace_file(ro_empty, empty, std.os.Durability.RenameOnly)?
-                std.os.replace_file(ro_win, winner.view_of(), std.os.Durability.RenameOnly)?
-                emit_cc_test_dir_mode(ro_dir, 365u32)?
-                assert !emit_publish_obj(src, ro_empty)
-                assert !emit_replace_obj(ro_empty, payload.view_of())
-                assert emit_replace_obj(ro_win, payload.view_of())
-                let Option.Some { value: ro_kept } = emit_read_regular_obj(ro_win) else { assert false; return }
-                assert cc_bytes_eq(ro_kept.view_of(), winner.view_of())
+                assert emit_replace_file_mode(ro_win, winner.view_of(), EMIT_HOST_BLOB_MODE) == 0
+                emit_cc_test_dir_mode(ro_dir, 0o500u32)?
+                assert !emit_try_write_host_obj(ro_empty, payload.view_of(), .KeepIdentical).0
+                assert !emit_try_write_host_obj(ro_win, payload.view_of(), .KeepIdentical).0
+                assert emit_try_write_host_obj(ro_win, winner.view_of(), .KeepIdentical).0
+                assert !emit_try_write_host_obj(ro_win, winner.view_of(), .ForceReplace).0
+                let tmp_ro = "$dir/tmp-ro.o"
+                std.os.replace_file(tmp_ro, payload.view_of(), std.os.Durability.RenameOnly)?
+                assert !emit_promote_host_tmp_obj(tmp_ro, "$ro_dir/new.o", .KeepIdentical)
+                let rm = std.sys.stat_mode(std.os.lstat(tmp_ro)?) & 0o777u16
+                assert rm.to_u32() == EMIT_LOCAL_BLOB_MODE
             }
-        }
-    }
-}
-
-test "emit_populate_host_cache replaces empty and symlink cache entries" {
-    provide { std.os.Libc } {
-        let dir = blood.drive_core.scratch_work_dir("emit-cc-pop-cache")?
-        defer { std.os.remove_all(dir) ?? () }
-        let cache_dir = "$dir/cache"
-        std.os.mkdir_all(cache_dir)?
-        let payload = std.bytes.of_str("\x7fELFfresh")
-        let winner = std.bytes.of_str("\x7fELFkeep!")
-        let victim_bytes = std.bytes.of_str("do-not-touch")
-        let empty: [u8; 0] = []
-        let src = "$dir/src.o"
-        std.os.replace_file(src, payload.view_of(), std.os.Durability.RenameOnly)?
-
-        // 1. Empty entry is overwritten by both emit_populate_host_cache and emit_populate_host_cache_one.
-        let emp_a = "$cache_dir/emp-a.o"
-        let emp_b = "$cache_dir/emp-b.o"
-        std.os.replace_file(emp_a, empty, std.os.Durability.RenameOnly)?
-        std.os.replace_file(emp_b, empty, std.os.Durability.RenameOnly)?
-        let st = HostCacheDirState.Unchecked
-        emit_populate_host_cache(src, emp_a, cache_dir, mut st)
-        let fresh_bytes = std.bytes.Bytes.new()
-        fresh_bytes.push_str("\x7fELFfresh")
-        let ok_res = LlvmEmitResult.Ok { bytes: fresh_bytes }
-        let job_b = CcJob { unit: 0u64, ll: "", obj: src.clone(), obj_name: "emp-b.o", cached: Option.Some(emp_b.clone()), label: "b", size: payload.len() }
-        assert emit_populate_host_cache_one(job_b, ok_res)
-        let Option.Some { value: got_a } = emit_read_regular_obj(emp_a) else { assert false; return }
-        let Option.Some { value: got_b } = emit_read_regular_obj(emp_b) else { assert false; return }
-        assert cc_bytes_eq(got_a.view_of(), payload.view_of()) && cc_bytes_eq(got_b.view_of(), payload.view_of())
-        if !(std.os.target() is .Wasm) {
-            let st_a = std.os.lstat(emp_a)?
-            let st_b = std.os.lstat(emp_b)?
-            assert std.sys.stat_nlink(st_a) == 1u64 && std.sys.stat_nlink(st_b) == 1u64
-            assert (std.sys.stat_mode(st_a) & 0o222u16) == 0u16
-            assert (std.sys.stat_mode(st_b) & 0o222u16) == 0u16
-            if std.os.target() is .Linux | .MacOs {
-                let src_ino = std.sys.stat_ino(std.os.lstat(src)?)
-                assert std.sys.stat_ino(st_a) != src_ino && std.sys.stat_ino(st_b) != src_ino
-                assert (std.sys.stat_mode(st_a) & 0o777u16) == 0o400u16
-                assert (std.sys.stat_mode(st_b) & 0o777u16) == 0o400u16
-            }
-        }
-
-        // 2. Existing non-empty regular entry (concurrent winner) is kept and returns false.
-        let win_a = "$cache_dir/win-a.o"
-        let win_b = "$cache_dir/win-b.o"
-        std.os.replace_file(win_a, winner.view_of(), std.os.Durability.RenameOnly)?
-        std.os.replace_file(win_b, winner.view_of(), std.os.Durability.RenameOnly)?
-        emit_populate_host_cache(src, win_a, cache_dir, mut st)
-        let job_w = CcJob { unit: 0u64, ll: "", obj: src.clone(), obj_name: "win-b.o", cached: Option.Some(win_b.clone()), label: "w", size: payload.len() }
-        assert !emit_populate_host_cache_one(job_w, ok_res)
-        let Option.Some { value: kept_a } = emit_read_regular_obj(win_a) else { assert false; return }
-        let Option.Some { value: kept_b } = emit_read_regular_obj(win_b) else { assert false; return }
-        assert cc_bytes_eq(kept_a.view_of(), winner.view_of()) && cc_bytes_eq(kept_b.view_of(), winner.view_of())
-
-        // 3. Symlink entry is replaced without modifying its target.
-        if std.os.target_os() <= 1u8 {
-            let victim = "$dir/victim.o"
-            std.os.replace_file(victim, victim_bytes.view_of(), std.os.Durability.RenameOnly)?
-            cc_test_symlink(cache_dir, "sym-a.o", victim)?
-            cc_test_symlink(cache_dir, "sym-b.o", "$dir/dangling")?
-            emit_populate_host_cache(src, "$cache_dir/sym-a.o", cache_dir, mut st)
-            let job_s = CcJob { unit: 0u64, ll: "", obj: src.clone(), obj_name: "sym-b.o", cached: Option.Some("$cache_dir/sym-b.o"), label: "s", size: payload.len() }
-            assert emit_populate_host_cache_one(job_s, ok_res)
-            let Option.Some { value: sa } = emit_read_regular_obj("$cache_dir/sym-a.o") else { assert false; return }
-            let Option.Some { value: sb } = emit_read_regular_obj("$cache_dir/sym-b.o") else { assert false; return }
-            let Option.Some { value: vr } = emit_read_regular_obj(victim) else { assert false; return }
-            assert cc_bytes_eq(sa.view_of(), payload.view_of()) && cc_bytes_eq(sb.view_of(), payload.view_of())
-            assert cc_bytes_eq(vr.view_of(), victim_bytes.view_of())
         }
     }
 }
@@ -5150,7 +5438,7 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         let dir = blood.drive_core.scratch_work_dir("emit-cc-touch-hit")?
         defer { std.os.remove_all(dir) ?? () }
         let cache_dir = "$dir/cache"
-        std.os.mkdir_all(cache_dir)?
+        blood.drive_core.ensure_cache_dir(cache_dir)?
         let payload = std.bytes.of_str("\x7fELFtouch")
         let now_sec: i64 = std.rt.wall_ns() / 1_000_000_000i64
         let stale_ns: i64 = (now_sec - 7_200i64) * 1_000_000_000i64
@@ -5159,7 +5447,7 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
 
         // 1. Stale 0o400 blob is refreshed while staying read-only; recent/future stay unchanged.
         let blob = "$cache_dir/stale.o"
-        assert emit_replace_obj(blob, payload.view_of())
+        assert emit_replace_file_mode(blob, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
         cc_test_set_mtime(blob, stale_ns)?
         emit_touch_host_hit(blob)
         let touched = std.os.lstat(blob)?
@@ -5176,7 +5464,9 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         let pk = blood.Hash { a: 7, b: 8, c: 9, d: 10 }
         let pgo_frame = emit_pgo_note_seal(PgoNote { obj_key: pk })
         let pgo_path = "$cache_dir/note.pgo"
-        assert emit_pgo_note_publish_bytes(pgo_path, pgo_frame.view_of(), pk)
+        assert emit_pgo_note_write_verified(
+            pgo_path, pgo_frame.view_of(), pk, EMIT_HOST_BLOB_MODE,
+        ) is .Ok
         let pgo_st = std.os.lstat(pgo_path)?
         assert std.sys.stat_nlink(pgo_st) == 1u64
         assert (std.sys.stat_mode(pgo_st) & 0o222u16) == 0u16
@@ -5185,21 +5475,21 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         if std.os.target() is .Linux | .MacOs {
             assert (std.sys.stat_mode(pgo_st) & 0o777u16) == 0o400u16
             let hl = "$cache_dir/hl.o"
-            assert emit_replace_obj(hl, payload.view_of())
+            assert emit_replace_file_mode(hl, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
             std.os.link(hl, "$cache_dir/hl-alias.o")?
             cc_test_set_mtime(hl, stale_ns)?
             emit_touch_host_hit(hl)
             assert std.sys.stat_meta(std.os.lstat(hl)?).modified.ns == stale_ns
 
             let target = "$dir/outside.o"
-            assert emit_replace_obj(target, payload.view_of())
+            assert emit_replace_file_mode(target, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
             cc_test_set_mtime(target, stale_ns)?
             cc_test_symlink(cache_dir, "sym.o", target)?
             emit_touch_host_hit("$cache_dir/sym.o")
             assert std.sys.stat_meta(std.os.lstat(target)?).modified.ns == stale_ns
 
             let loose = "$cache_dir/loose.o"
-            assert emit_replace_obj(loose, payload.view_of())
+            assert emit_replace_file_mode(loose, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
             {
                 let lfd = std.os.open(loose, std.os.O_RDONLY, 0u32)?
                 defer std.os.close_quiet(move lfd)
@@ -5214,7 +5504,7 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         let cc = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: [] }
         let (plan, bytes_hex) = emit_cc_test_plan(cc.target)
         let planted = emit_obj_path(cache_dir, cc, bytes_hex)
-        assert emit_replace_obj(planted, payload.view_of())
+        assert emit_replace_file_mode(planted, payload.view_of(), EMIT_HOST_BLOB_MODE) == 0
         cc_test_set_mtime(planted, stale_ns)?
         let rw_cfg = emit_cc_test_cfg_with_cache(
             "/nonexistent-clang", cc, .Some(cache_dir.clone()),
@@ -5223,9 +5513,16 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         let ro_hit = compile_objects(plan, ro_cfg, "$dir/ro-objs")?
         assert ro_hit.host_hits == 1u64 && ro_hit.compiled == 0u64
         assert std.sys.stat_meta(std.os.lstat(planted)?).modified.ns == stale_ns
-        let ro_local = std.os.lstat(emit_obj_path("$dir/ro-objs", cc, bytes_hex))?
-        assert std.sys.stat_nlink(ro_local) == 1u64
-        assert (std.sys.stat_mode(ro_local) & 0o200u16) != 0u16
+        let oname = emit_shard_obj_name(cc, bytes_hex)
+        assert !std.os.exists(emit_obj_path("$dir/ro-objs", cc, bytes_hex))?
+        assert ro_hit.host_paths.get_cloned(oname) == .Some(planted.clone())
+        if (std.os.target() is .Linux | .MacOs) && blood.drive_core.host_geteuid() != 0u32 {
+            emit_cc_test_dir_mode(cache_dir, 0o555u32)?
+            let nw_hit = compile_objects(plan, rw_cfg, "$dir/nw-objs")?
+            emit_cc_test_dir_mode(cache_dir, 0o700u32)?
+            assert nw_hit.host_hits == 1u64
+            assert std.sys.stat_meta(std.os.lstat(planted)?).modified.ns == stale_ns
+        }
         let rw_hit = compile_objects(plan, rw_cfg, "$dir/rw-objs")?
         assert rw_hit.host_hits == 1u64 && rw_hit.compiled == 0u64
         let after_rw = std.os.lstat(planted)?
@@ -5253,16 +5550,16 @@ test "cc_identity_for_target keeps two-token flags paired and adds Windows CRT f
         ],
     }
     let to_lin = cc_identity_for_target(mac, blood.drive_core.LINUX_X64)
-    assert cc_flags_eq(to_lin.flags, ["-O3", "-mllvm", "-mfoo", "-mllvm", "-inline-threshold=50", "-Xclang", "-mbar"])
+    assert cc_flags_eq(to_lin.flags, ["-O3", "-mllvm", "-mfoo", "-mllvm", "-inline-threshold=50", "-Xclang", "-mbar", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     let dangling = CcIdentity { version: "clang", target: "arm64-apple-darwin", flags: ["-O3", "-isysroot"] }
-    assert cc_flags_eq(cc_identity_for_target(dangling, blood.drive_core.LINUX_X64).flags, ["-O3"])
+    assert cc_flags_eq(cc_identity_for_target(dangling, blood.drive_core.LINUX_X64).flags, ["-O3", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     // Cross-targeting Windows-MSVC from Linux carries all Windows forwarding flags into NativePlan.
     let lin = cc_identity_probed("clang", "x86_64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off)
     let lin_to_win = cc_identity_for_target(lin, blood.drive_core.WINDOWS_X64)
     assert !lin_to_win.flags.contains("-fPIC") && !lin_to_win.flags.contains("-march=x86-64-v3")
-    for wf in COFF_NATIVE_FORWARD_FLAGS {
+    for wf in TARGET_NATIVE_FORWARD_FLAGS {
         assert cc_test_count_flag(lin_to_win.flags, wf) == 1u64
     }
     let win_plan = NativePlan.for_spec(
@@ -5271,17 +5568,18 @@ test "cc_identity_for_target keeps two-token flags paired and adds Windows CRT f
         blood.drive_core.link_effective_target_flag(blood.drive_core.WINDOWS_X64),
         blood.drive_core.EmitPurpose.Release,
     )
-    for wf in COFF_NATIVE_FORWARD_FLAGS { assert win_plan.c_flags.contains(wf) }
+    for wf in TARGET_NATIVE_FORWARD_FLAGS { assert win_plan.c_flags.contains(wf) }
 
     // Cross-targeting x64 Windows from arm64 Windows retains each Windows flag exactly once.
     let win_arm = cc_identity_probed("clang", "aarch64-pc-windows-msvc", blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off)
     let win_arm_to_x64 = cc_identity_for_target(win_arm, blood.drive_core.WINDOWS_X64)
     assert !win_arm_to_x64.flags.contains("-march=armv8-a+lse+crypto")
-    for wf in COFF_NATIVE_FORWARD_FLAGS {
+    for wf in TARGET_NATIVE_FORWARD_FLAGS {
         assert cc_test_count_flag(win_arm_to_x64.flags, wf) == 1u64
     }
 
-    // Cross-targeting non-COFF targets from Windows drops the UCRT and COFF reproducible-build flags.
+    // Cross-targeting non-COFF targets from Windows drops UCRT and the COFF timestamp flag while
+    // keeping the shared compilation-dir flags exactly once.
     for non_coff in [
         blood.drive_core.LINUX_X64,
         blood.drive_core.MACOS_ARM64,
@@ -5289,43 +5587,48 @@ test "cc_identity_for_target keeps two-token flags paired and adds Windows CRT f
         blood.drive_core.ANDROID_ARM64,
     ] {
         let moved = cc_identity_for_target(win_arm, non_coff)
-        for wf in COFF_NATIVE_FORWARD_FLAGS { assert !moved.flags.contains(wf) }
+        assert !moved.flags.contains(WINDOWS_UCRT_FLAG)
+        assert !moved.flags.contains(COFF_ZERO_TIMESTAMP_FLAG)
+        for rf in REPRO_COMP_DIR_FLAGS { assert cc_test_count_flag(moved.flags, rf) == 1 }
     }
 }
 
-/// The [[COFF_NATIVE_FORWARD_FLAGS]] in `flags`, in argv order.
-priv fn coff_flags_in(flags: Vec<str>) -> Vec<str> {
+/// The [[TARGET_NATIVE_FORWARD_FLAGS]] in `flags`, in argv order.
+priv fn target_forward_flags_in(flags: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for f in flags {
-        for wf in COFF_NATIVE_FORWARD_FLAGS { if f == wf { out.push(f.clone()) } }
+        for wf in TARGET_NATIVE_FORWARD_FLAGS { if f == wf { out.push(f.clone()) } }
     }
     out
 }
 
-test "a retargeted identity carries the UCRT and COFF flags of a direct probe, whatever its host" {
+test "a retargeted identity carries the target-forwarded flags of a direct probe, whatever its host" {
     for host in ["x86_64-unknown-linux-gnu", "aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc", "arm64-apple-darwin"] {
         let cc = cc_identity_probed("clang", host, .Release, "", .Off)
         for p in compiler.TARGET_PROFILES {
             let moved = cc_identity_for_target(cc, blood.drive_core.Target.parse(p.spelling())?)
             let probed = cc_identity_flags(.Release, p.triple(), "", .Off)
-            assert cc_flags_eq(coff_flags_in(moved.flags), coff_flags_in(probed))
+            assert cc_flags_eq(target_forward_flags_in(moved.flags), target_forward_flags_in(probed))
         }
     }
 }
 
 /// No shipped target is COFF without being Windows, so the test builds that profile.
-test "a COFF target of another OS takes the reproducible-build flags without the UCRT" {
+test "a COFF target of another OS takes the COFF timestamp flag without the UCRT" {
     let win = compiler.target_profile(.X86_64Windows)
     assert cc_flags_eq(
-        coff_target_flags(win),
+        target_forward_flags(win),
         ["-fms-runtime-lib=dll", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=.", "-mno-incremental-linker-compatible"],
     )
     let coff_only = compiler.TargetProfile { os: .Unknown, ..win }
     assert cc_flags_eq(
-        coff_target_flags(coff_only),
+        target_forward_flags(coff_only),
         ["-ffile-compilation-dir=.", "-fdebug-compilation-dir=.", "-mno-incremental-linker-compatible"],
     )
-    assert coff_target_flags(compiler.target_profile(.X86_64Linux)).len() == 0
+    assert cc_flags_eq(
+        target_forward_flags(compiler.target_profile(.X86_64Linux)),
+        ["-ffile-compilation-dir=.", "-fdebug-compilation-dir=."],
+    )
 }
 
 test "cc_identity_for_target strips split -target/--target/-arch selectors while keeping forwarded pairs and same-target intact" {
@@ -5352,15 +5655,15 @@ test "cc_identity_for_target strips split -target/--target/-arch selectors while
     // leaving only -O3 and the forwarded -Xlinker -target pair.
     let to_lin = cc_identity_for_target(mac, blood.drive_core.LINUX_X64)
     assert to_lin.target == "x86_64-unknown-linux-gnu"
-    assert cc_flags_eq(to_lin.flags, ["-O3", "-Xlinker", "-target"])
+    assert cc_flags_eq(to_lin.flags, ["-O3", "-Xlinker", "-target", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     // Dangling trailing split target/arch flags drop cleanly without swallowing appended Windows flags.
     for trail in ["-target", "--target", "-arch"] {
         let d = CcIdentity { version: "clang", target: "arm64-apple-darwin", flags: ["-O2", trail.clone()] }
-        assert cc_flags_eq(cc_identity_for_target(d, blood.drive_core.LINUX_X64).flags, ["-O2"])
+        assert cc_flags_eq(cc_identity_for_target(d, blood.drive_core.LINUX_X64).flags, ["-O2", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
         let dw = cc_identity_for_target(d, blood.drive_core.WINDOWS_X64)
         assert dw.flags.contains("-O2") && !dw.flags.contains("-target") && !dw.flags.contains("--target") && !dw.flags.contains("-arch")
-        for wf in COFF_NATIVE_FORWARD_FLAGS { assert cc_test_count_flag(dw.flags, wf) == 1 }
+        for wf in TARGET_NATIVE_FORWARD_FLAGS { assert cc_test_count_flag(dw.flags, wf) == 1 }
     }
 }
 
@@ -5436,7 +5739,7 @@ test "blank host target resolves format flags in cc_tls_gnu2_needed and link_spe
         blood.drive_core.host_setenv("BLOOD_NATIVE_TARGET", "x86_64-pc-windows-msvc")
         assert !cc_tls_gnu2_needed(cd, "")
         let win_flags = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "", "", blood.drive_core.LtoMode.Off)
-        for wf in COFF_NATIVE_FORWARD_FLAGS { assert win_flags.contains(wf) }
+        for wf in TARGET_NATIVE_FORWARD_FLAGS { assert win_flags.contains(wf) }
         assert !win_flags.contains("-fPIC")
         let win_spec = link_spec_for_kind_with_support(base, cd, "", true)
         assert cc_flags_eq(win_spec.c_flags, ["-std=c11"])
@@ -5552,16 +5855,16 @@ test "compile_objects keeps staged .ll dir on CcSpawn when keep_stage is set" {
 
 test "cc_identity_for_target strips truncated -Xclang -target-feature tuples" {
     let trunc2 = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O3", "-Xclang", "-target-feature"] }
-    assert cc_flags_eq(cc_identity_for_target(trunc2, blood.drive_core.LINUX_ARM64).flags, ["-O3"])
+    assert cc_flags_eq(cc_identity_for_target(trunc2, blood.drive_core.LINUX_ARM64).flags, ["-O3", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     let trunc3 = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O3", "-Xclang", "-target-feature", "-Xclang"] }
-    assert cc_flags_eq(cc_identity_for_target(trunc3, blood.drive_core.LINUX_ARM64).flags, ["-O3"])
+    assert cc_flags_eq(cc_identity_for_target(trunc3, blood.drive_core.LINUX_ARM64).flags, ["-O3", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     let trunc_mid = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-Xclang", "-target-feature", "-O2"] }
-    assert cc_flags_eq(cc_identity_for_target(trunc_mid, blood.drive_core.LINUX_ARM64).flags, ["-O2"])
+    assert cc_flags_eq(cc_identity_for_target(trunc_mid, blood.drive_core.LINUX_ARM64).flags, ["-O2", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     let full = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-Xclang", "-target-feature", "-Xclang", "+avx2", "-O3"] }
-    assert cc_flags_eq(cc_identity_for_target(full, blood.drive_core.LINUX_ARM64).flags, ["-O3"])
+    assert cc_flags_eq(cc_identity_for_target(full, blood.drive_core.LINUX_ARM64).flags, ["-O3", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 }
 
 test "emit_cc_flags_with_opt, emit_llvm_options, and emit_unit_opt_level honor -Os and -Oz" {
@@ -5609,7 +5912,7 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
         assert emit_ir_with_size_attr(sample, lv) == sample
     }
     let want_os = "define void @f() #0 {\n  ret void\n}\n@lit = private constant [25 x i8] c\"attributes #0 = { x }\\00\"\nattributes #0 = { optsize nounwind }\nattributes #1 = { cold noreturn nounwind }\n"
-    let want_oz = "define void @f() #0 {\n  ret void\n}\n@lit = private constant [25 x i8] c\"attributes #0 = { x }\\00\"\nattributes #0 = { minsize nounwind }\nattributes #1 = { cold noreturn nounwind }\n"
+    let want_oz = "define void @f() #0 {\n  ret void\n}\n@lit = private constant [25 x i8] c\"attributes #0 = { x }\\00\"\nattributes #0 = { minsize optsize nounwind }\nattributes #1 = { cold noreturn nounwind }\n"
     assert emit_ir_with_size_attr(sample, LIBLLVM_LEVEL_OS) == want_os
     assert emit_ir_with_size_attr(sample, LIBLLVM_LEVEL_OZ) == want_oz
     // Idempotent when called repeatedly or when the token sits anywhere inside `attributes #0`.
@@ -5618,7 +5921,10 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
     let mid_os = "attributes #0 = { nounwind optsize \"frame-pointer\"=\"non-leaf\" }\n"
     assert emit_ir_with_size_attr(mid_os, LIBLLVM_LEVEL_OS) == mid_os
     let end_oz = "attributes #0 = { nounwind minsize }\n"
-    assert emit_ir_with_size_attr(end_oz, LIBLLVM_LEVEL_OZ) == end_oz
+    assert emit_ir_with_size_attr(end_oz, LIBLLVM_LEVEL_OZ) == "attributes #0 = { optsize nounwind minsize }\n"
+    assert emit_ir_with_size_attr(mid_os, LIBLLVM_LEVEL_OZ) == "attributes #0 = { minsize nounwind optsize \"frame-pointer\"=\"non-leaf\" }\n"
+    let both_oz = "attributes #0 = { nounwind optsize minsize }\n"
+    assert emit_ir_with_size_attr(both_oz, LIBLLVM_LEVEL_OZ) == both_oz
     // Offset-0 `attributes #0` is patched; quoted and prefix-only names do not suppress injection.
     let at_zero = "attributes #0 = { \"my-optsize\"=\"1\" optsize_extra }\n"
     assert emit_ir_with_size_attr(at_zero, LIBLLVM_LEVEL_OS) == "attributes #0 = { optsize \"my-optsize\"=\"1\" optsize_extra }\n"
@@ -5646,7 +5952,7 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
     assert defs_oz.contains("define internal fastcc void @a() #0 {")
     assert defs_oz.contains("define internal fastcc void @b() nofree #0 !dbg !7 {")
     assert defs_oz.contains("define void @\"alwaysinline\"(i64 %inlinehint) #0 {")
-    assert defs_oz.contains("attributes #0 = { minsize nounwind }")
+    assert defs_oz.contains("attributes #0 = { minsize optsize nounwind }")
     assert emit_ir_with_size_attr(defs_oz, LIBLLVM_LEVEL_OZ) == defs_oz
     assert emit_ir_with_size_attr("define void @f() #0 inlinehint inlinehint{\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @f() #0 {\n  ret void\n}\n"
     assert emit_ir_with_size_attr("define void @tab()\tinlinehint\t#0 {\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @tab()\t#0 {\n  ret void\n}\n"
@@ -5678,7 +5984,7 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
     assert twin_oz.contains("define internal fastcc void @th() #6 {")
     assert twin_oz.contains("define internal fastcc void @ta() #6 {")
     assert twin_oz.contains("define internal fastcc void @t3() inlinehint #3 {")
-    assert twin_oz.contains("attributes #6 = { minsize nounwind \"target-features\"=\"+pclmul\" }")
+    assert twin_oz.contains("attributes #6 = { minsize optsize nounwind \"target-features\"=\"+pclmul\" }")
     assert emit_ir_with_size_attr(twin_oz, LIBLLVM_LEVEL_OZ) == twin_oz
     assert emit_ir_with_size_attr(twin_ir, 3) == twin_ir
     // `emit_obj_key` shares `emit_flags_opt_level` (`compiler.step_cc_flag`), so operand-taking
@@ -5710,7 +6016,7 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
         let ir = "target triple = \"${host}\"\ndefine i32 @size_smoke() #0 {\n  ret i32 0\n}\nattributes #0 = { nounwind }\n"
         let u = EmittedUnit { name: "shard_0", ir: ir.clone(), bytes_hex: emit_bytes_hex(ir), ..base_u.clone() }
         let plan = EmitPlan { units: [u], ..base_plan.clone() }
-        for (tag, flag, want_attr) in [("os", "-Os", "attributes #0 = { optsize nounwind }"), ("oz", "-Oz", "attributes #0 = { minsize nounwind }"), ("o2", "-O2", "attributes #0 = { nounwind }")] {
+        for (tag, flag, want_attr) in [("os", "-Os", "attributes #0 = { optsize nounwind }"), ("oz", "-Oz", "attributes #0 = { minsize optsize nounwind }"), ("o2", "-O2", "attributes #0 = { nounwind }")] {
             let objs = "$dir/objs-$tag"
             std.os.mkdir_all(objs)?
             let cc = CcIdentity { version: "clang", target: host.clone(), flags: [flag.clone()], backend: CcBackend.Clang }
@@ -5726,7 +6032,7 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
         }
         let c_objs = "$dir/objs-const"
         std.os.mkdir_all(c_objs)?
-        let cu = EmittedUnit { name: "const_shard_0", ir: ir.clone(), bytes_hex: emit_bytes_hex(ir), ..base_u }
+        let cu = EmittedUnit { name: "const_shard_0", ir: ir.clone(), bytes_hex: emit_bytes_hex(ir), ..base_u.clone() }
         let cplan = EmitPlan { units: [cu], ..base_plan }
         let lcc = CcIdentity { version: "libLLVM", target: host, flags: ["-Os"], backend: CcBackend.LibLlvm }
         let lcfg = emit_cc_test_cfg("/nonexistent-clang", lcc)?
@@ -5969,42 +6275,25 @@ test "np_last_link_sysroot_in pairs trailing -Wl,-syslibroot with immediately fo
     assert (np_last_link_sysroot_in(["-Wl,-syslibroot", "-isysroot", "/b"]) ?? "") == "/b"
 }
 
-test "emit_populate_host_cache_par publishes skewed batch and returns tried indices in job order" {
+test "emit_write_objs_par direct-publishes skewed host batch and falls back when obstructed" {
     provide { std.os.Libc } {
-        let dir = std.os.temp_dir("/tmp", "emit-cc-populate-par")?
+        let dir = std.os.temp_dir("/tmp", "emit-cc-direct-par")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let cache_dir = "$dir/cache"
-        std.os.mkdir_all(cache_dir)?
+        blood.drive_core.ensure_cache_dir(cache_dir)?
         let n: u64 = 24u64
         let jobs: Vec<CcJob> = Vec.with_capacity(n)
         let slot_of_job: Vec<u64> = Vec.with_capacity(n)
-        let owned: Vec<bool> = Vec.with_capacity(n)
         let raw: Vec<LlvmEmitResult> = Vec.with_capacity(n)
-        let expected: Vec<u64> = []
-        let scratch = std.bytes.Bytes.new()
+        std.os.mkdir_all("$cache_dir/c4.o")?
         for j: u64 in 0..n {
-            let obj = "$dir/o$j.o"
-            let cpath = "$cache_dir/c$j.o"
             let has_cache = j % 4u64 != 1u64
-            let is_owned = j % 3u64 != 0u64
-            let is_ok = j % 5u64 != 2u64
-            let pre_seeded = j == 4u64 || j == 16u64
-            if is_ok {
-                scratch.clear()
-                for _r: u64 in 0..(j % 6u64 + 1u64) * 32u64 { scratch.push_str("c$j;") }
-                std.os.replace_file(obj, scratch.view_of(), std.os.Durability.RenameOnly)?
-                if pre_seeded && has_cache {
-                    std.os.replace_file(cpath, b"existing", std.os.Durability.RenameOnly)?
-                }
-            }
             jobs.push(CcJob {
-                unit: j, ll: "", obj, obj_name: "o$j.o",
-                cached: if has_cache { .Some(cpath) } else { .None },
+                unit: j, ll: "", obj: "$dir/o$j.o", obj_name: "o$j.o",
+                cached: if has_cache { .Some("$cache_dir/c$j.o") } else { .None },
                 label: "j$j", size: 0u64,
             })
             slot_of_job.push(n - 1u64 - j)
-            owned.push(is_owned)
-            if is_owned && has_cache && is_ok && !pre_seeded { expected.push(j) }
         }
         for k: u64 in 0..n {
             let j: u64 = n - 1u64 - k
@@ -6016,29 +6305,36 @@ test "emit_populate_host_cache_par publishes skewed batch and returns tried indi
                 raw.push(LlvmEmitResult.Ok { bytes: b })
             }
         }
-        let tried = emit_populate_host_cache_par(jobs, raw, slot_of_job, owned, cache_dir)
-        assert tried == expected
-        let win = std.bytes.Bytes.new()
-        std.os.read_file("$cache_dir/c4.o", mut win)?
-        assert win.view_of() == b"existing"
-        for j in expected {
-            assert std.os.exists("$cache_dir/c$j.o")?
-            if !std.os.windows() {
-                assert std.sys.stat_nlink(std.os.lstat("$dir/o$j.o")?) == 1u64
-                assert std.sys.stat_ino(std.os.lstat("$dir/o$j.o")?) != std.sys.stat_ino(std.os.lstat("$cache_dir/c$j.o")?)
+        let writes = emit_write_objs_par(jobs, raw, slot_of_job, .Host { replace: .KeepIdentical })?
+        let j: u64 = 0u64
+        for w in move writes {
+            let done = match w { .Ok(d) => d, .Err(f) => fail f }
+            let is_ok = j % 5u64 != 2u64
+            let want_host = is_ok && j % 4u64 != 1u64 && j != 4u64
+            assert done.in_host == want_host
+            if !is_ok {
+                assert done.digest is .None && !std.os.exists("$dir/o$j.o")?
+            } else if want_host {
+                assert done.digest is .Some && !std.os.exists("$dir/o$j.o")?
+                assert emit_host_obj_ok("$cache_dir/c$j.o")
+            } else {
+                assert done.digest is .Some && std.os.exists("$dir/o$j.o")?
             }
+            j += 1u64
         }
-        // Concurrent writers racing on one host-cache slot via `emit_replace_obj` all succeed,
-        // leave a single complete regular file, and leak no temp files.
+        // Concurrent writers racing on one host-cache slot via `emit_replace_file_mode` leave a
+        // single complete regular file and leak no temp files.
         let race_dir = "$dir/race"
-        std.os.mkdir_all(race_dir)?
+        blood.drive_core.ensure_cache_dir(race_dir)?
         let race_dst = "$race_dir/slot.o"
         let race_a = std.bytes.of_str("\x7fELFaaaaaaaaaaaaaaaa")
         let race_b = std.bytes.of_str("\x7fELFbbbbbbbbbbbbbbbb")
         let writers: Vec<u64> = [w for w: u64 in 0..16u64]
         let ok_all: Vec<bool> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_map(writers.view_of(), |w: u64| -> bool {
-                if w % 2u64 == 0u64 { emit_replace_obj(race_dst, race_a.view_of()) } else { emit_replace_obj(race_dst, race_b.view_of()) }
+                let b = if w % 2u64 == 0u64 { race_a.view_of() } else { race_b.view_of() }
+                emit_replace_file_mode(race_dst, b, EMIT_HOST_BLOB_MODE) == 0
+                    || emit_host_obj_ok(race_dst)
             })
         }
         for ok in ok_all { assert ok }
@@ -6137,7 +6433,7 @@ test "Android sysroot flag helper avoids duplicates, stays target-bound, and for
     assert cc_identity_for_target(and_cc.clone(), blood.drive_core.ANDROID_ARM64).flags.contains("--sysroot=/ndk/sr")
     assert !cc_flags_have_sysroot(cc_identity_for_target(and_cc.clone(), blood.drive_core.LINUX_X64).flags)
     let and_sep = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android28", flags: ["-O2", "--sysroot", "/ndk/sr"] }
-    assert cc_flags_eq(cc_identity_for_target(and_sep, blood.drive_core.LINUX_X64).flags, ["-O2"])
+    assert cc_flags_eq(cc_identity_for_target(and_sep, blood.drive_core.LINUX_X64).flags, ["-O2", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
     let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/a.c"] }, "/objs", "/ndk/bin/clang", and_cc.clone(), "--target=aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev)
     assert cc_test_count_flag(plan.c_flags, "--sysroot=/ndk/sr") == 1u64
@@ -6262,33 +6558,33 @@ priv fn tool_test_patch_first(src: [u8], value: u8) -> Vec<u8> {
     out
 }
 
-priv fn tool_test_push_note(mut out: binfmt.ByteSink, align: u64, ntype: u32, name: [u8], desc: [u8]) {
+priv fn tool_test_push_note(mut out: Vec<u8>, align: u64, ntype: u32, name: [u8], desc: [u8]) {
     out.push_u32_le(name.len().to_u32())
     out.push_u32_le(desc.len().to_u32())
     out.push_u32_le(ntype)
     out.push_bytes(name)
     let name_end: u64 = 12u64 + name.len()
     let desc_off: u64 = compiler.align_up(name_end, align) ?? name_end
-    if desc_off > name_end { out.zeros(desc_off - name_end) }
+    if desc_off > name_end { binfmt.push_zeros(mut out, desc_off - name_end) }
     out.push_bytes(desc)
     let desc_end: u64 = desc_off + desc.len()
     let next_off: u64 = compiler.align_up(desc_end, align) ?? desc_end
-    if next_off > desc_end { out.zeros(next_off - desc_end) }
+    if next_off > desc_end { binfmt.push_zeros(mut out, next_off - desc_end) }
 }
 
 priv fn tool_test_build_id_note(align: u64, desc: [u8]) -> Vec<u8> {
-    let note = binfmt.ByteSink.new()
+    let note = Vec.new<u8>()
     tool_test_push_note(mut note, align, 3u32, [71u8, 78u8, 85u8, 0u8], desc)
-    note.into_vec()
+    note
 }
 
 priv fn tool_test_elf64(segments: Vec<(u32, u64, u64, u64)>, body_at: u64, body: [u8], total_len: u64) -> Vec<u8> {
-    let out = binfmt.ByteSink.with_capacity(total_len)
+    let out = Vec.with_capacity<u8>(total_len)
     out.push_bytes([0x7fu8, 0x45u8, 0x4cu8, 0x46u8])
-    out.push_u8(binfmt.ELF_CLASS64)
-    out.push_u8(binfmt.ELF_DATA_2LSB)
-    out.push_u8(binfmt.ELF_VERSION_CURRENT)
-    out.zeros(9u64)
+    out.push(binfmt.ELF_CLASS64)
+    out.push(binfmt.ELF_DATA_2LSB)
+    out.push(binfmt.ELF_VERSION_CURRENT)
+    binfmt.push_zeros(mut out, 9u64)
     out.push_u16_le(3u16)
     out.push_u16_le(62u16)
     out.push_u32_le(1u32)
@@ -6312,19 +6608,19 @@ priv fn tool_test_elf64(segments: Vec<(u32, u64, u64, u64)>, body_at: u64, body:
         out.push_u64_le(seg.2)
         out.push_u64_le(seg.3)
     }
-    if body_at > out.len() { out.zeros(body_at - out.len()) }
+    if body_at > out.len() { binfmt.push_zeros(mut out, body_at - out.len()) }
     out.push_bytes(body)
-    if total_len > out.len() { out.zeros(total_len - out.len()) }
-    out.into_vec()
+    if total_len > out.len() { binfmt.push_zeros(mut out, total_len - out.len()) }
+    out
 }
 
 priv fn tool_test_elf64_at(note_off: u64, ph_align: u64, note_bytes: [u8], payload: [u8]) -> Vec<u8> {
     let note_len: u64 = note_bytes.len()
     let payload_len: u64 = payload.len()
-    let body = binfmt.ByteSink.with_capacity(note_len + payload_len)
+    let body = Vec.with_capacity<u8>(note_len + payload_len)
     body.push_bytes(note_bytes)
     body.push_bytes(payload)
-    let body_bytes = body.into_vec()
+    let body_bytes = body
     let segments: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, note_off, note_len, ph_align),
     ]
@@ -6332,25 +6628,25 @@ priv fn tool_test_elf64_at(note_off: u64, ph_align: u64, note_bytes: [u8], paylo
 }
 
 priv fn tool_test_elf_valid(build_id: [u8], payload: [u8]) -> Vec<u8> {
-    let note4 = binfmt.ByteSink.new()
+    let note4 = Vec.new<u8>()
     let abi_desc = tool_test_bytes(0x5au8, 16u64)
     tool_test_push_note(mut note4, 4u64, 1u32, [71u8, 78u8, 85u8, 0u8], abi_desc.view_of())
     tool_test_push_note(mut note4, 4u64, 3u32, [71u8, 78u8, 85u8, 0u8], build_id)
-    let note4_bytes = note4.into_vec()
-    let note8 = binfmt.ByteSink.new()
+    let note4_bytes = note4
+    let note8 = Vec.new<u8>()
     let prop_desc = tool_test_bytes(0x3cu8, 16u64)
     tool_test_push_note(mut note8, 8u64, 5u32, [71u8, 78u8, 85u8, 0u8], prop_desc.view_of())
-    let note8_bytes = note8.into_vec()
+    let note8_bytes = note8
     let note1_off: u64 = 256u64
     let gap: u64 = 4u64
     let note2_off: u64 = note1_off + note4_bytes.len() + gap
     let payload_len: u64 = payload.len()
-    let body = binfmt.ByteSink.with_capacity(note4_bytes.len() + gap + note8_bytes.len() + payload_len)
+    let body = Vec.with_capacity<u8>(note4_bytes.len() + gap + note8_bytes.len() + payload_len)
     body.push_bytes(note4_bytes.view_of())
-    body.zeros(gap)
+    binfmt.push_zeros(mut body, gap)
     body.push_bytes(note8_bytes.view_of())
     body.push_bytes(payload)
-    let body_bytes = body.into_vec()
+    let body_bytes = body
     let segments: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, note1_off, note4_bytes.len(), 4u64),
         (binfmt.PT_NOTE, note2_off, note8_bytes.len(), 8u64),
@@ -6361,7 +6657,7 @@ priv fn tool_test_elf_valid(build_id: [u8], payload: [u8]) -> Vec<u8> {
 priv fn tool_test_macho64(ncmds: u32, sizeofcmds: u32, cmds: [u8], payload: [u8]) -> Vec<u8> {
     let cmds_len: u64 = cmds.len()
     let payload_len: u64 = payload.len()
-    let out = binfmt.ByteSink.with_capacity(32u64 + cmds_len + payload_len)
+    let out = Vec.with_capacity<u8>(32u64 + cmds_len + payload_len)
     out.push_u32_le(binfmt.MH_MAGIC_64)
     out.push_u32_le(binfmt.CPU_TYPE_ARM64)
     out.push_u32_le(0u32)
@@ -6372,7 +6668,7 @@ priv fn tool_test_macho64(ncmds: u32, sizeofcmds: u32, cmds: [u8], payload: [u8]
     out.push_u32_le(0u32)
     out.push_bytes(cmds)
     out.push_bytes(payload)
-    out.into_vec()
+    out
 }
 
 priv fn tool_test_seq_only(path: str) -> Option<blood.Hash> needs { std.os.Libc } fails { std.os.Errno } {
@@ -6439,12 +6735,12 @@ priv fn tool_test_seed_memo(store: str, path: str, lane: str, sentinel: blood.Ha
 
 /// ELF64 builder with the program header table at `ph_off` instead of right after the header.
 priv fn tool_test_elf64_phoff(ph_off: u64, segments: Vec<(u32, u64, u64, u64)>, body_at: u64, body: [u8], total_len: u64) -> Vec<u8> {
-    let out = binfmt.ByteSink.with_capacity(total_len)
+    let out = Vec.with_capacity<u8>(total_len)
     out.push_bytes([0x7fu8, 0x45u8, 0x4cu8, 0x46u8])
-    out.push_u8(binfmt.ELF_CLASS64)
-    out.push_u8(binfmt.ELF_DATA_2LSB)
-    out.push_u8(binfmt.ELF_VERSION_CURRENT)
-    out.zeros(9u64)
+    out.push(binfmt.ELF_CLASS64)
+    out.push(binfmt.ELF_DATA_2LSB)
+    out.push(binfmt.ELF_VERSION_CURRENT)
+    binfmt.push_zeros(mut out, 9u64)
     out.push_u16_le(3u16)
     out.push_u16_le(62u16)
     out.push_u32_le(1u32)
@@ -6458,7 +6754,7 @@ priv fn tool_test_elf64_phoff(ph_off: u64, segments: Vec<(u32, u64, u64, u64)>, 
     out.push_u16_le(0u16)
     out.push_u16_le(0u16)
     out.push_u16_le(0u16)
-    if ph_off > out.len() { out.zeros(ph_off - out.len()) }
+    if ph_off > out.len() { binfmt.push_zeros(mut out, ph_off - out.len()) }
     for seg in segments {
         out.push_u32_le(seg.0)
         out.push_u32_le(4u32)
@@ -6469,29 +6765,29 @@ priv fn tool_test_elf64_phoff(ph_off: u64, segments: Vec<(u32, u64, u64, u64)>, 
         out.push_u64_le(seg.2)
         out.push_u64_le(seg.3)
     }
-    if body_at > out.len() { out.zeros(body_at - out.len()) }
+    if body_at > out.len() { binfmt.push_zeros(mut out, body_at - out.len()) }
     out.push_bytes(body)
-    if total_len > out.len() { out.zeros(total_len - out.len()) }
-    out.into_vec()
+    if total_len > out.len() { binfmt.push_zeros(mut out, total_len - out.len()) }
+    out
 }
 
 
 /// Fallback cases for ELF64 build-id embedded identity extraction.
 priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
     let id9 = tool_test_fill(9u8, 9u64)
-    let unpadded_note = binfmt.ByteSink.new()
+    let unpadded_note = Vec.new<u8>()
     unpadded_note.push_u32_le(4u32)
     unpadded_note.push_u32_le(9u32)
     unpadded_note.push_u32_le(3u32)
     unpadded_note.push_bytes([71u8, 78u8, 85u8, 0u8])
     unpadded_note.push_bytes(id9.view_of())
-    let unpadded_bytes = unpadded_note.into_vec()
+    let unpadded_bytes = unpadded_note
 
     let other_id = tool_test_fill(33u8, 20u64)
-    let dup_notes = binfmt.ByteSink.new()
+    let dup_notes = Vec.new<u8>()
     tool_test_push_note(mut dup_notes, 4u64, 3u32, [71u8, 78u8, 85u8, 0u8], build_id)
     tool_test_push_note(mut dup_notes, 4u64, 3u32, [71u8, 78u8, 85u8, 0u8], other_id.view_of())
-    let dup_note_bytes = dup_notes.into_vec()
+    let dup_note_bytes = dup_notes
     let dup_elf = tool_test_elf64_at(256u64, 4u64, dup_note_bytes.view_of(), payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-dup", dup_elf.view_of())?
 
@@ -6510,12 +6806,12 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     let long_elf = tool_test_elf64_at(256u64, 4u64, long_note.view_of(), payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-long", long_elf.view_of())?
 
-    let trunc_note = binfmt.ByteSink.new()
+    let trunc_note = Vec.new<u8>()
     trunc_note.push_u32_le(4u32)
     trunc_note.push_u32_le(20u32)
     trunc_note.push_u32_le(3u32)
     trunc_note.push_bytes([71u8, 78u8, 85u8, 0u8])
-    let trunc_note_bytes = trunc_note.into_vec()
+    let trunc_note_bytes = trunc_note
     let trunc_elf = tool_test_elf64_at(256u64, 4u64, trunc_note_bytes.view_of(), payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-trunc", trunc_elf.view_of())?
 
@@ -6541,11 +6837,11 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     let dup_seg_n2 = tool_test_build_id_note(4u64, other_id.view_of())
     let dup_seg_n2_bytes = dup_seg_n2
     let dup_seg_off2: u64 = 256u64 + dup_seg_n1_bytes.len()
-    let dup_seg_body = binfmt.ByteSink.new()
+    let dup_seg_body = Vec.new<u8>()
     dup_seg_body.push_bytes(dup_seg_n1_bytes.view_of())
     dup_seg_body.push_bytes(dup_seg_n2_bytes.view_of())
     dup_seg_body.push_bytes(payload)
-    let dup_seg_body_bytes = dup_seg_body.into_vec()
+    let dup_seg_body_bytes = dup_seg_body
     let dup_seg_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 256u64, dup_seg_n1_bytes.len(), 4u64),
         (binfmt.PT_NOTE, dup_seg_off2, dup_seg_n2_bytes.len(), 4u64),
@@ -6553,10 +6849,10 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     let dup_seg_elf = tool_test_elf64(dup_seg_segs, 256u64, dup_seg_body_bytes.view_of(), 256u64 + dup_seg_body_bytes.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-dup-segment", dup_seg_elf.view_of())?
 
-    let malformed_seg_body = binfmt.ByteSink.new()
+    let malformed_seg_body = Vec.new<u8>()
     malformed_seg_body.push_bytes(dup_seg_n1_bytes.view_of())
-    malformed_seg_body.zeros(8u64)
-    let malformed_seg_body_bytes = malformed_seg_body.into_vec()
+    binfmt.push_zeros(mut malformed_seg_body, 8u64)
+    let malformed_seg_body_bytes = malformed_seg_body
     let malformed_seg_off2: u64 = 256u64 + dup_seg_n1_bytes.len()
     let malformed_seg_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 256u64, dup_seg_n1_bytes.len(), 4u64),
@@ -6565,7 +6861,7 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     let malformed_seg_elf = tool_test_elf64(malformed_seg_segs, 256u64, malformed_seg_body_bytes.view_of(), 256u64 + malformed_seg_body_bytes.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-valid-then-malformed", malformed_seg_elf.view_of())?
 
-    let phoff0_body = binfmt.ByteSink.with_capacity(good_note.len() + payload.len())
+    let phoff0_body = Vec.with_capacity<u8>(good_note.len() + payload.len())
     phoff0_body.push_bytes(good_note.view_of())
     phoff0_body.push_bytes(payload)
     let phoff0_segs: Vec<(u32, u64, u64, u64)> = [
@@ -6573,65 +6869,65 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
         (1u32, 0u64, 0u64, 0u64),
         (1u32, 0u64, 0u64, 0u64),
     ]
-    let phoff0 = tool_test_elf64_phoff(112u64, phoff0_segs, 320u64, phoff0_body.view(), 320u64 + good_note.len() + payload.len())
+    let phoff0 = tool_test_elf64_phoff(112u64, phoff0_segs, 320u64, phoff0_body.view_of(), 320u64 + good_note.len() + payload.len())
     phoff0[32] = 0u8
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-phoff0", phoff0.view_of())?
 
-    let phoff32_body = binfmt.ByteSink.with_capacity(good_note.len() + payload.len())
+    let phoff32_body = Vec.with_capacity<u8>(good_note.len() + payload.len())
     phoff32_body.push_bytes(good_note.view_of())
     phoff32_body.push_bytes(payload)
     let phoff32_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 256u64, good_note.len(), 4u64),
         (1u32, 0u64, 0u64, 0u64),
     ]
-    let phoff32 = tool_test_elf64_phoff(88u64, phoff32_segs, 256u64, phoff32_body.view(), 256u64 + good_note.len() + payload.len())
+    let phoff32 = tool_test_elf64_phoff(88u64, phoff32_segs, 256u64, phoff32_body.view_of(), 256u64 + good_note.len() + payload.len())
     phoff32[32] = 32u8
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-phoff32", phoff32.view_of())?
 
     let misaligned_elf = tool_test_elf64_at(0x334u64, 8u64, dup_seg_n1_bytes.view_of(), payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-misaligned8", misaligned_elf.view_of())?
 
-    let zero_body = binfmt.ByteSink.with_capacity(good_note.len() + payload.len())
+    let zero_body = Vec.with_capacity<u8>(good_note.len() + payload.len())
     zero_body.push_bytes(good_note.view_of())
     zero_body.push_bytes(payload)
     let zero_oob_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 4096u64, 0u64, 4u64),
         (binfmt.PT_NOTE, 256u64, good_note.len(), 4u64),
     ]
-    let zero_oob_elf = tool_test_elf64(zero_oob_segs, 256u64, zero_body.view(), 256u64 + good_note.len() + payload.len())
+    let zero_oob_elf = tool_test_elf64(zero_oob_segs, 256u64, zero_body.view_of(), 256u64 + good_note.len() + payload.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-zero-oob", zero_oob_elf.view_of())?
 
     let zero_align3_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 128u64, 0u64, 3u64),
         (binfmt.PT_NOTE, 256u64, good_note.len(), 4u64),
     ]
-    let zero_align3_elf = tool_test_elf64(zero_align3_segs, 256u64, zero_body.view(), 256u64 + good_note.len() + payload.len())
+    let zero_align3_elf = tool_test_elf64(zero_align3_segs, 256u64, zero_body.view_of(), 256u64 + good_note.len() + payload.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-zero-align3", zero_align3_elf.view_of())?
 
     let zero_misaligned8_segs: Vec<(u32, u64, u64, u64)> = [
         (binfmt.PT_NOTE, 0x334u64, 0u64, 8u64),
         (binfmt.PT_NOTE, 0x340u64, good_note.len(), 4u64),
     ]
-    let zero_misaligned8_elf = tool_test_elf64(zero_misaligned8_segs, 0x340u64, zero_body.view(), 0x340u64 + good_note.len() + payload.len())
+    let zero_misaligned8_elf = tool_test_elf64(zero_misaligned8_segs, 0x340u64, zero_body.view_of(), 0x340u64 + good_note.len() + payload.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-zero-misaligned8", zero_misaligned8_elf.view_of())?
 
-    let partial_note = binfmt.ByteSink.new()
+    let partial_note = Vec.new<u8>()
     partial_note.push_bytes(unpadded_bytes.view_of())
-    partial_note.zeros(1u64)
-    let partial_bytes = partial_note.into_vec()
+    binfmt.push_zeros(mut partial_note, 1u64)
+    let partial_bytes = partial_note
     let partial_elf = tool_test_elf64_at(256u64, 4u64, partial_bytes.view_of(), payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-partial-pad", partial_elf.view_of())?
 
-    let filler16 = binfmt.ByteSink.with_capacity(65536u64)
+    let filler16 = Vec.with_capacity<u8>(65536u64)
     for _ in 0u64..16u64 {
         filler16.push_u32_le(0u32)
         filler16.push_u32_le(4084u32)
         filler16.push_u32_le(1u32)
-        filler16.zeros(4084u64)
+        binfmt.push_zeros(mut filler16, 4084u64)
     }
 
-    let big_body = binfmt.ByteSink.with_capacity(65536u64 + good_note.len())
-    big_body.push_bytes(filler16.view())
+    let big_body = Vec.with_capacity<u8>(65536u64 + good_note.len())
+    big_body.push_bytes(filler16.view_of())
     big_body.push_bytes(good_note.view_of())
     let big_note_off: u64 = 1024u64
     let big_build_off: u64 = big_note_off + 65536u64
@@ -6642,17 +6938,17 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
         (binfmt.PT_NOTE, big_note_off, 65536u64, 4u64),
         (binfmt.PT_NOTE, big_build_off, good_note.len(), 4u64),
     ]
-    let big_elf = tool_test_elf64(big_segs, big_note_off, big_body.view(), big_note_off + 65536u64 + good_note.len())
+    let big_elf = tool_test_elf64(big_segs, big_note_off, big_body.view_of(), big_note_off + 65536u64 + good_note.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-note-budget", big_elf.view_of())?
 
-    let filler_single = binfmt.ByteSink.with_capacity(65500u64)
+    let filler_single = Vec.with_capacity<u8>(65500u64)
     filler_single.push_u32_le(0u32)
     filler_single.push_u32_le(65488u32)
     filler_single.push_u32_le(1u32)
-    filler_single.zeros(65488u64)
-    let exact_body = binfmt.ByteSink.with_capacity(65536u64 + 65500u64 + good_note.len())
-    exact_body.push_bytes(filler16.view())
-    exact_body.push_bytes(filler_single.view())
+    binfmt.push_zeros(mut filler_single, 65488u64)
+    let exact_body = Vec.with_capacity<u8>(65536u64 + 65500u64 + good_note.len())
+    exact_body.push_bytes(filler16.view_of())
+    exact_body.push_bytes(filler_single.view_of())
     exact_body.push_bytes(good_note.view_of())
     let exact_note_off: u64 = 1024u64
     let exact_single_off: u64 = exact_note_off + 65536u64
@@ -6664,11 +6960,11 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
         (binfmt.PT_NOTE, exact_single_off, 65500u64, 4u64),
         (binfmt.PT_NOTE, exact_build_off, good_note.len(), 4u64),
     ]
-    let exact_elf = tool_test_elf64(exact_segs, exact_note_off, exact_body.view(), exact_note_off + 65536u64 + 65500u64 + good_note.len())
+    let exact_elf = tool_test_elf64(exact_segs, exact_note_off, exact_body.view_of(), exact_note_off + 65536u64 + 65500u64 + good_note.len())
     let want_id = blood.digest("b2.emit.tool-elf-build-id.v1", build_id)
     tool_test_expect_embedded(store.clone(), dir.clone(), "elf-note-budget-exact", exact_elf.view_of(), want_id)?
 
-    let max1024_body = binfmt.ByteSink.with_capacity(12276u64 + good_note.len())
+    let max1024_body = Vec.with_capacity<u8>(12276u64 + good_note.len())
     for _ in 0u64..1023u64 {
         max1024_body.push_u32_le(0u32)
         max1024_body.push_u32_le(0u32)
@@ -6676,10 +6972,10 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     }
     max1024_body.push_bytes(good_note.view_of())
     let max1024_segs: Vec<(u32, u64, u64, u64)> = [(binfmt.PT_NOTE, 256u64, 12276u64 + good_note.len(), 4u64)]
-    let max1024_elf = tool_test_elf64(max1024_segs, 256u64, max1024_body.view(), 256u64 + 12276u64 + good_note.len())
+    let max1024_elf = tool_test_elf64(max1024_segs, 256u64, max1024_body.view_of(), 256u64 + 12276u64 + good_note.len())
     tool_test_expect_embedded(store.clone(), dir.clone(), "elf-max-notes-1024", max1024_elf.view_of(), want_id)?
 
-    let max1025_body = binfmt.ByteSink.with_capacity(12288u64 + good_note.len())
+    let max1025_body = Vec.with_capacity<u8>(12288u64 + good_note.len())
     for _ in 0u64..1024u64 {
         max1025_body.push_u32_le(0u32)
         max1025_body.push_u32_le(0u32)
@@ -6687,7 +6983,7 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
     }
     max1025_body.push_bytes(good_note.view_of())
     let max1025_segs: Vec<(u32, u64, u64, u64)> = [(binfmt.PT_NOTE, 256u64, 12288u64 + good_note.len(), 4u64)]
-    let max1025_elf = tool_test_elf64(max1025_segs, 256u64, max1025_body.view(), 256u64 + 12288u64 + good_note.len())
+    let max1025_elf = tool_test_elf64(max1025_segs, 256u64, max1025_body.view_of(), 256u64 + 12288u64 + good_note.len())
     tool_test_expect_fallback(store.clone(), dir.clone(), "elf-max-notes-1025", max1025_elf.view_of())?
 
     let script = std.bytes.of_str("#!/bin/sh\n# plain script without an embedded build id\n")
@@ -6696,59 +6992,59 @@ priv fn tool_test_elf_fallbacks(store: str, dir: str, build_id: [u8], payload: [
 
 /// Fallback cases for Mach-O LC_UUID embedded identity extraction.
 priv fn tool_test_macho_fallbacks(store: str, dir: str, uuid: [u8], macho_payload: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
-    let dup_cmds = binfmt.ByteSink.new()
+    let dup_cmds = Vec.new<u8>()
     dup_cmds.push_u32_le(binfmt.LC_UUID)
     dup_cmds.push_u32_le(24u32)
     dup_cmds.push_bytes(uuid)
     dup_cmds.push_u32_le(binfmt.LC_UUID)
     dup_cmds.push_u32_le(24u32)
     dup_cmds.push_bytes(uuid)
-    let dup_cmds_bytes = dup_cmds.into_vec()
+    let dup_cmds_bytes = dup_cmds
     let dup_macho = tool_test_macho64(2u32, 48u32, dup_cmds_bytes.view_of(), macho_payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-dup", dup_macho.view_of())?
 
     let zero_uuid = tool_test_bytes(0u8, 16u64)
-    let zero_cmds = binfmt.ByteSink.new()
+    let zero_cmds = Vec.new<u8>()
     zero_cmds.push_u32_le(binfmt.LC_UUID)
     zero_cmds.push_u32_le(24u32)
     zero_cmds.push_bytes(zero_uuid.view_of())
-    let zero_cmds_bytes = zero_cmds.into_vec()
+    let zero_cmds_bytes = zero_cmds
     let zero_macho = tool_test_macho64(1u32, 24u32, zero_cmds_bytes.view_of(), macho_payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-zero", zero_macho.view_of())?
 
-    let size20_cmds = binfmt.ByteSink.new()
+    let size20_cmds = Vec.new<u8>()
     size20_cmds.push_u32_le(binfmt.LC_UUID)
     size20_cmds.push_u32_le(20u32)
-    size20_cmds.zeros(12u64)
-    let size20_cmds_bytes = size20_cmds.into_vec()
+    binfmt.push_zeros(mut size20_cmds, 12u64)
+    let size20_cmds_bytes = size20_cmds
     let size20_macho = tool_test_macho64(1u32, 20u32, size20_cmds_bytes.view_of(), macho_payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-size20", size20_macho.view_of())?
 
-    let misaligned_cmds = binfmt.ByteSink.new()
+    let misaligned_cmds = Vec.new<u8>()
     misaligned_cmds.push_u32_le(0x32u32)
     misaligned_cmds.push_u32_le(12u32)
     misaligned_cmds.push_u32_le(0u32)
     misaligned_cmds.push_u32_le(binfmt.LC_UUID)
     misaligned_cmds.push_u32_le(24u32)
     misaligned_cmds.push_bytes(uuid)
-    let misaligned_cmd_macho = tool_test_macho64(2u32, 36u32, misaligned_cmds.view(), macho_payload)
+    let misaligned_cmd_macho = tool_test_macho64(2u32, 36u32, misaligned_cmds.view_of(), macho_payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-misaligned-cmd", misaligned_cmd_macho.view_of())?
 
-    let trailing_cmds = binfmt.ByteSink.new()
+    let trailing_cmds = Vec.new<u8>()
     trailing_cmds.push_u32_le(binfmt.LC_UUID)
     trailing_cmds.push_u32_le(24u32)
     trailing_cmds.push_bytes(uuid)
     trailing_cmds.push_u32_le(0x32u32)
     trailing_cmds.push_u32_le(16u32)
-    trailing_cmds.zeros(8u64)
-    let trailing_cmds_bytes = trailing_cmds.into_vec()
+    binfmt.push_zeros(mut trailing_cmds, 8u64)
+    let trailing_cmds_bytes = trailing_cmds
     let trailing_macho = tool_test_macho64(1u32, 40u32, trailing_cmds_bytes.view_of(), macho_payload)
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-trailing", trailing_macho.view_of())?
 
-    let fat = binfmt.ByteSink.with_capacity(64u64)
+    let fat = Vec.with_capacity<u8>(64u64)
     fat.push_u32_be(binfmt.FAT_MAGIC)
-    fat.zeros(60u64)
-    let fat_bytes = fat.into_vec()
+    binfmt.push_zeros(mut fat, 60u64)
+    let fat_bytes = fat
     tool_test_expect_fallback(store.clone(), dir.clone(), "macho-fat", fat_bytes.view_of())?
 }
 
@@ -6850,10 +7146,10 @@ test "tool_content ELF64 build-id remembers domain-separated identity and fails 
         assert elf_far_content.eq(want_elf)
         assert !std.os.exists("$derived/elf-far.blake3")?
 
-        let pad8_lead = binfmt.ByteSink.new()
+        let pad8_lead = Vec.new<u8>()
         tool_test_push_note(mut pad8_lead, 8u64, 4u32, [65u8, 66u8, 67u8, 68u8, 0u8], [1u8, 2u8, 3u8, 4u8])
         tool_test_push_note(mut pad8_lead, 8u64, 3u32, [71u8, 78u8, 85u8, 0u8], build_id.view_of())
-        let pad8_lead_bytes = pad8_lead.into_vec()
+        let pad8_lead_bytes = pad8_lead
         let elf_pad8 = tool_test_elf64_at(256u64, 8u64, pad8_lead_bytes.view_of(), payload.view_of())
         let elf_pad8_path = "$dir/elf-pad8"
         tool_test_write(elf_pad8_path.clone(), elf_pad8.view_of())?
@@ -6866,10 +7162,10 @@ test "tool_content ELF64 build-id remembers domain-separated identity and fails 
         let ph_far_note = tool_test_build_id_note(4u64, build_id.view_of())
         let ph_far_note_bytes = ph_far_note
         let ph_far_segs: Vec<(u32, u64, u64, u64)> = [(binfmt.PT_NOTE, 4200u64, ph_far_note_bytes.len(), 4u64)]
-        let ph_far_body = binfmt.ByteSink.new()
+        let ph_far_body = Vec.new<u8>()
         ph_far_body.push_bytes(ph_far_note_bytes.view_of())
         ph_far_body.push_bytes(payload.view_of())
-        let ph_far_body_bytes = ph_far_body.into_vec()
+        let ph_far_body_bytes = ph_far_body
         let elf_phfar = tool_test_elf64_phoff(4096u64, ph_far_segs, 4200u64, ph_far_body_bytes.view_of(), 4200u64 + ph_far_body_bytes.len())
         let elf_phfar_path = "$dir/elf-phfar"
         tool_test_write(elf_phfar_path.clone(), elf_phfar.view_of())?
@@ -6879,13 +7175,13 @@ test "tool_content ELF64 build-id remembers domain-separated identity and fails 
 
         let id9 = tool_test_fill(9u8, 9u64)
         let want_elf9 = blood.digest("b2.emit.tool-elf-build-id.v1", id9.view_of())
-        let unpadded_note = binfmt.ByteSink.new()
+        let unpadded_note = Vec.new<u8>()
         unpadded_note.push_u32_le(4u32)
         unpadded_note.push_u32_le(9u32)
         unpadded_note.push_u32_le(3u32)
         unpadded_note.push_bytes([71u8, 78u8, 85u8, 0u8])
         unpadded_note.push_bytes(id9.view_of())
-        let unpadded_bytes = unpadded_note.into_vec()
+        let unpadded_bytes = unpadded_note
         let elf_unpadded = tool_test_elf64_at(256u64, 4u64, unpadded_bytes.view_of(), payload.view_of())
         let elf_unpadded_path = "$dir/elf-unpadded"
         tool_test_write(elf_unpadded_path.clone(), elf_unpadded.view_of())?
@@ -6929,14 +7225,14 @@ test "tool_content Mach-O LC_UUID remembers domain-separated identity and fails 
 
         let uuid = tool_test_fill(0x21u8, 16u64)
         let want_macho = blood.digest("b2.emit.tool-macho-uuid.v1", uuid.view_of())
-        let macho_cmds = binfmt.ByteSink.new()
+        let macho_cmds = Vec.new<u8>()
         macho_cmds.push_u32_le(0x32u32)
         macho_cmds.push_u32_le(16u32)
-        macho_cmds.zeros(8u64)
+        binfmt.push_zeros(mut macho_cmds, 8u64)
         macho_cmds.push_u32_le(binfmt.LC_UUID)
         macho_cmds.push_u32_le(24u32)
         macho_cmds.push_bytes(uuid.view_of())
-        let macho_cmds_bytes = macho_cmds.into_vec()
+        let macho_cmds_bytes = macho_cmds
         let macho_payload = tool_test_bytes(0x7eu8, 64u64)
         let macho_ok = tool_test_macho64(2u32, macho_cmds_bytes.len().to_u32(), macho_cmds_bytes.view_of(), macho_payload.view_of())
         let macho_ok_path = "$dir/macho-ok"
@@ -6961,14 +7257,14 @@ test "tool_content Mach-O LC_UUID remembers domain-separated identity and fails 
 
         let uuid_changed = tool_test_patch_first(uuid.view_of(), 0x11u8)
         let want_macho_changed = blood.digest("b2.emit.tool-macho-uuid.v1", uuid_changed.view_of())
-        let changed_cmds = binfmt.ByteSink.new()
+        let changed_cmds = Vec.new<u8>()
         changed_cmds.push_u32_le(0x32u32)
         changed_cmds.push_u32_le(16u32)
-        changed_cmds.zeros(8u64)
+        binfmt.push_zeros(mut changed_cmds, 8u64)
         changed_cmds.push_u32_le(binfmt.LC_UUID)
         changed_cmds.push_u32_le(24u32)
         changed_cmds.push_bytes(uuid_changed.view_of())
-        let changed_cmds_bytes = changed_cmds.into_vec()
+        let changed_cmds_bytes = changed_cmds
         let macho_changed = tool_test_macho64(2u32, changed_cmds_bytes.len().to_u32(), changed_cmds_bytes.view_of(), macho_payload.view_of())
         let macho_changed_path = "$dir/macho-changed"
         tool_test_write(macho_changed_path.clone(), macho_changed.view_of())?
@@ -6978,14 +7274,14 @@ test "tool_content Mach-O LC_UUID remembers domain-separated identity and fails 
         assert !macho_changed_content.eq(macho_content)
         assert !std.os.exists("$derived/macho-changed.blake3")?
 
-        let far_cmds = binfmt.ByteSink.new()
+        let far_cmds = Vec.new<u8>()
         far_cmds.push_u32_le(0x32u32)
         far_cmds.push_u32_le(4096u32)
-        far_cmds.zeros(4088u64)
+        binfmt.push_zeros(mut far_cmds, 4088u64)
         far_cmds.push_u32_le(binfmt.LC_UUID)
         far_cmds.push_u32_le(24u32)
         far_cmds.push_bytes(uuid.view_of())
-        let far_cmds_bytes = far_cmds.into_vec()
+        let far_cmds_bytes = far_cmds
         let macho_far = tool_test_macho64(2u32, 4120u32, far_cmds_bytes.view_of(), macho_payload.view_of())
         let macho_far_path = "$dir/macho-far"
         tool_test_write(macho_far_path.clone(), macho_far.view_of())?
@@ -7818,26 +8114,23 @@ test "link_package uses the shared ThinLTO cache policy while flocked and falls 
         }
         assert saw_unsafe_default && saw_unsafe_per_db && !saw_unsafe_shared
 
-        // Unsafe package libs fall back to the per-DB dir too without creating the shared host
+        // Unsafe package libs are refused before invoking clang and never create the shared host
         // partition.
         std.os.unlink_quiet(log)
         let objs_unsafe_lib = "$dir/objs-unsafe-lib"
         let shared_dir_unsafe_lib = "$dir/hc-unsafe-lib/thinlto/0123456789abcdef"
         let unsafe_lib_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["@evil.lib"] } }
         let unsafe_lib_plan = blood.drive_core.LinkPlan { objects: [], out_path: "$dir/unsafe-lib-app", purpose: rel, target: blood.drive_core.LINUX_X64, thinlto_cache_dir: Option.Some { value: shared_dir_unsafe_lib.clone() }, knobs: blood.drive_core.LinkKnobs { thinlto_cache_shared: true } }
-        let _ = link_package(unsafe_lib_plan, unsafe_lib_spec, objs_unsafe_lib, clang_path, thin_cc, mut disk)?
-        assert !((try std.os.exists("$dir/hc-unsafe-lib")).ok() ?? false)
-        let unsafe_lib_lines = cc_test_read_log_lines(log)?
-        let unsafe_lib_per_db = "$objs_unsafe_lib/thinlto/${emit_thinlto_partition_hex(cc_identity_for_target(thin_cc, blood.drive_core.LINUX_X64))}"
-        let saw_unsafe_lib_default = false
-        let saw_unsafe_lib_per_db = false
-        let saw_unsafe_lib_shared = false
-        for l: str in unsafe_lib_lines {
-            if std.text.contains(l, "prune_interval=1200s") { saw_unsafe_lib_default = true }
-            if std.text.contains(l, unsafe_lib_per_db) { saw_unsafe_lib_per_db = true }
-            if std.text.contains(l, shared_dir_unsafe_lib) { saw_unsafe_lib_shared = true }
+        let unsafe_lib_refused: bool = try {
+            let _ = link_package(unsafe_lib_plan, unsafe_lib_spec, objs_unsafe_lib, clang_path, thin_cc, mut disk)?
+            false
+        } catch {
+            blood.drive_core.LinkFault.Cc { stderr, .. } => stderr.contains("refused unsafe link library"),
+            _ => ?,
         }
-        assert saw_unsafe_lib_default && saw_unsafe_lib_per_db && !saw_unsafe_lib_shared
+        assert unsafe_lib_refused
+        assert !((try std.os.exists("$dir/hc-unsafe-lib")).ok() ?? false)
+        assert !((try std.os.exists(log)).ok() ?? false)
 
         // A StaticLib archive never uses the shared ThinLTO cache lock.
         let static_hc = "$dir/hc-static"
@@ -8056,7 +8349,7 @@ test "issue 1308: emit_ir_with_size_attr strips switch-arm call alwaysinline and
     assert patched_oz.contains("call fastcc i64 @small_fn(ptr %p, i64 %k)\n")
     assert patched_oz.contains("call fastcc i64 @small_fn(ptr %p, i64 %k), !dbg !7\n")
     assert patched_oz.contains("@__blood_sso_pack(ptr %p, i64 %k, i64 0)\n")
-    assert patched_oz.contains("attributes #0 = { minsize nounwind }")
+    assert patched_oz.contains("attributes #0 = { minsize optsize nounwind }")
     assert emit_ir_with_size_attr(patched_oz, LIBLLVM_LEVEL_OZ) == patched_oz
 
     provide { std.os.Libc } {
@@ -8306,8 +8599,9 @@ priv fn cc_emit_all_crypto_ir_for(triple: str, flags: Vec<str>) -> str fails { c
         types: tys, structs: [], enums: [], callees: [], runtime: [], services: [], consts: [], rt_decls: compiler.runtime_decls(.Program), leaves: [],
         simd_isa: isa, target_attrs: attrs,
     }
+    let shard_md = compiler.ShardMetadata.new()
     let glue = Set.new<str>()
-    compiler.rows_text(compiler.emit_fn_unit_in_shard(move uin, 0, mut glue)?.rows)
+    compiler.rows_text(compiler.emit_fn_unit_in_shard(move uin, mut shard_md, mut glue)?.rows)
 }
 
 priv fn cc_emit_all_crypto_ir(flags: Vec<str>) -> str fails { compiler.BodyGap, std.Malformed } {
@@ -8408,7 +8702,17 @@ test "x86-64 -mno-aes, -mno-sha, and -mno-pclmul propagate through emit_target_c
     assert !v84_re_sha2.contains("@__blood_sha512_arm") && !v84_re_sha2.contains("@__blood_hwcap_sha512") && !v84_re_sha2.contains("attributes #5")
     assert v84_re_sha2.contains("@__blood_sha256_arm") && v84_re_sha2.contains("@__blood_sha1_arm")
     assert cc_emit_all_crypto_ir_for(arm, ["-march=armv8.4-a+sha3+nosha2+sha3"])?.contains("@__blood_sha512_arm")
-    assert cc_emit_all_crypto_ir_for(arm, ["-march=armv8.4-a+sha3+noaes"])?.contains("@__blood_sha512_arm")
+    // Arch-spec `+noaes` conservatively clears the full crypto set (matching `arm_apply_feature`),
+    // while LLVM `-target-feature -aes` leaves `sha2`/`sha3` enabled.
+    let v84_noaes = cc_emit_all_crypto_ir_for(arm, ["-march=armv8.4-a+sha3+noaes"])?
+    assert !v84_noaes.contains("@__blood_sha512_arm")
+    let g_noaes_s2 = cc_emit_all_crypto_ir_for(arm, ["-mcpu=grace+sha3+noaes+sha2"])?
+    assert !g_noaes_s2.contains("@__blood_sha512_arm")
+    assert g_noaes_s2.contains("@__blood_sha256_arm")
+    let v84_tf_noaes = cc_emit_all_crypto_ir_for(
+        arm, ["-march=armv8.4-a+sha3", "-Xclang", "-target-feature", "-Xclang", "-aes"],
+    )?
+    assert v84_tf_noaes.contains("@__blood_sha512_arm")
 
     let wasm = "wasm32-unknown-unknown"
     assert cc_emit_all_crypto_ir_for(wasm, ["-mno-simd128", "-msimd128"])?.contains("@__blood_sha256_wasm_v128")
@@ -8636,7 +8940,7 @@ test "issue 4191: emit_ir_with_size_attr strips define align 64 and bumps size r
     for lv in [0i32, 1, 2, 3, LIBLLVM_LEVEL_COLD] {
         assert emit_ir_with_size_attr(ir, lv) == ir
     }
-    for (lv, want_attr) in [(LIBLLVM_LEVEL_OS, "optsize"), (LIBLLVM_LEVEL_OZ, "minsize")] {
+    for (lv, want_attr) in [(LIBLLVM_LEVEL_OS, "optsize"), (LIBLLVM_LEVEL_OZ, "minsize optsize")] {
         let got = emit_ir_with_size_attr(ir, lv)
         assert got.contains("define void @bare() {\n")
         assert got.contains("define hidden fastcc i64 @loopy(i64 %n) #0 {\n")
@@ -8686,7 +8990,7 @@ test "issue 4191: emit_ir_with_size_attr strips define align 64 and bumps size r
     let no_hit = "define void @plain(i64 %x) #0 {\n  ret void\n}\n"
     assert emit_ir_with_size_attr(no_hit, LIBLLVM_LEVEL_OZ) == no_hit
 
-    assert EMIT_SIZE_RECIPE == "s5"
+    assert EMIT_SIZE_RECIPE == "s6"
     for backend in [CcBackend.Clang, CcBackend.LibLlvm] {
         for flag in ["-Os", "-Oz"] {
             let cc = CcIdentity {
@@ -8699,7 +9003,7 @@ test "issue 4191: emit_ir_with_size_attr strips define align 64 and bumps size r
             let got_k = blood.Hash.of_def(emit_obj_key(cc, "u"))
             let cur_k = blood.Hash.of_def(compiler.derive_key("blood.unit.obj.v6", cur_cc, "u"))
             assert got_k.eq(cur_k)
-            for prev in ["v s3", "v s4"] {
+            for prev in ["v s3", "v s4", "v s5"] {
                 let old_cc = CcIdentity { version: prev.clone(), ..cc.clone() }
                 let old_k = blood.Hash.of_def(compiler.derive_key("blood.unit.obj.v6", old_cc, "u"))
                 assert !got_k.eq(old_k)
@@ -8783,8 +9087,8 @@ test "emit_ir_with_size_attr strips #0/#6 define alwaysinline only under -Oz" {
     assert oz.contains("define void @optn() alwaysinline optnone #0 {\n")
     assert oz.contains("define void @noi() cold noinline #0 {\n")
     assert oz.contains("${decoy}my_alwaysinline alwaysinline2 #0 {\n")
-    assert oz.contains("attributes #0 = { minsize nounwind }\n")
-    assert oz.contains("attributes #6 = { minsize nounwind \"target-features\"=\"+pclmul\" }\n")
+    assert oz.contains("attributes #0 = { minsize optsize nounwind }\n")
+    assert oz.contains("attributes #6 = { minsize optsize nounwind \"target-features\"=\"+pclmul\" }\n")
     assert emit_ir_with_size_attr(oz, LIBLLVM_LEVEL_OZ) == oz
 
     provide { std.os.Libc } {
@@ -8858,7 +9162,7 @@ test "issue 4191: staging and clang -S drop align 64 under -Os/-Oz" {
             name: "shard_0",
             ir: loop_ir.clone(),
             bytes_hex: emit_bytes_hex(loop_ir),
-            ..base_u
+            ..base_u.clone()
         }
         let plan = EmitPlan { units: [u], ..base_plan }
         let stage_cases = [("os", "-Os", false), ("oz", "-Oz", false), ("o2", "-O2", true)]
@@ -8915,7 +9219,7 @@ test "issue 4191: staging and clang -S drop align 64 under -Os/-Oz" {
     }
 }
 
-test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-clang* driver basename" {
+test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-Clang driver basename" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc } {
         let prev_home = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") } ?? ""
@@ -8963,10 +9267,10 @@ test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-clang* driver 
         let cd = blood.drive_core.LinkKind.CDylib
         let sl = blood.drive_core.LinkKind.StaticLib
 
-        // Explicit --lto=full and --pgo=use on a Clang wrapper lacking a clang* basename fail closed
+        // Explicit --lto=full and --pgo=use on a Clang wrapper lacking a Clang basename fail closed
         // with an actionable rename/symlink hint naming the probed major version.
         let lto_res = try emit_cc_clang_identity_with(clang_wrap, target, rel, exe, blood.drive_core.BuildKnobs { lto: .Some(.Full) })
-        assert lto_res is .Err(EmitFault.BodyGap { item, reason }) && item == "--lto" && reason.contains("clang-18") && reason.contains("my-pgo-cc.sh")
+        assert lto_res is .Err(EmitFault.BodyGap { item, reason }) && item == "--lto" && reason.contains("clang-18") && reason.contains("*-clang") && reason.contains("no .sh suffix") && reason.contains("my-pgo-cc.sh")
 
         let pgo_res = try emit_cc_clang_identity_with(clang_wrap, target, rel, exe, blood.drive_core.BuildKnobs { pgo: .Some(.Use { profdata: "$dir/missing.profdata" }) })
         assert pgo_res is .Err(EmitFault.BodyGap { item, reason }) && item == "--pgo" && reason.contains("PGO") && reason.contains("clang-18")

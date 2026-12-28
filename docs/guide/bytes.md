@@ -25,9 +25,9 @@ One owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Re
 ## Raw I/O
 `std.os.filter(report)` needs `std.os.Libc`, fails `std.os.Errno`, and passes `fn report(d: [u8], mut out: Bytes)`. `Fs.read_into(path, mut data)?` appends a file (`data.clear()` to replace); `Stdio.write_out(out)?` / `write_err_bytes(out)?` write raw, no newline; those fail `std.sys.IoError`. `Stdio.read_all_bytes(cap: u64) -> Bytes` caps at `cap`, probing one byte over (`IoKind.Invalid` on excess).
 
-## Reader, Writer, bind.Pack
+## Reader, bind.Pack
 `std.bytes.Reader.new(src)` borrows `[u8]` (zero alloc, `Copy`): `u8()`, `u{16,32,64}_{le,be}()`, `take(n) -> Option<[u8]>`, `skip(n) -> Option<()>`, `pos()`, `remaining()`. `take`/`skip` guard overflow, allow `0` at EOF, leave cursor on `.None`; copy bookmarks.
-`Writer.new()` / `with_capacity(cap)`: `push_u8`, `push_u{16,32,64}_{le,be}`, `push_bytes`, `push_hex(x, width, std.enc.Case)`, `view_of() -> [u8]`, consuming `into_vec()`. No LEB128: use `binfmt` (`read_uleb128`/`read_sleb128` on `SpanCursor`; `push_uleb128`/`push_sleb128` on `ByteSink`).
+`Vec.new<u8>()` / `Vec.with_capacity<u8>(cap)`: `push`, `push_u{16,32,64}_{le,be}`, `push_bytes`, `push_hex(x, width, std.enc.Case)`, `view_of() -> [u8]`. No LEB128: use `binfmt` (`read_uleb128`/`read_sleb128` on `std.bytes.Reader`; `push_uleb128`/`push_sleb128` on `Vec<u8>`).
 `bind.Pack`: canonical unsigned varints for `u16`/`u32`/`u64` (rejects `80 00`, `std.Malformed`); ZigZag for `i8`–`i64` (`-1` = `0x01`, not LEB128 `0x7F`). In-place: `bind.varint_len(x)`, `bind.put_u64_varint(mut dst, at, x) -> u64`.
 
 ## Framing

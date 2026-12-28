@@ -60,6 +60,11 @@ priv struct HdrEmitState {
     priv cfn_used: bool = false
     /// Typed `std.ffi.CFn<F>` typedefs: (C signature key, typedef name), in first-use order.
     priv cfn_defs: Vec<(str, str)> = []
+    /// Pre-erasure `CFn<F>` C signature spelling to chosen typedef name, recorded only when a
+    /// `Ptr<[T; N]>` slot erased an active or deferred `T`. Mixed entries with a `depth >= 16`
+    /// slot are scoped under `@<depth>:` with `?`-prefixed truncated slots so they never match
+    /// exact or shallower signatures.
+    priv cfn_canon: Map<str, str> = Map.new()
     priv f16_used: bool = false
     priv f16_byval_used: bool = false
     priv align_used: bool = false
@@ -74,9 +79,6 @@ priv struct HdrEmitState {
     priv deferred_defs: Vec<(blood.link.LayoutId, u32)> = []
     priv deferred_lh: Set<blood.link.LayoutId> = Set.new()
     priv draining_deferred: bool = false
-    /// While emitting a `.Wrapped` handle's pointer typedef, defer forwardable record pointees so
-    /// indirect `Ptr<Wrapper>` back-edges cannot forward-declare the wrapper as a `struct`.
-    priv defer_record_pointees: bool = false
     priv nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>
 }
 
@@ -389,12 +391,17 @@ priv fn hdr_cfn_skip_handle_pointee(
 
 /// One parameter or return slot of a typed `CFn<F>`, spelled as C sees it, or `None` when C11
 /// cannot name it by value (a slice, `str`, an opaque Blood struct), which keeps the untyped
-/// `blood_cfn_t` for the whole pointer.
-priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, depth: u32, is_ret: bool) -> Option<str> fails { EmitFault } {
+/// `blood_cfn_t` for the whole pointer. Returns [[hdr_c_type_truncated]] at `depth >= 16`.
+priv fn hdr_cfn_slot(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, depth: u32, is_ret: bool,
+) -> Option<HdrCType> fails { EmitFault } {
+    if depth >= 16 { return .Some(hdr_c_type_truncated()) }
     let ti = blood.Ordinal.index(ty)
-    if depth >= 16u32 || ti >= types.nodes.len() { return .None }
+    if ti >= types.nodes.len() { return .None }
     let node = types.nodes[ti]
-    if node is blood.TyNode.Unit { return if is_ret { .Some("void") } else { .None } }
+    if node is blood.TyNode.Unit {
+        return if is_ret { .Some(hdr_c_type_leaf("void", .Incomplete)) } else { .None }
+    }
     if !(node is blood.TyNode.Bool || node is blood.TyNode.Int { .. } || node is blood.TyNode.Float { .. } || node is blood.TyNode.Named { .. }) { return .None }
     if node is blood.TyNode.Named { slot, args } && args.len() == 0u64 {
         if blood.row_from(hs.sigs, row, slot) is .Some(target) && target.to_u64() < hs.sigs.sig_count() {
@@ -403,12 +410,12 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
             }
             // A target-sized integer crosses a call narrowed to its C width on every target.
             if blood.check.foreign_target_int(hs.sigs, target) is .Some((kind, signed)) {
-                return .Some(hdr_target_int_c(hs.target, kind, signed))
+                return .Some(hdr_c_type_leaf(hdr_target_int_c(hs.target, kind, signed), .Complete))
             }
         }
     }
-    if hdr_sig_pointer_type(mut hs, row, types, ty, depth)? is .Some((base, dims)) {
-        return if dims.len() == 0u64 { .Some(base) } else { .None }
+    if hdr_sig_pointer_type(mut hs, row, types, ty, depth)? is .Some(pty) {
+        return if hdr_c_type_is_array(pty) { .None } else { .Some(pty) }
     }
     if hdr_cfn_skip_handle_pointee(hs, row, types, ty) {
         return .None
@@ -424,57 +431,136 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
         }
     }
     match hdr_sig_pointee(mut hs, row, types, ty, depth)? {
-        .Some((base, dims)) if dims.len() == 0u64 && base != "void" => {
+        .Some(cty) if cty.complete is .Incomplete && cty.erasure is .DepthTruncated => .Some(cty)
+        .Some(cty) if cty.steps.len() == 0 && cty.base != "void" => {
             // Only genuinely opaque forward declarations stay incomplete; cycle-breaking forwards
             // in `forward_done` are completed later in this header and work in fn-ptr typedefs.
-            if hs.opaque_done.contains(base) && !hs.forward_done.contains(base) {
+            if hs.opaque_done.contains(cty.base) && !hs.forward_done.contains(cty.base) {
                 .None
             } else {
-                .Some(base)
+                .Some(cty)
             }
         }
         _ => .None
     }
 }
 
+priv fn hdr_cfn_fallback(mut hs: HdrEmitState, erasure: CErasure) -> HdrCType {
+    HdrCType { base: hdr_register_cfn(mut hs), steps: [], complete: .Complete, erasure }
+}
+
+@derive(Copy)
+priv enum CfnStatus { Exact, Pending, Truncated, PendingTruncated }
+
+priv fn hdr_cfn_status_add(s: CfnStatus, e: CErasure) -> CfnStatus {
+    match e {
+        .Exact => s
+        .PendingArray =>
+            if s is .Truncated || s is .PendingTruncated { .PendingTruncated } else { .Pending }
+        .DepthTruncated =>
+            if s is .Pending || s is .PendingTruncated { .PendingTruncated } else { .Truncated }
+    }
+}
+
+priv fn hdr_cfn_slot_canon(
+    sigs: blood.Sigs, row: u32, types: blood.Types, orig: blood.TyId, ty: HdrCType, rendered: str,
+) -> str {
+    match ty.erasure {
+        .Exact => rendered.clone()
+        .PendingArray => hdr_c_type_format_from(ty, "", 0, ty.base)
+        // Tag truncated slots with their non-recursive source identity (`?` never appears in C
+        // type spellings) so distinct truncated types never collide at equal depth.
+        .DepthTruncated => {
+            let oi = blood.Ordinal.index(orig)
+            if oi < types.nodes.len()
+                && types.nodes[oi] is .Named { slot, args }
+                && args.len() == 0
+                && blood.row_from(sigs, row, slot) is .Some(target)
+            {
+                "?r$target"
+            } else {
+                "?n$row:$oi"
+            }
+        }
+    }
+}
+
 /// The C function-pointer typedef for `std.ffi.CFn<F>` given `F`'s signature `TyId`:
 /// `CFn<fn(i32) -> i32>` publishes `typedef int32_t (*blood_cfn_i32_to_i32)(int32_t);` once and
-/// returns its name. A signature C11 cannot spell falls back to the untyped `blood_cfn_t`.
-priv fn hdr_cfn_typed(mut hs: HdrEmitState, row: u32, types: blood.Types, f: blood.TyId, depth: u32) -> str fails { EmitFault } {
+/// returns it as a leaf [[HdrCType]] (carrying `.DepthTruncated` if any slot hit `depth >= 16`).
+/// A signature C11 cannot spell falls back to the untyped `blood_cfn_t`.
+priv fn hdr_cfn_typed(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, f: blood.TyId, depth: u32,
+) -> HdrCType fails { EmitFault } {
+    if depth >= 16 { return hdr_cfn_fallback(mut hs, .DepthTruncated) }
     let fi = blood.Ordinal.index(f)
-    if depth >= 16u32 || fi >= types.nodes.len() { return hdr_register_cfn(mut hs) }
-    let blood.TyNode.Fn { params, ret } = types.nodes[fi] else { return hdr_register_cfn(mut hs) }
-    let ret_c = match hdr_cfn_slot(mut hs, row, types, ret, depth + 1u32, true)? {
+    if fi >= types.nodes.len() { return hdr_cfn_fallback(mut hs, .Exact) }
+    let .Fn { params, ret } = types.nodes[fi] else { return hdr_cfn_fallback(mut hs, .Exact) }
+    let ret_ty = match hdr_cfn_slot(mut hs, row, types, ret, depth + 1, true)? {
+        .Some(v) if v.complete is .Incomplete && v.erasure is .DepthTruncated =>
+            return hdr_cfn_fallback(mut hs, .DepthTruncated)
         .Some(value) => value
-        .None => return hdr_register_cfn(mut hs)
+        .None => return hdr_cfn_fallback(mut hs, .Exact)
     }
+    let ret_c = hdr_c_type_format(ret_ty, "")
+    let ret_canon = hdr_cfn_slot_canon(hs.sigs, row, types, ret, ret_ty, ret_c)
+    let status = hdr_cfn_status_add(.Exact, ret_ty.erasure)
     let has_f16_byval = ret_c == "blood_f16" || hs.f16_defs.contains(ret_c)
     let ps: Vec<str> = []
+    let canon_ps: Vec<str> = []
     let tags: Vec<str> = []
     for p in params {
-        if !(p.binder is blood.Binder.View) { return hdr_register_cfn(mut hs) }
-        match hdr_cfn_slot(mut hs, row, types, p.ty, depth + 1u32, false)? {
-            .Some(value) => {
+        if !(p.binder is .View) { return hdr_cfn_fallback(mut hs, .Exact) }
+        match hdr_cfn_slot(mut hs, row, types, p.ty, depth + 1, false)? {
+            .Some(v) if v.complete is .Incomplete && v.erasure is .DepthTruncated =>
+                return hdr_cfn_fallback(mut hs, .DepthTruncated)
+            .Some(pty) => {
+                let value = hdr_c_type_format(pty, "")
+                status = hdr_cfn_status_add(status, pty.erasure)
+                canon_ps.push(hdr_cfn_slot_canon(hs.sigs, row, types, p.ty, pty, value))
                 if value == "blood_f16" || hs.f16_defs.contains(value) { has_f16_byval = true }
                 tags.push(hdr_cfn_tag(value))
                 ps.push(value)
             }
-            .None => return hdr_register_cfn(mut hs)
+            .None => return hdr_cfn_fallback(mut hs, .Exact)
         }
     }
     // Set the _Float16 ABI guard only after every slot succeeds (never on blood_cfn_t fallback).
     if has_f16_byval { hs.f16_byval_used = true }
-    let plist = if ps.len() == 0u64 { "void" } else { std.text.join(ps, ", ") }
+    let plist = if ps.len() == 0 { "void" } else { std.text.join(ps, ", ") }
     let key = "$ret_c($plist)"
-    for (k, nm) in hs.cfn_defs { if k == key { return nm.clone() } }
-    let ptags = if tags.len() == 0u64 { "void" } else { std.text.join(tags, "_") }
+    // Look up after resolving slots so emitting a pointee (e.g. a callback-first export) records
+    // any erased cyclic typedef before we pick a name. Scope truncated keys by `@$depth:` and `?`
+    // so degraded slots never poison exact or shallower exports while matching at the same depth.
+    let truncated = status is .Truncated || status is .PendingTruncated
+    let has_pending = status is .Pending || status is .PendingTruncated
+    let erasure = if truncated { CErasure.DepthTruncated } else { CErasure.Exact }
+    let canon = if status is .Exact {
+        key.clone()
+    } else {
+        let cplist = if canon_ps.len() == 0 { "void" } else { std.text.join(canon_ps, ", ") }
+        if truncated { "@$depth:$ret_canon($cplist)" } else { "$ret_canon($cplist)" }
+    }
+    if hs.cfn_canon.get_cloned(canon) is .Some(nm) {
+        return HdrCType { base: move nm, steps: [], complete: .Complete, erasure }
+    }
+    let existing: Option<str> = for (k, nm) in hs.cfn_defs {
+        if k == key { break .Some(nm.clone()) }
+    } else { .None }
+    if move existing is .Some(found) {
+        if has_pending { hs.cfn_canon.insert(move canon, found.clone()) }
+        return HdrCType { base: move found, steps: [], complete: .Complete, erasure }
+    }
+    let ptags = if tags.len() == 0 { "void" } else { std.text.join(tags, "_") }
     let base = "blood_cfn_${ptags}_to_${hdr_cfn_tag(ret_c)}"
     let name = hdr_reserve_c_name(mut hs, base)
     hs.cfn_defs.push((key, name.clone()))
+    if has_pending { hs.cfn_canon.insert(move canon, name.clone()) }
     let _ = hs.typedef_names.insert_str_view(name)
-    let decl = if ret_c.ends_with("*") { "typedef $ret_c(*$name)($plist);" } else { "typedef $ret_c (*$name)($plist);" }
+    let fn_ptr = "(*$name)($plist)"
+    let decl = "typedef ${hdr_c_type_format(ret_ty, fn_ptr)};"
     hs.type_blocks.push(decl)
-    name
+    HdrCType { base: move name, steps: [], complete: .Complete, erasure }
 }
 
 priv fn hdr_simd_is_native_vec(sd: HdrSimdDef) -> bool {
@@ -522,10 +608,10 @@ priv fn hdr_try_handle_c_type(mut hs: HdrEmitState, ty: u32, def: u32, lh: blood
 }
 
 /// Whether a BIR type can be emitted by value inside a C11 struct or enum definition on `target`.
-/// Counts one depth step per nominal or array hop to match `compiler/codegen/export.blood`'s
-/// `EXPORT_FLAT_DEPTH` (16); `max_ok` memoizes the deepest passing depth per nominal `def`.
+/// Counts one depth step per nominal or array hop to match `compiler.FOREIGN_DEPTH` (16);
+/// `max_ok` memoizes the deepest passing depth per nominal `def`.
 priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, ty: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
-    if depth >= 16u32 || ty.to_u64() >= m.types.len() { return false }
+    if depth >= compiler.FOREIGN_DEPTH || ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
         compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Simd { .. } => true
         .Array { elem, len } => len > 0u32 && self(m, target, elem, depth + 1u32, mut max_ok)
@@ -537,7 +623,7 @@ priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTa
 }
 
 priv fn hdr_nominal_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, def: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
-    if depth > 16u32 { return false }
+    if depth > compiler.FOREIGN_DEPTH { return false }
     if depth >= 1u32 && max_ok.get_cloned(def) is .Some(ok_d) && depth <= ok_d { return true }
     if compiler.struct_at(m, def) is .Some(at) {
         let s = m.structs[at.to_u64()]
@@ -633,6 +719,124 @@ priv fn hdr_def_reaches_visiting(hs: HdrEmitState, def: u32, mut seen: Set<u32>)
         }
     }
     false
+}
+
+
+/// Whether `lh` is currently active in `hs.visiting_lh` and is a `.Wrapped` transparent handle.
+priv fn hdr_is_visiting_wrapped(hs: HdrEmitState, lh: blood.link.LayoutId) -> bool {
+    hs.visiting_lh.contains(lh)
+        && hs.st.layout_rows.get_cloned(lh) is .Some(vdef)
+        && compiler.classify_transparent_handle(hs.st.module, vdef) is .Wrapped
+}
+
+/// Whether a signature edge can stop at a forwardable record per [[hdr_is_forwardable_record]]
+/// (direct `Ptr`/`MutPtr`/`CFn` slot) or must inspect its fields (by-value or non-zero array).
+@derive(Copy, Eq)
+priv enum HdrSigEdge {
+    Eager
+    DirectPtr
+}
+
+priv fn hdr_sig_edge_key(id: u64, edge: HdrSigEdge) -> u64 {
+    id * 2u64 + (if edge is .DirectPtr { 1u64 } else { 0u64 })
+}
+
+priv fn hdr_sig_ty_reaches_wrapped(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, edge: HdrSigEdge,
+    mut seen_nodes: Set<u64>, mut seen_rows: Set<u64>,
+) -> bool fails { EmitFault } {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    if !seen_nodes.insert(hdr_sig_edge_key(idx, edge)) { return false }
+    match types.nodes[idx] {
+        .Array { elem, len } =>
+            len != 0 && self(mut hs, row, types, elem, .Eager, mut seen_nodes, mut seen_rows)?
+        .Fn { params, ret } => {
+            if self(mut hs, row, types, ret, .DirectPtr, mut seen_nodes, mut seen_rows)? { return true }
+            for p in params {
+                if self(mut hs, row, types, p.ty, .DirectPtr, mut seen_nodes, mut seen_rows)? { return true }
+            }
+            false
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return false }
+            if target.to_u64() >= hs.sigs.sig_count() { return false }
+            if args.len() == 1u64 && target.to_u64() < hs.sigs.names.len() {
+                let is_ffi = {
+                    let tname = hs.sigs.names[target.to_u64()]
+                    tname == "std.ffi.Ptr" || tname == "std.ffi.MutPtr" || tname == "std.ffi.CFn"
+                }
+                if is_ffi {
+                    return self(mut hs, row, types, args[0], .DirectPtr, mut seen_nodes, mut seen_rows)?
+                }
+                return false
+            }
+            if args.len() != 0u64 { return false }
+            hdr_sig_row_reaches_wrapped(mut hs, target, edge, mut seen_rows)?
+        }
+        _ => false
+    }
+}
+
+priv fn hdr_sig_row_reaches_wrapped(
+    mut hs: HdrEmitState, row: u32, edge: HdrSigEdge, mut seen_rows: Set<u64>,
+) -> bool fails { EmitFault } {
+    if row.to_u64() >= hs.sigs.sig_count() { return false }
+    if !seen_rows.insert(hdr_sig_edge_key(row.to_u64(), edge)) { return false }
+    if hs.sigs.sig_view(row.to_u64()).generics.len() != 0u64 { return false }
+    if hdr_sig_refined_base(hs.sigs, row) is .Some((base, rtypes)) {
+        let seen_nodes = Set.new<u64>()
+        return hdr_sig_ty_reaches_wrapped(mut hs, row, rtypes, base, edge, mut seen_nodes, mut seen_rows)?
+    }
+    let .Some(lh) = hs.lh_by_row.get_cloned(row) else { return false }
+    if hdr_is_visiting_wrapped(hs, lh) { return true }
+    if hs.emitted_lh.contains(lh) || !hs.nominals.contains(lh) { return false }
+    if edge is .DirectPtr {
+        // A direct pointer/CFn slot to any forwardable record (C struct/union, payload enum, or
+        // transparent array/record wrapper) can be forward-declared and deferred on its own.
+        let (def_id, _) = hdr_intern_pointee_nominal(mut hs, lh)?
+        if hdr_is_forwardable_record(mut hs, def_id) { return false }
+        if !seen_rows.insert(hdr_sig_edge_key(row.to_u64(), .Eager)) { return false }
+    }
+    let (types, field_tys): (blood.Types, Vec<blood.TyId>) = {
+        let sig = hs.sigs.sig_view(row.to_u64())
+        let tys: Vec<blood.TyId> = match sig.node {
+            blood.SigNode.Struct { fields, .. } => [f.ty for f in fields]
+            blood.SigNode.Enum { variants, .. } => {
+                let out: Vec<blood.TyId> = []
+                for v in variants {
+                    for f in v.fields { out.push(f.ty) }
+                }
+                out
+            }
+            _ => return false
+        }
+        (sig.types.clone(), tys)
+    }
+    let seen_nodes = Set.new<u64>()
+    for fty in field_tys {
+        if hdr_sig_ty_reaches_wrapped(mut hs, row, types, fty, .Eager, mut seen_nodes, mut seen_rows)? {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether forwardable record `def_id` (signature `row`) can reach an active `.Wrapped` handle in
+/// `hs.visiting_lh` through `Ptr`/`MutPtr`/`CFn` type arguments, non-zero arrays, refined bases,
+/// or non-forwardable nominals (complementing [[hdr_def_reaches_visiting]], which stops at
+/// `.Direct` BIR handles).
+priv fn hdr_def_reaches_visiting_wrapped(
+    mut hs: HdrEmitState, row: u32, def_id: u32,
+) -> bool fails { EmitFault } {
+    for lh in hs.visiting_lh.items_view() {
+        if hdr_is_visiting_wrapped(hs, lh) { break }
+    } else {
+        return false
+    }
+    if !hdr_is_forwardable_record(mut hs, def_id) { return false }
+    let seen_rows = Set.new<u64>()
+    hdr_sig_row_reaches_wrapped(mut hs, row, .Eager, mut seen_rows)?
 }
 
 priv fn hdr_clear_deferred(mut hs: HdrEmitState) {

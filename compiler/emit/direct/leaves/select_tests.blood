@@ -346,6 +346,62 @@ test "emit_direct_bucket_leaf_ids enforces exact remaining marked-pool budget fo
     assert picked_split.contains(core_exact_id)
     assert picked_split.contains(hint_wrap_id)
     assert picked_split.len() == 2
+
+    // Deferred depth-1 tiny hints drain as soon as all direct @inline(always) callees are admitted,
+    // ahead of a lower-priority non-tiny depth-2 @inline(always) leaf, and keep marked_pri rank
+    // order even when a higher-ranked two-callee hint (a_wrap2) is re-filed onto tiny_b behind
+    // a lower-ranked one-callee hint (b_wrap_b).
+    let tiny_a_id = ed_sel_id("pkg.demo.dh_tiny_a")
+    let tiny_b_id = ed_sel_id("pkg.demo.dh_tiny_b")
+    let wrap2_id = ed_sel_id("pkg.demo.dh_wrap2")
+    let wrap_b_id = ed_sel_id("pkg.demo.dh_wrap_b")
+    let big_wrap_id = ed_sel_id("pkg.demo.dh_big_wrap")
+    let big_core_id = ed_sel_id("pkg.demo.dh_big_core")
+    let all_drain: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, [wrap2_id, wrap_b_id, big_wrap_id]),
+        ed_sel_unit("a_wrap2", wrap2_id, [tiny_a_id, tiny_b_id]),
+        ed_sel_unit("b_wrap_b", wrap_b_id, [tiny_b_id]),
+        ed_sel_unit("c_big_wrap", big_wrap_id, [big_core_id]),
+        ed_sel_unit("tiny_a", tiny_a_id, []),
+        ed_sel_unit("tiny_b", tiny_b_id, []),
+        ed_sel_unit("big_core", big_core_id, []),
+    ]
+    let d_meta = Map.new<blood.link.UnitId, LeafMeta>()
+    d_meta.insert(wrap2_id, LeafMeta { ops: 4, flags: LEAF_HINT })
+    d_meta.insert(wrap_b_id, LeafMeta { ops: 4, flags: LEAF_HINT })
+    d_meta.insert(big_wrap_id, LeafMeta { ops: compiler.LEAF_TIER0_MAX_WOPS + 1, flags: LEAF_HINT })
+    d_meta.insert(tiny_a_id, LeafMeta { ops: 6, flags: LEAF_ALWAYS })
+    d_meta.insert(tiny_b_id, LeafMeta { ops: 8, flags: LEAF_ALWAYS })
+    // 6 + 8 + 112 = 126 <= 128 (starves both 4-w-op hints if drained last); draining on tiny_b
+    // leaves 128 - 6 - 8 - 4 - 4 = 106 < 112 so a_wrap2 and b_wrap_b beat big_core in rank order.
+    d_meta.insert(big_core_id, LeafMeta { ops: DIRECT_SHARD_AI_MIN_WOPS - 16, flags: LEAF_ALWAYS })
+    let d_calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    d_calls.insert(wrap2_id, [tiny_a_id, tiny_b_id])
+    d_calls.insert(wrap_b_id, [tiny_b_id])
+    d_calls.insert(big_wrap_id, [big_core_id])
+    let d_sel = leaf_test_make_select(all_drain.view_of(), caller_id, move d_meta, move d_calls)
+    let picked_drain = emit_direct_bucket_leaf_ids(
+        [0], all_drain.view_of(), leaf_test_unit_index(all_drain.view_of()), d_sel,
+        leaf_test_labels(all_drain.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    assert picked_drain.len() == 4
+    assert picked_drain[0] == tiny_a_id
+    assert picked_drain[1] == tiny_b_id
+    assert picked_drain[2] == wrap2_id
+    assert picked_drain[3] == wrap_b_id
+
+    // When only 4 w-ops remain after tiny_a (6) + tiny_b (118), re-filed rank-0 a_wrap2 wins over
+    // rank-1 b_wrap_b (which was already waiting on tiny_b).
+    d_sel.meta.insert(tiny_b_id, LeafMeta { ops: DIRECT_SHARD_AI_MIN_WOPS - 10, flags: LEAF_ALWAYS })
+    d_sel.meta.insert(big_core_id, LeafMeta { ops: DIRECT_SHARD_AI_MIN_WOPS + 1, flags: LEAF_ALWAYS })
+    let picked_tie = emit_direct_bucket_leaf_ids(
+        [0], all_drain.view_of(), leaf_test_unit_index(all_drain.view_of()), d_sel,
+        leaf_test_labels(all_drain.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    assert picked_tie.len() == 3
+    assert picked_tie[0] == tiny_a_id
+    assert picked_tie[1] == tiny_b_id
+    assert picked_tie[2] == wrap2_id
 }
 
 test "StdArchive leaf policy keeps tiny marked chains to max depth without spending budgets" {
@@ -544,4 +600,209 @@ test "StdArchive leaf policy bounds non-tiny depth-4 always and prunes depth-6 s
     assert !d_picked.contains(short_id)
     assert !d_picked.contains(huge_id)
     assert d_picked.len() == 4
+}
+
+priv fn leaf_test_make_select(
+    all: [DirectFnUnit], caller_id: blood.link.UnitId,
+    move meta: Map<blood.link.UnitId, LeafMeta>,
+    move calls: Map<blood.link.UnitId, Vec<blood.link.UnitId>>,
+) -> LeafSelect {
+    let acyclic = Set.new<blood.link.UnitId>()
+    for i in 1..all.len() { let _ = acyclic.insert(all[i].id) }
+    let all_wops = Map.new<blood.link.UnitId, u64>()
+    all_wops.insert(caller_id, 120)
+    LeafSelect { acyclic, meta, calls, all_wops, rt_leaf_ids: [], rt_leaf_set: Set.new() }
+}
+
+priv fn leaf_test_push_fillers(
+    mut all: Vec<DirectFnUnit>, prefix: str, ids: [blood.link.UnitId],
+) {
+    for i in 0..ids.len() {
+        let tag = if i < 10 { "0$i" } else { "$i" }
+        all.push(ed_sel_unit("${prefix}_$tag", ids[i], []))
+    }
+}
+
+test "emit_direct_bucket_leaf_ids does not spend fast-pool slots on dropped or evicted Tier-2" {
+    let caller_id = ed_sel_id("bench.demo.t2o_caller")
+    let gated_t2 = ed_sel_id("pkg.demo.t2o_gated_t2")
+    let kept_t2 = ed_sel_id("pkg.demo.t2o_kept_t2")
+    let evicted_t2 = ed_sel_id("pkg.demo.t2o_evicted_t2")
+    let orphan_t0 = ed_sel_id("pkg.demo.t2o_orphan_t0")
+    let orphan_d2 = ed_sel_id("pkg.demo.t2o_orphan_d2")
+    let orphan_d3 = ed_sel_id("pkg.demo.t2o_orphan_d3")
+    let evicted_d2 = ed_sel_id("pkg.demo.t2o_evicted_d2")
+    let kept_d2 = ed_sel_id("pkg.demo.t2o_kept_d2")
+    let n_fill = DIRECT_SHARD_FAST_MAX_LEAVES
+    let fill_ids = [ed_sel_id("pkg.demo.t2o_fill_$i") for i in 0..n_fill]
+    let caller_refs: Vec<blood.link.UnitId> = [gated_t2, kept_t2, evicted_t2]
+    for id in fill_ids { caller_refs.push(id) }
+    let all: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, caller_refs),
+        ed_sel_unit("gated_t2", gated_t2, [orphan_t0, orphan_d2]),
+        ed_sel_unit("a_kept_t2", kept_t2, [kept_d2]),
+        ed_sel_unit("z_evicted_t2", evicted_t2, [evicted_d2]),
+        ed_sel_unit("a_orphan_t0", orphan_t0, []),
+        ed_sel_unit("a_orphan_d2", orphan_d2, [orphan_d3]),
+        ed_sel_unit("a_orphan_d3", orphan_d3, []),
+        ed_sel_unit("a_evicted_d2", evicted_d2, []),
+        ed_sel_unit("m_kept_d2", kept_d2, []),
+    ]
+    leaf_test_push_fillers(mut all, "z_fill", fill_ids.view_of())
+    let t1_hint_ops = compiler.LEAF_TIER0_MAX_WOPS + 1
+    let t1_fill_ops = compiler.INLINE_LEAF_MAX
+    let t2_ops = DIRECT_SHARD_TIER2_FLOOR_WOPS / 2 + 1
+    assert t1_hint_ops < t1_fill_ops && t1_fill_ops < t2_ops
+    let meta = Map.new<blood.link.UnitId, LeafMeta>()
+    // `gated_t2` is unmarked with 1 call site (< DIRECT_SHARD_TIER2_MIN_SITES); `evicted_t2` loses
+    // `t2_budget` to `kept_t2` because both exceed half of `DIRECT_SHARD_TIER2_FLOOR_WOPS`.
+    meta.insert(gated_t2, LeafMeta { ops: t2_ops, flags: 0 })
+    meta.insert(kept_t2, LeafMeta { ops: t2_ops, flags: LEAF_HINT })
+    meta.insert(evicted_t2, LeafMeta { ops: t2_ops, flags: LEAF_HINT })
+    meta.insert(orphan_t0, LeafMeta { ops: 1, flags: LEAF_TIER0 })
+    meta.insert(orphan_d2, LeafMeta { ops: t1_hint_ops, flags: LEAF_HINT })
+    meta.insert(orphan_d3, LeafMeta { ops: t1_hint_ops, flags: LEAF_HINT })
+    meta.insert(evicted_d2, LeafMeta { ops: t1_hint_ops, flags: LEAF_HINT })
+    meta.insert(kept_d2, LeafMeta { ops: t1_hint_ops, flags: LEAF_HINT })
+    for id in fill_ids { meta.insert(id, LeafMeta { ops: t1_fill_ops, flags: 0 }) }
+    let calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    calls.insert(gated_t2, [orphan_t0, orphan_d2])
+    calls.insert(orphan_d2, [orphan_d3])
+    calls.insert(evicted_t2, [evicted_d2])
+    calls.insert(kept_t2, [kept_d2])
+    let sel = leaf_test_make_select(all.view_of(), caller_id, move meta, move calls)
+    let held_map = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+    held_map.insert(caller_id, [(gated_t2, 1, 0), (kept_t2, 1, 0), (evicted_t2, 1, 0)])
+    let picked = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), leaf_test_unit_index(all.view_of()), sel,
+        leaf_test_labels(all.len()), Map.new<str, blood.link.UnitId>(), .Some(held_map),
+    )?
+    for bad in [gated_t2, evicted_t2, orphan_t0, orphan_d2, orphan_d3, evicted_d2] {
+        assert !picked.contains(bad)
+    }
+    assert picked.contains(kept_t2)
+    assert picked[0] == kept_d2
+    for i in 0..(n_fill - 1) { assert picked.contains(fill_ids[i]) }
+    assert !picked.contains(fill_ids[n_fill - 1])
+    assert picked[picked.len() - 1] == kept_t2
+    assert picked.len() == n_fill + 1
+}
+
+test "emit_direct_bucket_leaf_ids unlocks fast children via admitted parents and marked bridges" {
+    let caller_id = ed_sel_id("bench.demo.fu_caller")
+    let parent_t1 = ed_sel_id("pkg.demo.fu_parent_t1")
+    let child_t0 = ed_sel_id("pkg.demo.fu_child_t0")
+    let bridge_m = ed_sel_id("pkg.demo.fu_bridge_m")
+    let grand_t1 = ed_sel_id("pkg.demo.fu_grand_t1")
+    let late_parent = ed_sel_id("pkg.demo.fu_late_parent")
+    let late_child_t0 = ed_sel_id("pkg.demo.fu_late_child_t0")
+    let n_fill = DIRECT_SHARD_FAST_MAX_LEAVES - 2
+    let fill_ids = [ed_sel_id("pkg.demo.fu_fill_$i") for i in 0..n_fill]
+    let caller_refs: Vec<blood.link.UnitId> = [parent_t1, late_parent]
+    for id in fill_ids { caller_refs.push(id) }
+    let all: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, caller_refs),
+        ed_sel_unit("b_parent_t1", parent_t1, [child_t0, bridge_m]),
+        ed_sel_unit("a_child_t0", child_t0, []),
+        ed_sel_unit("a_bridge_m", bridge_m, [grand_t1]),
+        ed_sel_unit("a_grand_t1", grand_t1, []),
+        ed_sel_unit("z_late_parent", late_parent, [late_child_t0]),
+        ed_sel_unit("a_late_child_t0", late_child_t0, []),
+    ]
+    leaf_test_push_fillers(mut all, "m_fill", fill_ids.view_of())
+    let t1_lo = compiler.LEAF_TIER0_MAX_WOPS + 1
+    let t1_mid = compiler.LEAF_TIER0_MAX_WOPS + 2
+    let t1_hi = compiler.INLINE_LEAF_MAX
+    assert t1_mid < t1_hi
+    let meta = Map.new<blood.link.UnitId, LeafMeta>()
+    meta.insert(parent_t1, LeafMeta { ops: t1_lo, flags: 0 })
+    meta.insert(child_t0, LeafMeta { ops: 1, flags: LEAF_TIER0 })
+    meta.insert(bridge_m, LeafMeta { ops: 2, flags: LEAF_HINT })
+    meta.insert(grand_t1, LeafMeta { ops: t1_lo, flags: LEAF_HINT })
+    meta.insert(late_parent, LeafMeta { ops: t1_hi, flags: 0 })
+    meta.insert(late_child_t0, LeafMeta { ops: 1, flags: LEAF_TIER0 })
+    for id in fill_ids { meta.insert(id, LeafMeta { ops: t1_mid, flags: 0 }) }
+    let calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    calls.insert(parent_t1, [child_t0, bridge_m])
+    calls.insert(bridge_m, [grand_t1])
+    calls.insert(late_parent, [late_child_t0])
+    let sel = leaf_test_make_select(all.view_of(), caller_id, move meta, move calls)
+    let picked = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), leaf_test_unit_index(all.view_of()), sel,
+        leaf_test_labels(all.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    // Rank order stays [Tier 0, hinted Tier 1, unmarked Tier 1, ..., marked].
+    assert picked[0] == child_t0
+    assert picked[1] == grand_t1
+    assert picked[2] == parent_t1
+    assert picked[picked.len() - 1] == bridge_m
+    for i in 0..(n_fill - 1) { assert picked.contains(fill_ids[i]) }
+    assert !picked.contains(fill_ids[n_fill - 1])
+    assert !picked.contains(late_parent)
+    assert !picked.contains(late_child_t0)
+    assert picked.len() == DIRECT_SHARD_FAST_MAX_LEAVES + 1
+}
+
+test "emit_direct_bucket_leaf_ids defers max-depth split fast leaf until a shorter path opens" {
+    let caller_id = ed_sel_id("bench.demo.md_caller")
+    let dropped_t2 = ed_sel_id("pkg.demo.md_dropped_t2")
+    let chain = [ed_sel_id("pkg.demo.md_a$i") for i in 0..4]
+    let leaf_c = ed_sel_id("pkg.demo.md_leaf_c")
+    let kernel = ed_sel_id("pkg.demo.md_kernel")
+    let n_fill = DIRECT_SHARD_FAST_MAX_LEAVES
+    let fill_ids = [ed_sel_id("pkg.demo.md_fill_$i") for i in 0..n_fill]
+    let caller_refs: Vec<blood.link.UnitId> = [dropped_t2, chain[0]]
+    for id in fill_ids { caller_refs.push(id) }
+    let all: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, caller_refs),
+        ed_sel_unit("dropped_t2", dropped_t2, [leaf_c]),
+        ed_sel_unit("a0", chain[0], [chain[1]]),
+        ed_sel_unit("a1", chain[1], [chain[2]]),
+        ed_sel_unit("a2", chain[2], [chain[3]]),
+        ed_sel_unit("a3", chain[3], [leaf_c]),
+        ed_sel_unit("a_leaf_c", leaf_c, [kernel]),
+        ed_sel_unit("kernel", kernel, []),
+    ]
+    leaf_test_push_fillers(mut all, "z_fill", fill_ids.view_of())
+    let t1_lo = compiler.LEAF_TIER0_MAX_WOPS + 1
+    let t1_hi = compiler.INLINE_LEAF_MAX
+    let t2_ops = DIRECT_SHARD_TIER2_FLOOR_WOPS / 2 + 1
+    let meta = Map.new<blood.link.UnitId, LeafMeta>()
+    meta.insert(dropped_t2, LeafMeta { ops: t2_ops, flags: 0 })
+    for id in chain { meta.insert(id, LeafMeta { ops: 2, flags: LEAF_ALWAYS }) }
+    meta.insert(leaf_c, LeafMeta { ops: t1_lo, flags: LEAF_HINT })
+    meta.insert(kernel, LeafMeta { ops: 2, flags: LEAF_ALWAYS })
+    for id in fill_ids { meta.insert(id, LeafMeta { ops: t1_hi, flags: 0 }) }
+    let calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    calls.insert(dropped_t2, [leaf_c])
+    for i in 0..3 { calls.insert(chain[i], [chain[i + 1]]) }
+    calls.insert(chain[3], [leaf_c])
+    calls.insert(leaf_c, [kernel])
+    let held_map = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+    held_map.insert(caller_id, [(dropped_t2, 1, 0)])
+    let sel = leaf_test_make_select(all.view_of(), caller_id, move meta, calls.clone())
+    let idx = leaf_test_unit_index(all.view_of())
+    let lab = leaf_test_labels(all.len())
+    let rt_names = Map.new<str, blood.link.UnitId>()
+    // Only live path to `leaf_c` is depth 5 (`DIRECT_LEAF_MAX_DEPTH`), pushing `kernel` to depth 6.
+    let picked = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), idx, sel, lab, rt_names, .Some(held_map.clone()),
+    )?
+    assert !picked.contains(leaf_c)
+    assert !picked.contains(kernel)
+    for id in fill_ids { assert picked.contains(id) }
+    assert picked.len() == n_fill + 4
+
+    // Adding a depth-1 fast edge `fill_ids[0] -> leaf_c` relaxes `leaf_c` from depth 5 to depth 2
+    // once `fill_ids[0]` is admitted, so `leaf_c` and `kernel` (depth 3) are both kept.
+    calls.insert(fill_ids[0], [leaf_c])
+    let sel_short = LeafSelect { calls, ..sel }
+    let picked_short = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), idx, sel_short, lab, rt_names, .Some(held_map),
+    )?
+    assert picked_short[0] == leaf_c
+    assert picked_short.contains(kernel)
+    for i in 0..(n_fill - 1) { assert picked_short.contains(fill_ids[i]) }
+    assert !picked_short.contains(fill_ids[n_fill - 1])
+    assert picked_short.len() == n_fill + 5
 }

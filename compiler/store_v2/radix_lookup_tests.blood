@@ -993,3 +993,101 @@ test "PinRoute deduplicates resident leaves, caps spans, and covers prefix bound
     assert f4.route.bindings.indexed_leaves.get_cloned(b2_h) == .Some(.Ready { start: 0, count: 1 })
     assert f4.lookup_at(b2_top, b"b", 0)? == .Some(b"2")
 }
+
+test "wave leaf indexing skips mounted std_prefix leaves while indexing local and backing leaves" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (key, base) = genesis_fixture()?
+            let target = blood_core.DefId { hi: 29, lo: 1 }
+
+            // 1. Pure mounted `std_prefix`: directories route, leaves stay `.Pending` and unqueued.
+            let g0 = open_fixture(key, 29)?
+            let pages = Forest.new()
+            pages.std_prefix = .Some(move g0.index)
+            pages.std_raw = move g0.raw
+            forest_prepare_snapshot_with(mut pages, base, .ResidentLeaves)
+            assert pages.route.leaves_indexed
+            assert pages.route.pending_leaves.len() == 0
+            assert pages.route.definitions.leaf_heads.len() == 0
+            assert pages.route.definitions.indexed_leaves.len() == 0
+            assert pages.route.bindings.leaf_heads.len() == 0
+            let std_leaf = blood_core.ContentDigest.zero()
+            let std_pending = 0u64
+            for i in 0..pages.route.definitions.leaves.len() {
+                let h = pages.route.definitions.leaves[i]
+                if !h.is_zero() {
+                    assert pages.route.definitions.leaf_states[i] is .Pending
+                    std_leaf = h
+                    std_pending += 1
+                }
+            }
+            assert std_pending > 0
+
+            // 2. `prepare_genesis` + `swap_view`: local `objects` leaves are indexed,
+            //    `std_prefix`-only leaves stay `.Pending`, and both still read accurately.
+            let cuts = Cuts {}
+            initialize("/app", 7, "main", mut cuts)?
+            let s = recover_tip("/app")?
+            let g1 = open_fixture(key, 29)?
+            let app = k2_create(0, "main", [1u8], [.Bound(target)])
+            let .Ok(tip) = s.prepare_genesis(move g1, [app])? else { fail damaged() }
+            let lent = s.swap_view(Store.new(0, ""))
+            assert lent.pages.route.leaves_indexed
+            assert lent.pages.route.pending_leaves.len() == 0
+            let local_ready = 0u64
+            let prefix_pending = 0u64
+            for i in 0..lent.pages.route.definitions.leaves.len() {
+                let h = lent.pages.route.definitions.leaves[i]
+                if h.is_zero() { continue }
+                if lent.pages.objects.contains(h) {
+                    assert lent.pages.route.definitions.leaf_states[i] is .Ready { .. }
+                    local_ready += 1
+                } else {
+                    assert lent.pages.route.definitions.leaf_states[i] is .Pending
+                    prefix_pending += 1
+                }
+            }
+            assert local_ready > 0 && prefix_pending > 0
+            let .Some(std_body) = k2_fetch<blood_core.DefContent>(lent, tip.id(), member(target, .Form))? else { fail damaged() }
+            assert std_body.form == b"body"
+            let .Some(app_id) = k2_fetch<blood_core.DefId>(lent, tip.id(), candidate(named("main", "sample", "main")))? else { fail damaged() }
+            let .Some(app_body) = k2_fetch<blood_core.DefContent>(lent, tip.id(), member(app_id, .Form))? else { fail damaged() }
+            assert app_body.form == [1u8]
+            let _ = s.swap_view(move lent)
+
+            // 3. A damaged `std_prefix` leaf slot stays `.Pending` and still fails closed with its
+            //    exact address; shadowing it via `stage_at` restores reads through `leaf_range`.
+            let good_leaf = pages.bytes(std_leaf)?.to_vec()
+            let .Some(bad_idx) = std.mem.replace(mut pages.std_prefix, .None) else { fail damaged() }
+            let size = bad_idx.directory.slots.len() / STD_SLOT_BYTES
+            let slot = std_leaf.a % size
+            while blood_core.ContentDigest.load_le(bad_idx.directory.slots.view_of(), slot * STD_SLOT_BYTES) != .Some(std_leaf) {
+                slot = (slot + 1) % size
+            }
+            std.bytes.store_u64_le(mut bad_idx.directory.slots.items, slot * STD_SLOT_BYTES + STD_SLOT_CELL_OFFSET, (99u64 << STD_SLOT_PART_SHIFT) | 1u64)
+            pages.std_prefix = .Some(move bad_idx)
+            pages.route = PinRoute {}
+            forest_prepare_snapshot_with(mut pages, base, .ResidentLeaves)
+            assert pages.route.pending_leaves.len() == 0
+            let target_key = blood_core.packed(target)
+            assert try { let _ = pages.lookup(base.image.definitions, target_key)?; false } catch {
+                Demand { address, damaged, .. } => damaged && address == std_leaf
+            }
+            let _ = pages.stage_at(std_leaf, move good_leaf)
+            assert pages.lookup(base.image.definitions, target_key)? is .Some(_)
+
+            // 4. Attached `backing` (`ranges`) leaves are still indexed eagerly.
+            let fb = Forest.new()
+            let back_raw = blood_core.packed<Vec<Cell>>([Cell { key: b"bk".to_vec(), value: b"9" }])
+            let back_h = blood_core.blob_id(back_raw)
+            let back_len = back_raw.len()
+            let back_idx: Map<blood_core.ContentDigest, (u64, u64)> = Map.new()
+            back_idx.insert(back_h, (0, back_len))
+            fb.attach(move back_raw, move back_idx)
+            let back_top = stage_single_tree(mut fb, back_h, 0)
+            forest_prepare_snapshot_with(mut fb, snapshot_with_bindings(back_top), .ResidentLeaves)
+            assert fb.route.bindings.leaf_states[0] is .Ready { start: 0, count: 1 }
+            assert fb.lookup_at(back_top, b"bk", 0)? == .Some(b"9")
+        }
+    }
+}

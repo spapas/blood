@@ -1,5 +1,5 @@
-/// Regression tests verifying that POSIX raw process launchers defer `Stream.File` truncation
-/// until sibling stream, pipe, and spawn-action setup succeeds, matching `spawn_child`.
+/// Regression tests for POSIX process spawning: working-directory `EACCES` attribution and
+/// deferred `Stream.File` truncation in raw launchers until sibling setup succeeds.
 namespace std
 
 /// Sets the current process soft `RLIMIT_NOFILE` to `cur` while preserving `rlim_max`.
@@ -108,6 +108,33 @@ priv fn raw_stream_emfile_child(out_file: str, err_file: str) -> i32 {
     if !stdin_emfile { return 14 }
     if (provide { std.os.Libc } { probe_lowest_open_fd() ?? -1 }) != slot { return 15 }
     0
+}
+
+test "in_dir distinguishes non-executable program from non-searchable leaf directory" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let root = std.os.temp_dir("/tmp", "blood_in_dir_eacces")?
+        defer cleanup_dir_quiet(root)
+
+        let file_path = std.path.join(root, "plain.txt")
+        std.sys.write_text(file_path, "x")?
+        let file_cmd = std.sys.command(file_path)
+        std.sys.in_dir(mut file_cmd, root)
+        assert_in_dir_io_error(win_run_io_error(file_cmd), .Denied, file_path)
+
+        if std.os.current_euid() != .Some(0) {
+            let noexec_dir = std.path.join(root, "noexec")
+            std.os.mkdir_all(noexec_dir)?
+            let dfd = std.os.DirFd.open_dir_nofollow(noexec_dir)?
+            defer {
+                let _ = try std.os.fchmod(dfd.raw_fd(), 0o700)
+                std.os.DirFd.close_quiet(move dfd)
+            }
+            std.os.fchmod(dfd.raw_fd(), 0o600)?
+            let dir_err = win_run_io_error(in_dir_noop_cmd(noexec_dir))
+            assert_in_dir_io_error(dir_err, .Denied, noexec_dir)
+        }
+    }
 }
 
 test "raw launchers preserve Stream.File when a sibling open fails" {
@@ -260,4 +287,60 @@ test "raw launchers truncate on success, share one file, and accept /dev/null" {
         assert std.sys.ReadPipeChild.close(move rc_null)? == .Code { code: 0 }
     }
     assert io_test_fd_count()? == fds_before
+}
+
+/// Inheriting the parent environment (`cmd.env = .None`) keeps non-UTF-8 bytes verbatim across
+/// `Command`, `in_dir`, and `RawCommand`, and preserves non-UTF-8 keys in `envp` words.
+test "cmd.env = None preserves raw non-UTF-8 keys and values in inherited env" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    assert pid >= 0
+    if pid == 0 {
+        let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(15) }
+        let want_bad = b"\xff"
+        let want_home = b"/tmp/\xff"
+        let raw_key = b"BLOOD_TEST_KEY_\xfe"
+        let raw_kval = b"v\xff"
+        let want_kv = b"BLOOD_TEST_KEY_\xfe=v\xff"
+        let rc: i32 = provide { TreeProbeSys } {
+            let r1 = TreeProbeSys.setenv("BLOOD_TEST_NO_COLOR_FF", os_word(want_bad), 1)
+            let r2 = TreeProbeSys.setenv("BLOOD_TEST_HOME_FF", os_word(want_home), 1)
+            let r3 = TreeProbeSys.setenv(os_word(raw_key), os_word(raw_kval), 1)
+            if r1 != 0 || r2 != 0 || r3 != 0 { 11 } else { 0 }
+        }
+        if rc != 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(rc) } }
+        let saw_kv = false
+        let envp = provide { std.sys.ProcSys } { inherited_env_without_profile_stats() }
+        for entry in envp {
+            if std.bytes.eq(entry, want_kv) { saw_kv = true }
+        }
+        if !saw_kv { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(12) } }
+        let cwd_cmd = sh("printf '%s' \"$$BLOOD_TEST_NO_COLOR_FF\"")
+        std.sys.in_dir(mut cwd_cmd, "/")
+        let rc_batch = raw_cmd(["/bin/sh", "-c", "printf '%s' \"$$BLOOD_TEST_HOME_FF\""])
+        let code: i32 = try {
+            let (raw_out, cwd_out, batch_out) = provide { std.sys.SystemProcess } {
+                (
+                    std.sys.run_bytes(sh("printf '%s' \"$$BLOOD_TEST_HOME_FF\""), 64)?,
+                    std.sys.run_bytes(cwd_cmd, 64)?,
+                    std.sys.run_bytes_batch([rc_batch], 1)?,
+                )
+            }
+            if !(raw_out.status is .Code(0)) { 14 }
+            else if !std.bytes.eq(raw_out.stdout.view_of(), want_home) { 15 }
+            else if !(cwd_out.status is .Code(0)) { 16 }
+            else if !std.bytes.eq(cwd_out.stdout.view_of(), want_bad) { 17 }
+            else if batch_out.len() != 1 { 18 }
+            else if !(batch_out[0].status is .Code(0)) { 19 }
+            else if !std.bytes.eq(batch_out[0].stdout.view_of(), want_home) { 20 }
+            else { 0 }
+        } catch {
+            std.sys.IoError => 13,
+        }
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    }
+    let (reaped, status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+    assert reaped == pid
+    assert (status & 0x7f) == 0
+    assert ((status >> 8) & 0xff) == 0
 }

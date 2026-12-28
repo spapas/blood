@@ -143,7 +143,7 @@ priv fn fib_pingpong() -> compiler.BirModule {
 priv fn fib_round(m: compiler.BirModule, seed: u64) -> (u64, u64, u64, u64) fails { Trap, Gap } {
     let h = heap_new()
     let out = run(m, 0, [Val.Bits { bits: seed }], mut h, Budget { max_steps: 20000 })?
-    let fs = meta_record(out, h, 4)?
+    let fs = heap_record_fields(h, out, 4)?
     (eval_bits(fs[0].clone())?, eval_bits(fs[1].clone())?, eval_bits(fs[2].clone())?, eval_bits(fs[3].clone())?)
 }
 
@@ -1887,4 +1887,331 @@ test "tape_detach_rebuild reserves byte budget before cloning slots" {
     assert old_str_gap == "VM byte cap spent (200)"
     assert clk.bytes == 0
     assert heap_cell_count(h) == old_str_cells
+}
+
+test "fiber_park refuses Wake and WakeAll while const_stack is non-empty" {
+    let h = heap_new()
+    let cell = heap_put(mut h, .Record([.Bits(0)]))
+    let id = heap_id(cell)?
+    heap_expose_cell(mut h, id)?
+    let f = eval_frame_with([.Bits { bits: id.raw.to_u64() + 1 }], [], 0, 0)
+    let clk = t_clk()
+    let ops: Vec<compiler.ParkOp> = [compiler.ParkOp.WakeOne, compiler.ParkOp.WakeAll]
+    for op in ops {
+        clk.fiber_tid = 1
+        clk.const_stack = [0]
+        let gap = try {
+            let _ = fiber_park(op, 0, Option<u32>.None, f, h, clk)?
+            "no gap"
+        } catch {
+            Gap { what } => what
+            Trap { .. } => "unexpected trap"
+        }
+        assert gap == "op Park: cannot wake a fiber during const evaluation"
+        clk.fiber_tid = 0
+        assert fiber_park(op, 0, Option<u32>.None, f, h, clk)? is .Continue
+        clk.fiber_tid = 1
+        clk.const_stack = []
+        let next = fiber_park(op, 0, Option<u32>.None, f, h, clk)?
+        let .Fiber { act: .Wake { cell: woke, all: woke_all } } = next else { fail Gap { what: "expected wake" } }
+        assert woke == id.raw
+        assert woke_all == (op is .WakeAll)
+    }
+}
+
+test "tape_write_back appends draws, skips unchanged, rebuilds on mismatch, and rolls back" {
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 2)], [compiler.BirParam { name: "t", slot: 0, ty: 2, convention: .Inout }])])
+    m.types = [.Scalar(.U64), .Buf(0), .Struct(0)]
+    m.structs = [compiler.BirStructDef { def: 0, fields: [compiler.BirField { name: "draws", ty: 1 }, compiler.BirField { name: "at", ty: 0 }], field_ranges: [] }]
+    let h = heap_new()
+    let b0 = heap_put(mut h, .Buf([.Bits(10)]))
+    heap_set_cap(mut h, b0, 4)?
+    let rec = heap_put(mut h, .Record([b0, .Bits(1)]))
+    let f = eval_frame_with([], [rec], 0, 0)
+    let args: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByPlace { place: interp_root(0), convention: .Inout }]
+    let fib = Fibers {}
+    let clk = t_clk()
+    let t = std.tape.fresh(1)
+    t.draws = [10, 20]
+    t.at = 2
+    tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+    assert h.banks.len() == 1
+    assert clk.allocs == 0
+    assert heap_buf_len(h, heap_field(h, f.slots[0], 2, 0)?)? == 2
+    assert eval_bits(heap_buf_at(h, heap_field(h, f.slots[0], 2, 0)?, 1)?)? == 20
+    let d_id = heap_id(heap_field(h, f.slots[0], 2, 0)?)?.raw
+    tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+    assert heap_id(heap_field(h, f.slots[0], 2, 0)?)?.raw == d_id
+    assert h.banks.len() == 1
+    t.draws = [10, 20, 30]
+    let (cells0, blen0, olen0) = (h.cells.len(), h.banks[0].len(), h.olders[0].len())
+    let (bytes0, allocs0) = (clk.bytes, clk.allocs)
+    let slot0_id = heap_id(f.slots[0])?.raw
+    let .Some(ht0) = fib.harness_tape else {
+        std.test.fail_msg("expected harness_tape before rollback")
+        return
+    }
+    assert h.caps[0] == .Some(4)
+    let tip = heap_field(h, f.slots[0], 2, 0)?
+    for (init_cap, want_allocs) in [(4u64, 0u64), (2u64, 1u64)] {
+        // Measure heap_buf_push cost so bytes_max passes the bank mutation and fails in place_replace.
+        let hp = heap_new()
+        let bp = heap_put(mut hp, .Buf([.Bits(10), .Bits(20)]))
+        heap_set_cap(mut hp, bp, init_cap)?
+        let cp = t_clk()
+        let _ = heap_buf_push(mut hp, bp, .Bits(30), mut cp, f)?
+        assert hp.banks[0].len() == 3
+        assert cp.allocs == want_allocs
+        assert (hp.caps[0] == .Some(init_cap)) == (want_allocs == 0)
+        let limit = bytes0 + cp.bytes
+        heap_set_cap(mut h, tip, init_cap)?
+        clk.bytes_max = limit
+        let failed = try {
+            tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+            false
+        } catch {
+            Gap { what } => heap_is_byte_cap_gap(what, limit)
+            Trap { .. } => false
+        }
+        assert failed
+        assert h.banks[0].len() == blen0
+        assert h.olders[0].len() == olen0
+        assert h.caps[0] == .Some(init_cap)
+        assert h.cells.len() == cells0
+        assert clk.bytes == bytes0
+        assert clk.allocs == allocs0
+        assert heap_id(f.slots[0])?.raw == slot0_id
+        let .Some(ht1) = fib.harness_tape else {
+            std.test.fail_msg("expected harness_tape after rollback")
+            return
+        }
+        assert ht1.raw == ht0.raw
+    }
+    clk.bytes_max = NO_LIMIT
+    let m_bad = m.clone()
+    m_bad.structs[0].fields.push(compiler.BirField { name: "bad", ty: 0 })
+    tape_write_back(m_bad, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+    assert h.banks[0].len() == blen0
+    assert h.cells.len() == cells0
+    assert clk.bytes == bytes0
+    t.draws = [99, 20, 30]
+    tape_write_back(m, 0, args, .Some(t), mut fib, mut f, mut h, mut clk)?
+    assert h.banks.len() == 2
+    assert heap_buf_len(h, heap_field(h, f.slots[0], 2, 0)?)? == 3
+    assert eval_bits(heap_buf_at(h, heap_field(h, f.slots[0], 2, 0)?, 0)?)? == 99
+}
+
+test "fiber_finish clears same-step GC stamp" {
+    let m = compiler.empty_module()
+    let clk = t_clk()
+    clk.steps = 5
+    let h = heap_new()
+    h.gc.mode = .On
+    h.gc.last_step = 5
+    let fib = fib_rows([.Ready, .Ready])
+    fiber_finish(m, mut fib, eval_frame_with([], [], 0, 0), mut h, mut clk)?
+    assert h.gc.last_step == NO_LIMIT
+    h.gc.last_step = 4
+    fib.cur = 1
+    fiber_finish(m, mut fib, eval_frame_with([], [], 0, 0), mut h, mut clk)?
+    assert h.gc.last_step == 4
+}
+
+test "tape_pick honors op precedence when Fibers tape indices overlap" {
+    let m = compiler.empty_module()
+    let h = heap_new()
+    let tv = heap_put(mut h, .Record([]))
+    let id = heap_id(tv)?
+    let fib1 = Fibers { pick: .Some(0), uint_span: .Some(0), harness_tape: .Some(id) }
+    let cap1 = TraceCapture { tape: .Some(std.tape.fresh(1)) }
+    let r1 = tape_pick(m, h, mut fib1, 0, [tv.clone(), .Bits(5)], mut cap1)?
+    let .Some(v1) = r1 else { fail Gap { what: "expected pick" } }
+    assert v1 < 5
+    assert cap1.tape is .Some
+    let fib2 = Fibers { uint_span: .Some(0), int_span: .Some(0), harness_tape: .Some(id) }
+    let cap2 = TraceCapture { tape: .Some(std.tape.fresh(1)) }
+    let r2 = tape_pick(m, h, mut fib2, 0, [tv, .Bits(0), .Bits(std.u64.MAX)], mut cap2)?
+    assert r2 is .Some
+    assert cap2.tape is .Some
+}
+
+test "tape_write_back bills nested default cells and pre-checks rebuild reserve" {
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 2)], [compiler.BirParam { name: "t", slot: 0, ty: 2, convention: .Inout }])])
+    m.types = [.Scalar(.U64), .Buf(0), .Struct { def: 0 }, .Struct { def: 1 }, .Struct { def: 2 }, .Enum { def: 3 }, .Tuple { items: [0, 0] }]
+    m.structs = [
+        compiler.BirStructDef { def: 0, fields: [compiler.BirField { name: "draws", ty: 1 }, compiler.BirField { name: "at", ty: 0 }, compiler.BirField { name: "rng", ty: 3 }, compiler.BirField { name: "bad", ty: 5 }], field_ranges: [] },
+        compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: "state", ty: 0 }, compiler.BirField { name: "extra", ty: 1 }], field_ranges: [] },
+        compiler.BirStructDef { def: 2, fields: [compiler.BirField { name: "at", ty: 0 }, compiler.BirField { name: "width", ty: 0 }, compiler.BirField { name: "pad", ty: 6 }], field_ranges: [] },
+    ]
+    m.enums = [compiler.BirEnumDef { def: 3, variants: [
+        compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "value", ty: 4 }], field_ranges: [] },
+    ], group: [] }]
+    let h = heap_new()
+    let b0 = heap_put(mut h, .Buf([.Bits(10)]))
+    let rec = heap_put(mut h, .Record([b0, .Bits(1), .Unit, .Unit]))
+    let f = eval_frame_with([], [rec], 0, 0)
+    let args: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByPlace { place: interp_root(0), convention: .Inout }]
+    let fib = Fibers {}
+    let clk = t_clk()
+    let t = std.tape.fresh(1)
+    t.draws = [10]
+    t.bad = .Some(std.tape.Drift { at: 0, width: 2 })
+    clk.rt.program = true
+    clk.bytes_max = 10_000
+    let _g = heap_gc_enter(mut h, clk, heap_mark(h))
+    let (cells0, banks0, cb0, bb0) = (h.cells.len(), h.banks.len(), h.gc.cell_billed.len(), h.gc.bank_billed.len())
+    let bytes0 = clk.bytes
+    clk.bytes_max = bytes0 + EMPTY_BUF_BYTES - 1
+    let gap = try {
+        tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+        ""
+    } catch { Gap { what } => what, Trap { .. } => "trap" }
+    assert gap == heap_byte_cap_msg(clk.bytes_max)
+    assert h.cells.len() == cells0
+    assert h.banks.len() == banks0
+    assert h.gc.cell_billed.len() == cb0
+    assert h.gc.bank_billed.len() == bb0
+    assert clk.bytes == bytes0
+    clk.bytes_max = NO_LIMIT
+    let m_bad = m.clone()
+    m_bad.structs[0].fields[3].ty = 0
+    tape_write_back(m_bad, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+    assert h.cells.len() == cells0
+    assert h.banks.len() == banks0
+    assert h.gc.bank_billed.len() == bb0
+    assert clk.bytes == bytes0
+    tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+    assert h.banks.len() == banks0 + 1
+    assert h.gc.bank_billed[banks0] == EMPTY_BUF_BYTES
+    let bad_val = heap_field(h, f.slots[0], 4, 3)?
+    let dr_val = heap_enum_field(h, bad_val, 1, 0)?
+    let pad_id = heap_id(heap_field(h, dr_val, 3, 2)?)?
+    assert h.gc.cell_billed[pad_id.raw.to_u64()] == heap_cell_bytes(2)
+    let sum: u64 = 0
+    for i in cells0..h.cells.len() { sum += h.gc.cell_billed[i] }
+    for i in banks0..h.banks.len() { sum += h.gc.bank_billed[i] }
+    assert clk.bytes - bytes0 == sum
+    assert clk.bytes - bytes0 >= EMPTY_BUF_BYTES + heap_cell_bytes(2)
+    t.bad = .None
+    t.draws = Vec.filled(512, 99u64)
+    let c1 = h.cells.len()
+    let c_low = t_clk()
+    c_low.bytes_max = 16
+    let opt: Option<std.Tape> = .Some(t)
+    let hb1 = std.perf.heap_bytes()
+    let gap2 = try {
+        tape_write_back(m, 0, args, opt, mut fib, mut f, mut h, mut c_low)?
+        ""
+    } catch { Gap { what } => what, Trap { .. } => "trap" }
+    let hb2 = std.perf.heap_bytes()
+    assert gap2 == heap_byte_cap_msg(16)
+    assert hb2 - hb1 < 1_024
+    assert h.cells.len() == c1
+    assert c_low.bytes == 0
+}
+
+test "tape_write_back caches synced draws prefix and invalidates on alias, rollback, and GC" {
+    let m = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], [0], [interp_slot(0, 2)], [compiler.BirParam { name: "t", slot: 0, ty: 2, convention: .Inout }])])
+    m.types = [.Scalar(.U64), .Buf(0), .Struct { def: 0 }]
+    m.structs = [compiler.BirStructDef { def: 0, fields: [compiler.BirField { name: "draws", ty: 1 }, compiler.BirField { name: "at", ty: 0 }], field_ranges: [] }]
+    let h = heap_new()
+    let b0 = heap_put(mut h, .Buf([.Bits(10)]))
+    heap_set_cap(mut h, b0, 4)?
+    let rec = heap_put(mut h, .Record([b0, .Bits(1)]))
+    let f = eval_frame_with([], [rec], 0, 0)
+    let args: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByPlace { place: interp_root(0), convention: .Inout }]
+    let fib = Fibers {}
+    let clk = t_clk()
+    let t0 = std.tape.fresh(1)
+    t0.draws = [10]
+    t0.at = 1
+    tape_write_back(m, 0, args, .Some(t0), mut fib, mut f, mut h, mut clk)?
+    assert fib.draws_sync is .None
+    fib.pick = .Some(0)
+    fib.harness_tape = .Some(heap_id(f.slots[0])?)
+    let cap = TraceCapture { tape: .Some(std.tape.fresh(1)) }
+    let _ = tape_pick(m, h, mut fib, 0, [f.slots[0].clone(), .Bits(100)], mut cap)?
+    assert fib.draws_sync is .Some(.Seed { .. })
+    tape_write_back(m, 0, args, cap.tape.clone(), mut fib, mut f, mut h, mut clk)?
+    assert fib.draws_sync is .Some(.Synced { .. })
+    let _ = tape_pick(m, h, mut fib, 0, [f.slots[0].clone(), .Bits(100)], mut cap)?
+    assert fib.draws_sync is .Some(.Armed { .. })
+    let armed_bank = if fib.draws_sync is .Some(.Armed { bank, .. }) { bank } else { fail Gap { what: "expected armed draws sync" } }
+    let bk = armed_bank.raw.to_u64()
+    let saved = h.banks[bk][0].clone()
+    let cur2 = if cap.tape is .Some(tc) { tc.draws.clone() } else { fail Gap { what: "expected tape" } }
+    h.banks[bk][0] = .Bits(777)
+    let rec_id2 = heap_id(f.slots[0])?
+    assert tape_draws_reuse(h, rec_id2, 0, .Bare, cur2, fib.draws_sync) is .Append { .. }
+    h.banks[bk][0] = saved
+    tape_write_back(m, 0, args, cap.tape.clone(), mut fib, mut f, mut h, mut clk)?
+    assert fib.draws_sync is .Some(.Synced { .. })
+    let _ = tape_pick(m, h, mut fib, 0, [f.slots[0].clone(), .Bits(100)], mut cap)?
+    assert fib.draws_sync is .Some(.Armed { .. })
+    let bank3 = if fib.draws_sync is .Some(.Armed { bank, .. }) { bank } else { fail Gap { what: "expected armed draws sync" } }
+    let bk3 = bank3.raw.to_u64()
+    let ep0 = h.layout_epoch
+    heap_rollback(mut h, heap_mark(h))
+    assert h.layout_epoch == ep0 + 1
+    let saved3 = h.banks[bk3][0].clone()
+    h.banks[bk3][0] = .Bits(777)
+    let cur3 = if cap.tape is .Some(tc) { tc.draws.clone() } else { fail Gap { what: "expected tape" } }
+    let rec_id3 = heap_id(f.slots[0])?
+    assert tape_draws_reuse(h, rec_id3, 0, .Bare, cur3, fib.draws_sync) is .Rebuild
+    h.banks[bk3][0] = saved3
+    tape_write_back(m, 0, args, cap.tape.clone(), mut fib, mut f, mut h, mut clk)?
+    assert fib.draws_sync is .None
+    let _ = tape_pick(m, h, mut fib, 0, [f.slots[0].clone(), .Bits(100)], mut cap)?
+    assert fib.draws_sync is .Some(.Seed { .. })
+    let gy = heap_field(h, f.slots[0], 2, 0)?
+    let gy_id = heap_id(gy)?
+    let gy_bank = if h.cells[gy_id.raw.to_u64()] is .Prefix { bank, .. } { bank } else { fail Gap { what: "expected draws prefix" } }
+    let gbk = gy_bank.raw.to_u64()
+    h.banks[gbk][0] = .Bits(999)
+    tape_write_back(m, 0, args, cap.tape.clone(), mut fib, mut f, mut h, mut clk)?
+    assert fib.draws_sync is .Some(.Synced { .. })
+    let draws_val = heap_field(h, f.slots[0], 2, 0)?
+    let draws_id = heap_id(draws_val)?
+    let cur_bank = if h.cells[draws_id.raw.to_u64()] is .Prefix { bank, .. } { bank } else { fail Gap { what: "expected draws prefix" } }
+    let wv = heap_share_slice(mut h, draws_val, mut clk, f)?
+    assert heap_bank_is_aliased(h, cur_bank)
+    let _ = heap_buf_set(mut h, wv, 0, .Bits(888), .NoAlloc, mut clk, f)?
+    let _ = tape_pick(m, h, mut fib, 0, [f.slots[0].clone(), .Bits(100)], mut cap)?
+    assert fib.draws_sync is .Some(.Seed { .. })
+    tape_write_back(m, 0, args, cap.tape.clone(), mut fib, mut f, mut h, mut clk)?
+    let gdraws = heap_field(h, f.slots[0], 2, 0)?
+    let cap_draws = if cap.tape is .Some(tc) { tc.draws.clone() } else { fail Gap { what: "expected tape" } }
+    assert eval_bits(heap_buf_at(h, gdraws, 0)?)? == cap_draws[0]
+    assert eval_bits(heap_buf_at(h, gdraws, 0)?)? != 888
+    assert fib.draws_sync is .Some(.Synced { .. })
+    let synced_bank = if fib.draws_sync is .Some(.Synced { bank, .. }) { bank } else { fail Gap { what: "expected synced draws" } }
+    assert !heap_bank_is_aliased(h, synced_bank)
+    let hg = heap_new()
+    let cg = t_clk()
+    cg.rt.program = true
+    cg.bytes_max = 1_000_000
+    let _gg = heap_gc_enter(mut hg, cg, heap_mark(hg))
+    let fg = eval_frame_with([], [.Unit, .Unit], 0, 0)
+    let _dead = heap_own(mut hg, move .Buf([.Bits(1)]), mut cg, fg)?
+    let live_a = heap_own(mut hg, move .Buf([.Bits(2)]), mut cg, fg)?
+    let _wa = heap_share_slice(mut hg, live_a, mut cg, fg)?
+    let live_u = heap_own(mut hg, move .Buf([.Bits(3)]), mut cg, fg)?
+    fg.slots[0] = live_a
+    fg.slots[1] = live_u
+    let fibg = Fibers {}
+    fibg.draws_sync = .Some(.Seed { next_len: 1, epoch: hg.layout_epoch })
+    let epg = hg.layout_epoch
+    let stack_g: Vec<EvalResume> = []
+    heap_gc_collect(mut hg, mut cg, mut fg, mut stack_g, mut fibg)
+    assert fibg.draws_sync is .None
+    assert hg.layout_epoch == epg + 1
+    let a_id = heap_id(fg.slots[0])?
+    let ba = if hg.cells[a_id.raw.to_u64()] is .Prefix { bank, .. } { bank } else { fail Gap { what: "expected aliased bank" } }
+    let u_id = heap_id(fg.slots[1])?
+    let bu = if hg.cells[u_id.raw.to_u64()] is .Prefix { bank, .. } { bank } else { fail Gap { what: "expected unaliased bank" } }
+    assert ba.raw == 0
+    assert bu.raw == 1
+    assert heap_bank_is_aliased(hg, ba)
+    assert !heap_bank_is_aliased(hg, bu)
 }

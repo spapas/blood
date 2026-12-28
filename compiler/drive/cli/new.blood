@@ -28,13 +28,6 @@ priv struct NewOkJson {
     priv files: Vec<str>
 }
 
-@derive(std.Json)
-priv struct NewErrJson {
-    priv ok: bool
-    priv error: str
-    priv message: str
-}
-
 priv fn new_is_invalid_win_char(b: u8) -> bool {
     b < ' ' || b == '<' || b == '>' || b == ':' || b == '"' || b == '|' || b == '?' || b == '*'
 }
@@ -219,22 +212,10 @@ priv fn new_needs_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> bool
 
 priv fn new_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> str {
     if !new_needs_shell_quote_in(flavor, path) { return path.clone() }
-    let bs: [u8] = path
-    let out = std.bytes.Bytes.with_capacity(bs.len() + 4u64)
-    out.push_byte('\'')
-    for i in 0..bs.len() {
-        let b = bs[i]
-        if b == '\'' {
-            match flavor {
-                std.path.PathFlavor.Posix => out.push_str("'\\''")
-                std.path.PathFlavor.Windows => out.push_str("''")
-            }
-        } else {
-            out.push_byte(b)
-        }
+    match flavor {
+        .Posix => std.os.shell_quote(path)
+        .Windows => blood.drive_core.ps_single_quote(path)
     }
-    out.push_byte('\'')
-    try { out.to_str()? } catch { std.Malformed { .. } => "'$path'" }
 }
 
 priv fn new_cd_line(path: str, flavor: std.path.PathFlavor) -> Option<str> {
@@ -424,12 +405,8 @@ priv fn new_check_target(flavor: std.path.PathFlavor, path: str, kind: NewKind) 
             if k != std.sys.FileKind.Dir {
                 fail NewError.NotADir { path: path.clone() }
             }
-            new_check_absent(std.path.join_in(flavor, path, "package.blood"))?
-            new_check_absent(std.path.join_in(flavor, path, "workspace.blood"))?
-            match kind {
-                NewKind.Bin => new_check_absent(std.path.join_in(flavor, path, "main.blood"))?
-                NewKind.Lib => new_check_absent(std.path.join_in(flavor, path, "lib.blood"))?
-                NewKind.Workspace => ()
+            for leaf in new_conflict_leaves(kind) {
+                new_check_absent(std.path.join_in(flavor, path, leaf))?
             }
             new_check_absent(std.path.join_in(flavor, path, ".gitignore"))?
             new_check_absent(std.path.join_in(flavor, path, ".gitattributes"))?
@@ -644,7 +621,7 @@ priv fn new_write_entries_pinned(dir_fd: std.os.DirFd, flavor: std.path.PathFlav
         } catch {
             std.os.Errno { code } => Option<i32>.Some(code)
         }
-        pinned.push(NewPinnedFile { leaf: move leaf, file_id: st.file_id(), fd: move fd })
+        pinned.push(NewPinnedFile { leaf: leaf.clone(), file_id: st.file_id(), fd: move fd })
         if write_err is Option.Some(code) {
             let _ = new_rollback_pinned(dir_fd, move pinned)
             fail new_errno_error(full, code)
@@ -957,26 +934,42 @@ pub fn scaffold_package_in(flavor: std.path.PathFlavor, path: str, explicit_name
     }
 }
 
-/// Re-checks the opposite manifest leaf inside the pinned directory after opening it, closing the
-/// TOCTOU window between [new_check_target] and scaffold writes.
-priv fn new_check_conflict_at(dir_fd: std.os.DirFd, flavor: std.path.PathFlavor, path: str, kind: NewKind) -> () needs { std.os.Libc } fails { NewError } {
-    let opposite: str = match kind {
-        NewKind.Workspace => "package.blood"
-        NewKind.Bin | NewKind.Lib => "workspace.blood"
-    }
-    let full = std.path.join_in(flavor, path, opposite)
-    let present: bool = try {
-        let _ = dir_fd.fstatat(opposite, std.os.AT_SYMLINK_NOFOLLOW)?
-        true
-    } catch {
-        std.os.Errno { code } => if code == std.os.ENOENT {
-            false
-        } else {
-            fail new_errno_error(full, code)
+/// Manifest and entry leaf names (under both accepted extensions) that must be absent before
+/// scaffolding `kind`, shared by [new_check_target] and [new_check_conflict_at].
+priv fn new_conflict_leaves(kind: NewKind) -> Vec<str> {
+    let out: Vec<str> = []
+    for ext in blood.host.BLOOD_SOURCE_EXTS {
+        out.push("package${ext}")
+        out.push("workspace${ext}")
+        match kind {
+            NewKind.Bin => out.push("main${ext}")
+            NewKind.Lib => out.push("lib${ext}")
+            NewKind.Workspace => ()
         }
     }
-    if present {
-        fail NewError.AlreadyExists { path: full }
+    out
+}
+
+/// Re-checks conflicting manifest and entry leaves (including U+1FA78 aliases) not already in
+/// `entries` inside the pinned directory; `entries` are created exclusively with `O_EXCL` by
+/// [new_write_entries_pinned].
+priv fn new_check_conflict_at(dir_fd: std.os.DirFd, flavor: std.path.PathFlavor, path: str, kind: NewKind, entries: Vec<(str, str)>) -> () needs { std.os.Libc } fails { NewError } {
+    for leaf in new_conflict_leaves(kind) {
+        if (for (name, _) in entries { if name == leaf { break true } } else { false }) { continue }
+        let full = std.path.join_in(flavor, path, leaf)
+        let present: bool = try {
+            let _ = dir_fd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT {
+                false
+            } else {
+                fail new_errno_error(full, code)
+            }
+        }
+        if present {
+            fail NewError.AlreadyExists { path: full }
+        }
     }
 }
 
@@ -1000,7 +993,7 @@ priv fn scaffold_package_posix(flavor: std.path.PathFlavor, path: str, explicit_
         }
     }
     let prepared: Result<Vec<str>, NewError> = try {
-        new_check_conflict_at(dir_fd, flavor, path, kind)?
+        new_check_conflict_at(dir_fd, flavor, path, kind, entries)?
         Result<Vec<str>, NewError>.Ok(new_write_entries_pinned(dir_fd, flavor, path, entries)?)
     } catch {
         e => Result<Vec<str>, NewError>.Err(e)
@@ -1100,7 +1093,7 @@ pub fn exec_new(path: str, name: Option<str>, kind: NewKind, fmt: blood.diag.Ren
             let (code_name, message) = new_error_parts(error, path, name)
             match fmt {
                 blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered.with_code("error: $message\n", exit)
-                blood.diag.RenderFormat.Json => blood.diag.Rendered.json(NewErrJson {
+                blood.diag.RenderFormat.Json => blood.diag.Rendered.json(blood.diag.ErrorJson {
                     ok: false,
                     error: code_name,
                     message,

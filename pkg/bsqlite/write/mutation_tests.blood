@@ -414,7 +414,7 @@ test "mutation P07 accepted integral REAL disables only its column even when num
         let table = TableId { raw: 0 }
         let set = IndexSet.Selected(cat.tables[0].secondaries.view_of())
         assert check_change(mut s.pager, cat, table, set, s.facts, edit, .Abort, mut s.work)? is .Apply
-        apply_change(mut s.pager, cat, table, set, mut s.facts, move edit, mut s.work, mut s.tree)?
+        apply_checked(mut s.pager, cat, table, set, mut s.facts, edit, mut s.work, mut s.tree)?
         assert mt_bound(s, 1, 1) is .None && mt_bound(s, 2, 9) == .Some(1)
         reset_work(mut s.pager.work, mut s.work)
         let out = Output.memory()
@@ -1492,7 +1492,7 @@ test "mutation indexed range empty, INT64 bounds and mixed storage classes" {
                     let after = WriteRow { id: rid, vals: [.Int(rid), .Real(rv), .Text([])] }
                     let edit = RowChange.Update(move before, move after)
                     assert check_change(mut s.pager, cat, ti, set, s.facts, edit, .Abort, mut s.work)? is .Apply
-                    apply_change(mut s.pager, cat, ti, set, mut s.facts, move edit, mut s.work, mut s.tree)?
+                    apply_checked(mut s.pager, cat, ti, set, mut s.facts, edit, mut s.work, mut s.tree)?
                     reset_work(mut s.pager.work, mut s.work)
                 }
             }
@@ -1784,7 +1784,7 @@ test "mutation indexed range handles writer-admitted numeric TEXT, primary narro
                 let after = WriteRow { id: 3, vals: [.Int(3), .Text([49, 50]), .Text([])] }
                 let edit = RowChange.Update(move before, move after)
                 assert check_change(mut s.pager, cat, ti, set, s.facts, edit, .Abort, mut s.work)? is .Apply
-                apply_change(mut s.pager, cat, ti, set, mut s.facts, move edit, mut s.work, mut s.tree)?
+                apply_checked(mut s.pager, cat, ti, set, mut s.facts, edit, mut s.work, mut s.tree)?
                 reset_work(mut s.pager.work, mut s.work)
             }
             commit_session(mut s)?
@@ -1865,7 +1865,7 @@ priv fn mt_insert_raw(dir: str, table: str, move row: WriteRow) needs { std.sys.
         let set = IndexSet.Selected(cat.tables[ti.raw].secondaries.view_of())
         let edit = RowChange.Insert(move row)
         assert check_change(mut s.pager, cat, ti, set, s.facts, edit, .Abort, mut s.work)? is .Apply
-        apply_change(mut s.pager, cat, ti, set, mut s.facts, move edit, mut s.work, mut s.tree)?
+        apply_checked(mut s.pager, cat, ti, set, mut s.facts, edit, mut s.work, mut s.tree)?
         reset_work(mut s.pager.work, mut s.work)
     }
     commit_session(mut s)?
@@ -2997,6 +2997,7 @@ test "multi-table DML keeps single-row writes in .Delta and matches full admitte
             let b = fresh.committed[ci]
             assert a.table == b.table && a.column.raw == b.column.raw
             match (a.state, b.state) {
+                (.Zero, .Zero) => (),
                 (.Ready(ca), .Ready(cb)) => {
                     assert ca.len() == CLASS_BUCKETS && cb.len() == CLASS_BUCKETS
                     for slot in 0u64..CLASS_BUCKETS { assert ca[slot] == cb[slot] }
@@ -3291,7 +3292,7 @@ test "multi-column expression defaults enforce MAX_BUFFERED_RECORD across INSERT
     }
 }
 
-test "short physical rows missing an expression-default column fail closed with Unsupported" {
+test "short physical rows missing an expression-default column match SQLite NULL vs Unsupported" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("mt-1903-short")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -3301,24 +3302,54 @@ test "short physical rows missing an expression-default column fail closed with 
         {
             let db = Database.open_rw(path)?
             defer Database.close(move db)
-            let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY); INSERT INTO s VALUES (1); ALTER TABLE s ADD COLUMN x INT DEFAULT (55555)")?
+            let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY); INSERT INTO s VALUES (1); ALTER TABLE s ADD COLUMN x INT DEFAULT (55555555555555)")?
         }
 
-        let raw = std.sys.Fs.read(path)?
-        assert patch_exact_bytes(mut raw, b"DEFAULT (55555)", b"DEFAULT (1 + 2)")
+        // Non-constant expression defaults read as NULL on short rows (matching SQLite 3.55.0).
+        let base = std.sys.Fs.read(path)?
+        let raw = base.clone()
+        assert patch_exact_bytes(mut raw, b"DEFAULT (55555555555555)", b"DEFAULT (1 + 2         )")
         std.sys.Fs.write(path, raw)?
-
-        // Read-only queries on the short row must fail Unsupported, never fabricate NULL.
         {
             let ro = Database.open(path)?
             defer Database.close(move ro)
-            assert (try ro.query("SELECT x FROM s")) is .Err(.Unsupported)
-            assert (try ro.query("SELECT id, x FROM s ORDER BY x LIMIT 1")) is .Err(.Unsupported)
+            let r1 = ro.query("SELECT x FROM s")?
+            assert r1.rows.len() == 1
+            assert r1.rows[0].vals[0] is .Null
+            let r2 = ro.query("SELECT id, x FROM s ORDER BY x LIMIT 1")?
+            assert r2.rows.len() == 1
+            assert r2.rows[0].vals[0] is .Int(1)
+            assert r2.rows[0].vals[1] is .Null
         }
-        // Full writer admission rejects the short row missing an expression-default column.
+        // Full writer admission still rejects the short row missing an expression-default column.
         match (try Database.open_rw(path)) {
             .Ok(db) => { Database.close(move db); assert false }
             .Err(e) => assert e is .Unsupported,
+        }
+
+        // Unfolded constants, SQLite parse-time folds, and BOM-prefixed constants still fail Unsupported.
+        let const_cases: [(str, [u8]); 5] = [
+            ("cast", b"DEFAULT (CAST(5 AS INT))"),
+            ("isnull", b"DEFAULT (1 IS NOT NULL )"),
+            ("notin", b"DEFAULT (1 NOT IN ()   )"),
+            ("and0", b"DEFAULT (1 AND 0       )"),
+            ("bom", b"DEFAULT (+ \xef\xbb\xbf(5)      )"),
+        ]
+        for (tag, repl) in const_cases {
+            let cp = "$dir/short-$tag.db"
+            let cr = base.clone()
+            assert patch_exact_bytes(mut cr, b"DEFAULT (55555555555555)", repl)
+            std.sys.Fs.write(cp, cr)?
+            {
+                let ro = Database.open(cp)?
+                defer Database.close(move ro)
+                assert (try ro.query("SELECT x FROM s")) is .Err(.Unsupported)
+                assert (try ro.query("SELECT id, x FROM s ORDER BY x LIMIT 1")) is .Err(.Unsupported)
+            }
+            match (try Database.open_rw(cp)) {
+                .Ok(db) => { Database.close(move db); assert false }
+                .Err(e) => assert e is .Unsupported,
+            }
         }
     }
 }

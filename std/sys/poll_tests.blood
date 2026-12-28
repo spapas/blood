@@ -1290,6 +1290,94 @@ test "system poll modify with unchanged token and InterestFlag.Edge rearms alrea
     }
 }
 
+/// Returns whether `Poll.register` rejects `fd` with `IoKind.Exists`.
+priv fn poll_register_is_exists(
+    mut p: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register(mut p, fd, token, interest)) is .Err(e) && e.kind == .Exists
+}
+
+test "duplicate Poll.register fails with Exists without rearming or dropping edge events" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys, std.r#test.TrapChild } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let ends = poll_test_make_ready_pipe()?
+        defer poll_test_close_pipe(ends)
+        let tok_r = std.sys.Token { raw: 0 }
+        let tok_w = std.sys.Token { raw: 43 }
+        let tok_r2 = std.sys.Token { raw: 44 }
+        let tok_dup = std.sys.Token { raw: 99 }
+        let r_level = std.sys.Interest.of(.Readable)
+        let r_edge = r_level.with(.Edge)
+        let w_edge = std.sys.Interest.of(.Writable).with(.Edge)
+        let rw_edge = r_edge.with(.Writable)
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // Pending read edge survives a failed duplicate; delivered edge stays quiet until new data.
+        std.sys.Poll.register(mut p, ends.read_fd, tok_r, r_edge)?
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r
+        assert out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        let sink = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(ends.read_fd, mut sink, 1)? == 1
+        assert PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 2 }, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+
+        // Write edge and sentinel migrations across W/RW/R, token change, and edge/level.
+        std.sys.Poll.register(mut p, ends.write_fd, tok_w, w_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_w
+        assert out[0].writable
+        assert poll_register_is_exists(mut p, ends.write_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        let steps = [
+            (ends.write_fd, tok_w, rw_edge),
+            (ends.write_fd, tok_w, w_edge),
+            (ends.read_fd, tok_r2, r_edge),
+            (ends.read_fd, tok_r2, rw_edge),
+            (ends.read_fd, tok_r2, r_level),
+            (ends.read_fd, tok_r2, r_edge),
+        ]
+        for (fd, tok, next) in steps {
+            std.sys.Poll.modify(mut p, fd, tok, next)?
+            let n = std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))?
+            let saw = false
+            for i in 0..n {
+                let ready = if fd == ends.read_fd { out[i].readable } else { out[i].writable }
+                if out[i].token == tok && ready { saw = true }
+            }
+            assert saw
+            let want_after: u64 = if next.contains(.Edge) { 0 } else { 1 }
+            if next.contains(.Edge) { assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0 }
+            assert poll_register_is_exists(mut p, fd, tok_dup, r_edge)
+            assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == want_after
+        }
+
+        // Deregister and dup2 replacement (without deregister) both allow fresh registration.
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+        std.sys.Poll.deregister(mut p, ends.read_fd)?
+        std.sys.Poll.register(mut p, ends.read_fd, tok_r, r_edge)?
+        let fresh = poll_test_make_ready_pipe()?
+        defer poll_test_close_pipe(fresh)
+        let _ = std.r#test.TrapChild.dup2(fresh.read_fd, ends.read_fd)?
+        std.sys.Poll.register(mut p, ends.read_fd, tok_dup, r_edge)?
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_r, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_dup
+        assert out[0].readable
+    }
+}
+
 /// Which `Tasks` provider [[poll_cancel_round]] cancels through.
 @derive(Copy) priv enum PollCancelVia { Native, Det }
 
@@ -1979,6 +2067,121 @@ test "system poll drains 128 ready pipe descriptors in one Linux epoll batch" {
     }
 }
 
+test "Linux epoll_batch stays compact, reuses one box, restores on error, and frees on close" {
+    let opt_sz = std.mem.size_of<Option<std.Box<std.os.EpollEvents512>>>()
+    let box_sz = std.mem.size_of<std.Box<std.os.EpollEvents512>>()
+    assert opt_sz == std.mem.size_of<Option<std.Box<u64>>>() && opt_sz <= 32u64
+    if box_sz == 8u64 { assert opt_sz == 8u64 }
+    if !std.os.linux() { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let a = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let b = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        assert PollTestPipeSys.pipe(mut a)? == 0
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(a.read_fd)
+            let _ = try PollTestPipeSys.pipe_close(a.write_fd)
+        }
+        assert PollTestPipeSys.pipe(mut b)? == 0
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(b.read_fd)
+            let _ = try PollTestPipeSys.pipe_close(b.write_fd)
+        }
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        assert p.epoll_batch is .Some(_)
+        let rd = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut p, a.read_fd, std.sys.Token { raw: 11 }, rd)?
+        std.sys.Poll.register(mut p, b.read_fd, std.sys.Token { raw: 22 }, rd)?
+        let one = PollTestByte { byte: 7 }
+        assert PollTestPipeSys.pipe_write(a.write_fd, one, 1)? == 1
+        assert PollTestPipeSys.pipe_write(b.write_fd, one, 1)? == 1
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let allocs = std.perf.heap_allocs()
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 2
+        assert p.epoll_batch is .Some(_)
+        let sink = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(a.read_fd, mut sink, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+        assert out[0].token.raw == 22 && out[0].readable && !out[0].hangup && !out[0].error
+        assert PollTestPipeSys.pipe_read(b.read_fd, mut sink, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert p.epoll_batch is .Some(_) && std.perf.heap_allocs() == allocs
+        std.sys.Poll.close(mut p)?
+        assert p.epoll_batch is .None
+
+        // A struct-literal poller allocates lazily and restores its batch when epoll fails.
+        let layout = std.os.epoll_layout(std.os.host_cpu())
+        let bad = std.sys.Poller {
+            fd: 999999,
+            shape: std.sys.EpollShape {
+                stride: layout.stride.to_u8(),
+                data_word: layout.data_at.to_u8(),
+            },
+            regs: [],
+            waits: 0,
+            last_timeout: .None,
+        }
+        assert bad.epoll_batch is .None
+        let failed = try {
+            let _ = std.sys.Poll.wait(mut bad, mut out, .Some(0))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed && bad.epoll_batch is .Some(_)
+    }
+}
+
+test "wake_cell_may_suppress turns true on poll_cancel_wake and stays sticky after drain" {
+    let cap = 2_147_483_647_000_000u64
+    assert !wake_cell_may_suppress(0u64)
+    assert poll_unscoped_mode(0u64, .None) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(1u64)) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(cap)) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(cap + 1u64)) is .Plain
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Poll.Live } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let w = p.waker(std.sys.WAKE_TOKEN)?
+        defer w.release()
+        let is_win = std.os.target() is .Windows
+        assert wake_cell_may_suppress(p.wake_cell) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .None) is .Unscoped) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .Some(cap)) is .Unscoped) == is_win
+        assert poll_unscoped_mode(p.wake_cell, .Some(cap + 1u64)) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(4_000_000_000_000_000u64)) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(std.u64.MAX)) is .Unscoped
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == std.sys.WAKE_TOKEN
+        assert wake_cell_may_suppress(p.wake_cell) == is_win
+        std.rt.poll_cancel_wake(p.wake_cell)
+        assert wake_cell_may_suppress(p.wake_cell)
+        assert poll_unscoped_mode(p.wake_cell, .None) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped
+        let drained = false
+        for _ in 0..4 {
+            let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                system_wait(mut p, mut out, .Some(1_000_000_000))?
+            }
+            if p.was_interrupted() { continue }
+            assert n == 0 && out.is_empty() && p.timed_out_ns is .None
+            drained = true
+            break
+        }
+        assert drained
+        let flags = std.rt.atomic_load_at<u32>(p.wake_cell + WAKE_OFF_FLAGS, .Acquire)
+        assert (flags & WAKE_FLAG_CANCEL) == 0u32
+        assert (flags & WAKE_FLAG_CANCEL_SEEN) != 0u32
+        assert wake_cell_may_suppress(p.wake_cell)
+        assert poll_unscoped_mode(p.wake_cell, .None) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped
+    }
+}
+
 test "Interest layout and set operations" {
     assert std.mem.size_of<std.sys.Interest>() == 1
     assert std.mem.size_of<std.sys.PollReg>() == 16
@@ -2258,4 +2461,57 @@ test "Poll.Live records kernel timeout credit only on genuine zero-event waits" 
             assert p.timed_out_ns is .None
         }
     }
+}
+
+test "Darwin zero-timeout Poll.wait delivers combined ready events, hangup, and credit" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert p.timed_out_ns is .Some(0)
+
+        let ends = poll_test_make_ready_pipe()?
+        defer poll_test_close_pipe(ends)
+        let r_int = std.sys.Interest.of(.Readable)
+        let w_int = std.sys.Interest.of(.Writable)
+        std.sys.Poll.register(mut p, ends.read_fd, std.sys.Token { raw: 101 }, r_int)?
+        std.sys.Poll.register(mut p, ends.write_fd, std.sys.Token { raw: 102 }, w_int)?
+        let waker = p.waker(std.sys.Token { raw: 103 })?
+        defer waker.release()
+        waker.wake()
+
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 3
+        assert p.timed_out_ns is .None
+        let mask: u8 = 0
+        for ev in out {
+            if ev.token.raw == 101 && ev.readable { mask = mask | 1 }
+            if ev.token.raw == 102 && ev.writable { mask = mask | 2 }
+            if ev.token.raw == 103 && ev.readable { mask = mask | 4 }
+        }
+        assert mask == 7
+
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+        assert PollTestPipeSys.pipe_close(ends.write_fd)? == 0
+        ends.write_fd = -1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+        assert out[0].token.raw == 101
+        assert out[0].hangup
+    }
+}
+
+test "darwin_wait_args sets KEVENT_FLAG_IMMEDIATE only for zero timeout" {
+    let zero = darwin_wait_args(.Some(0))
+    assert zero.flags == DARWIN_KEVENT_FLAG_IMMEDIATE
+    assert zero.timeout is .None
+    for ns in [1u64, 2_500_000_000, std.u64.MAX] {
+        let got = darwin_wait_args(.Some(ns))
+        assert got.flags == 0
+        assert got.timeout is .Some(ts) && std.sys.poll_timespec(.Some(ns)) is .Some(want)
+            && ts.sec == want.sec && ts.nsec == want.nsec
+    }
+    let unbounded = darwin_wait_args(.None)
+    assert unbounded.flags == 0
+    assert unbounded.timeout is .None
 }

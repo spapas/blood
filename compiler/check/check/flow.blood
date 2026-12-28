@@ -282,7 +282,14 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
     let body_req = child_as_mode(r, p.body, r.ctx.elab)
     let (id0, dead0, value_ty0, body_elab0) =
         flow_let_bind(env, mut s, r.expr, r.ctx, p, mut body_req)?
-    let body_ctx = Context { mode: .Plain, value: r.ctx.value, elab: body_elab0 }
+    let body_mode: FailureMode = if r.ctx.mode is .Cover
+        && blood.immediate_field_call(env.d, r.expr) is .Some
+    {
+        .Cover
+    } else {
+        .Plain
+    }
+    let body_ctx = Context { mode: body_mode, value: r.ctx.value, elab: body_elab0 }
     body_req.scope.push(Binding { name: p.name.clone(), local: id0 })
     // The binding's storage dies where its body ends: the ownership pass refuses a view of it
     // still held past that point (`blood.cfg.Op.ScopeEnd`).
@@ -407,13 +414,37 @@ pub fn flow_let_bind(
         }
     }
     let body_elab = modes.body
-    if modes.open && modes.reach is .Nested && modes.value is .Synth {
+    if modes.open && modes.reach is .Direct | .Nested {
         let at = site(cur_expr)
-        let local_ty = s.b.g.locals.rows[id.to_u64()].ty
-        if flow_mode_borrows_vec(env, mut s, cur_ctx.elab, at)?
-            && flow_ty_is_vec(env, mut s, local_ty, at)?
-        {
-            body_elab = .Synth
+        let bound_ty = s.b.g.locals.rows[id.to_u64()].ty
+        if flow_mode_borrows_vec(env, mut s, cur_ctx.elab, at)? {
+            let is_vec = flow_ty_is_vec(env, mut s, bound_ty, at)?
+            let is_empty = !is_vec && !(infer_ty_empty(mut s.elab.inf, s.b.g.types, bound_ty) is .Free)
+            if is_vec && modes.reach is .Nested && modes.value is .Synth {
+                body_elab = .Synth
+            }
+            // Link an open `std.Vec<?>` or deferred `[]` tail local to a non-parameter
+            // `view std.Vec<E>` (including an open `E` that closes inside the body) so
+            // `flow_let_finish` moves
+            // it into a temp and closes its scope before `expr_finish_step` borrows it,
+            // matching `flow_let_modes` on sealed re-check instead of lending the dying local.
+            // Keep `body_elab = .Synth` because the tail is `Local(p.name)`, which also avoids
+            // repeated `flow_tail_is_local` suffix walks on intervening unannotated `let`s.
+            if (is_vec || is_empty)
+                && !dead
+                && ty_open(mut s, bound_ty)
+                && cur_ctx.elab is .Check { expected, origin }
+                && !(origin is .Param { .. })
+            {
+                let head = elab_head(mut s, expected)
+                if v_view_elem(s, head) is .Some(elem)
+                    && flow_view_vec_inner(env, mut s, head, elem, at)? is .Some(inner)
+                    && (try elab_unify(env, mut s, inner, bound_ty, .Exact)).ok() is .Some
+                {
+                    let _ = local_ty(mut s, id)?
+                    body_elab = .Synth
+                }
+            }
         }
     }
     (id, dead, value_ty, body_elab)
@@ -442,9 +473,21 @@ priv fn flow_let_check(env: Env, mut s: State, r: Request, p: LetParts, val_mode
     let v_ty = node_ty(mut s, v)?
     let id = match Mode.closed(mut s, val_mode)? {
         Option.Some(want) => {
-            if !ty_open(mut s, v_ty) { v = refine_read_known(env, mut s, v, want, blood.Binder.View, p.value, r.scope)? }
-            let _ = elab_expect(env, mut s, v, want, Rel.Write, ExpectOrigin.Binding { site: site(p.value) }, blood.Code.TypeMismatch)?
-            new_user_view_local(mut s, want, pres)
+            // `expr_finish_step` skips `coerce_view` for `origin: .Param`, so an unannotated
+            // direct-tail `let` whose initializer closed an open `view T` param hint to `T` stays
+            // bound at `T` for `call_arg_checked_at` to borrow (matching sealed recheck).
+            if val_mode is .Check { origin: .Param, .. }
+                && !ty_open(mut s, v_ty)
+                && v_view_elem(s, v_ty) is .None
+                && v_view_elem(s, want) is .Some(elem)
+                && ty_same(env, s.b.g.types, elem, v_ty, blood.ViewRule.Exact, site(p.value))?
+            {
+                new_user_view_local(mut s, v_ty, pres)
+            } else {
+                if !ty_open(mut s, v_ty) { v = refine_read_known(env, mut s, v, want, blood.Binder.View, p.value, r.scope)? }
+                let _ = elab_expect(env, mut s, v, want, Rel.Write, ExpectOrigin.Binding { site: site(p.value) }, blood.Code.TypeMismatch)?
+                new_user_view_local(mut s, want, pres)
+            }
         }
         Option.None => new_user_view_local_ty(mut s, v_ty, pres)
     }
@@ -530,15 +573,9 @@ priv fn peel_bool_condition(
     let read = if depth == 0 {
         n
     } else {
-        elab_settle_place_ty(mut s, n)?
-        if s.b.is_dead() { return v_dead(mut s, boolean, origin) }
-        let .Some(temp) = v_value(env, mut s, n)? else {
-            s.b.at = .None
-            return v_dead(mut s, boolean, origin)
-        }
-        v_at(mut s, origin.id.to_u32())
-        let peeled = emit_peel_view_temp(mut s.b, temp, depth, inner)?
-        v_temp(mut s, peeled, inner, origin)
+        let peeled = peel_index_view_layers(env, mut s, n, depth, inner, origin)?
+        if v_is_dead(s, peeled) { return v_dead(mut s, boolean, origin) }
+        peeled
     }
     if s.b.g.types.nodes[blood.Ordinal.index(inner)] is .Bool {
         read

@@ -54,7 +54,7 @@ priv struct RewriteListJson {
 
 /// JSON payload for `blood rewrite --json`. For `--to`, `migration` is omitted, `from` and `to`
 /// record the starting and effective target versions, `requested_to` is present if and only if
-/// execution stopped early at a `bridge: true` release below the requested target, and `migrations`
+/// execution stopped early at a `bridge: true` or `.Replace` boundary below target; `migrations`
 /// lists the selected bundled `to-<version>.blood` filenames in ascending SemVer order.
 @derive(std.Json)
 priv struct RewriteSummaryJson {
@@ -97,6 +97,17 @@ priv struct RewriteOptions {
     priv root_override: Option<str> = .None
     priv migrations_dir_override: Option<str> = .None
     priv current_version: str = blood.BLOOD_VERSION
+    priv db: str = ""
+    priv db_explicit: bool = false
+    priv db_from_flag: bool = false
+    priv slot: Option<str> = .None
+}
+
+priv struct PlannedManifestEdit {
+    priv rel: str
+    priv base: str
+    priv next: str
+    priv edits: u64
 }
 
 priv struct RewriteSweep {
@@ -199,13 +210,19 @@ priv fn validate_in_raw(raw: str, trimmed: str) -> Result<(), str> {
     {
         return .Err("--in path `$raw` must be a relative directory inside the workspace")
     }
-    if checkout_rel_fault(trimmed) is .Some(why) {
-        return .Err("--in path `$raw` is invalid ($why)")
+    if std.text.find_byte_in(trimmed, 0, trimmed.len(), 0) < trimmed.len() {
+        return .Err("--in path `$raw` is invalid (contains a NUL byte)")
     }
+    let seen_name = false
     for seg in trimmed.split("/") {
+        if seg == "" || (seg == ".." && seen_name) {
+            return .Err("--in path `$raw` is invalid (is not a normalized checkout-relative path)")
+        }
+        if seg == "." || seg == ".." { continue }
         if blood.drive_core.is_dot_segment(seg) {
             return .Err("--in path `$raw` enters a hidden directory")
         }
+        seen_name = true
     }
     .Ok(())
 }
@@ -228,7 +245,7 @@ priv fn normalize_in_dirs(root: str, raw_dirs: [str]) -> Result<Vec<(str, str)>,
                 }
             }
         } else {
-            trimmed.clone()
+            std.path.normalize_in(.Posix, trimmed)
         }
         if rebased != "." {
             if checkout_rel_fault(rebased) is .Some(why) {
@@ -434,6 +451,18 @@ priv fn require_clean_git_tree(
     }
 }
 
+/// Read a path-only `ManifestDenied` file (such as `src/Package.blood` on Linux) read-only.
+/// Callers must verify `check_edit_path(rel) is .Err(.ManifestDenied)` first.
+priv fn read_manifest_name_readonly(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+    max_bytes: u64,
+) -> SnapshotRead needs { std.os.Libc, std.sys.Fs } {
+    let parts = rel.split("/")
+    read_snapshot_parts(mut disk, root, rel, parts.view_of(), edit_io_mode(disk), .Some(max_bytes))
+}
+
 priv fn rewrite_process_file(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -442,6 +471,7 @@ priv fn rewrite_process_file(
     passes: [blood.rewrite.Pass],
     exclude_id: Option<std.sys.FileId>,
     mut rewrite_plan: Option<RewritePlan>,
+    batch_all: bool,
     fmt: blood.diag.RenderFormat,
     mut sweep: RewriteSweep,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
@@ -450,7 +480,7 @@ priv fn rewrite_process_file(
         .PathDenied { reason: .ManifestDenied } => {
             let .Some(rp) = rewrite_plan else { return .Ok(()) }
             let has_edits = match rp.files.get_view(rel) {
-                .Some(pf) => pf.edits.len() > 0
+                .Some(pf) => pf.edits.len() > 0 || pf.replace_passes.len() > 0
                 .None => false
             }
             // `check_edit_path` rejects manifest names case-insensitively (such as `src/Package.blood`
@@ -466,8 +496,7 @@ priv fn rewrite_process_file(
                 ))
             }
             read_only_manifest = true
-            let parts = rel.split("/")
-            read_snapshot_parts(mut disk, root, rel, parts.view_of(), edit_io_mode(disk), .Some(opts.max_file_bytes))
+            read_manifest_name_readonly(mut disk, root, rel, opts.max_file_bytes)
         }
         other => move other
     }
@@ -514,12 +543,33 @@ priv fn rewrite_process_file(
                     ))
                 }
             }
+            if planned.replace_passes.len() > 0 {
+                let cur: str = match move updated { .Some(text) => text, .None => snap.text.clone() }
+                for pass_edits in planned.replace_passes { edit_count += pass_edits.len() }
+                match (try apply_replace_passes(move cur, planned.replace_passes.view_of())) {
+                    .Ok(spliced) => updated = .Some(spliced)
+                    .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
+                        sweep, "invalid_edit", "`$rel`: $message", fmt,
+                    ))
+                }
+            }
+            if !read_only_manifest && planned.leading_dot_edits.len() > 0 {
+                let cur: str = match updated { .Some(text) => text, .None => snap.text }
+                edit_count += planned.leading_dot_edits.len()
+                match (try blood.rewrite.apply_span_edits(cur, move planned.leading_dot_edits)) {
+                    .Ok(spliced) => updated = .Some(spliced)
+                    .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
+                        sweep, "invalid_edit", "`$rel`: $message", fmt,
+                    ))
+                }
+            }
         }
         .Ok(.None) => ()
         .Err(msg) => return .Err(rewrite_sweep_error(sweep, "stale_file", msg, fmt))
     }
     if read_only_manifest { return .Ok(()) }
     for pass in passes {
+        if pass.needs_resolve() || pass.is_manifest() { continue }
         let cur: str = match updated {
             .Some(text) => text
             .None => snap.text
@@ -554,7 +604,7 @@ priv fn rewrite_process_file(
             next: move next,
             identity: snap.identity,
         }
-        if rewrite_plan is .Some || opts.target is .To {
+        if batch_all || rewrite_plan is .Some || opts.target is .To {
             sweep.pending.push(move edit_plan)
         } else {
             let outcome = provide { NoFileReplaceHook } {
@@ -641,9 +691,93 @@ priv fn preflight_rewrite_scope(
     .None
 }
 
-/// Sweep `files` matching `filters`. Pass-only runs commit each changed file as they go; planned
-/// migrations preflight every selected file first and publish all changes in one rollback-capable
-/// batch through `commit_file_edits_hooked`.
+/// Re-read one planned `package.blood` edit with `O_NOFOLLOW` confinement, verify it is still at
+/// `edit.base`, and either stage it into `sweep.pending` or record its dry-run diff.
+priv fn stage_manifest_edit(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    edit: PlannedManifestEdit,
+    opts: RewriteOptions,
+    exclude_id: Option<std.sys.FileId>,
+    fmt: blood.diag.RenderFormat,
+    mut sweep: RewriteSweep,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let parts = match check_plan_path(edit.rel, .PackageManifest) {
+        .Ok(p) => p
+        .Err(reason) => return .Err(rewrite_sweep_error(
+            sweep, "path_denied", "`${edit.rel}` ${edit_path_error_text(reason)}", fmt,
+        ))
+    }
+    let snap = match read_snapshot_parts(
+        mut disk, root, edit.rel, parts.view_of(), edit_io_mode(disk), .Some(opts.max_file_bytes),
+    ) {
+        .Ready { snap } => snap
+        .PathDenied { reason } => return .Err(rewrite_sweep_error(
+            sweep, "path_denied", "`${edit.rel}` ${edit_path_error_text(reason)}", fmt,
+        ))
+        .TooBig => return .Err(rewrite_sweep_error(
+            sweep, "file_too_large", "`${edit.rel}` exceeds ${opts.max_file_bytes} bytes", fmt,
+        ))
+        .Unreadable => return .Err(rewrite_sweep_error(
+            sweep, "read_failed", "cannot read `${edit.rel}` as a regular UTF-8 file", fmt,
+        ))
+    }
+    if exclude_id is .Some(eid) && snap.identity == .Some(eid) {
+        return .Err(rewrite_sweep_error(
+            sweep, "stale_file",
+            "`${edit.rel}` matches the migration file; re-run `blood rewrite`", fmt,
+        ))
+    }
+    if snap.text != edit.base {
+        return .Err(rewrite_sweep_error(
+            sweep, "stale_file", "`${edit.rel}` changed during rewrite; re-run `blood rewrite`", fmt,
+        ))
+    }
+    if edit.next == edit.base { return .Ok(()) }
+    let applied = opts.apply is .Commit
+    let patch_opt: Option<str> = if applied {
+        .None
+    } else {
+        .Some(format_rewrite_diff(edit.rel, edit.base, edit.next))
+    }
+    if applied {
+        sweep.pending.push(FileEditPlan {
+            path: edit.rel.clone(),
+            base: edit.base.clone(),
+            next: edit.next.clone(),
+            identity: snap.identity,
+            target: .PackageManifest,
+        })
+    }
+    record_rewrite_change(edit.rel, edit.edits, move patch_opt, applied, fmt, mut sweep)
+    .Ok(())
+}
+
+priv fn commit_rewrite_batch(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    pending: [FileEditPlan],
+    lock_manifests: bool,
+) -> Result<CommitOutcome, str> needs { std.os.Libc, std.sys.Fs } {
+    if !lock_manifests {
+        return .Ok(provide { NoFileReplaceHook } {
+            commit_file_edits_hooked(mut disk, root, pending, REWRITE_TEMP_PREFIX)
+        })
+    }
+    try {
+        .Ok(pkg_with_commit_lock(root) {
+            provide { NoFileReplaceHook } {
+                commit_file_edits_hooked(mut disk, root, pending, REWRITE_TEMP_PREFIX)
+            }
+        }?)
+    } catch {
+        PkgFault { why } => .Err(why)
+    }
+}
+
+/// Sweep `files` matching `filters`. Syntax-only pass runs commit per file; planned
+/// migrations (including manifest passes) and `--to` runs preflight every selected file first and
+/// publish all changes in one rollback-capable batch through `commit_file_edits_hooked`.
 priv fn rewrite_sweep_files(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -653,27 +787,38 @@ priv fn rewrite_sweep_files(
     passes: [blood.rewrite.Pass],
     exclude_id: Option<std.sys.FileId>,
     mut plan: Option<RewritePlan>,
+    manifest_edits: [PlannedManifestEdit],
     fmt: blood.diag.RenderFormat,
 ) -> Result<RewriteSweep, blood.diag.Rendered> needs { std.os.Libc } {
     let sweep = RewriteSweep {}
+    let has_manifests = manifest_edits.len() > 0
+    let batch_all = has_manifests || (for p in passes {
+        if p.is_manifest() { break true }
+    } else { false })
     let failed = provide { std.sys.SystemFs } {
         let err_out: Option<blood.diag.Rendered> = .None
-        for rel in files {
-            if !matches_any_filter(rel, filters) { continue }
-            if rewrite_process_file(
-                mut disk, root, rel, opts, passes, exclude_id, mut plan, fmt, mut sweep,
-            ) is .Err(err) {
+        for me in manifest_edits {
+            if stage_manifest_edit(mut disk, root, me, opts, exclude_id, fmt, mut sweep) is .Err(err) {
                 err_out = .Some(err)
                 break
             }
         }
-        if err_out is .None && sweep.pending.len() > 0 {
-            let outcome = provide { NoFileReplaceHook } {
-                commit_file_edits_hooked(mut disk, root, sweep.pending.view_of(), REWRITE_TEMP_PREFIX)
+        if err_out is .None {
+            for rel in files {
+                if !matches_any_filter(rel, filters) { continue }
+                if rewrite_process_file(
+                    mut disk, root, rel, opts, passes, exclude_id, mut plan, batch_all, fmt, mut sweep,
+                ) is .Err(err) {
+                    err_out = .Some(err)
+                    break
+                }
             }
-            match outcome {
-                .Applied { committed } => sweep.committed = committed
-                .Aborted { abort, unrestored } => {
+        }
+        if err_out is .None && sweep.pending.len() > 0 {
+            match commit_rewrite_batch(mut disk, root, sweep.pending.view_of(), has_manifests) {
+                .Err(why) => err_out = .Some(rewrite_error("manifest_failed", why, fmt, 1))
+                .Ok(.Applied { committed }) => sweep.committed = committed
+                .Ok(.Aborted { abort, unrestored }) => {
                     let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
                         stale_cause: "changed during rewrite",
                         stale_hint: "re-run `blood rewrite`",
@@ -687,6 +832,9 @@ priv fn rewrite_sweep_files(
         err_out
     }
     if failed is .Some(err) { return .Err(err) }
+    if plan is .Some(rp) {
+        for n in rp.notes { sweep.notes.push(n.clone()) }
+    }
     .Ok(sweep)
 }
 
@@ -728,6 +876,7 @@ priv fn release_json_fields(meta: Option<ReleaseSummaryMeta>) -> (Option<str>, O
 }
 
 priv fn render_blocked_summary(
+    pass: Option<str>,
     migration: Option<str>,
     release_meta: Option<ReleaseSummaryMeta>,
     files_scanned: u64,
@@ -740,6 +889,7 @@ priv fn render_blocked_summary(
         return blood.diag.Rendered.json(
             RewriteSummaryJson {
                 ok: false,
+                pass: pass.clone(),
                 migration: migration.clone(),
                 from,
                 to,
@@ -841,6 +991,7 @@ priv fn run_rewrite_with(
     let release_meta: Option<ReleaseSummaryMeta> = .None
     let pin_plan: Option<ManifestPinPlan> = .None
     let pin_skipped_for_in: Option<str> = .None
+    let pin_hold_reason: Option<str> = .None
     let retired_policy: RetiredPolicy = .Ignore
     if opts.target is .To { version, from } {
         let rel_plan = match prepare_release_rewrite(mut disk, root, version, from, filters.len() > 0, opts) {
@@ -861,68 +1012,242 @@ priv fn run_rewrite_with(
         .Some(lm) => lm.identity
         .None => .None
     }
-    let (sweep_files, plan): (Vec<str>, Option<RewritePlan>) = match loaded {
-        .Some(lm) if lm.migration.needs_resolve() => {
-            let discovered = match discover_rewrite_program(mut disk, root) {
-                .Ok(d) => d
-                .Err(msg) => return rewrite_error("discover_failed", msg, fmt, 1)
-            }
+    let (want_rename, want_replace) = match loaded {
+        .Some(lm) if lm.migration.needs_resolve() => (has_rename_or_note(lm.migration), needs_replace(lm.migration))
+        _ => (false, false)
+    }
+    let want_drop_batches = passes.contains(.DropBatches)
+    let has_source_passes = for p in passes {
+        if !p.needs_resolve() && !p.is_manifest() { break true }
+    } else { false }
+    let manifest_edits: Vec<blood.drive_core.DropBatchesPlan.Edit> = []
+    let manifest_notes: Vec<RewriteNoteJson> = []
+    let manifest_walk_dirs: Vec<str> = []
+    let manifest_scanned: u64 = 0
+    if want_drop_batches {
+        let in_rels: Vec<str> = [rel.clone() for (_, rel) in filters]
+        let db_plan = try {
+            blood.drive_core.manifest_plan_drop_batches(mut disk, root, in_rels.view_of())?
+        } catch {
+            err => return rewrite_error("discover_failed", qv2_workspace_fault_text(err), fmt, 1)
+        }
+        manifest_scanned = db_plan.scanned
+        manifest_walk_dirs = move db_plan.walk_dirs
+        for n in move db_plan.notes {
+            manifest_notes.push(RewriteNoteJson {
+                path: n.rel, line: n.line, col: n.col, symbol: "batches", message: n.message,
+            })
+        }
+        if db_plan.blocked.len() > 0 {
             if preflight_rewrite_scope(
-                mut disk, root, discovered.program.unnameable.view_of(),
-                discovered.local_walk_dirs.view_of(), filters.view_of(), opts, migration_label, exclude_id, fmt,
+                mut disk, root, [], manifest_walk_dirs.view_of(),
+                filters.view_of(), opts, migration_label, exclude_id, fmt,
             ) is .Some(err) {
                 return err
             }
-            let rp = match build_rewrite_plan(
-                mut disk, root, move discovered, lm.path, lm.migration, exclude_id, filters.view_of(), fmt,
-                retired_policy,
+            let blocked: Vec<RewriteBlockedJson> = [
+                RewriteBlockedJson {
+                    path: b.rel.clone(), line: .Some(b.line), col: .Some(b.col),
+                    symbol: .Some("batches"), message: b.message.clone(),
+                }
+                for b in db_plan.blocked
+            ]
+            return render_blocked_summary(
+                pass_label, migration_label, release_meta, manifest_scanned,
+                move blocked, move manifest_notes, fmt,
+            )
+        }
+        manifest_edits = move db_plan.edits
+    }
+    if resolve_deferred_pin(mut pin_plan, manifest_edits.view_of(), fmt) is .Err(err) {
+        return err
+    }
+    let want_leading_dot = passes.contains(.LeadingDot)
+    let want_check = want_replace || want_leading_dot
+    let manifest_overrides: Vec<(str, str)> = if want_rename || want_check || has_source_passes {
+        [(e.rel.clone(), e.next.clone()) for e in manifest_edits]
+    } else {
+        []
+    }
+    if want_check && retired_policy is .OverlayExternal { allow_absent_std_dest, .. } {
+        retired_policy = .OverlayExternal { allow_absent_std_dest, probe: .CheckRemaining }
+    }
+    let (sweep_files, plan): (Vec<str>, Option<RewritePlan>) = if want_rename || want_check {
+        let discovered = match discover_rewrite_program(mut disk, root, manifest_overrides) {
+            .Ok(d) => d
+            .Err(msg) => return rewrite_error("discover_failed", msg, fmt, 1)
+        }
+        if preflight_rewrite_scope(
+            mut disk, root, discovered.program.unnameable.view_of(),
+            discovered.local_walk_dirs.view_of(), filters.view_of(), opts, migration_label, exclude_id, fmt,
+        ) is .Some(err) {
+            return err
+        }
+        strip_excluded_files(mut discovered.program, root, exclude_id)
+        let check_program: Option<blood.drive_core.PkgProgram> = if want_check {
+            .Some(if want_rename {
+                discovered.program.clone()
+            } else {
+                std.mem.replace(mut discovered.program, blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] })
+            })
+        } else {
+            .None
+        }
+        let rp = if want_rename && loaded is .Some(lm) {
+            // `build_rewrite_plan` resolves cached compiler identity when a std store mounts, so
+            // validate cache-dir overrides read-only before entering it (covering both rename-only
+            // and mixed rename + checked migrations without opening or creating a store).
+            let preflight_inv = rewrite_check_invocation(opts)
+            let preflight = match cli_resolve_invocation_db(
+                mut disk, preflight_inv, .ReadOnly, .AbsentEmpty, .Suppress, .Some(root.clone()),
+            ) {
+                .Ok(r) => r
+                .Err(refusal) => return rewrite_error("resolve_failed", refusal.text.trim(), fmt, refusal.code, [], .Multi)
+            }
+            match build_rewrite_plan(
+                mut disk, root, move discovered, lm.path, lm.migration, .None, filters.view_of(), fmt,
+                retired_policy, preflight.identity_access, opts.migrations_dir_override, opts.current_version,
             ) {
                 .Ok(res) => res
                 .Err(err) => return err
             }
-            let files = rp.digests.keys_cloned()
-            if rp.blocked.len() > 0 {
-                let scanned: u64 = 0
-                for rel in files {
-                    if matches_any_filter(rel, filters.view_of()) && !(check_edit_path(rel) is .Err(.ManifestDenied)) { scanned += 1 }
+        } else {
+            RewritePlan { digests: std.BTreeMap.new(), files: std.BTreeMap.new(), blocked: [], notes: [] }
+        }
+        match move check_program {
+            .Some(cprog) if rp.blocked.len() == 0 => {
+                if rp.retired_remaining {
+                    let note_path = match loaded { .Some(lm) => lm.path.clone(), .None => "leading-dot" }
+                    if want_replace {
+                        rp.notes.push(RewriteNoteJson {
+                            path: note_path.clone(), line: 1, col: 1, symbol: "",
+                            message: "deferred `.Replace` rules: removed or absent external symbols remain after `.Rename`/`.Note`; resolve them and re-run",
+                        })
+                        pin_hold_reason = .Some("`.Replace` rules were deferred while removed or absent external symbols remain")
+                    }
+                    if want_leading_dot {
+                        rp.notes.push(RewriteNoteJson {
+                            path: note_path, line: 1, col: 1, symbol: "",
+                            message: "deferred `leading-dot` pass: removed or absent external symbols remain after `.Rename`/`.Note`; resolve them and re-run",
+                        })
+                        if pin_hold_reason is .None {
+                            pin_hold_reason = .Some("`leading-dot` was deferred while removed or absent external symbols remain")
+                        }
+                    }
+                } else {
+                    let leading_dot_program: Option<blood.drive_core.PkgProgram> = if want_replace && loaded is .Some(lm) {
+                        let keep_leading_dot: Option<blood.drive_core.PkgProgram> = if want_leading_dot { .Some(cprog.clone()) } else { .None }
+                        if apply_replace_plan(
+                            mut disk, root, move cprog, lm.path, lm.migration,
+                            filters.view_of(), opts, want_rename, fmt, mut rp,
+                        ) is .Err(err) { return err }
+                        if opts.target is .To && replace_pin_hold_reason(rp) is .Some(why) {
+                            pin_hold_reason = .Some(why)
+                        }
+                        keep_leading_dot
+                    } else if want_leading_dot {
+                        .Some(move cprog)
+                    } else {
+                        .None
+                    }
+                    match move leading_dot_program {
+                        .Some(lprog) if rp.blocked.len() == 0 => {
+                            // `leading-dot` is stylistic shortening, so skipping it with a note
+                            // (unlike `retired_remaining` above) does not hold the `--to` pin.
+                            let digest_mode: DigestMode = if want_rename || want_replace { .Verify } else { .Seed }
+                            if apply_leading_dot_plan(
+                                mut disk, root, move lprog, filters.view_of(), opts,
+                                digest_mode, fmt, mut rp,
+                            ) is .Err(err) { return err }
+                        }
+                        _ => ()
+                    }
                 }
-                return render_blocked_summary(migration_label, release_meta, scanned, move rp.blocked, move rp.notes, fmt)
             }
-            (files, .Some(move rp))
+            _ => ()
         }
-        _ if opts.target is .To && passes.len() == 0 && filters.len() == 0 => {
-            if opts.apply is .Commit && opts.dirty is .RequireClean {
-                if require_clean_git_tree(mut disk, root, .None, .None) is .Err(msg) {
-                    return rewrite_error("dirty_worktree", msg, fmt, 2)
-                }
+        let files = rp.digests.keys_cloned()
+        if rp.blocked.len() > 0 {
+            let scanned: u64 = manifest_scanned
+            for rel in files {
+                if matches_any_filter(rel, filters.view_of()) && !(check_edit_path(rel) is .Err(.ManifestDenied)) { scanned += 1 }
             }
-            ([], .None)
+            let all_notes = move manifest_notes
+            all_notes.append_move(move rp.notes)
+            return render_blocked_summary(pass_label, migration_label, release_meta, scanned, move rp.blocked, move all_notes, fmt)
         }
-        _ => {
-            let sources = try {
-                blood.drive_core.pkg_local_sources(mut disk, root)?
-            } catch {
-                err => return rewrite_error("discover_failed", qv2_workspace_fault_text(err), fmt, 1)
-            }
-            if preflight_rewrite_scope(
-                mut disk, root, sources.unnameable.view_of(),
-                sources.walk_dirs.view_of(), filters.view_of(), opts, migration_label, exclude_id, fmt,
-            ) is .Some(err) {
-                return err
-            }
-            let files: Vec<str> = if opts.target is .To && passes.len() == 0 { [] } else { sources.files }
-            (files, .None)
+        (files, .Some(move rp))
+    } else if want_drop_batches && !has_source_passes {
+        if preflight_rewrite_scope(
+            mut disk, root, [], manifest_walk_dirs.view_of(),
+            filters.view_of(), opts, migration_label, exclude_id, fmt,
+        ) is .Some(err) {
+            return err
         }
+        ([], .None)
+    } else if opts.target is .To && passes.len() == 0 && filters.len() == 0 {
+        if opts.apply is .Commit && opts.dirty is .RequireClean {
+            if require_clean_git_tree(mut disk, root, .None, .None) is .Err(msg) {
+                return rewrite_error("dirty_worktree", msg, fmt, 2)
+            }
+        }
+        ([], .None)
+    } else {
+        let sources = try {
+            blood.drive_core.pkg_local_sources(mut disk, root, manifest_overrides.view_of())?
+        } catch {
+            err => return rewrite_error("discover_failed", qv2_workspace_fault_text(err), fmt, 1)
+        }
+        if preflight_rewrite_scope(
+            mut disk, root, sources.unnameable.view_of(),
+            sources.walk_dirs.view_of(), filters.view_of(), opts, migration_label, exclude_id, fmt,
+        ) is .Some(err) {
+            return err
+        }
+        let files: Vec<str> = if opts.target is .To && passes.len() == 0 { [] } else { sources.files }
+        (files, .None)
+    }
+    let planned_manifests: Vec<PlannedManifestEdit> = Vec.with_capacity(manifest_edits.len())
+    for edit in move manifest_edits {
+        let next = move edit.next
+        let count: u64 = 1
+        // Fold a root `package.blood` `toolchain:` pin bump into the same atomic edit so dry-run
+        // prints one unified diff and `--apply` writes `package.blood` once under the commit lock.
+        let folded: Option<str> = if pin_hold_reason is .None {
+            match pin_plan {
+                .Some(pp) if pp.rel == edit.rel => pp.next.clone()
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        if folded is .Some(pinned) {
+            next = pinned
+            count = 2
+            pin_plan = .None
+        }
+        planned_manifests.push(PlannedManifestEdit { rel: edit.rel, base: edit.base, next, edits: count })
     }
     let sweep = match rewrite_sweep_files(
         mut disk, root, sweep_files.view_of(), filters.view_of(), opts, passes.view_of(),
-        exclude_id, mut plan, fmt,
+        exclude_id, mut plan, planned_manifests.view_of(), fmt,
     ) {
         .Ok(done) => done
         .Err(err) => return err
     }
+    sweep.files_scanned += manifest_scanned
+    if manifest_notes.len() > 0 {
+        let combined = move manifest_notes
+        combined.append_move(std.mem.take(mut sweep.notes))
+        sweep.notes = move combined
+    }
     if pin_plan is .Some(pp) {
-        if apply_or_preview_pin(pp, opts.apply, fmt, mut sweep) is .Err(err) {
+        if pin_hold_reason is .Some(why) {
+            sweep.notes.push(RewriteNoteJson {
+                path: pp.rel.clone(), line: 1, col: 1, symbol: "",
+                message: "toolchain pin left at ${pp.from} because $why; verify and run `blood toolchain use ${pp.target}`",
+            })
+        } else if apply_or_preview_pin(pp, opts.apply, fmt, mut sweep) is .Err(err) {
             return err
         }
     }
@@ -962,7 +1287,12 @@ priv fn run_rewrite_with(
     }
     if release_meta is .Some(meta) {
         if meta.requested_to is .Some(req) {
-            out.push("Stopped at bridge release ${meta.to} (requested $req); verify, commit, then re-run `blood rewrite --to $req`.\n")
+            let msg = if meta.stop_reason is .Some(.Replace) {
+                "Stopped at release ${meta.to} before composing across `.Replace` rules (requested $req); verify, commit, then re-run `blood rewrite --to $req`.\n"
+            } else {
+                "Stopped at bridge release ${meta.to} (requested $req); verify, commit, then re-run `blood rewrite --to $req`.\n"
+            }
+            out.push(msg)
         }
     }
     if pin_skipped_for_in is .Some(pin) {
@@ -971,14 +1301,21 @@ priv fn run_rewrite_with(
     blood.diag.Rendered { text: move out, code: 0 }
 }
 
-/// Execute `blood rewrite` (`StorePolicy.NoStore`).
+/// Execute `blood rewrite` (`StorePolicy.NoStore`; self-opens an existing workspace store
+/// read-only only when `.Replace` or `leading-dot` runs, falling back to a scratch store).
 priv fn exec_rewrite(
     mut disk: blood.drive_core.Disk,
-    fmt: blood.diag.RenderFormat,
+    inv: CliInvocation,
     move target: RewriteTarget,
     apply: Apply,
     dirty: DirtyPolicy,
     move in_dirs: Vec<str>,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
-    run_rewrite_with(mut disk, fmt, RewriteOptions { target, apply, dirty, in_dirs })
+    run_rewrite_with(mut disk, inv.format, RewriteOptions {
+        target, apply, dirty, in_dirs,
+        db: inv.db.clone(),
+        db_explicit: inv.db_explicit,
+        db_from_flag: inv.db_from_flag,
+        slot: inv.slot.clone(),
+    })
 }

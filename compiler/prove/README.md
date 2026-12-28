@@ -50,9 +50,14 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   wrapping ops even when proved in `0..bits`; only their abstract transfer uses `ShlInRange` /
   `ShrInRange` semantics (masking by `bits - 1` agrees only there). Unproved binary wrapping ops stay
   wrapping and yield a fresh register. `uspan_cmp_bound` returns `None` when empty,
-  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes/range.blood` skips `Ne`
-  and maps `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields
-  `SigLawClause.Unread`.
+  when `other` is inverted, or on `CmpOp.Ne`: both callers handle `Ne` before calling it.
+  `cfg_range_compare_now` in `compiler/check/cfg_passes/range.blood` handles `CmpOp.Ne` for a
+  singleton `other` (emitting `range_empty_span()` when `whole == [k, k]`, trimming a matching
+  endpoint when `whole.lo < whole.hi`, and leaving other spans unchanged) and maps `None` to
+  `range_empty_span()` only for the remaining comparisons. `law_compare` in
+  `compiler/check/sig/law.blood` trims a matching `domain` endpoint for `BinOp.Ne` when
+  `domain.hi > domain.lo` and otherwise returns `None`, which `law_clauses_into` records as
+  `SigLawClause.Unread` (along with `None` from `uspan_cmp_bound`).
 
 ## Code the prover can follow
 

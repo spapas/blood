@@ -8,10 +8,10 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 
 ## Scoped tasks
 - `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes integer literal `N`; waiting forks may run queued work. Use `std.tasks.for_n_bounded` for a runtime limit.
-- `fork { expr }` -> linear `Task<T,E>`; `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
+- `fork { expr }` -> linear `Task<T,E>`; `Task.is_finished(t) -> bool` (non-blocking; `false` if trapped, don't spin), `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
 - `all { a(), b() }`: failure cancels and joins siblings, then propagates. `race` cancels siblings on first result and joins all. `race_ok` waits for first success, else returns first error.
 - `with_timeout(d) { ... }` cancels, joins, fails `std.tasks.Timeout` (`d <= 0` immediately); blocked work needs concurrent `Tasks`.
-- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls that wait for the other side of a `std.sys.Net` or `std.sys.Unix` socket normally stop too, except in a `defer` or `errdefer`: they fail with a `std.sys.IoError` whose `kind` is `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`).
+- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls that wait for the other side of a `std.sys.Net` or `std.sys.Unix` socket normally stop too, except in a `defer` or `errdefer`: they fail with a `std.sys.IoError` whose `kind` is `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Barrier.wait` (no timeout).
 
 ## Parallel CPU work
 `std.tasks.Tasks.width()` gives `PoolTasks` parallelism.

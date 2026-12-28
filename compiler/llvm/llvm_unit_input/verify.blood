@@ -44,7 +44,26 @@ priv fn claim_fn_derived_syms(mut seen: Set<str>, fn_raw: str) fails { BodyGap }
     claim_derived_sym(mut seen, "@__blood_cbctx_$id", "callback_ctx")?
 }
 
-priv fn claim_fn_syms_set(mut seen_syms: Set<str>, mut seen_names: Set<str>, mut has_derived: bool, fs: UnitFnSyms) fails { BodyGap } {
+/// Blame symbols may be shared across functions (such as specializations of one generic
+/// definition) while staying disjoint from every non-blame symbol claimed in `seen_syms`.
+priv fn claim_blame_sym_set(
+    mut seen_syms: Set<str>,
+    mut seen_blame: Set<str>,
+    mut has_derived: bool,
+    sym: UnitSym,
+) fails { BodyGap } {
+    if seen_blame.contains_str(sym.raw) { return }
+    claim_unique_sym_set(mut seen_syms, mut has_derived, sym, "blame")?
+    let _ = seen_blame.insert(sym.raw.clone())
+}
+
+priv fn claim_fn_syms_set(
+    mut seen_syms: Set<str>,
+    mut seen_blame: Set<str>,
+    mut seen_names: Set<str>,
+    mut has_derived: bool,
+    fs: UnitFnSyms,
+) fails { BodyGap } {
     if !unit_name_ok(fs.unit_name) { fail BodyGap { reason: "invalid unit_name: ${fs.unit_name}" } }
     if fs.unit_name == "rt" || fs.unit_name == "consts" || fs.unit_name == "entry" { fail BodyGap { reason: "reserved unit_name: ${fs.unit_name}" } }
     if !seen_names.insert(fs.unit_name.clone()) { fail BodyGap { reason: "unit_name collision: ${fs.unit_name}" } }
@@ -52,7 +71,7 @@ priv fn claim_fn_syms_set(mut seen_syms: Set<str>, mut seen_names: Set<str>, mut
     claim_unique_sym_set(mut seen_syms, mut has_derived, fs.closure_thunk_sym, "closure_thunk")?
     claim_unique_sym_set(mut seen_syms, mut has_derived, fs.closure_dispose_sym, "closure_dispose")?
     claim_unique_sym_set(mut seen_syms, mut has_derived, fs.cbenc_sym, "cbenc")?
-    claim_unique_sym_set(mut seen_syms, mut has_derived, fs.blame_sym, "blame")?
+    claim_blame_sym_set(mut seen_syms, mut seen_blame, mut has_derived, fs.blame_sym)?
 }
 
 priv fn claim_fail_exit_sym_set(mut seen_syms: Set<str>, mut fail_by_def: Map<u32, str>, mut fail_by_sym: Map<str, u32>, mut has_derived: bool, fen_def: u32, fe: UnitSym) fails { BodyGap } {
@@ -189,12 +208,11 @@ priv fn check_unit_rt_decls_set(input: UnitInput, seen_syms: Set<str>, mut has_d
             fail BodyGap { reason: "missing required runtime decl for leaf ${input.leaves[li].sym}: $miss" }
         }
     }
-    let miss_arena = !have_rt.contains("%ArenaDropNode")
-    let miss_fail = !have_rt.contains("%FailTrace")
-    if miss_arena || miss_fail {
-        for i in 0..nr {
-            if miss_arena && input.rt_decls[i].line.contains("%ArenaDropNode") { fail BodyGap { reason: "missing runtime typedef referenced by rt_decls: %ArenaDropNode" } }
-            if miss_fail && input.rt_decls[i].line.contains("%FailTrace") { fail BodyGap { reason: "missing runtime typedef referenced by rt_decls: %FailTrace" } }
+    for i in 0..nr {
+        for dep in input.rt_decls[i].type_deps {
+            if !dep.starts_with("%") || !have_rt.contains(dep) {
+                fail BodyGap { reason: "missing runtime typedef referenced by rt_decls: $dep" }
+            }
         }
     }
     alt_emit
@@ -221,7 +239,7 @@ priv fn check_unit_body_invariants(input: UnitInput, n_tys: u64) fails { BodyGap
     if f.target_features != 0u16 && f.export_name is Option.Some { fail BodyGap { reason: "a function is both @target_feature and @export" } }
     if !f.cold && unit_name_is_step_uncounted(input.self_sym.unit_name) { fail BodyGap { reason: "a step-uncounted runtime boundary must be @cold: ${input.self_sym.fn_sym.raw}" } }
     if !f.cold && unit_name_is_test_skip(input.self_sym.unit_name) { fail BodyGap { reason: "std.rt.test_skip must be @cold: ${input.self_sym.fn_sym.raw}" } }
-    check_never_static_params(input)?
+    check_never_static_params(f, input.never_static_params)?
     if input.internal_call_sites > 0u64 {
         if f.export_name is Option.Some { fail BodyGap { reason: "internal_call_sites on an @export function" } }
     }
@@ -236,6 +254,11 @@ priv fn check_unit_ops(input: UnitInput, f: BirFunction, self_def: u32, n_tys: u
             match f.blocks[bi].insts[ii].op {
                 BirOp.Call { callee, .. } => if callee != self_def && !seen_c.contains(callee) { fail BodyGap { reason: "missing Call callee record in UnitInput" } }
                 BirOp.MakeFn { code, .. } | BirOp.MakeStackFn { code, .. } => if code != self_def && !seen_c.contains(code) { fail BodyGap { reason: "missing MakeFn callee record in UnitInput" } }
+                BirOp.Fork { step: .Open { cleanup: .Some(code), .. } }
+                | BirOp.Fork { step: .Publish { cleanup: .Some(code), .. } } =>
+                    if code != self_def && !seen_c.contains(code) {
+                        fail BodyGap { reason: "missing Fork cleanup callee record in UnitInput" }
+                    }
                 BirOp.CCall { sig, .. } => for ci in 0..sig.callbacks.len() {
                     if sig.callbacks[ci].target is Option.Some(t) && t != self_def && !seen_c.contains(t) { fail BodyGap { reason: "missing CCall callback target in UnitInput" } }
                 }
@@ -370,14 +393,30 @@ priv fn check_unit_quotes(input: UnitInput, self_def: Option<u32>, callee_count:
     seen_q
 }
 
+/// `sym_hashes` stamps only `self_def` or a declared `callees` entry, at most once per def.
+priv fn check_unit_sym_hashes(
+    input: UnitInput, self_def: u32, seen_c: std.IdSet,
+) fails { BodyGap } {
+    let n = input.sym_hashes.len()
+    if n == 0u64 { return }
+    let seen = Set.with_capacity<u32>(n)
+    for (def, _) in input.sym_hashes {
+        if def != self_def && !seen_c.contains(def) {
+            fail BodyGap { reason: "sym_hashes entry names non-callee def in UnitInput" }
+        }
+        if !seen.insert(def) {
+            fail BodyGap { reason: "duplicate sym_hashes def in UnitInput" }
+        }
+    }
+}
+
 /// `never_static_params` names only `ParamInout` parameters, and none of an `@export`, whose C
 /// callers pass any block.
-priv fn check_never_static_params(input: UnitInput) fails { BodyGap } {
-    let bits = input.never_static_params
+priv fn check_never_static_params(f: BirFunction, bits: u64) fails { BodyGap } {
     if bits == 0 { return }
-    let inout = buf_inout_params(input.function)
+    let inout = buf_inout_params(f)
     if (bits | inout) != inout { fail BodyGap { reason: "never_static_params names a parameter that is not ParamInout" } }
-    if input.function.export_name is Option.Some { fail BodyGap { reason: "never_static_params on an @export function" } }
+    if f.export_name is Option.Some { fail BodyGap { reason: "never_static_params on an @export function" } }
 }
 
 priv fn check_unit_leaves(input: UnitInput, self_def: u32, n_tys: u64, seen_c: std.IdSet, seen_k: std.IdSet, seen_q: std.IdSet, mut enum_rows: Map<u32, u64>, const_bufs: ConstBufIndex) fails { BodyGap } {
@@ -412,6 +451,8 @@ priv fn check_unit_leaves(input: UnitInput, self_def: u32, n_tys: u64, seen_c: s
             .Some(.FailsDef) => fail BodyGap { reason: "leaf fails enum differs from its callee record: $lsym" }
             .Some(.BodyFailsOnly) => fail BodyGap { reason: "leaf fails without a callee fails record: $lsym" }
             .Some(.CalleeFailsOnly) => fail BodyGap { reason: "leaf callee record fails without a leaf fails type: $lsym" }
+            .Some(.ForkRole) =>
+                fail BodyGap { reason: "leaf callee record fork role mismatch: $lsym" }
         }
         if !leaf_body_eligible(lf) { fail BodyGap { reason: "leaf body is not eligible for available_externally emission: $lsym" } }
         if callee.cold { fail BodyGap { reason: "a @cold callee is never mirrored as a leaf: $lsym" } }
@@ -423,6 +464,7 @@ priv fn check_unit_leaves(input: UnitInput, self_def: u32, n_tys: u64, seen_c: s
         }
         if checks_requires(lf) != callee.caller_site { fail BodyGap { reason: "leaf caller_site mismatches callee record: $lsym" } }
         check_fn_tys(lf, n_tys)?
+        check_never_static_params(lf, input.leaves[li].never_static_params)?
         check_unit_ops(input, lf, self_def, n_tys, seen_c, seen_k, seen_q, const_bufs)?
     }
 }

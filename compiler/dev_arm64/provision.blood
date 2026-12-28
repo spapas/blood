@@ -53,6 +53,9 @@ priv fn runtime_plan(
     if blood.drive_core.link_first_bad_rpath_flag(src.link_args, .MachO) is .Some(bad) {
         fail invalid("refused unsafe provider rpath: $bad")
     }
+    if blood.drive_core.link_first_bad_lib_arg(src.link_args) is .Some(bad) {
+        fail invalid("refused unsafe provider link argument: $bad")
+    }
     let target = try { compiler.rt_input_target(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
     let rt = try { compiler.dev_program_rt_ir(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
     let b = blood.dev.runtime_support(.Program, target)?
@@ -172,7 +175,7 @@ priv struct VerifiedParentDir {
 
 /// Walk the canonical absolute directory `parent` from `/` one `O_NOFOLLOW` segment at a time,
 /// rejecting relative, root, trailing-slash, NUL, empty, `.` and `..` paths. Every directory
-/// strictly above `parent` must satisfy `blood.drive_core.is_safe_cache_ancestor`, and `parent`
+/// strictly above `parent` must satisfy `blood.host.is_safe_cache_ancestor`, and `parent`
 /// itself must be an exact `0700` directory owned by `want_uid`. Returns the open parent
 /// descriptor and its `fstat`.
 priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedParentDir needs { std.os.Libc } fails { blood.dev.BackendFault } {
@@ -189,7 +192,7 @@ priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedPa
             fail io_fault("stat ancestor failed")
         },
     }
-    if !blood.drive_core.is_safe_cache_ancestor(root_st, want_uid) {
+    if !blood.host.is_safe_cache_ancestor(root_st, want_uid) {
         std.os.DirFd.close_quiet(move cur)
         fail io_fault("insecure provider ancestor /")
     }
@@ -223,7 +226,7 @@ priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedPa
                 std.os.DirFd.close_quiet(move cur)
                 fail io_fault("expected private 0700 provider parent")
             }
-        } else if !blood.drive_core.is_safe_cache_ancestor(st, want_uid) {
+        } else if !blood.host.is_safe_cache_ancestor(st, want_uid) {
             std.os.DirFd.close_quiet(move next)
             std.os.DirFd.close_quiet(move cur)
             fail io_fault("insecure provider ancestor $seg")
@@ -315,56 +318,40 @@ priv fn digest_fd(fd: std.os.Fd, name: str) -> str needs { std.os.Libc } fails {
 
 /// Bound the exclusive provider cache lock wait to 120 s (matching `dev_x64` provider locks)
 /// so contention can never hang provisioning while still covering cold clang builds.
-priv const RUNTIME_LOCK_WAIT_MS: u64 = 120_000u64
-
-/// Open or create single-leaf `name` beneath already-verified `root_dir` with
-/// `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK` (requested mode `0o600`, masked by `umask`),
-/// verify via `fstat` that it is a regular file owned by the current effective UID with no
-/// `0o022` write bits, and return the unlocked descriptor. Rejects empty, `.`, `..`, NUL, and
-/// `/`-containing names via [[std.os.validate_single_leaf_bytes_in]] before calling `openat`.
-priv fn open_runtime_lock_file(
+/// Open single-leaf `name` beneath verified `root_dir` via `blood.host.StageDir` (requiring a
+/// regular file owned by the current effective UID with no `0o022` write bits) and acquire an
+/// exclusive advisory lock waiting up to `timeout_ms`.
+priv fn open_runtime_lock_bounded(
     root_dir: std.os.DirFd,
     name: str,
-    label: str,
-) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    let name_bytes = std.bytes.of_str(name)
-    if (try std.os.validate_single_leaf_bytes_in(false, name_bytes.view_of())).is_err() {
-        fail io_fault("invalid $label name")
+    timeout_ms: u64,
+) -> blood.host.Lock needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    let dup = root_dir.open_dir_at_nofollow(".") ?? fail io_fault("open runtime lock")
+    let stage = try { blood.host.StageDir.from_pinned(move dup, "runtime")? } catch {
+        blood.host.FsError { .. } => fail io_fault("open runtime lock"),
     }
-    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_NONBLOCK
-    let lock: std.os.Fd = root_dir.open_at_bytes(name_bytes.view_of(), flags, 0o600u32)
-        ?? fail io_fault("open $label")
-    errdefer std.os.close_quiet(move lock)
-    let st = lock.fstat() ?? fail io_fault("stat $label")
-    if !blood.dev.is_private_regular_mode_uid(
-        std.sys.stat_mode(st),
-        std.sys.stat_uid(st),
-        checked_provider_uid()?,
-    ) {
-        fail io_fault("not a private $label file")
+    defer blood.host.StageDir.close(move stage)
+    let opts = blood.host.Lock.Options { ownership: .Private, mode: 0o600 }
+    let timeout = Option.Some(std.time.nanos(timeout_ms.saturating_mul(1_000_000u64)))
+    try { stage.lock(name, opts, timeout)? } catch {
+        blood.host.FsError { kind, .. } => match kind {
+            .InvalidLeaf => fail io_fault("invalid runtime lock name"),
+            .TimedOut => fail io_fault("lock provider cache: timed out"),
+            .InsecurePermissions | .NotRegular | .HardLinked =>
+                fail io_fault("not a private runtime lock file"),
+            .Io(_) => fail io_fault("lock provider cache"),
+            _ => fail io_fault("open runtime lock"),
+        },
     }
-    move lock
 }
 
-/// Open `name` beneath verified `root_dir` via `open_runtime_lock_file` and acquire an
-/// exclusive advisory lock waiting up to `timeout_ms`.
-priv fn open_runtime_lock_bounded(root_dir: std.os.DirFd, name: str, timeout_ms: u64) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
-    let lock = open_runtime_lock_file(root_dir, name, "runtime lock")?
-    errdefer std.os.close_quiet(move lock)
-    match blood.dev.lock_exclusive_bounded(lock, timeout_ms) {
-        .Acquired => ()
-        .TimedOut => fail io_fault("lock provider cache: timed out")
-        .Failed(_) => fail io_fault("lock provider cache")
-    }
-    move lock
-}
-
-/// Open `name` under verified `root_dir` with `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK`,
-/// verify via `fstat` that it is a regular file with no `0o022` write bits owned by the current
-/// effective UID, and acquire an exclusive advisory lock with a bounded `RUNTIME_LOCK_WAIT_MS`
-/// wait (`open_runtime_lock_bounded`).
-priv fn open_runtime_lock(root_dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
-    open_runtime_lock_bounded(root_dir, name, RUNTIME_LOCK_WAIT_MS)?
+/// Open `name` under verified `root_dir` as a private regular file and acquire an exclusive
+/// advisory lock bounded by `blood.dev.PROVIDER_LOCK_WAIT_MS` (`open_runtime_lock_bounded`).
+priv fn open_runtime_lock(
+    root_dir: std.os.DirFd,
+    name: str,
+) -> blood.host.Lock needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    open_runtime_lock_bounded(root_dir, name, blood.dev.PROVIDER_LOCK_WAIT_MS)?
 }
 
 priv fn ready_provider_at(root_dir: std.os.DirFd, hash: str, exports: Vec<str>) -> bool needs { std.os.Libc } {
@@ -495,7 +482,7 @@ priv fn provider_still_pinned(pinned: PinnedProviderDylib) -> bool needs { std.o
 /// Pin a provider directory for `dlopen`: `root` is opened without following a final symlink,
 /// canonicalized and matched by exact file metadata to the `0700` directory opened through its
 /// verified canonical parent, every ancestor above `parent` passes
-/// `blood.drive_core.is_safe_cache_ancestor`, `parent` itself is an exact `0700` directory owned
+/// `blood.host.is_safe_cache_ancestor`, `parent` itself is an exact `0700` directory owned
 /// by the current effective UID, `receipt` names the canonical basename with a 64-byte digest
 /// matching lowercase hex `std.enc.hex_32(blake3)`, and `DEV_DYLIB` is a regular
 /// non-group/world-writable file opened with `O_NOFOLLOW | O_NONBLOCK` whose pre/post-hash
@@ -707,12 +694,11 @@ priv fn provision_runtime(
         }
         .Ok(true)
     } catch { e => .Err(e) }
-    let closed = try { std.sys.Fs.close(move lock)?; true } catch { std.sys.IoError { .. } => false }
+    blood.host.Lock.release(move lock)
     if result is .Err(e) {
         if staged { std.sys.Fs.remove_tree(stage) ?? () }
         fail e
     }
-    if !closed { fail io_fault("close runtime lock") }
     dir
 }
 

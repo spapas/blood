@@ -41,11 +41,11 @@ called on the type's name; a resource opens with `T.open`.
 
 ## Visibility
 
-Write `pub` on items and `pub struct` fields other files use. Under the planned visibility target rule
-(`pub` only), bare top-level items will be package-private, bare struct fields `(pkg, ns)`-private,
-and `@sealed` will mark sealed traits and services. Today the parser still treats bare items as
-public, so do not leave new local helpers bare: write `priv` on new items or fields that should stay
-hidden until bare flips, and keep existing `priv` markers unless you mean to change name lookup.
+Write `pub` on items and `pub struct` fields other files use. Under the planned `pub`-only rule,
+bare top-level items will be package-private, bare struct fields `(pkg, ns)`-private, and `@sealed`
+will mark sealed traits and services. Today bare items still parse as public, so do not leave new
+local helpers bare: write `priv` on hidden items/fields, and keep existing `priv` unless changing
+lookup. A trait's own same-home primary `@deriver` may emit its `priv fn` ops (calls stay sealed).
 
 Each package can declare `p.helper` once, whether the declaration is `priv`, `pub` or bare.
 Changing files or visibility does not make a second declaration legal. Rename one side of a
@@ -257,7 +257,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary layers `Service.Impl` (both `UpperCamel`; wrappers `S.Wrap`). Packages with one primary service and dedicated backend packages may use flat `Impl` (`blas.Ref`, `blas.cblas.Live`, `http.tls.Live`, `sql.sqlite.Memory`); keep `Service.Impl` when clearer (`lua.Host.Null`). Generated adapters take their derive target as owner, even for another service (e.g. `layer ApiTodos.Http.App` for `http.App`). `.Live` is production (real OS/network resources), `.Memory` is in-memory; other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
@@ -387,7 +387,7 @@ remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`
 `if k is .A(v) | .B(v) { v } else { 0 }`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
 caveats:
 - `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
-- Negated `||` patterns that try to bind a payload are rejected.
+- `!(x is .Some(v)) || rhs` binds `v` only in `rhs`.
 - `if mut ... is ...` is unsupported.
 - For `Option<linear T>`, `if expr is .Some(v)` and `while expr is .Some(v)` move fresh temporaries when unmatched variants carry no linear obligation, while `if x is .Some(v)` on a named local borrows unless you write `if move x is .Some(v)`. `let .Some(v) = x else { ... }` consumes an owned local (and fresh temporaries in `v0.0.13`+); nested linear payloads such as `Option<Option<Fd>>` still need `match move x`.
 
@@ -499,7 +499,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 
 - **Slices & bytes:** `[T; N]` literals/`const`s, `str`, `Vec<T>`, and `Bytes` auto-borrow to `[T]`/`[u8]`; `mut [T; N]` coerces to `mut [T]`; open/bounded slicing and `[u8]` dot-calls (`std.bytes.*`) work -> `blood guide bytes`.
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
-- **Layout, SIMD, FFI & derives:** `size_of<T>()`, `align_of<T>()`, `@align(N)`, `std.sync.CachePadded<T>`, `@repr(C|transparent|uN|iN)` and `@repr(C, uN|iN)`, `f16`, `std.simd`, WASM32 `--target`, `--emit cdylib`/`--emit staticlib` with `--emit-header` (`blood guide ffi`), and `@derive(Copy, Eq, Ord, Hash, Show, Default, std.SoA, std.Draw, bind.Pack, cli.Command, abi.C, abi.Metal)` (`std.SoA` emits `{T}.SoA` with `priv std.Vec<F>` columns sealed to `T`'s home namespace, `{T}.SoA.View` via `view_of`/`view_of_mut`, `{T}.SoA.Ref` via `get_view`, `{T}.SoA.Iter` via `iter`/`next`, `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`). Use `abi.C` for C FFI declarations/headers and `abi.Metal` for raw 3D or custom shaders (desktop/iOS UIs use `pkg/ui`).
+- **Layout, SIMD, FFI & derives:** `std.mem.size_of<T>()`, `std.mem.align_of<T>()`, `@align(N)`, `std.sync.CachePadded<T>`, `@repr(C|transparent|uN|iN)` and `@repr(C, uN|iN)`, `f16`, `std.simd`, WASM32 `--target`, `--emit cdylib`/`--emit staticlib` with `--emit-header` (`blood guide ffi`), and `@derive(Copy, Eq, Ord, Hash, Show, Default, std.SoA, std.Draw, bind.Pack, cli.Command, abi.C, abi.Metal)` (`std.SoA` emits `{T}.SoA` with `priv std.Vec<F>` columns sealed to `T`'s home namespace, `{T}.SoA.View` via `view_of`/`view_of_mut`, `{T}.SoA.Ref` via `get_view`, `{T}.SoA.Iter` via `iter`/`next`, `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`). Use `abi.C` for C FFI declarations/headers and `abi.Metal` for raw 3D or custom shaders (desktop/iOS UIs use `pkg/ui`).
 - **WASM32:** single-threaded (`Tasks.width() == 1`; `PoolTasks` runs inline with no OS threads). `--target wasm32-unknown-unknown` (`wasm32`) is freestanding; `wasm32-wasip1` (`wasm32-wasi`, `wasi`, `wasip1`) supports `std.sys.Stdio` I/O. SIMD128 defaults on (`BLOOD_CPU=-mno-simd128` disables). Linker: `wasm-ld` (`$BLOOD_WASM_LD`); `ld_flags`: `blood guide ffi`.
 - **Native UI:** `pkg/ui/app` (`ui.app.run`, `ui.app.Runner`) for desktop, `ui.App<Msg>` via `ui.ios.Surface<Msg>` / `ui.web.Surface<Msg>` for iOS/Wasm, and shared `pkg/ui` (`ui.Scene.step`, `ui.Window`, `ui.FakeShell`, `ui.kit.*` in `pkg/ui/kit/`); `pkg/tui` over slab-free `pkg/terminal` (`terminal.Screen`, `pkg/ui/tokens`). UI and TUI call sites use scoped builders; manual `open_*`/`begin_*`/`end` calls belong only inside primitive builders -> `blood guide ui`.
 - **Generic derives, concurrency & verification:** generic `Eq`/`Show` derives (`skills/blood/examples/tour.blood`); `scope`/`all`/`race`/`race_ok`/`fork`, `PoolTasks` (threads; inline on `wasm32`) & `Tasks.Deterministic` (`par_map`, `par_for`, `par_for_chunks_mut`, `par_map_dynamic`), linear `Task<T, E>`, `CancelToken`, `std.sync.{Shared, Mutex, WaitFlag}`; `std.Tape` + `@derive(std.Draw)`, `pkg/verify`, typed holes `?N: Type`, `blood test --trace` / `--fuzz`.

@@ -127,7 +127,7 @@ whitespace).
 
 `html.begin` (`@interpolator`) backs `html"..."` and `html"""..."""` via `Interpolator` (`lit`,
 `val`, `finish`, `finish_strict`, `text`, `html`, `record_error`, `with_buffer`).
-`html.strict.begin` in `namespace html.strict` (`strict.blood`) backs `html.strict"..."?` and
+`html.strict.begin` in `namespace html.strict` (`strict/lib.blood`) backs `html.strict"..."?` and
 `html.strict"""..."""?` via `html.strict.Interpolator`, delegating to `html.begin` and
 `Interpolator.finish_strict`.
 `html"..."` is infallible and fails closed: rejected URLs become `about:invalid`, disallowed holes

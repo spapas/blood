@@ -25,6 +25,19 @@ priv const NATIVE_DEP_CACHE_MAGIC: str = "#b2-hdr5:"
 /// (`np_any_local_sys_mute`).
 priv const NATIVE_DATE_TIME_FLAGS: [str; 3] = ["-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option"]
 
+/// Like `NATIVE_DATE_TIME_FLAGS`, used when `np_probe_flags` strips a standalone `-w`: Clang's
+/// `-w` silences every warning globally (even a later `-Wdate-time`), whereas `-Wno-everything`
+/// after every package flag suppresses all other warnings while letting `-Wdate-time` and
+/// `-Wpch-date-time` still report clock-reading macros.
+priv const NATIVE_QUIET_DATE_TIME_FLAGS: [str; 6] = [
+    "-Wno-everything",
+    "-Wdate-time",
+    "-Wno-error=date-time",
+    "-Wpch-date-time",
+    "-Wno-error=pch-date-time",
+    "-fdiagnostics-show-option",
+]
+
 /// How long one dependency probe may run before it is killed and the build refused: a header
 /// that is a writerless FIFO or a device blocks `clang` on open, at any include depth.
 pub const NATIVE_PROBE_TIMEOUT_NS: u64 = 60_000_000_000u64
@@ -101,22 +114,58 @@ priv fn np_null_out() -> str {
     if std.os.windows() { "NUL" } else { "/dev/null" }
 }
 
+/// Strip standalone `-w` from a probe's `flags` (preserving operands of two-argument driver flags
+/// such as `-I -w` and forwarded `-Xclang -w`), returning the probe flags and whether `-w` was
+/// removed. The real compile and object cache key keep the original `flags`.
+priv fn np_probe_flags(flags: Vec<str>) -> (Vec<str>, bool) {
+    let out = Vec.with_capacity<str>(flags.len())
+    let stripped = false
+    let i = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if np_flag_takes_next_arg(f) {
+            out.push(f.clone())
+            if i + 1 < flags.len() {
+                out.push(flags[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if f == "-w" {
+            stripped = true
+        } else {
+            out.push(f.clone())
+        }
+        i += 1
+    }
+    (out, stripped)
+}
+
 /// One source's probe: preprocess only, writing the depfile, header-include log, and primary output
-/// per `outs`, with `NATIVE_DATE_TIME_FLAGS` after every package flag and `-I`.
+/// per `outs`, with `NATIVE_DATE_TIME_FLAGS` (or `NATIVE_QUIET_DATE_TIME_FLAGS` when a standalone
+/// `-w` was stripped) after every package flag and `-I`.
 priv fn np_probe_argv_to(
     plan: NativePlan,
     src_path: str,
     flags: Vec<str>,
     outs: NativeCcOutputs,
 ) -> Vec<str> {
-    native_cc_argv(plan.cc_path, "-E", plan.target_flag, flags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
+    let (pflags, stripped_w) = np_probe_flags(flags)
+    if stripped_w {
+        native_cc_argv(plan.cc_path, "-E", plan.target_flag, pflags, plan.include_dirs, NATIVE_QUIET_DATE_TIME_FLAGS, src_path, outs)
+    } else {
+        native_cc_argv(plan.cc_path, "-E", plan.target_flag, pflags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
+    }
 }
 
-/// Whether a probe's translation unit reads the clock: Clang reported a date or time macro, or a
-/// `-w` silenced every warning, `-Wdate-time` with them, so the answer is unknown. A file that
-/// silences it by pragma counts too (`np_any_mutes`).
+/// Whether a probe's translation unit reads the clock: Clang reported a date or time macro, or an
+/// unstripped warning suppressor or diagnostic-hiding flag in the effective probe `flags` could
+/// hide `[-Wdate-time]` so the answer is unknown. A file that silences it by pragma counts too
+/// (`np_any_mutes`).
 priv fn np_date_time(stderr: str, flags: Vec<str>) -> bool {
-    stderr.contains("[-Wdate-time]") || stderr.contains("[-Wpch-date-time]") || flags.contains("-w")
+    stderr.contains("[-Wdate-time]") || stderr.contains("[-Wpch-date-time]") || local_flags_match(flags, .DateTimeMute)
 }
 
 /// Whether a flag names `__has_include` or `__has_embed` (`-DAVAILABLE=__has_include`): its
@@ -422,7 +471,8 @@ priv fn np_run_probes(
             out.push(NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", eb.view_of()), force: true })
             continue
         }
-        let orig_date_time = np_date_time(o.stderr, m.flags)
+        let (eff_flags, _) = np_probe_flags(m.flags)
+        let orig_date_time = np_date_time(o.stderr, eff_flags)
         let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, orig_date_time) else {
             if m.external {
                 let label = np_ext_label(m.pkg)
@@ -658,6 +708,8 @@ priv fn native_jobs_with_proof_snapshot(
         }
     }
     let env_inc = if sys { np_env_inc() } else { [] }
+    let host_dir: Option<str> = if sys { native_host_cache_dir(plan) } else { .None }
+    let driver_cfg = !sys || native_driver_may_have_cfg(c_drv)
     let jobs: Vec<NativeJob> = Vec.with_capacity(count)
     for idx in 0..count {
         let st = settled[idx]
@@ -676,19 +728,27 @@ priv fn native_jobs_with_proof_snapshot(
         } else {
             key
         }
+        let force = st.force || driver_trust is .Unverified
+        let uncertain = st.uncertain || driver_trust is .Unverified
+        let cacheable = sys && native_inputs_host_cacheable(
+            force, uncertain, st.date_time, flags_list[idx].view_of(), driver_cfg,
+        )
+        let (obj, tier) = native_select_obj_target(plan.objs_dir, host_dir, obj_key, cacheable)
         jobs.push(NativeJob {
             src: srcs[idx].clone(),
-            obj: native_obj_path(plan.objs_dir, obj_key),
+            obj,
             dep_cache: dep_caches[idx].clone(),
             flags: flags_list[idx].clone(),
             key,
-            force: st.force || driver_trust is .Unverified,
-            uncertain: st.uncertain || driver_trust is .Unverified,
+            force,
+            uncertain,
             date_time: st.date_time,
             external: plan.sources[idx].external,
             pkg: plan.sources[idx].pkg.clone(),
             confine_root: plan.sources[idx].confine_root.clone(),
             pure_embeds: st.pure_embeds.clone(),
+            tier,
+            driver_cfg,
         })
     }
     let snap = NativeProofSnapshot { jobs, spawned_probes }

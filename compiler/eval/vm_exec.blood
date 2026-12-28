@@ -1,5 +1,8 @@
-/// The run loop over `ByteCode`: a plain scalar word steps in place on the frame's unboxed
-/// registers; any other word, and every word while the trace ring is on, runs `eval_inst` on its `BirInst`.
+/// The run loop over `ByteCode`: while the trace ring is off, scalar words, `BC_DROP`, `BC_PERF`,
+/// leaf calls (`vm_leaf`), and fast-path heap, aggregate, and buffer words (`heap_read_fast`,
+/// `vm_alloc_agg_fast`, `vm_buf_mut_fast`) step directly; other words, and every word while the
+/// trace ring is on, run the `BirInst` path (`eval_perf_tag` for `PerfCounter`, `.Swap` for
+/// GC-enabled projected `SwapPlaces` outside const init, and `eval_inst` otherwise).
 namespace blood.eval
 
 priv const VM_SLOT_UNIT: u8 = 1
@@ -10,7 +13,10 @@ priv const VM_SLOT_BITS: u8 = 3
 priv fn eval_perf_tag<C: EvalDeadline>(tag: u64, clk: EvalClock, h: Heap, deadline: C) -> u64 fails { Gap } {
     match tag {
         BC_PERF_HEAP_ALLOCS => clk.allocs
-        BC_PERF_NOW_NS => deadline.now_ns(clk.steps)
+        BC_PERF_NOW_NS => {
+            if clk.const_stack.len() > 0 { fail Gap { what: "std.perf.now_ns is not allowed during const evaluation" } }
+            deadline.now_ns(clk.steps)
+        }
         BC_PERF_HEAP_BYTES => fail Gap { what: "std.perf.heap_bytes requires native slab allocator" }
         BC_PERF_BUFFER_COPIES => heap_copies_total(h)
         BC_PERF_STEPS => clk.steps
@@ -413,9 +419,16 @@ priv fn vm_alloc_agg_fast(op: u64, sub: u64, d: u64, bir_op: compiler.BirOp, mut
     if clk.steps >= clk.max || clk.left == 0 { return false }
     if op == BC_STR_CONST {
         if bir_op is .StrConst { value, .. } {
+            let v: Val = if value.len() <= compiler.SSO_MAX_LEN {
+                .Str { s: value.clone() }
+            } else {
+                if heap_gc_due(h, clk, f.lent_bytes) || !heap_byte_tables_aligned(h) { return false }
+                let .Some(iv) = (try heap_intern_str_lit(mut h, value)).ok() else { return false }
+                iv
+            }
             clk.steps += 1
             if clk.left != NO_LIMIT { clk.left -= 1 }
-            eval_put(mut f, d, move .Str { s: value.clone() })
+            eval_put(mut f, d, move v)
             return true
         }
         return false
@@ -899,6 +912,7 @@ priv fn heap_put_val(mut f: EvalFrame, d: u64, v: Val) {
         .Cell(id) => eval_put(mut f, d, .Cell(id))
         .Fn(func) => eval_put(mut f, d, .Fn(func))
         .Str { s, meta, cap } => eval_put(mut f, d, .Str { s: s.clone(), meta, cap })
+        .StrRef { id, meta, start, len, cap } => eval_put(mut f, d, .StrRef { id, meta, start, len, cap })
     }
 }
 
@@ -947,10 +961,16 @@ pub fn heap_read_fast(word: u64, mut f: EvalFrame, mut h: Heap, sdirty: u64) -> 
                     eval_put_word(mut f, d, .Bits, n)
                     true
                 }
+                .StrRef { id, meta, start, len, .. } if heap_str_ref_bank_opt(h, id, start, len) is .Some(_) => {
+                    heap_observe_meta(mut h, meta)
+                    eval_put_word(mut f, d, .Bits, len)
+                    true
+                }
                 .Cell(id) if id.raw.to_u64() < ncells => {
                     let n: Option<u64> = match h.cells[id.raw.to_u64()] {
                         .Prefix { bank, kind: .Fixed(len) } if bank.raw.to_u64() < h.banks.len() && len <= h.banks[bank.raw.to_u64()].len() => .Some(len)
                         .Bytes { bank, len } if bank.to_u64() < h.bytes.len() && len <= h.bytes[bank.to_u64()].len() => .Some(len)
+                        .View { base, start, len } if heap_bytes_span_opt(h, base, start, len) is .Some(_) => .Some(len)
                         .Diff { len, .. } => .Some(len)
                         .Plain | .Prefix | .Bytes | .View => .None
                     }
@@ -975,36 +995,65 @@ pub fn heap_read_fast(word: u64, mut f: EvalFrame, mut h: Heap, sdirty: u64) -> 
                         eval_put_word(mut f, d, .Bits, h.bytes[bank.to_u64()][idx].to_u64())
                         return true
                     }
+                    .View { base, start, len } if idx < len => {
+                        if heap_bytes_span_opt(h, base, start, len) is .Some((bk, _)) {
+                            eval_put_word(mut f, d, .Bits, h.bytes[bk][start + idx].to_u64())
+                            return true
+                        }
+                    }
                     _ => ()
                 }
             }
             false
         }
         BC_STR_LEN => {
-            if f.kinds[a] is .Boxed && f.boxed[a] is .Str { s, meta, .. } {
-                heap_observe_meta(mut h, meta)
-                let n = s.len()
-                eval_put_word(mut f, d, .Bits, n)
-                return true
+            if f.kinds[a] is .Boxed {
+                match f.boxed[a] {
+                    .Str { s, meta, .. } => {
+                        heap_observe_meta(mut h, meta)
+                        let n = s.len()
+                        eval_put_word(mut f, d, .Bits, n)
+                        return true
+                    }
+                    .StrRef { id, meta, start, len, .. } if heap_str_ref_bank_opt(h, id, start, len) is .Some(_) => {
+                        heap_observe_meta(mut h, meta)
+                        eval_put_word(mut f, d, .Bits, len)
+                        return true
+                    }
+                    _ => ()
+                }
             }
             false
         }
         BC_STR_EQ => {
-            if f.kinds[a] is .Boxed && f.kinds[b] is .Boxed && f.boxed[a] is .Str { s: sa, meta: ma, .. } && f.boxed[b] is .Str { s: sb, meta: mb, .. } {
+            if f.kinds[a] is .Boxed && f.kinds[b] is .Boxed && heap_str_eq_opt(h, f.boxed[a], f.boxed[b]) is .Some((same, ma, mb)) {
                 heap_observe_meta(mut h, ma)
                 heap_observe_meta(mut h, mb)
-                let same = sa == sb
                 eval_put_word(mut f, d, .Bool, if same { 1 } else { 0 })
                 return true
             }
             false
         }
         BC_STR_BYTE => {
-            if f.kinds[a] is .Boxed && f.kinds[b] is .Bits && f.boxed[a] is .Str { s, meta, .. } && f.words[b] < s.len() {
-                heap_observe_meta(mut h, meta)
-                let byte = s.byte(f.words[b]).to_u64()
-                eval_put_word(mut f, d, .Bits, byte)
-                return true
+            if f.kinds[a] is .Boxed && f.kinds[b] is .Bits {
+                let idx = f.words[b]
+                match f.boxed[a] {
+                    .Str { s, meta, .. } if idx < s.len() => {
+                        heap_observe_meta(mut h, meta)
+                        let byte = s.byte(idx).to_u64()
+                        eval_put_word(mut f, d, .Bits, byte)
+                        return true
+                    }
+                    .StrRef { id, meta, start, len, .. } if idx < len => {
+                        if heap_str_ref_bank_opt(h, id, start, len) is .Some(bk) {
+                            let byte = h.bytes[bk][start + idx].to_u64()
+                            heap_observe_meta(mut h, meta)
+                            eval_put_word(mut f, d, .Bits, byte)
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
             }
             false
         }

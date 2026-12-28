@@ -22,7 +22,7 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
         kind: .Rewrite,
         store_policy: .NoStore,
         supports_json: true,
-        accepts_db: false,
+        accepts_db: true,
         accepts_store_branch: false,
         accepts_frozen: false,
         ..
@@ -32,7 +32,7 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
     let help = verb_help("rewrite")
     assert help.contains("--pass") && help.contains("--apply") && help.contains("--allow-dirty")
     assert help.contains("--in") && help.contains("--list") && !help.contains("--allow-manifest")
-    assert help.contains("namespace-semicolon") && help.contains("attribute-syntax")
+    assert help.contains("namespace-semicolon") && help.contains("leading-dot") && help.contains("attribute-syntax") && help.contains("drop-batches")
     assert help.contains("explicit-visibility") && help.contains("reserved") && help.contains("one-shot")
     assert help.contains("relative directory inside the workspace")
     assert unknown_verb_hint("migrate") is .Some(h) && h.contains("(--to VERSION | --pass NAME | RULES.blood)")
@@ -74,7 +74,7 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
     assert parse_rewrite_args(["rewrite", "--list", "--in", "src"]) is .Err(.BadOperand)
     assert parse_rewrite_args(["rewrite", "--list", "rules.blood"]) is .Err(.ExtraOperand)
     let list_txt = render_rewrite_list(.Compact)
-    assert list_txt.code == 0 && list_txt.text.contains("namespace-semicolon\n") && list_txt.text.contains("attribute-syntax\n") && !list_txt.text.contains("flip-visibility")
+    assert list_txt.code == 0 && list_txt.text.contains("namespace-semicolon\n") && list_txt.text.contains("leading-dot\n") && list_txt.text.contains("attribute-syntax\n") && list_txt.text.contains("drop-batches\n") && !list_txt.text.contains("flip-visibility")
     let list_json = render_rewrite_list(.Json)
     assert list_json.code == 0 && list_json.text.contains("\"ok\":true") && list_json.text.contains("\"passes\":[") && !list_json.text.contains("flip-visibility")
     assert parse_rewrite_args(["rewrite", "--pass", "flip-visibility"]) is .Err(.BadOperand { refusal: true, want, .. }) && want.contains("disabled")
@@ -100,7 +100,10 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
     ]) is .Err(.BadOperand)
     assert parse_rewrite_args([
         "--db", "x", "rewrite", "--pass", "namespace-semicolon",
-    ]) is .Err(.BadOperand)
+    ]) is .Ok(CliInvocation { db: "x", db_explicit: true, db_from_flag: true, .. })
+    assert parse_rewrite_args([
+        "--slot", "s1", "rewrite", "--pass", "namespace-semicolon",
+    ]) is .Ok(CliInvocation { slot: .Some("s1"), .. })
 }
 
 test "rewrite raw-arg guard validates UTF-8 and honors CLI format and stream rules" {
@@ -404,6 +407,103 @@ test "rewrite accepts --in on a nested member declaring its own src directory" {
     }
 }
 
+test "rewrite --in normalizes dot and member-relative parent paths within workspace" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        let root = blood.drive_core.scratch_work_dir("blood-rewrite-rel-in")?
+        defer {
+            let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
+            run_remove_tree_quiet(root)
+        }
+        let ws = "$root/ws"
+        std.os.mkdir_all("$ws/app/src")?
+        std.os.mkdir_all("$ws/other/src")?
+        std.os.mkdir_all("$ws/target")?
+        std.os.mkdir_all("$ws/.hidden")?
+        std.os.mkdir_all("$root/outside")?
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\"app\", \"other\"] }\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        let app_src = "namespace app;\npub fn f() -> i64 { 1 }\n"
+        let other_src = "namespace other;\npub fn g() -> i64 { 2 }\n"
+        b2b_put(ws, "app/src/a.blood", app_src)
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\" }\n")
+        b2b_put(ws, "other/src/b.blood", other_src)
+        std.os.symlink("$ws/other/src", "$ws/link")?
+        let disk = blood.drive_core.system_disk()
+
+        // From workspace root: `./` paths normalize; escapes, hidden, target, and `//` fail closed.
+        let from_root = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .Pass(.NamespaceSemicolon),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: ["./app/src", "./app/src/"],
+            root_override: .Some(ws.clone()),
+        })
+        assert from_root.code == 0
+        let root_dec = std.json.decode<RewriteSummaryJson>(from_root.text)?
+        assert root_dec.files.len() == 1 && root_dec.files[0].path == "app/src/a.blood"
+        let root_bad = [
+            "..", "../outside", "../ws/app", "app/../../outside", "./target",
+            "./.hidden", "app/.hidden/..", ".//app", "app//src", "app//",
+            checkout_rel_with_nul("app/", "/.."),
+        ]
+        for bad in root_bad {
+            assert normalize_in_dirs(ws, [bad.clone()]) is .Err
+        }
+        for bad in [
+            "link/../app", "link/..", "missing/../app", "missing/..",
+            "app/src/a.blood/..", "target/..", "target/../app",
+        ] {
+            let res = run_rewrite_with(mut disk, .Tty, RewriteOptions {
+                target: .Pass(.NamespaceSemicolon),
+                apply: .Commit,
+                dirty: .AllowDirty,
+                in_dirs: [bad.clone()],
+                root_override: .Some(ws.clone()),
+            })
+            assert res.code == 2 && res.text.contains("is not a normalized checkout-relative path")
+        }
+
+        // From member `app/`: `./src`, `../other/src`, and `..` rebase inside the workspace.
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir("$ws/app")? }
+        let member_ok: Vec<(str, Vec<str>)> = [
+            ("./src", ["app/src/a.blood"]),
+            ("src/.", ["app/src/a.blood"]),
+            ("../other/src", ["other/src/b.blood"]),
+            ("./../other/src", ["other/src/b.blood"]),
+            ("..", ["app/src/a.blood", "other/src/b.blood"]),
+        ]
+        for (dir, want_paths) in member_ok {
+            let res = run_rewrite_with(mut disk, .Json, RewriteOptions {
+                target: .Pass(.NamespaceSemicolon),
+                apply: .DryRun,
+                dirty: .AllowDirty,
+                in_dirs: [dir.clone()],
+            })
+            assert res.code == 0
+            let dec = std.json.decode<RewriteSummaryJson>(res.text)?
+            let got = [f.path.clone() for f in dec.files]
+            assert got.len() == want_paths.len()
+            for want in want_paths { assert got.contains(want) }
+        }
+        for bad in [
+            "../..", "../../outside", "../../ws/app", "../target",
+            "../.hidden", "..//other/src", "../link/..",
+        ] {
+            let res = run_rewrite_with(mut disk, .Tty, RewriteOptions {
+                target: .Pass(.NamespaceSemicolon),
+                apply: .Commit,
+                dirty: .AllowDirty,
+                in_dirs: [bad.clone()],
+            })
+            assert res.code == 2 && res.text.contains("--in path")
+        }
+        assert b2b_read(ws, "app/src/a.blood") == app_src
+        assert b2b_read(ws, "other/src/b.blood") == other_src
+    }
+}
+
 test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports partial commits" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
@@ -558,7 +658,7 @@ priv fn restage_rewrite_workspace(
     ws: str,
     exclude_id: Option<std.sys.FileId>,
 ) -> blood.ingest.Candidate needs { std.os.Libc } fails { blood.drive_core.WorkspaceFault, blood.drive.ManifestRefusal, blood.drive_core.Corrupt, blood.Unsupported } {
-    let disc = blood.drive_core.pkg_discover_tool(mut disk, ws)?
+    let disc = blood.drive_core.pkg_discover_tool(mut disk, ws, [])?
     let prog = move disc.program
     let kept: Vec<blood.drive_core.ManifestFile> = []
     for mf in move prog.files {
@@ -893,7 +993,7 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
             in_dirs: [],
             root_override: .Some(ws.clone()),
         }
-        let sweep_res = rewrite_sweep_files(mut disk, ws, files.view_of(), [], commit_opts, [], .None, mut slot, .Json)
+        let sweep_res = rewrite_sweep_files(mut disk, ws, files.view_of(), [], commit_opts, [], .None, mut slot, [], .Json)
         let .Err(stale_err) = sweep_res else { assert false; return }
         assert stale_err.code == 1
         assert stale_err.text.contains("\"error\":\"stale_file\"")
@@ -911,7 +1011,7 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         let files_id = rp_id.digests.keys_cloned()
         let slot_id: Option<RewritePlan> = .Some(move rp_id)
         std.sys.Fs.rename(in_rules, "$ws/z.blood")?
-        let id_res = rewrite_sweep_files(mut disk, ws, files_id.view_of(), [], commit_opts, [], .Some(in_rules_id), mut slot_id, .Json)
+        let id_res = rewrite_sweep_files(mut disk, ws, files_id.view_of(), [], commit_opts, [], .Some(in_rules_id), mut slot_id, [], .Json)
         let .Err(id_err) = id_res else { assert false; return }
         assert id_err.code == 1
         assert id_err.text.contains("\"error\":\"stale_file\"")
@@ -927,7 +1027,7 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         let files_mf = rp_mf.digests.keys_cloned()
         let slot_mf: Option<RewritePlan> = .Some(move rp_mf)
         b2b_put(ws, "src/workspace.blood", "Workspace { members: [] }\n")
-        let mf_res = rewrite_sweep_files(mut disk, ws, files_mf.view_of(), [], commit_opts, [], .None, mut slot_mf, .Json)
+        let mf_res = rewrite_sweep_files(mut disk, ws, files_mf.view_of(), [], commit_opts, [], .None, mut slot_mf, [], .Json)
         let .Err(mf_err) = mf_res else { assert false; return }
         assert mf_err.code == 1
         assert mf_err.text.contains("\"error\":\"path_denied\"")
@@ -960,7 +1060,7 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         let files_mc = rp_mc.digests.keys_cloned()
         let slot_mc: Option<RewritePlan> = .Some(move rp_mc)
         b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_call() -> u64 { Old() }\n")
-        let mc_stale = rewrite_sweep_files(mut disk, ws, files_mc.view_of(), [], commit_opts, [], .None, mut slot_mc, .Json)
+        let mc_stale = rewrite_sweep_files(mut disk, ws, files_mc.view_of(), [], commit_opts, [], .None, mut slot_mc, [], .Json)
         let .Err(mc_stale_err) = mc_stale else { assert false; return }
         assert mc_stale_err.code == 1
         assert mc_stale_err.text.contains("\"error\":\"stale_file\"")
@@ -1387,7 +1487,7 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
                 .None => .None
             }
         }?
-        let m_session: Option<blood.resolve.Session> = .None
+        let m_session = blood.rewrite.Migration.Session {}
         let m_drafts: Map<u64, blood.rewrite.Migration.FilePlan> = Map.new()
         let m_oi: Map<str, u64> = Map.new()
         for oi in 0..local_delta.ops.len() {
@@ -1496,7 +1596,9 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         b2b_put(rws, "app/impl_up.blood", "namespace app\npub struct Old {}\npub struct Box<T> { pub v: T }\npub trait Conv<T> {}\nimpl<New> Conv<New> for Box<Old> {}\npub fn Conv_for_Box_app_New() {}\n")
         b2b_put(rws, "app/drv.blood", "namespace app\npub trait Tr {}\n@derive(Tr)\npub struct Wrap<T> { pub x: T }\n")
         b2b_put(rws, "app/cap_decl.blood", "namespace app\npub fn old_dbg(x: u64) -> u64 { x }\n")
-        b2b_put(rws, "app/cap.blood", "namespace app\npub fn use_dbg() -> u64 { let a = std.old_fn(); let b = std.old_fn(); let c = std.old_fn(); dbg(a + b + c) }\n")
+        let cap_calls = ""
+        for _ in 0..16 { cap_calls.push("let _ = std.old_fn(); ") }
+        b2b_put(rws, "app/cap.blood", "namespace app\npub fn use_dbg() -> u64 { ${cap_calls}dbg(1u64) }\n")
         b2b_put(rws, "pa/package.blood", "Package { name: \"pa\" }\n")
         b2b_put(rws, "pa/lib.blood", "namespace p\npub struct Old {}\npub trait Tr {}\n")
         b2b_put(rws, "pa/other.blood", "namespace p\npriv fn Tr_for_p_New() -> u64 { 1 }\npub fn call() -> u64 { p.Tr_for_p_New() }\n")

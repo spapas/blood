@@ -185,6 +185,18 @@ function Compile-CrossArchMockPe {
     Remove-Item -LiteralPath $objPath -Force -ErrorAction SilentlyContinue
 }
 
+$writeReadyHelperC = @'
+static void write_ready_w(const wchar_t *path) {
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        const char msg[] = "ready\n";
+        DWORD written = 0;
+        WriteFile(hf, msg, (DWORD)(sizeof(msg) - 1), &written, NULL);
+        CloseHandle(hf);
+    }
+}
+'@
+
 function Compile-MockBloodExe {
     param(
         [string]$VersionBanner,
@@ -203,15 +215,7 @@ function Compile-MockBloodExe {
 #include <stdio.h>
 #include <wchar.h>
 
-static void write_ready_w(const wchar_t *path) {
-    HANDLE hf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf != INVALID_HANDLE_VALUE) {
-        const char msg[] = "ready\n";
-        DWORD written = 0;
-        WriteFile(hf, msg, (DWORD)(sizeof(msg) - 1), &written, NULL);
-        CloseHandle(hf);
-    }
-}
+$writeReadyHelperC
 
 int main(void) {
     int argc = 0;
@@ -361,6 +365,34 @@ try {
         $parseErrors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile($pf.FullName, [ref]$tokens, [ref]$parseErrors)
         Assert-True ($parseErrors.Count -eq 0) "AST parse 0 syntax errors: $($pf.Name)"
+    }
+
+    # Comment-based help must stay attached (a blank line after #Requires is required by Get-Help).
+    foreach ($helpFile in @($installScript, $uninstallScript)) {
+        $helpObj = Get-Help ([System.Management.Automation.WildcardPattern]::Escape($helpFile))
+        $helpLeaf = [System.IO.Path]::GetFileName($helpFile)
+        $helpDesc = ""
+        $helpExCount = 0
+        $helpSyn = ""
+        if ($null -ne $helpObj -and $helpObj -isnot [string]) {
+            $descProp = $helpObj.PSObject.Properties['description']
+            if ($null -ne $descProp -and $null -ne $descProp.Value) {
+                $helpDesc = ($descProp.Value | Out-String).Trim()
+            }
+            $exProp = $helpObj.PSObject.Properties['examples']
+            if ($null -ne $exProp -and $null -ne $exProp.Value) {
+                $exItemProp = $exProp.Value.PSObject.Properties['example']
+                if ($null -ne $exItemProp -and $null -ne $exItemProp.Value) {
+                    $helpExCount = @($exItemProp.Value).Count
+                }
+            }
+            $synProp = $helpObj.PSObject.Properties['Synopsis']
+            if ($null -ne $synProp -and $null -ne $synProp.Value) {
+                $helpSyn = ($synProp.Value | Out-String).Trim()
+            }
+        }
+        Assert-True ($helpDesc.Length -gt 0 -and $helpSyn.Length -gt 0 -and -not $helpSyn.StartsWith($helpLeaf, [System.StringComparison]::OrdinalIgnoreCase)) "Get-Help attaches synopsis and description for $helpLeaf"
+        Assert-True ($helpExCount -ge 2) "Get-Help exposes both examples for $helpLeaf ($helpExCount)"
     }
 
     # -----------------------------------------------------------------------
@@ -3028,16 +3060,25 @@ function Remove-BloodFileNonRecursive {
     $migrationsV1 = Join-Path $extrasSrc "UPGRADE-v1.md"
     $skillV2 = Join-Path $extrasSrc "SKILL-v2.md"
     $migrationsV2 = Join-Path $extrasSrc "UPGRADE-v2.md"
+    $apiDiffV2 = Join-Path $extrasSrc "api-diff-v2.txt"
+    $guideV1 = Join-Path $extrasSrc "topics-v1.tsv"
+    $guideV2 = Join-Path $extrasSrc "topics-v2.tsv"
     [System.IO.File]::WriteAllText($skillV1, "skill-v1`n")
     [System.IO.File]::WriteAllText($skillRefV1, "std-ref-v1`n")
     [System.IO.File]::WriteAllText($migrationsV1, "migrations-v1`n")
     [System.IO.File]::WriteAllText($skillV2, "skill-v2`n")
     [System.IO.File]::WriteAllText($migrationsV2, "migrations-v2`n")
+    [System.IO.File]::WriteAllText($apiDiffV2, "api-diff-v2`n")
+    [System.IO.File]::WriteAllText($guideV1, "guide-v1`n")
+    [System.IO.File]::WriteAllText($guideV2, "guide-v2`n")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillV1 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillRefV1 -EntryName "share/blood/skill/references/std.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $migrationsV1 -EntryName "share/blood/migrations/UPGRADE.md")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $guideV1 -EntryName "share/blood/guide/topics.tsv")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $skillV2 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $migrationsV2 -EntryName "share/blood/migrations/UPGRADE.md")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $apiDiffV2 -EntryName "share/blood/migrations/api-diff.txt")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $guideV2 -EntryName "share/blood/guide/topics.tsv")
 
     $extrasRoot = Join-Path $WorkDir "install-share-blood-extras"
     $extrasInst1 = Invoke-PwshSubprocess -Arguments @(
@@ -3054,15 +3095,17 @@ function Remove-BloodFileNonRecursive {
     $extrasSkillFile = Join-Path $extrasRoot "share\blood\skill\SKILL.md"
     $extrasRefFile = Join-Path $extrasRoot "share\blood\skill\references\std.md"
     $extrasMigFile = Join-Path $extrasRoot "share\blood\migrations\UPGRADE.md"
+    $extrasGuideFile = Join-Path $extrasRoot "share\blood\guide\topics.tsv"
     Assert-True ((Test-Path -LiteralPath $extrasSkillFile) -and ([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v1`n")) "Install places share\blood\skill\SKILL.md with v1 content"
     Assert-True ((Test-Path -LiteralPath $extrasRefFile) -and ([System.IO.File]::ReadAllText($extrasRefFile) -eq "std-ref-v1`n")) "Install places nested share\blood\skill\references\std.md with v1 content"
     Assert-True ((Test-Path -LiteralPath $extrasMigFile) -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v1`n")) "Install places share\blood\migrations\UPGRADE.md with v1 content"
+    Assert-True ((Test-Path -LiteralPath $extrasGuideFile) -and ([System.IO.File]::ReadAllText($extrasGuideFile) -eq "guide-v1`n")) "Install places share\blood\guide\topics.tsv with v1 content"
     Assert-True ($extrasInst1.Stdout -match 'Upgrade guide:.*share\\blood\\migrations\\UPGRADE\.md') "Install prints bundled Upgrade guide path"
     Assert-True ($extrasInst1.Stdout -match 'Agent skill:.*share\\blood\\skill\\SKILL\.md') "Install prints bundled Agent skill path"
     Assert-True ($extrasInst1.Stdout -notmatch 'API diff:') "Install omits absent API diff path"
     $extrasManifest1 = [System.IO.File]::ReadAllText((Join-Path $extrasRoot ".blood-install-manifest.json")) | ConvertFrom-Json
     $extrasOwnedDirs1 = @($extrasManifest1.owned_dirs)
-    Assert-True (($extrasOwnedDirs1 -contains "share\blood\skill") -and ($extrasOwnedDirs1 -contains "share\blood\migrations")) "Manifest owned_dirs contains share\blood\skill and share\blood\migrations"
+    Assert-True (($extrasOwnedDirs1 -contains "share\blood\skill") -and ($extrasOwnedDirs1 -contains "share\blood\migrations") -and ($extrasOwnedDirs1 -contains "share\blood\guide")) "Manifest owned_dirs contains share\blood\skill, migrations, and guide"
 
     $extrasInst2 = Invoke-PwshSubprocess -Arguments @(
         "-File", $installScript,
@@ -3075,9 +3118,10 @@ function Remove-BloodFileNonRecursive {
     )
     if ($extrasInst2.ExitCode -ne 0) { Write-Host "EXTRAS INSTALL 2 STDOUT: $($extrasInst2.Stdout)"; Write-Host "EXTRAS INSTALL 2 STDERR: $($extrasInst2.Stderr)" }
     Assert-True ($extrasInst2.ExitCode -eq 0) "Upgrade install over share\blood\{skill,migrations} exits 0"
-    Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n")) "Upgrade replaces share\blood\{skill,migrations} files with v2 content"
+    Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n") -and ([System.IO.File]::ReadAllText($extrasGuideFile) -eq "guide-v2`n")) "Upgrade replaces share\blood\{skill,migrations,guide} files with v2 content"
+    Assert-True ($extrasInst2.Stdout -match 'API diff:.*share\\blood\\migrations\\api-diff\.txt') "Upgrade prints bundled API diff path"
     Assert-True (-not (Test-Path -LiteralPath $extrasRefFile)) "Upgrade cleanly replaces share\blood\skill directory (stale references\std.md removed)"
-    $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations)\.old-' })
+    $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations|guide)\.old-' })
     Assert-True ($extrasTombstones.Count -eq 0) "Upgrade leaves no .skill.old-* or .migrations.old-* tombstones"
 
     $extrasUn = Invoke-PwshSubprocess -Arguments @(
@@ -3088,6 +3132,58 @@ function Remove-BloodFileNonRecursive {
     if ($extrasUn.ExitCode -ne 0) { Write-Host "EXTRAS UNINSTALL STDOUT: $($extrasUn.Stdout)"; Write-Host "EXTRAS UNINSTALL STDERR: $($extrasUn.Stderr)" }
     Assert-True ($extrasUn.ExitCode -eq 0) "Uninstall after share\blood\{skill,migrations} install exits 0"
     Assert-True (-not (Test-Path -LiteralPath $extrasRoot)) "Uninstall removed share\blood\{skill,migrations} and the install root"
+
+    # Release-doc summary prints only regular, non-reparse-point files (skipping Directory and ReparsePoint leaves).
+    $docGuardRoot = Join-Path $WorkDir "install-doc-guard"
+    $docGuardMig = Join-Path $docGuardRoot "share\blood\migrations"
+    $docGuardSkill = Join-Path $docGuardRoot "share\blood\skill"
+    $docGuardOutside = Join-Path $WorkDir "install-doc-guard-outside"
+    $docGuardOutsideFile = Join-Path $docGuardOutside "SKILL.md"
+    $docGuardApiDir = Join-Path $docGuardMig "api-diff.txt"
+    $docGuardSkillLink = Join-Path $docGuardSkill "SKILL.md"
+    New-Item -ItemType Directory -Force -Path $docGuardMig, $docGuardSkill, $docGuardOutside, $docGuardApiDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $docGuardMig "UPGRADE.md"), "unmanaged-upgrade`n")
+    [System.IO.File]::WriteAllText($docGuardOutsideFile, "outside-skill`n")
+    $docGuardHasSymlink = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path $docGuardSkillLink -Target $docGuardOutsideFile -ErrorAction Stop | Out-Null
+        $docGuardHasSymlink = $true
+    } catch {
+        $inCi = ($env:CI -and $env:CI -ne "0" -and $env:CI -ne "false") -or ($env:GITHUB_ACTIONS -eq "true")
+        $ex = $_.Exception
+        $isPriv = ($ex -is [System.UnauthorizedAccessException]) -or
+            ($ex.HResult -eq -2147023582) -or
+            (($ex -is [System.ComponentModel.Win32Exception]) -and ($ex.NativeErrorCode -eq 1314))
+        if ($inCi -or -not $isPriv) { throw }
+        Write-Warning "[SKIP] SKILL.md file-symlink release-doc check skipped (symlink privilege unavailable outside CI): $($ex.Message)"
+    }
+    try {
+        if ($docGuardHasSymlink) {
+            $docGuardAttrs = [System.IO.File]::GetAttributes((ConvertTo-BloodExtendedPath -Path $docGuardSkillLink))
+            Assert-True ((($docGuardAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -and (($docGuardAttrs -band [System.IO.FileAttributes]::Directory) -eq 0)) "Test setup created SKILL.md file symlink (ReparsePoint without Directory)"
+        }
+        $docGuardInst = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg1.ArchivePath,
+            "-ChecksumsPath", $pkg1.ChecksumsPath,
+            "-InstallRoot", $docGuardRoot,
+            "-SkipDoctor",
+            "-EnvRegistrySubKey", $testRegSubKey,
+            "-NoPathUpdate"
+        )
+        if ($docGuardInst.ExitCode -ne 0) { Write-Host "DOC GUARD STDOUT: $($docGuardInst.Stdout)"; Write-Host "DOC GUARD STDERR: $($docGuardInst.Stderr)" }
+        Assert-True ($docGuardInst.ExitCode -eq 0) "Install over unmanaged share\blood doc leaves exits 0"
+        Assert-True ($docGuardInst.Stdout -match 'Upgrade guide:.*share\\blood\\migrations\\UPGRADE\.md') "Install prints regular unmanaged UPGRADE.md (positive control)"
+        Assert-True ($docGuardInst.Stdout -notmatch 'API diff:') "Install omits directory at share\blood\migrations\api-diff.txt"
+        if ($docGuardHasSymlink) {
+            Assert-True ($docGuardInst.Stdout -notmatch 'Agent skill:') "Install omits file-symlink reparse point at share\blood\skill\SKILL.md"
+        }
+    } finally {
+        $extLink = ConvertTo-BloodExtendedPath -Path $docGuardSkillLink
+        if ($null -ne (Get-BloodAttributesOrNull -Path $extLink)) {
+            try { [System.IO.File]::Delete($extLink) } catch {}
+        }
+    }
 
     # Regression (#3048): upgrading from an archive with share\blood\{skill,migrations} to one
     # lacking them retires orphaned owned_dirs and drops them from the manifest, while keeping
@@ -3307,7 +3403,8 @@ function Remove-BloodPathForce {
     [System.IO.File]::WriteAllText($deferDriver, $deferDriverSrc, $utf8NoBom3048)
     $deferUp = Invoke-PwshSubprocess -Arguments @("-File", $deferDriver, "-ScriptPath", $installScript, "-ZipPath", $pkg2.ArchivePath, "-SumsPath", $pkg2.ChecksumsPath, "-TargetRoot", $deferTombRoot)
     if ($deferUp.ExitCode -ne 0) { Write-Host "DEFER TOMB STDOUT: $($deferUp.Stdout)"; Write-Host "DEFER TOMB STDERR: $($deferUp.Stderr)" }
-    Assert-True ($deferUp.ExitCode -eq 0) "Upgrade with deferred directory tombstones exits 0"
+    $deferUpOut = ConvertTo-NormalizedProcessOutput ($deferUp.Stdout + " " + $deferUp.Stderr)
+    Assert-True ($deferUp.ExitCode -eq 0 -and $deferUpOut -match 'Deferred removal of retired directory tombstone') "Upgrade with deferred directory tombstones exits 0 and warns"
     $deferAfterM = [System.IO.File]::ReadAllText($deferTombMp) | ConvertFrom-Json
     $deferAfterDirs = @($deferAfterM.owned_dirs)
     $deferAfterTombs = @($deferAfterM.owned_tombstones)
@@ -3956,8 +4053,1038 @@ function Remove-BloodPathForce {
         } catch {}
     }
 
+    # Post-swap manifest-fault and Ctrl+C/pipeline-stop rollback regressions (#2754)
+    function Test-BytesEqual {
+        param([byte[]]$Left, [byte[]]$Right)
+        if ($Left.Length -ne $Right.Length) { return $false }
+        for ($bi = 0; $bi -lt $Left.Length; $bi++) {
+            if ($Left[$bi] -ne $Right[$bi]) { return $false }
+        }
+        return $true
+    }
+    function Invoke-TestInstall {
+        param([string]$Archive, [string]$Checksums, [string]$Root)
+        return (Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $Archive, "-ChecksumsPath", $Checksums, "-InstallRoot", $Root, "-NoPathUpdate", "-SkipDoctor"))
+    }
+    function New-TestRollbackContext {
+        param(
+            [string]$Root,
+            [string]$Phase = "ptr",
+            [bool]$Started = $false,
+            [object[]]$MovedBackups = @(),
+            [object[]]$NewlyPlaced = @(),
+            [string]$CurrentPtrPath = "",
+            [bool]$HadPriorCurrent = $false,
+            [AllowNull()][string]$PriorCurrentContent = $null,
+            [bool]$PtrWritten = $false
+        )
+        $bk = New-Object System.Collections.Generic.List[object]
+        foreach ($x in $MovedBackups) { $bk.Add($x) }
+        $np = New-Object System.Collections.Generic.List[object]
+        foreach ($x in $NewlyPlaced) { $np.Add($x) }
+        return [pscustomobject]@{
+            Root = $Root; Timestamp = "20261224T000000000Z-abcdef"
+            MovedBackups = $bk; NewlyPlaced = $np
+            CurrentPtrPath = if ([string]::IsNullOrEmpty($CurrentPtrPath)) { Join-Path $Root "ptr" } else { $CurrentPtrPath }
+            HadPriorCurrent = $HadPriorCurrent; PriorCurrentContent = $PriorCurrentContent
+            CurrentPtrWrite = @{ Written = $PtrWritten }; ManifestWrite = @{ Written = $false }
+            Phase = $Phase; Started = $Started; Clean = $true
+        }
+    }
+    function Assert-BloodRollbackRestoredV1 {
+        param(
+            [string]$Root,
+            [byte[]]$ExpectedManifestBytes,
+            [string]$Label
+        )
+        $bExe = Join-Path $Root "bin\blood.exe"
+        $lExe = Join-Path $Root "bin\legacy.exe"
+        $ptr = Join-Path $Root "share\blood\std-store.current"
+        $mFile = Join-Path $Root ".blood-install-manifest.json"
+        $v2Dir = Join-Path $Root "share\blood\$extrasV2Slot"
+        $skillDir = Join-Path $Root "share\blood\skill"
+        $migDir = Join-Path $Root "share\blood\migrations"
+        $guideDir = Join-Path $Root "share\blood\guide"
+        Assert-True ((& $bExe --version).Trim() -eq "blood 0.0.1 (mock-v1)") "$Label restored bin\blood.exe to v1"
+        Assert-True (Test-Path -LiteralPath $lExe) "$Label restored retired orphan bin\legacy.exe"
+        Assert-True ([System.IO.File]::ReadAllText($ptr).Trim() -eq $v1Slot) "$Label restored std-store.current to v1 slot"
+        Assert-True (-not (Test-Path -LiteralPath $v2Dir)) "$Label removed newly placed v2 std-store slot"
+        Assert-True ((-not (Test-Path -LiteralPath $skillDir)) -and (-not (Test-Path -LiteralPath $migDir)) -and (-not (Test-Path -LiteralPath $guideDir))) "$Label removed newly added share\blood\{skill,migrations,guide}"
+        Assert-True (Test-BytesEqual ([System.IO.File]::ReadAllBytes($mFile)) $ExpectedManifestBytes) "$Label preserved prior manifest byte-for-byte"
+        $leftovers = @(
+            @(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\.(stage-|.*\.old-)' -or $_.Name -match '\.(tmp|bak)-[0-9a-f]{32}$' -or $_.Name -match '\.rollback-' })
+            @(Get-ChildItem -LiteralPath (Join-Path $Root "bin") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\..*\.old-' -or $_.Name -match '\.rollback-' })
+            @(Get-ChildItem -LiteralPath (Join-Path $Root "share\blood") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\..*\.old-' -or $_.Name -match '\.(tmp|bak)-[0-9a-f]{32}$' -or $_.Name -match '\.rollback-' })
+        )
+        Assert-True ($leftovers.Count -eq 0) "$Label left zero .stage/.old/.tmp/.bak artifacts (found $($leftovers.Count))"
+    }
+
+    $extrasZip2Sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extrasZip2).Hash.ToLowerInvariant()
+    $extrasV2Slot = "std-store-0.0.2-$($extrasZip2Sha.Substring(0, 12))"
+
+    # 7a. Held-manifest (FileShare.Read) failure during step 7 after swap completes rolls back cleanly
+    $rbPostRoot = Join-Path $WorkDir "rollback-held-manifest"
+    $rbV1 = Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $rbPostRoot
+    Assert-True ($rbV1.ExitCode -eq 0) "Held-manifest rollback fixture installed v1 cleanly"
+    $rbManifestPath = Join-Path $rbPostRoot ".blood-install-manifest.json"
+    $rbV1ManifestBytes = [System.IO.File]::ReadAllBytes($rbManifestPath)
+    $rbLockFs = [System.IO.File]::Open($rbManifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $rbHoldRun = Invoke-TestInstall -Archive $extrasZip2 -Checksums $extrasSums2 -Root $rbPostRoot
+    } finally {
+        $rbLockFs.Dispose()
+    }
+    $rbHoldOut = ConvertTo-NormalizedProcessOutput ($rbHoldRun.Stdout + $rbHoldRun.Stderr)
+    Assert-True ($rbHoldRun.ExitCode -ne 0 -and $rbHoldOut -match 'rolled back cleanly' -and $rbHoldOut -match [regex]::Escape($expectedLockHint)) "Held-manifest upgrade fails non-zero and reports clean rollback with lock hint (exit $($rbHoldRun.ExitCode))"
+    Assert-BloodRollbackRestoredV1 -Root $rbPostRoot -ExpectedManifestBytes $rbV1ManifestBytes -Label "Held-manifest rollback"
+
+    # Rerun after releasing manifest lock must succeed (no leftover unmanaged share\blood\skill)
+    $rbRetryRun = Invoke-TestInstall -Archive $extrasZip2 -Checksums $extrasSums2 -Root $rbPostRoot
+    Assert-True ($rbRetryRun.ExitCode -eq 0) "Rerun upgrade after held-manifest rollback exits 0"
+    Assert-True (((& (Join-Path $rbPostRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)") -and (Test-Path -LiteralPath (Join-Path $rbPostRoot "share\blood\skill\SKILL.md")) -and (-not (Test-Path -LiteralPath (Join-Path $rbPostRoot "bin\legacy.exe")))) "Rerun upgrade installed v2 with skill and retired bin\legacy.exe"
+    $rbRetryTombs = @(
+        @(Get-ChildItem -LiteralPath (Join-Path $rbPostRoot "bin") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\..*\.old-' })
+        @(Get-ChildItem -LiteralPath $rbPostRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\..*\.old-' -or $_.Name -match '\.(tmp|bak)-[0-9a-f]{32}$' })
+    )
+    Assert-True ($rbRetryTombs.Count -eq 0) "Rerun upgrade left zero tombstone/temp/bak files"
+
+    # 7b. Deterministic PipelineStoppedException (Ctrl+C) around the atomic manifest commit boundary
+    function Invoke-BloodStopAtHook {
+        param(
+            [string]$TargetRoot,
+            [string]$HookMode,
+            [string]$Tag,
+            [string]$TargetArchive = $extrasZip2,
+            [string]$TargetChecksums = $extrasSums2
+        )
+        $readyPath = Join-Path $WorkDir "stop-$Tag.ready"
+        if (Test-Path -LiteralPath $readyPath) { Remove-Item -LiteralPath $readyPath -Force }
+        $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $iss.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+        $rs.Open()
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $rs
+        try {
+            # Parameter names intentionally avoid install.ps1's param(...) names so dot-sourcing
+            # cannot overwrite them with empty defaults.
+            $scriptBody = @'
+param($TargetInstallScript, $TargetArchive, $TargetChecksums, $TargetRoot, $TargetWorkDir, $ReadyPath, $HookMode)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+. $TargetInstallScript
+$rootFull = [System.IO.Path]::GetFullPath($TargetRoot)
+$workFull = [System.IO.Path]::GetFullPath($TargetWorkDir).TrimEnd('\') + '\'
+if ([string]::IsNullOrWhiteSpace($TargetArchive) -or -not $rootFull.StartsWith($workFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to run stop-hook test outside isolated WorkDir: root='$TargetRoot' archive='$TargetArchive'"
+}
+function Resolve-BloodReleaseDownloadUrls { throw "Network access blocked in stop-hook test." }
+function Invoke-WebRequest { throw "Network access blocked in stop-hook test." }
+function Update-BloodUserPathRegistry { throw "Registry PATH mutation blocked in stop-hook test." }
+if ($HookMode -eq "before-manifest" -or $HookMode -eq "after-manifest") {
+    Copy-Item -Path function:Write-BloodUtf8FileAtomic -Destination function:script:Invoke-OrigWriteBloodUtf8FileAtomic
+    $script:rbHookHit = $false
+    function Write-BloodUtf8FileAtomic {
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content,
+            [int]$MaxAttempts = 8,
+            [hashtable]$Result = $null
+        )
+        if (-not $script:rbHookHit -and $Path.EndsWith(".blood-install-manifest.json", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $script:rbHookHit = $true
+            if ($HookMode -eq "after-manifest") {
+                Invoke-OrigWriteBloodUtf8FileAtomic -Path $Path -Content $Content -MaxAttempts $MaxAttempts -Result $Result
+            }
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+        Invoke-OrigWriteBloodUtf8FileAtomic -Path $Path -Content $Content -MaxAttempts $MaxAttempts -Result $Result
+    }
+} elseif ($HookMode -eq "in-manifest-finally") {
+    $script:rbOrigRetry = (Get-Item -LiteralPath function:Invoke-BloodWithRetry).ScriptBlock
+    $script:rbOrigGetAttrs = (Get-Item -LiteralPath function:Get-BloodAttributesOrNull).ScriptBlock
+    $script:rbManifestSwapped = $false
+    $script:rbHookHit = $false
+    function Invoke-BloodWithRetry {
+        param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "filesystem operation")
+        & $script:rbOrigRetry -Action $Action -MaxAttempts $MaxAttempts -InitialDelayMs $InitialDelayMs -Description $Description
+        if ($Description -like "replace *.blood-install-manifest.json") {
+            $script:rbManifestSwapped = $true
+        }
+    }
+    function Get-BloodAttributesOrNull {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        if ($script:rbManifestSwapped -and (-not $script:rbHookHit) -and $Path.EndsWith(".blood-install-manifest.json", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $script:rbHookHit = $true
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+        & $script:rbOrigGetAttrs -Path $Path
+    }
+} elseif ($HookMode -eq "ptr-1177-probe" -or $HookMode -eq "manifest-1177-probe") {
+    $script:rbOrigRetry = (Get-Item -LiteralPath function:Invoke-BloodWithRetry).ScriptBlock
+    $script:rbOrigGetAttrs = (Get-Item -LiteralPath function:Get-BloodAttributesOrNull).ScriptBlock
+    $script:rb1177Suffix = if ($HookMode -eq "ptr-1177-probe") { "std-store.current" } else { ".blood-install-manifest.json" }
+    $script:rb1177Hit = $false
+    $script:rb1177Tmp = $null
+    $script:rbHookHit = $false
+    function Invoke-BloodWithRetry {
+        param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "filesystem operation")
+        if ((-not $script:rb1177Hit) -and $Description.StartsWith("replace ", [System.StringComparison]::Ordinal) -and $Description.EndsWith($script:rb1177Suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $script:rb1177Hit = $true
+            $targetFile = $Description.Substring(8)
+            $callerBak = Get-Variable -Name bak -Scope 1 -ValueOnly
+            $script:rb1177Tmp = Get-Variable -Name tmp -Scope 1 -ValueOnly
+            [System.IO.File]::Move($targetFile, $callerBak)
+            throw [System.IO.IOException]::new("injected ERROR_UNABLE_TO_MOVE_REPLACEMENT_2", -2147023719)
+        }
+        & $script:rbOrigRetry -Action $Action -MaxAttempts $MaxAttempts -InitialDelayMs $InitialDelayMs -Description $Description
+    }
+    function Get-BloodAttributesOrNull {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        if ($script:rb1177Hit -and (-not $script:rbHookHit) -and ($Path -eq $script:rb1177Tmp)) {
+            $script:rbHookHit = $true
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+        & $script:rbOrigGetAttrs -Path $Path
+    }
+} elseif ($HookMode -eq "after-commit") {
+    $script:rbHookHit = $false
+    function Remove-BloodTombstones {
+        param(
+            [string]$ActiveStdStoreSlot = "",
+            [Parameter(ValueFromRemainingArguments = $true)]$Rest
+        )
+        if (-not $script:rbHookHit -and -not [string]::IsNullOrWhiteSpace($ActiveStdStoreSlot)) {
+            $script:rbHookHit = $true
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+    }
+}
+[void](Invoke-BloodInstall -ArchivePath $TargetArchive -ChecksumsPath $TargetChecksums -InstallRoot $TargetRoot -NoPathUpdate -SkipDoctor)
+'@
+            [void]$ps.AddScript($scriptBody).AddArgument($installScript).AddArgument($TargetArchive).AddArgument($TargetChecksums).AddArgument($TargetRoot).AddArgument($WorkDir).AddArgument($readyPath).AddArgument($HookMode)
+            $ar = $ps.BeginInvoke()
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while (-not (Test-Path -LiteralPath $readyPath) -and (-not $ar.IsCompleted) -and ([DateTime]::UtcNow -lt $deadline)) {
+                [System.Threading.Thread]::Sleep(15)
+            }
+            if (-not (Test-Path -LiteralPath $readyPath)) {
+                $reason = if ($null -ne $ps.InvocationStateInfo.Reason) { $ps.InvocationStateInfo.Reason.Message } else { "" }
+                $errs = ($ps.Streams.Error | ForEach-Object { $_.ToString() }) -join "; "
+                if ($ar.IsCompleted -and [string]::IsNullOrEmpty($reason)) {
+                    try { [void]$ps.EndInvoke($ar) } catch { $reason = $_.Exception.Message }
+                }
+                $stopAr = $ps.BeginStop($null, $null)
+                [void]$stopAr.AsyncWaitHandle.WaitOne(5000)
+                throw "Stop hook '$Tag' did not reach ready state (completed=$($ar.IsCompleted), reason='$reason', errs='$errs')"
+            }
+            $stopAr = $ps.BeginStop($null, $null)
+            if (-not $stopAr.AsyncWaitHandle.WaitOne(15000)) {
+                throw "Stop hook '$Tag' did not finish stopping within 15s"
+            }
+            try { $ps.EndStop($stopAr) } catch {}
+            try { [void]$ps.EndInvoke($ar) } catch {}
+            return @($ps.Streams.Warning | ForEach-Object { $_.Message })
+        } finally {
+            try { $ps.Dispose() } catch {}
+            try { $rs.Dispose() } catch {}
+        }
+    }
+
+    # Stop before manifest replace rolls back cleanly to v1
+    $stopBeforeRoot = Join-Path $WorkDir "rollback-stop-before-manifest"
+    $sv1 = Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $stopBeforeRoot
+    Assert-True ($sv1.ExitCode -eq 0) "Stop (before-manifest) fixture installed v1 cleanly"
+    $sv1Bytes = [System.IO.File]::ReadAllBytes((Join-Path $stopBeforeRoot ".blood-install-manifest.json"))
+    $sbWarns = Invoke-BloodStopAtHook -TargetRoot $stopBeforeRoot -HookMode "before-manifest" -Tag "before-manifest"
+    $sbWarnText = $sbWarns -join " | "
+    Assert-True ($sbWarnText -match 'rolling back' -and $sbWarnText -match 'rolled back cleanly') "Stop (before-manifest) emitted rollback warnings ($sbWarnText)"
+    Assert-BloodRollbackRestoredV1 -Root $stopBeforeRoot -ExpectedManifestBytes $sv1Bytes -Label "Stop (before-manifest) rollback"
+
+    # Fresh install interrupted before manifest creation removes all staged payload and writes no manifest
+    $freshStopRoot = Join-Path $WorkDir "rollback-stop-fresh"
+    $freshWarns = Invoke-BloodStopAtHook -TargetRoot $freshStopRoot -HookMode "before-manifest" -Tag "fresh"
+    Assert-True ((($freshWarns -join " | ") -match 'rolled back cleanly')) "Fresh-install stop before manifest emitted rollback warning"
+    Assert-True ((-not (Test-Path -LiteralPath (Join-Path $freshStopRoot ".blood-install-manifest.json"))) -and (-not (Test-Path -LiteralPath (Join-Path $freshStopRoot "bin\blood.exe"))) -and (-not (Test-Path -LiteralPath (Join-Path $freshStopRoot "share\blood\std-store.current"))) -and (-not (Test-Path -LiteralPath (Join-Path $freshStopRoot "share\blood\$extrasV2Slot"))) -and (-not (Test-Path -LiteralPath (Join-Path $freshStopRoot "share\blood\skill")))) "Fresh-install stop before manifest removed binaries, pointer, slot, and skill with no manifest"
+
+    # Stop immediately after atomic manifest replace (before $txState = 'committed') treats v2 as committed (no rollback/split-brain)
+    foreach ($commitMode in @("in-manifest-finally", "after-manifest", "after-commit")) {
+        $postCommitRoot = Join-Path $WorkDir "rollback-stop-$commitMode"
+        $pcv1 = Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $postCommitRoot
+        Assert-True ($pcv1.ExitCode -eq 0) "Stop ($commitMode) fixture installed v1 cleanly"
+        $pcWarns = Invoke-BloodStopAtHook -TargetRoot $postCommitRoot -HookMode $commitMode -Tag $commitMode
+        Assert-True (-not (($pcWarns -join " | ") -match 'rolling back')) "Stop ($commitMode) does not roll back committed install"
+        $pcManifest = [System.IO.File]::ReadAllText((Join-Path $postCommitRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+        Assert-True (((& (Join-Path $postCommitRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)") -and ($pcManifest.version -eq "0.0.2")) "Stop ($commitMode) preserves committed v2 binary and manifest"
+        $pcLeftPattern = if ($commitMode -eq "in-manifest-finally") { '^\.stage-|\.tmp-[0-9a-f]{32}$' } else { '^\.stage-|\.(tmp|bak)-[0-9a-f]{32}$' }
+        $pcTmpBak = @(Get-ChildItem -LiteralPath $postCommitRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pcLeftPattern })
+        Assert-True ($pcTmpBak.Count -eq 0) "Stop ($commitMode) left zero unexpected .stage/.tmp/.bak files"
+    }
+
+    # 7c. Resumed rollback mid-restore-backups skips remove-new via monotonic Phase gate (even when Done=$false)
+    $resumeRoot = Join-Path $WorkDir "rollback-resume-unit"
+    New-Item -ItemType Directory -Force -Path $resumeRoot | Out-Null
+    $restoredFile = Join-Path $resumeRoot "already-restored.txt"
+    $pendingLive = Join-Path $resumeRoot "pending.txt"
+    $pendingBk = Join-Path $resumeRoot ".pending.old-20261224T000000000Z-abcdef.txt"
+    [System.IO.File]::WriteAllText($restoredFile, "old-v1-already-restored")
+    [System.IO.File]::WriteAllText($pendingBk, "old-v1-pending")
+    $resumeCtx = New-TestRollbackContext -Root $resumeRoot -Phase "restore-backups" -Started $false `
+        -NewlyPlaced @([pscustomobject]@{ LivePath = $restoredFile; SourcePath = (Join-Path $resumeRoot "missing-src"); IsDir = $false; Done = $false }) `
+        -MovedBackups @(
+            [pscustomobject]@{ LivePath = $restoredFile; BackupPath = (Join-Path $resumeRoot "missing-bk"); IsDir = $false },
+            [pscustomobject]@{ LivePath = $pendingLive; BackupPath = $pendingBk; IsDir = $false }
+        )
+    $prevWarnPref = $WarningPreference
+    $WarningPreference = 'Stop'
+    try {
+        $resumeOk = Invoke-BloodInstallRollback -Context $resumeCtx -Reason "resume" 3>$null
+    } finally {
+        $WarningPreference = $prevWarnPref
+    }
+    Assert-True ($resumeOk -and ([System.IO.File]::ReadAllText($restoredFile) -eq "old-v1-already-restored") -and ([System.IO.File]::ReadAllText($pendingLive) -eq "old-v1-pending") -and (-not (Test-Path -LiteralPath $pendingBk))) "Resumed rollback skips remove-new, survives WarningPreference=Stop, and restores remaining backup"
+
+    # Absent backup + missing live file marks partial rollback while still restoring earlier backups.
+    $afterMissLive = Join-Path $resumeRoot "after-miss.txt"
+    $afterMissBk = Join-Path $resumeRoot ".after-miss.old-20261224T000000000Z-abcdef.txt"
+    [System.IO.File]::WriteAllText($afterMissBk, "after-miss-v1")
+    $missCtx = New-TestRollbackContext -Root $resumeRoot -Phase "restore-backups" -Started $true -MovedBackups @(
+        [pscustomobject]@{ LivePath = $afterMissLive; BackupPath = $afterMissBk; IsDir = $false },
+        [pscustomobject]@{ LivePath = (Join-Path $resumeRoot "gone-live.txt"); BackupPath = (Join-Path $resumeRoot "gone-bk.txt"); IsDir = $false }
+    )
+    $WarningPreference = 'Stop'
+    try {
+        $missOk = Invoke-BloodInstallRollback -Context $missCtx -Reason "missing-both" 3>$null
+    } finally {
+        $WarningPreference = $prevWarnPref
+    }
+    Assert-True ((-not $missOk) -and (-not $missCtx.Clean) -and ([System.IO.File]::ReadAllText($afterMissLive) -eq "after-miss-v1")) "Rollback marks partial when both backup and live are missing and continues restoring remaining items"
+
+    # Phase 1 pointer restore and phase 3 backup restores refuse swapped-in junction ancestors.
+    $juncRoot = Join-Path $WorkDir "rb-junc-root"
+    $juncOut = Join-Path $WorkDir "rb-junc-out"
+    New-Item -ItemType Directory -Force -Path (Join-Path $juncRoot "share"), (Join-Path $juncRoot "safe"), $juncOut | Out-Null
+    $juncLink = Join-Path $juncRoot "share\blood"
+    New-Item -ItemType Junction -Path $juncLink -Target $juncOut | Out-Null
+    try {
+        $outPtr = Join-Path $juncOut "std-store.current"
+        [System.IO.File]::WriteAllText($outPtr, "outside-ptr")
+        $jPtrPath = Join-Path $juncLink "std-store.current"
+        foreach ($hadPrior in @($true, $false)) {
+            $jPtrCtx = New-TestRollbackContext -Root $juncRoot -Phase "ptr" -CurrentPtrPath $jPtrPath -HadPriorCurrent $hadPrior -PriorCurrentContent "v1`n" -PtrWritten $true
+            $jPtrOk = Invoke-BloodInstallRollback -Context $jPtrCtx -Reason "junc-ptr" 3>$null
+            Assert-True ((-not $jPtrOk) -and ([System.IO.File]::ReadAllText($outPtr) -eq "outside-ptr")) "Rollback phase 1 refuses pointer restore through junction (hadPrior=$hadPrior)"
+        }
+        $safeBk = Join-Path $juncRoot "safe\.f.old-20261224T000000000Z-abcdef"
+        [System.IO.File]::WriteAllText($safeBk, "safe-bk")
+        $outBk = Join-Path $juncOut ".o.old-20261224T000000000Z-abcdef"
+        [System.IO.File]::WriteAllText($outBk, "outside-bk")
+        $jDstCtx = New-TestRollbackContext -Root $juncRoot -Phase "restore-backups" -MovedBackups @(
+            [pscustomobject]@{ LivePath = (Join-Path $juncLink "f.txt"); BackupPath = $safeBk; IsDir = $false }
+        )
+        $jDstOk = Invoke-BloodInstallRollback -Context $jDstCtx -Reason "junc-dst" 3>$null
+        Assert-True ((-not $jDstOk) -and (Test-Path -LiteralPath $safeBk) -and (-not (Test-Path -LiteralPath (Join-Path $juncOut "f.txt")))) "Rollback phase 3 refuses restore into junction destination ancestor"
+        $jSrcCtx = New-TestRollbackContext -Root $juncRoot -Phase "restore-backups" -MovedBackups @(
+            [pscustomobject]@{ LivePath = (Join-Path $juncRoot "safe\o.txt"); BackupPath = (Join-Path $juncLink ".o.old-20261224T000000000Z-abcdef"); IsDir = $false }
+        )
+        $jSrcOk = Invoke-BloodInstallRollback -Context $jSrcCtx -Reason "junc-src" 3>$null
+        Assert-True ((-not $jSrcOk) -and (Test-Path -LiteralPath $outBk) -and (-not (Test-Path -LiteralPath (Join-Path $juncRoot "safe\o.txt")))) "Rollback phase 3 refuses restore from junction backup ancestor"
+        $jLeafBk = Join-Path $juncRoot "safe\.jleaf.old-20261224T000000000Z-abcdef"
+        New-Item -ItemType Junction -Path $jLeafBk -Target $juncOut | Out-Null
+        try {
+            $jLeafCtx = New-TestRollbackContext -Root $juncRoot -Phase "restore-backups" -MovedBackups @(
+                [pscustomobject]@{ LivePath = (Join-Path $juncRoot "safe\jleaf.txt"); BackupPath = $jLeafBk; IsDir = $false }
+            )
+            $jLeafOk = Invoke-BloodInstallRollback -Context $jLeafCtx -Reason "junc-leaf-as-file" 3>$null
+            Assert-True ((-not $jLeafOk) -and (Test-Path -LiteralPath $jLeafBk) -and (-not (Test-Path -LiteralPath (Join-Path $juncRoot "safe\jleaf.txt"))) -and (Test-Path -LiteralPath $outBk)) "Rollback phase 3 refuses restoring a directory/junction backup as a file"
+        } finally {
+            if (Test-Path -LiteralPath $jLeafBk) { [System.IO.Directory]::Delete($jLeafBk, $false) }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $juncLink) { [System.IO.Directory]::Delete($juncLink, $false) }
+        Remove-BloodPathForce -Root $WorkDir -Path $juncRoot
+        Remove-BloodPathForce -Root $WorkDir -Path $juncOut
+    }
+
+    # Phase 3 restores a backed-up leaf file symlink (e.g. bin\blood.exe) without following it.
+    $symRbRoot = Join-Path $WorkDir "rb-leaf-symlink"
+    $symRbOut = Join-Path $WorkDir "rb-leaf-symlink-out"
+    New-Item -ItemType Directory -Force -Path $symRbOut | Out-Null
+    $symRbV1 = Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $symRbRoot
+    Assert-True ($symRbV1.ExitCode -eq 0) "Leaf-symlink rollback fixture installed v1 cleanly"
+    $symRbBin = Join-Path $symRbRoot "bin\blood.exe"
+    $symRbTarget = Join-Path $symRbOut "external-blood.exe"
+    [System.IO.File]::Copy($symRbBin, $symRbTarget, $true)
+    $symRbTargetBytes = [System.IO.File]::ReadAllBytes($symRbTarget)
+    $symRbProbe = Join-Path $symRbOut "probe.link"
+    $symRbHasSymlink = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path $symRbProbe -Target $symRbTarget -ErrorAction Stop | Out-Null
+        Remove-Item -LiteralPath $symRbProbe -Force
+        $symRbHasSymlink = $true
+    } catch {
+        $inCi = ($env:CI -and $env:CI -ne "0" -and $env:CI -ne "false") -or ($env:GITHUB_ACTIONS -eq "true")
+        $ex = $_.Exception
+        $isPriv = ($ex -is [System.UnauthorizedAccessException]) -or
+            ($ex.HResult -eq -2147023582) -or
+            (($ex -is [System.ComponentModel.Win32Exception]) -and ($ex.NativeErrorCode -eq 1314))
+        if ($inCi -or -not $isPriv) { throw }
+        Write-Warning "[SKIP] Leaf file-symlink rollback check skipped (symlink privilege unavailable outside CI): $($ex.Message)"
+    }
+    if ($symRbHasSymlink) {
+        Remove-Item -LiteralPath $symRbBin -Force
+        New-Item -ItemType SymbolicLink -Path $symRbBin -Target $symRbTarget -ErrorAction Stop | Out-Null
+        $symRbMp = Join-Path $symRbRoot ".blood-install-manifest.json"
+        $symRbLock = [System.IO.File]::Open($symRbMp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            $symRbFail = Invoke-TestInstall -Archive $pkg2.ArchivePath -Checksums $pkg2.ChecksumsPath -Root $symRbRoot
+        } finally {
+            $symRbLock.Dispose()
+        }
+        $symRbOutText = ConvertTo-NormalizedProcessOutput ($symRbFail.Stdout + " " + $symRbFail.Stderr)
+        $symRbAttrs = Get-BloodAttributesOrNull -Path (ConvertTo-BloodExtendedPath -Path $symRbBin)
+        $symRbOld = @(Get-ChildItem -LiteralPath (Join-Path $symRbRoot "bin") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\..*\.old-' })
+        Assert-True (($symRbFail.ExitCode -ne 0) -and ($symRbOutText -match 'rolled back cleanly') -and ($symRbOutText -match "during 'manifest'")) "Leaf file-symlink rollback reaches held manifest and reports clean rollback ($symRbOutText)"
+        Assert-True (($null -ne $symRbAttrs) -and (($symRbAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -and (($symRbAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) -and ($symRbOld.Count -eq 0)) "Leaf file-symlink rollback restores bin\blood.exe as a file symlink with zero .old-* leftovers"
+        Assert-True (((& $symRbBin --version).Trim() -eq "blood 0.0.1 (mock-v1)") -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes($symRbTarget)) $symRbTargetBytes)) "Leaf file-symlink rollback preserves external symlink target untouched"
+    }
+
+    # 7d. Write-BloodUtf8FileAtomic supports empty content, cleans up .tmp, and verifies bytes on ambiguous failure
+    $atomicEmptyPath = Join-Path $resumeRoot "empty.txt"
+    $atomicEmptyRes = @{}
+    Write-BloodUtf8FileAtomic -Path $atomicEmptyPath -Content "" -Result $atomicEmptyRes
+    Assert-True ($atomicEmptyRes["Written"] -and ([System.IO.File]::ReadAllBytes($atomicEmptyPath).Length -eq 0)) "Write-BloodUtf8FileAtomic writes empty string and reports Written=true"
+    $atomicLockFs = [System.IO.File]::Open($atomicEmptyPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    $atomicFailRes = @{}
+    $atomicThrew = $false
+    try {
+        try {
+            Write-BloodUtf8FileAtomic -Path $atomicEmptyPath -Content "blocked" -Result $atomicFailRes
+        } catch {
+            $atomicThrew = $true
+        }
+    } finally {
+        $atomicLockFs.Dispose()
+    }
+    $atomicTmpLeft = @(Get-ChildItem -LiteralPath $resumeRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^empty\.txt\.(tmp|bak)-' })
+    Assert-True ($atomicThrew -and (-not $atomicFailRes["Written"]) -and ($atomicTmpLeft.Count -eq 0)) "Write-BloodUtf8FileAtomic reports Written=false and removes temp files when replace fails"
+    foreach ($faultCase in @("vanish-old", "swap-then-throw", "vanish-locked", "swap-then-lock")) {
+        $ambPath = Join-Path $resumeRoot "amb-$faultCase.txt"
+        [System.IO.File]::WriteAllText($ambPath, "old-content", $utf8NoBom3048)
+        $ambRes = @{}
+        $ambThrew = $false
+        $ambState = @{ Hold = $null }
+        try {
+            & {
+                function Invoke-BloodWithRetry {
+                    param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "")
+                    if ($faultCase -eq "swap-then-throw" -or $faultCase -eq "swap-then-lock") {
+                        & $Action | Out-Null
+                        if ($faultCase -eq "swap-then-lock") {
+                            $ambState.Hold = [System.IO.File]::Open($ambPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                        }
+                    } else {
+                        Get-ChildItem -LiteralPath $resumeRoot -Filter "amb-$faultCase.txt.tmp-*" -Force | Remove-Item -Force
+                        if ($faultCase -eq "vanish-locked") {
+                            $ambState.Hold = [System.IO.File]::Open($ambPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                        }
+                    }
+                    throw [System.IO.IOException]::new("injected $faultCase")
+                }
+                Write-BloodUtf8FileAtomic -Path $ambPath -Content "new-content" -Result $ambRes
+            }
+        } catch {
+            $ambThrew = $true
+        } finally {
+            if ($null -ne $ambState.Hold) { $ambState.Hold.Dispose() }
+        }
+        $expectWritten = ($faultCase -eq "swap-then-throw")
+        $expectIndet = ($faultCase -eq "vanish-locked" -or $faultCase -eq "swap-then-lock")
+        $expectBody = if ($faultCase -eq "swap-then-throw" -or $faultCase -eq "swap-then-lock") { "new-content" } else { "old-content" }
+        $ambBaks = @(Get-ChildItem -LiteralPath $resumeRoot -Filter "amb-$faultCase.txt.bak-*" -Force -ErrorAction SilentlyContinue)
+        $bakOk = if ($faultCase -eq "swap-then-lock") {
+            (-not [string]::IsNullOrEmpty($ambRes["BackupPath"])) -and (Test-Path -LiteralPath $ambRes["BackupPath"]) -and ([System.IO.File]::ReadAllText($ambRes["BackupPath"]) -eq "old-content") -and ($ambBaks.Count -eq 1)
+        } else {
+            ($null -eq $ambRes["BackupPath"]) -and ($ambBaks.Count -eq 0)
+        }
+        Assert-True ($ambThrew -and ($ambRes["Written"] -eq $expectWritten) -and ($ambRes["Indeterminate"] -eq $expectIndet) -and $bakOk -and ([System.IO.File]::ReadAllText($ambPath) -eq $expectBody)) "Write-BloodUtf8FileAtomic ambiguous replace '$faultCase' reports Written=$expectWritten Indeterminate=$expectIndet and expected backup state"
+    }
+
+    # Indeterminate std-store.current write: rollback reports partial while locked (keeping .bak), then restores once unlocked.
+    $indPtrPath = Join-Path $resumeRoot "ind-ptr.current"
+    $indPtrBak = "$indPtrPath.bak-0123456789abcdef0123456789abcdef"
+    [System.IO.File]::WriteAllText($indPtrPath, "v2-slot`n", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText($indPtrBak, "v1-slot`n", $utf8NoBom3048)
+    $indPtrHold = [System.IO.File]::Open($indPtrPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $indPtrCtxLocked = New-TestRollbackContext -Root $resumeRoot -Phase "ptr" -CurrentPtrPath $indPtrPath -HadPriorCurrent $true -PriorCurrentContent "v1-slot`n"
+        $indPtrCtxLocked.CurrentPtrWrite = @{ Written = $false; Indeterminate = $true; BackupPath = $indPtrBak }
+        $indPtrLockedOk = Invoke-BloodInstallRollback -Context $indPtrCtxLocked -Reason "ind-ptr-locked" 3>$null
+    } finally {
+        $indPtrHold.Dispose()
+    }
+    Assert-True ((-not $indPtrLockedOk) -and (Test-Path -LiteralPath $indPtrBak) -and ([System.IO.File]::ReadAllText($indPtrPath) -eq "v2-slot`n")) "Rollback marks indeterminate locked pointer write partial and preserves .bak"
+    $indPtrCtxOpen = New-TestRollbackContext -Root $resumeRoot -Phase "ptr" -CurrentPtrPath $indPtrPath -HadPriorCurrent $true -PriorCurrentContent "v1-slot`n"
+    $indPtrCtxOpen.CurrentPtrWrite = @{ Written = $false; Indeterminate = $true; BackupPath = $indPtrBak }
+    $indPtrOpenOk = Invoke-BloodInstallRollback -Context $indPtrCtxOpen -Reason "ind-ptr-open" 3>$null
+    Assert-True ($indPtrOpenOk -and (-not (Test-Path -LiteralPath $indPtrBak)) -and ([System.IO.File]::ReadAllText($indPtrPath) -eq "v1-slot`n")) "Rollback restores unlocked indeterminate pointer write and removes .bak"
+
+    # Indeterminate manifest replace (swap succeeded, then locked before completion): skip rollback and preserve prior .bak.
+    $indRoot = Join-Path $WorkDir "rollback-indeterminate-manifest"
+    $indV1 = Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $indRoot
+    Assert-True ($indV1.ExitCode -eq 0) "Indeterminate-manifest fixture installed v1 cleanly"
+    $indMp = [System.IO.Path]::GetFullPath((Join-Path $indRoot ".blood-install-manifest.json"))
+    $indV1Bytes = [System.IO.File]::ReadAllBytes($indMp)
+    $indState = @{ Hold = $null; Hit = $false }
+    $indErr = ""
+    try {
+        & {
+            . $installScript
+            $origRetry = (Get-Item -LiteralPath function:Invoke-BloodWithRetry).ScriptBlock
+            function Resolve-BloodReleaseDownloadUrls { throw "Network access blocked in indeterminate-manifest test." }
+            function Invoke-WebRequest { throw "Network access blocked in indeterminate-manifest test." }
+            function Update-BloodUserPathRegistry { throw "Registry PATH mutation blocked in indeterminate-manifest test." }
+            function Invoke-BloodWithRetry {
+                param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "filesystem operation")
+                if ((-not $indState.Hit) -and ($Description -eq "replace $indMp")) {
+                    $indState.Hit = $true
+                    & $Action | Out-Null
+                    $indState.Hold = [System.IO.File]::Open($indMp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                    throw [System.IO.IOException]::new("injected manifest swap-then-lock")
+                }
+                & $origRetry -Action $Action -MaxAttempts $MaxAttempts -InitialDelayMs $InitialDelayMs -Description $Description
+            }
+            [void](Invoke-BloodInstall -ArchivePath $pkg2.ArchivePath -ChecksumsPath $pkg2.ChecksumsPath -InstallRoot $indRoot -NoPathUpdate -SkipDoctor)
+        }
+    } catch {
+        $indErr = $_.Exception.Message
+    } finally {
+        if ($null -ne $indState.Hold) { $indState.Hold.Dispose() }
+    }
+    $indBaks = @(Get-ChildItem -LiteralPath $indRoot -Filter ".blood-install-manifest.json.bak-*" -Force -ErrorAction SilentlyContinue)
+    $indStages = @(Get-ChildItem -LiteralPath $indRoot -Filter ".stage-*" -Force -ErrorAction SilentlyContinue)
+    $indBinOld = @(Get-ChildItem -LiteralPath (Join-Path $indRoot "bin") -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\.blood\.old-' })
+    $indM2 = [System.IO.File]::ReadAllText($indMp) | ConvertFrom-Json
+    Assert-True ($indState.Hit -and ($indErr -match 'indeterminate manifest commit status') -and ($indErr -notmatch 'rolled back cleanly')) "Indeterminate manifest replace reports indeterminate status without claiming clean rollback ($indErr)"
+    Assert-True (((& (Join-Path $indRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)") -and ($indM2.version -eq "0.0.2")) "Indeterminate manifest replace skips rollback so v2 payload stays aligned with committed v2 manifest"
+    Assert-True (($indBaks.Count -eq 1) -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes($indBaks[0].FullName)) $indV1Bytes) -and ($indBinOld.Count -ge 1) -and ($indStages.Count -eq 0)) "Indeterminate manifest replace preserves prior manifest .bak and .old backup while cleaning .stage-*"
+
+    # Locked .bak restore (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 / 1177) and non-not-found attribute probe failure.
+    foreach ($lbCase in @("tmp-present", "tmp-absent")) {
+        $lbPath = Join-Path $resumeRoot "locked-bak-$lbCase.txt"
+        [System.IO.File]::WriteAllText($lbPath, "old-content", $utf8NoBom3048)
+        $lbRes = @{}
+        $lbState = @{ Hold = $null; Bak = $null }
+        $lbThrew = $false
+        try {
+            & {
+                function Invoke-BloodWithRetry {
+                    param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "")
+                    $callerBak = Get-Variable -Name bak -Scope 1 -ValueOnly
+                    $callerTmp = Get-Variable -Name tmp -Scope 1 -ValueOnly
+                    [System.IO.File]::Move($lbPath, $callerBak)
+                    if ($lbCase -eq "tmp-absent") { Remove-Item -LiteralPath $callerTmp -Force }
+                    $lbState.Bak = $callerBak
+                    $lbState.Hold = [System.IO.File]::Open($callerBak, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                    throw [System.IO.IOException]::new("injected ERROR_UNABLE_TO_MOVE_REPLACEMENT_2", -2147023719)
+                }
+                Write-BloodUtf8FileAtomic -Path $lbPath -Content "new-content" -Result $lbRes
+            }
+        } catch {
+            $lbThrew = $true
+        } finally {
+            if ($null -ne $lbState.Hold) { $lbState.Hold.Dispose() }
+        }
+        $lbTmps = @(Get-ChildItem -LiteralPath $resumeRoot -Filter "locked-bak-$lbCase.txt.tmp-*" -Force -ErrorAction SilentlyContinue)
+        $expectLbIndet = ($lbCase -eq "tmp-absent")
+        Assert-True ($lbThrew -and (-not $lbRes["Written"]) -and ($lbRes["Indeterminate"] -eq $expectLbIndet) -and ($lbRes["BackupPath"] -eq $lbState.Bak) -and (-not (Test-Path -LiteralPath $lbPath)) -and ($lbTmps.Count -eq 0) -and ([System.IO.File]::ReadAllText($lbState.Bak) -eq "old-content")) "Write-BloodUtf8FileAtomic locked .bak '$lbCase' records BackupPath, Indeterminate=$expectLbIndet, and preserves .bak"
+    }
+
+    $probePath = Join-Path $resumeRoot "attr-probe-fail.txt"
+    [System.IO.File]::WriteAllText($probePath, "old-content", $utf8NoBom3048)
+    $probeRes = @{}
+    $probeState = @{ Fail = $false; Bak = $null }
+    $probeThrew = $false
+    try {
+        & {
+            $origGetAttrs = (Get-Item -LiteralPath function:Get-BloodAttributesOrNull).ScriptBlock
+            function Get-BloodAttributesOrNull {
+                param([Parameter(Mandatory = $true)][string]$Path)
+                if ($probeState.Fail -and ($Path -eq $probePath)) {
+                    throw [System.UnauthorizedAccessException]::new("injected attr probe error")
+                }
+                & $origGetAttrs -Path $Path
+            }
+            function Invoke-BloodWithRetry {
+                param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "")
+                $probeState.Bak = Get-Variable -Name bak -Scope 1 -ValueOnly
+                & $Action | Out-Null
+                $probeState.Fail = $true
+                throw [System.IO.IOException]::new("injected post-swap error")
+            }
+            Write-BloodUtf8FileAtomic -Path $probePath -Content "new-content" -Result $probeRes
+        }
+    } catch {
+        $probeThrew = $true
+    }
+    Assert-True ($probeThrew -and (-not $probeRes["Written"]) -and $probeRes["Indeterminate"] -and ($probeRes["BackupPath"] -eq $probeState.Bak) -and ([System.IO.File]::ReadAllText($probeState.Bak) -eq "old-content") -and ([System.IO.File]::ReadAllText($probePath) -eq "new-content")) "Write-BloodUtf8FileAtomic treats non-not-found attribute probe error on target as indeterminate and preserves .bak"
+
+    # Non-indeterminate pointer BackupPath alone triggers phase 1 rewrite and cleans unlocked .bak.
+    $bakOnlyPtr = Join-Path $resumeRoot "bak-only-ptr.current"
+    $bakOnlyBak = "$bakOnlyPtr.bak-fedcba9876543210fedcba9876543210"
+    [System.IO.File]::WriteAllText($bakOnlyBak, "v1-slot`n", $utf8NoBom3048)
+    $bakOnlyCtx = New-TestRollbackContext -Root $resumeRoot -Phase "ptr" -CurrentPtrPath $bakOnlyPtr -HadPriorCurrent $true -PriorCurrentContent "v1-slot`n"
+    $bakOnlyCtx.CurrentPtrWrite = @{ Written = $false; Indeterminate = $false; BackupPath = $bakOnlyBak }
+    $bakOnlyOk = Invoke-BloodInstallRollback -Context $bakOnlyCtx -Reason "bak-only-ptr" 3>$null
+    Assert-True ($bakOnlyOk -and (-not (Test-Path -LiteralPath $bakOnlyBak)) -and ([System.IO.File]::ReadAllText($bakOnlyPtr) -eq "v1-slot`n")) "Rollback phase 1 restores missing pointer from BackupPath-only result and removes unlocked .bak"
+
+    # End-to-end locked .bak during std-store.current (step 6c) and manifest (step 7) replace.
+    foreach ($lbKind in @("ptr", "manifest")) {
+        $lbRoot = Join-Path $WorkDir "rollback-locked-bak-$lbKind"
+        Assert-True ((Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $lbRoot).ExitCode -eq 0) "Locked-.bak ($lbKind) fixture installed v1 cleanly"
+        $lbPtr = [System.IO.Path]::GetFullPath((Join-Path $lbRoot "share\blood\std-store.current"))
+        $lbMp = [System.IO.Path]::GetFullPath((Join-Path $lbRoot ".blood-install-manifest.json"))
+        $lbV1Ptr = [System.IO.File]::ReadAllText($lbPtr)
+        $lbV1MpBytes = [System.IO.File]::ReadAllBytes($lbMp)
+        $lbTarget = if ($lbKind -eq "ptr") { $lbPtr } else { $lbMp }
+        $lbRun = @{ Hold = $null; Hit = $false; Bak = $null }
+        $lbWarns = New-Object 'System.Collections.Generic.List[string]'
+        $lbErr = ""
+        try {
+            & {
+                . $installScript
+                $origRetry = (Get-Item -LiteralPath function:Invoke-BloodWithRetry).ScriptBlock
+                function Resolve-BloodReleaseDownloadUrls { throw "Network access blocked in locked-.bak test." }
+                function Invoke-WebRequest { throw "Network access blocked in locked-.bak test." }
+                function Update-BloodUserPathRegistry { throw "Registry PATH mutation blocked in locked-.bak test." }
+                function Invoke-BloodWithRetry {
+                    param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "filesystem operation")
+                    if ((-not $lbRun.Hit) -and ($Description -eq "replace $lbTarget")) {
+                        $lbRun.Hit = $true
+                        $callerBak = Get-Variable -Name bak -Scope 1 -ValueOnly
+                        [System.IO.File]::Move($lbTarget, $callerBak)
+                        $lbRun.Bak = $callerBak
+                        $lbRun.Hold = [System.IO.File]::Open($callerBak, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                        throw [System.IO.IOException]::new("injected ERROR_UNABLE_TO_MOVE_REPLACEMENT_2", -2147023719)
+                    }
+                    & $origRetry -Action $Action -MaxAttempts $MaxAttempts -InitialDelayMs $InitialDelayMs -Description $Description
+                }
+                [void](Invoke-BloodInstall -ArchivePath $pkg2.ArchivePath -ChecksumsPath $pkg2.ChecksumsPath -InstallRoot $lbRoot -NoPathUpdate -SkipDoctor)
+            } 3>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { $lbWarns.Add($_.Message) } }
+        } catch {
+            $lbErr = $_.Exception.Message
+        } finally {
+            if ($null -ne $lbRun.Hold) { $lbRun.Hold.Dispose() }
+        }
+        $lbWarnText = $lbWarns -join " | "
+        Assert-True ($lbRun.Hit -and ($lbErr -match 'partial rollback') -and ($lbErr -notmatch 'rolled back cleanly') -and ($lbErr -match [regex]::Escape($expectedLockHint))) "Locked-.bak ($lbKind) reports partial rollback with lock hint ($lbErr)"
+        Assert-True (((& (Join-Path $lbRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.1 (mock-v1)") -and ([System.IO.File]::ReadAllText($lbPtr) -eq $lbV1Ptr)) "Locked-.bak ($lbKind) rolls back payload and restores std-store.current to v1"
+        if ($lbKind -eq "ptr") {
+            Assert-True ((Test-Path -LiteralPath $lbRun.Bak) -and ([System.IO.File]::ReadAllText($lbRun.Bak) -eq $lbV1Ptr) -and ($lbWarnText -match [regex]::Escape($lbRun.Bak)) -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes($lbMp)) $lbV1MpBytes)) "Locked-.bak (ptr) preserves stranded .bak, warns with its path, and keeps v1 manifest"
+        } else {
+            Assert-True ((-not (Test-Path -LiteralPath $lbMp)) -and (Test-Path -LiteralPath $lbRun.Bak) -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes($lbRun.Bak)) $lbV1MpBytes) -and ($lbErr -match [regex]::Escape($lbRun.Bak))) "Locked-.bak (manifest) preserves .bak and prints its path in error"
+        }
+    }
+
+    # BeginStop (Ctrl+C) during finally cleanup of a failed replace (1177) or fresh move fails closed
+    # and restores .bak before removing .tmp.
+    foreach ($stopCase in @("replace-probe", "replace-rmtmp", "move-probe")) {
+        $scPath = Join-Path $resumeRoot "stop-1177-$stopCase.txt"
+        $scReady = Join-Path $resumeRoot "stop-1177-$stopCase.ready"
+        if ($stopCase -ne "move-probe") {
+            [System.IO.File]::WriteAllText($scPath, "old-content", $utf8NoBom3048)
+        }
+        $scRes = [hashtable]::Synchronized(@{})
+        $scMeta = [hashtable]::Synchronized(@{ Bak = $null })
+        $scIss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $scIss.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass
+        $scRs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($scIss)
+        $scRs.Open()
+        $scPs = [System.Management.Automation.PowerShell]::Create()
+        $scPs.Runspace = $scRs
+        try {
+            $scBody = @'
+param($TargetInstallScript, $TargetFile, $ReadyPath, $StopCase, $OutRes, $OutMeta)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+. $TargetInstallScript
+$script:origGetAttrs = (Get-Item -LiteralPath function:Get-BloodAttributesOrNull).ScriptBlock
+$script:failed = $false
+$script:tmpPath = $null
+$script:hit = $false
+function Invoke-BloodWithRetry {
+    param([scriptblock]$Action, [int]$MaxAttempts = 8, [int]$InitialDelayMs = 25, [string]$Description = "")
+    $script:tmpPath = Get-Variable -Name tmp -Scope 1 -ValueOnly
+    if ($StopCase -ne "move-probe") {
+        $callerBak = Get-Variable -Name bak -Scope 1 -ValueOnly
+        $OutMeta["Bak"] = $callerBak
+        [System.IO.File]::Move($TargetFile, $callerBak)
+        $script:failed = $true
+        throw [System.IO.IOException]::new("injected ERROR_UNABLE_TO_MOVE_REPLACEMENT_2", -2147023719)
+    }
+    $script:failed = $true
+    throw [System.IO.IOException]::new("injected move failure")
+}
+if ($StopCase -eq "replace-rmtmp") {
+    function Remove-Item {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [switch]$Force)
+        if ($script:failed -and (-not $script:hit) -and ($LiteralPath -eq $script:tmpPath)) {
+            $script:hit = $true
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Force:$Force
+    }
+} else {
+    function Get-BloodAttributesOrNull {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        if ($script:failed -and (-not $script:hit) -and ($Path -eq $script:tmpPath)) {
+            $script:hit = $true
+            [System.IO.File]::WriteAllText($ReadyPath, "ready")
+            while ($true) { [System.Threading.Thread]::Sleep(15) }
+        }
+        & $script:origGetAttrs -Path $Path
+    }
+}
+Write-BloodUtf8FileAtomic -Path $TargetFile -Content "new-content" -Result $OutRes
+'@
+            [void]$scPs.AddScript($scBody).AddArgument($installScript).AddArgument($scPath).AddArgument($scReady).AddArgument($stopCase).AddArgument($scRes).AddArgument($scMeta)
+            $scAr = $scPs.BeginInvoke()
+            $scDeadline = [DateTime]::UtcNow.AddSeconds(15)
+            while ((-not (Test-Path -LiteralPath $scReady)) -and (-not $scAr.IsCompleted) -and ([DateTime]::UtcNow -lt $scDeadline)) {
+                [System.Threading.Thread]::Sleep(15)
+            }
+            Assert-True (Test-Path -LiteralPath $scReady) "Write-BloodUtf8FileAtomic BeginStop ($stopCase) reached cleanup hook"
+            $scStopAr = $scPs.BeginStop($null, $null)
+            Assert-True ($scStopAr.AsyncWaitHandle.WaitOne(15000)) "Write-BloodUtf8FileAtomic BeginStop ($stopCase) stopped within 15s"
+            try { $scPs.EndStop($scStopAr) } catch {}
+            try { [void]$scPs.EndInvoke($scAr) } catch {}
+        } finally {
+            try { $scPs.Dispose() } catch {}
+            try { $scRs.Dispose() } catch {}
+        }
+        if ($stopCase -eq "replace-probe") {
+            Assert-True ((-not $scRes["Written"]) -and $scRes["Indeterminate"] -and ($scRes["BackupPath"] -eq $scMeta["Bak"]) -and (Test-Path -LiteralPath $scMeta["Bak"]) -and ([System.IO.File]::ReadAllText($scMeta["Bak"]) -eq "old-content")) "Write-BloodUtf8FileAtomic BeginStop (replace-probe) preserves Indeterminate=true and BackupPath"
+        } elseif ($stopCase -eq "replace-rmtmp") {
+            Assert-True ((-not $scRes["Written"]) -and (-not $scRes["Indeterminate"]) -and ($null -eq $scRes["BackupPath"]) -and (Test-Path -LiteralPath $scPath) -and ([System.IO.File]::ReadAllText($scPath) -eq "old-content") -and (-not (Test-Path -LiteralPath $scMeta["Bak"]))) "Write-BloodUtf8FileAtomic BeginStop (replace-rmtmp) restores .bak and finalizes Result before Remove-Item .tmp"
+        } else {
+            Assert-True ((-not $scRes["Written"]) -and $scRes["Indeterminate"] -and ($null -eq $scRes["BackupPath"])) "Write-BloodUtf8FileAtomic BeginStop (move-probe) preserves Indeterminate=true with BackupPath=null"
+        }
+    }
+
+    # End-to-end 1177 + BeginStop during finally probe for std-store.current (step 6c) and manifest (step 7).
+    $s1177PtrRoot = Join-Path $WorkDir "rollback-stop-1177-ptr"
+    Assert-True ((Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $s1177PtrRoot).ExitCode -eq 0) "Stop (ptr-1177-probe) fixture installed v1 cleanly"
+    $s1177PtrPath = Join-Path $s1177PtrRoot "share\blood\std-store.current"
+    $s1177PtrV1 = [System.IO.File]::ReadAllText($s1177PtrPath)
+    $s1177PtrMpBytes = [System.IO.File]::ReadAllBytes((Join-Path $s1177PtrRoot ".blood-install-manifest.json"))
+    $s1177PtrWarns = (Invoke-BloodStopAtHook -TargetRoot $s1177PtrRoot -HookMode "ptr-1177-probe" -Tag "ptr-1177-probe") -join " | "
+    $s1177PtrBaks = @(Get-ChildItem -LiteralPath (Join-Path $s1177PtrRoot "share\blood") -Filter "std-store.current.bak-*" -Force -ErrorAction SilentlyContinue)
+    Assert-True ((Test-Path -LiteralPath $s1177PtrPath) -and ([System.IO.File]::ReadAllText($s1177PtrPath) -eq $s1177PtrV1) -and ($s1177PtrBaks.Count -eq 0) -and (((& (Join-Path $s1177PtrRoot "bin\blood.exe") --version).Trim()) -eq "blood 0.0.1 (mock-v1)") -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes((Join-Path $s1177PtrRoot ".blood-install-manifest.json"))) $s1177PtrMpBytes)) "Stop (ptr-1177-probe) restores std-store.current, removes unlocked .bak, and keeps v1 ($s1177PtrWarns)"
+
+    $s1177MpRoot = Join-Path $WorkDir "rollback-stop-1177-manifest"
+    Assert-True ((Invoke-TestInstall -Archive $pkg1.ArchivePath -Checksums $pkg1.ChecksumsPath -Root $s1177MpRoot).ExitCode -eq 0) "Stop (manifest-1177-probe) fixture installed v1 cleanly"
+    $s1177MpPath = Join-Path $s1177MpRoot ".blood-install-manifest.json"
+    $s1177MpV1Bytes = [System.IO.File]::ReadAllBytes($s1177MpPath)
+    $s1177MpWarns = (Invoke-BloodStopAtHook -TargetRoot $s1177MpRoot -HookMode "manifest-1177-probe" -Tag "manifest-1177-probe") -join " | "
+    $s1177MpBaks = @(Get-ChildItem -LiteralPath $s1177MpRoot -Filter ".blood-install-manifest.json.bak-*" -Force -ErrorAction SilentlyContinue)
+    Assert-True (($s1177MpWarns -match 'indeterminate manifest commit status') -and ($s1177MpWarns -notmatch 'rolled back cleanly') -and ($s1177MpBaks.Count -eq 1) -and ($s1177MpWarns -match [regex]::Escape($s1177MpBaks[0].FullName)) -and (Test-BytesEqual ([System.IO.File]::ReadAllBytes($s1177MpBaks[0].FullName)) $s1177MpV1Bytes)) "Stop (manifest-1177-probe) reports indeterminate status with preserved .bak instead of clean rollback ($s1177MpWarns)"
+
+    # 7d2. Step 6g orphan directory retirement rolls back on manifest fault and pipeline stop
+    #      (including nested parent/child, 6f orphan files inside 6g dirs, and a 255-char
+    #      relocated orphan dir with a >260-char nested file), reaps tombstones on commit,
+    #      and keeps the step 7 manifest valid for uninstall if stopped before step 9.
+    $rbDirRoot = Join-Path $WorkDir "rb-od"
+    try {
+        $rbDirV1 = Invoke-TestInstall -Archive $extrasZip1 -Checksums $extrasSums1 -Root $rbDirRoot
+        Assert-True ($rbDirV1.ExitCode -eq 0) "Orphan-dir rollback fixture installed v1 cleanly"
+        $rbDirOutFile = Join-Path $rbDirRoot "extra\old-out\keep.txt"
+        $rbDirOutOrphan = Join-Path $rbDirRoot "extra\old-out\orphan.txt"
+        $rbDirNestedDeep = Join-Path $rbDirRoot "extra\nested\child\deep.txt"
+        $rbDirNestedOrphan = Join-Path $rbDirRoot "extra\nested\child\orphan-child.txt"
+        $rbDirInOrphan = Join-Path $rbDirRoot "share\blood\old-in\orphan-in.txt"
+        $rbDirSkillOrphan = Join-Path $rbDirRoot "share\blood\skill\orphan-skill.txt"
+        foreach ($seedPair in @(
+            @{ Path = $rbDirOutFile; Body = "keep-out`n" },
+            @{ Path = $rbDirOutOrphan; Body = "orphan-out`n" },
+            @{ Path = $rbDirNestedDeep; Body = "keep-deep`n" },
+            @{ Path = $rbDirNestedOrphan; Body = "orphan-child`n" },
+            @{ Path = $rbDirInOrphan; Body = "orphan-in`n" },
+            @{ Path = $rbDirSkillOrphan; Body = "orphan-skill`n" }
+        )) {
+            New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($seedPair.Path)) | Out-Null
+            [System.IO.File]::WriteAllText($seedPair.Path, $seedPair.Body, $utf8NoBom3048)
+        }
+        $rbLongPrefixLen = $rbDirRoot.Length + 1 + "extra\".Length
+        $rbLongRem = 255 - $rbLongPrefixLen - 3
+        Assert-True ($rbLongRem -ge 20 -and $rbLongRem -le 500) "Orphan-dir rollback 255-char fixture fits under WorkDir (root=$($rbDirRoot.Length))"
+        $rbLongSeg1 = [int]($rbLongRem / 2)
+        $rbLongSeg2 = $rbLongRem - $rbLongSeg1
+        $rbLongRel = "extra\" + ("r" * $rbLongSeg1) + "\" + ("s" * $rbLongSeg2) + "\e"
+        $rbLongFull = Join-Path $rbDirRoot $rbLongRel
+        Assert-True ($rbLongFull.Length -eq 255) "Orphan-dir rollback long fixture is exactly 255 chars (got $($rbLongFull.Length))"
+        $rbLongExt = ConvertTo-BloodExtendedPath -Path $rbLongFull
+        $rbLongNestedExt = $rbLongExt + "\" + ("n" * 40) + ".txt"
+        [void][System.IO.Directory]::CreateDirectory($rbLongExt)
+        [System.IO.File]::WriteAllText($rbLongNestedExt, "deep-rollback`n", $utf8NoBom3048)
+
+        $rbLong270Rem = 270 - $rbLongPrefixLen - 3
+        $rbLong270Seg1 = [int]($rbLong270Rem / 2)
+        $rbLong270Seg2 = $rbLong270Rem - $rbLong270Seg1
+        $rbLong270Rel = "extra\" + ("u" * $rbLong270Seg1) + "\" + ("v" * $rbLong270Seg2) + "\e"
+        $rbLong270Full = $rbDirRoot + "\" + $rbLong270Rel
+        Assert-True ($rbLong270Full.Length -eq 270) "Orphan-dir rollback >=260-char fixture is exactly 270 chars (got $($rbLong270Full.Length))"
+        $rbLong270Ext = ConvertTo-BloodExtendedPath -Path $rbLong270Full
+        $rbLong270NestedExt = $rbLong270Ext + "\deep-270.txt"
+        [void][System.IO.Directory]::CreateDirectory($rbLong270Ext)
+        [System.IO.File]::WriteAllText($rbLong270NestedExt, "deep-rollback-270`n", $utf8NoBom3048)
+
+        # Two 235-char 6f orphan filenames exercise bounded .f.old-<stamp> fallback + collision retry + extended paths.
+        $rbLongFile1Rel = ("p" * 231) + ".txt"
+        $rbLongFile2Rel = ("q" * 231) + ".txt"
+        $rbLongFile1Ext = ConvertTo-BloodExtendedPath -Path ($rbDirRoot + "\" + $rbLongFile1Rel)
+        $rbLongFile2Ext = ConvertTo-BloodExtendedPath -Path ($rbDirRoot + "\" + $rbLongFile2Rel)
+        [System.IO.File]::WriteAllText($rbLongFile1Ext, "long-orphan-1`n", $utf8NoBom3048)
+        [System.IO.File]::WriteAllText($rbLongFile2Ext, "long-orphan-2`n", $utf8NoBom3048)
+        $rbLockedOrphanRel = "locked-orphan.txt"
+        $rbLockedOrphanPath = Join-Path $rbDirRoot $rbLockedOrphanRel
+        [System.IO.File]::WriteAllText($rbLockedOrphanPath, "locked-orphan`n", $utf8NoBom3048)
+
+        $rbDirMp = Join-Path $rbDirRoot ".blood-install-manifest.json"
+        $rbDirM1 = [System.IO.File]::ReadAllText($rbDirMp) | ConvertFrom-Json
+        $rbDirM1.owned_dirs = @($rbDirM1.owned_dirs) + @("extra\old-out", "extra\nested", "extra\nested\child", "share\blood\old-in", $rbLongRel, $rbLong270Rel)
+        $rbDirM1.owned_files = @($rbDirM1.owned_files) + @("extra\old-out\orphan.txt", "extra\nested\child\orphan-child.txt", "share\blood\old-in\orphan-in.txt", "share\blood\skill\orphan-skill.txt", $rbLongFile1Rel, $rbLongFile2Rel, $rbLockedOrphanRel)
+        [System.IO.File]::WriteAllText($rbDirMp, ($rbDirM1 | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+        $rbDirM1Bytes = [System.IO.File]::ReadAllBytes($rbDirMp)
+
+        $rbDirLock = [System.IO.File]::Open($rbDirMp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            $rbDirFail = Invoke-TestInstall -Archive $pkg2.ArchivePath -Checksums $pkg2.ChecksumsPath -Root $rbDirRoot
+        } finally {
+            $rbDirLock.Dispose()
+        }
+        $rbDirFailOut = ConvertTo-NormalizedProcessOutput ($rbDirFail.Stdout + " " + $rbDirFail.Stderr)
+        Assert-True ($rbDirFail.ExitCode -ne 0 -and $rbDirFailOut -match 'rolled back cleanly' -and $rbDirFailOut -match [regex]::Escape($expectedLockHint)) "Held-manifest upgrade with 6g orphan dirs reaches manifest lock and rolls back cleanly ($rbDirFailOut)"
+        Assert-True (((& (Join-Path $rbDirRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.1 (mock-v1)") -and (Test-Path -LiteralPath (Join-Path $rbDirRoot "bin\legacy.exe"))) "Orphan-dir rollback restored v1 blood.exe and legacy.exe"
+        Assert-True (([System.IO.File]::ReadAllText((Join-Path $rbDirRoot "share\blood\skill\SKILL.md")) -eq "skill-v1`n") -and ([System.IO.File]::ReadAllText($rbDirSkillOrphan) -eq "orphan-skill`n") -and (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\migrations\UPGRADE.md")) -and ([System.IO.File]::ReadAllText((Join-Path $rbDirRoot "share\blood\guide\topics.tsv")) -eq "guide-v1`n")) "Orphan-dir rollback restored share\blood\skill, its 6f orphan file, migrations, and guide"
+        Assert-True (([System.IO.File]::ReadAllText($rbDirInOrphan) -eq "orphan-in`n") -and ([System.IO.File]::ReadAllText($rbDirOutFile) -eq "keep-out`n") -and ([System.IO.File]::ReadAllText($rbDirOutOrphan) -eq "orphan-out`n")) "Orphan-dir rollback restored inside and outside 6g orphan dirs and 6f orphan files inside them"
+        Assert-True (([System.IO.File]::ReadAllText($rbDirNestedDeep) -eq "keep-deep`n") -and ([System.IO.File]::ReadAllText($rbDirNestedOrphan) -eq "orphan-child`n")) "Orphan-dir rollback restored nested parent/child orphan dirs and 6f orphan file"
+        Assert-True (($null -ne (Get-BloodAttributesOrNull -Path $rbLongExt)) -and ([System.IO.File]::ReadAllText($rbLongNestedExt) -eq "deep-rollback`n")) "Orphan-dir rollback restored 255-char relocated orphan dir and >260-char nested file"
+        Assert-True (($null -ne (Get-BloodAttributesOrNull -Path $rbLong270Ext)) -and ([System.IO.File]::ReadAllText($rbLong270NestedExt) -eq "deep-rollback-270`n")) "Orphan-dir rollback restored 270-char relocated orphan dir and nested file"
+        Assert-True (([System.IO.File]::ReadAllText($rbLongFile1Ext) -eq "long-orphan-1`n") -and ([System.IO.File]::ReadAllText($rbLongFile2Ext) -eq "long-orphan-2`n")) "Orphan-file rollback restored both 235-char 6f orphan files"
+        Assert-True (Test-BytesEqual ([System.IO.File]::ReadAllBytes($rbDirMp)) $rbDirM1Bytes) "Orphan-dir rollback preserved prior manifest byte-for-byte"
+        Assert-True ((@(& $findOldEntriesExtended $rbDirRoot).Count -eq 0)) "Orphan-dir rollback left zero .old-* entries"
+
+        # Rerun after releasing manifest lock (with one 6f orphan held open without FileShare.Delete):
+        # commit succeeds, reaps 235-char 6f + 6g tombstones, and retains the locked orphan in owned_files.
+        $rbOrphanHold = [System.IO.File]::Open($rbLockedOrphanPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        try {
+            $rbDirOk = Invoke-TestInstall -Archive $pkg2.ArchivePath -Checksums $pkg2.ChecksumsPath -Root $rbDirRoot
+        } finally {
+            $rbOrphanHold.Dispose()
+        }
+        if ($rbDirOk.ExitCode -ne 0) { Write-Host "RB-OD RETRY STDOUT: $($rbDirOk.Stdout)"; Write-Host "RB-OD RETRY STDERR: $($rbDirOk.Stderr)" }
+        Assert-True ($rbDirOk.ExitCode -eq 0) "Orphan-dir rerun after rollback exits 0"
+        Assert-True (((& (Join-Path $rbDirRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)") -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\skill"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\migrations"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\guide"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "share\blood\old-in"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "extra\old-out"))) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirRoot "extra\nested"))) -and ($null -eq (Get-BloodAttributesOrNull -Path $rbLongExt)) -and ($null -eq (Get-BloodAttributesOrNull -Path $rbLong270Ext))) "Orphan-dir rerun retired and removed all 6g orphan dirs (including 270-char entry)"
+        Assert-True ((@(& $findOldEntriesExtended $rbDirRoot).Count -eq 0)) "Orphan-dir rerun reaped all 6g tombstones (zero .old-* entries)"
+        $rbDirM2 = [System.IO.File]::ReadAllText($rbDirMp) | ConvertFrom-Json
+        Assert-True ((@($rbDirM2.owned_dirs).Count -eq 1) -and (@($rbDirM2.owned_dirs)[0] -like "share\blood\std-store-0.0.2-*") -and (@($rbDirM2.owned_tombstones).Count -eq 0)) "Orphan-dir rerun pruned retired dirs and tombstones from final manifest"
+        Assert-True (($null -eq (Get-BloodAttributesOrNull -Path $rbLongFile1Ext)) -and ($null -eq (Get-BloodAttributesOrNull -Path $rbLongFile2Ext)) -and (@($rbDirM2.owned_files) -notcontains $rbLongFile1Rel) -and (@($rbDirM2.owned_files) -notcontains $rbLongFile2Rel)) "Orphan-file rerun retired and reaped both 235-char 6f orphan files"
+        Assert-True ((Test-Path -LiteralPath $rbLockedOrphanPath) -and (@($rbDirM2.owned_files) -contains $rbLockedOrphanRel)) "Orphan-file rerun retained locked 6f orphan in owned_files on move failure"
+    } finally {
+        if (Test-Path -LiteralPath $rbDirRoot) {
+            Remove-BloodPathForce -Root $WorkDir -Path $rbDirRoot
+        }
+    }
+
+    # PipelineStoppedException before manifest commit restores retired 6g orphan dirs and 6f files inside them
+    $rbDirStopRoot = Join-Path $WorkDir "rb-od-stop"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $rbDirStopRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Orphan-dir stop-before fixture installed v1 cleanly"
+    New-Item -ItemType Directory -Force -Path (Join-Path $rbDirStopRoot "extra\old-out"), (Join-Path $rbDirStopRoot "share\blood\old-in") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rbDirStopRoot "extra\old-out\orphan.txt"), "stop-out`n", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText((Join-Path $rbDirStopRoot "share\blood\old-in\in.txt"), "stop-in`n", $utf8NoBom3048)
+    $rbDirStopMp = Join-Path $rbDirStopRoot ".blood-install-manifest.json"
+    $rbDirStopM = [System.IO.File]::ReadAllText($rbDirStopMp) | ConvertFrom-Json
+    $rbDirStopM.owned_dirs = @($rbDirStopM.owned_dirs) + @("extra\old-out", "share\blood\old-in")
+    $rbDirStopM.owned_files = @($rbDirStopM.owned_files) + @("extra\old-out\orphan.txt")
+    [System.IO.File]::WriteAllText($rbDirStopMp, ($rbDirStopM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $rbDirStopWarns = Invoke-BloodStopAtHook -TargetRoot $rbDirStopRoot -HookMode "before-manifest" -Tag "od-before-manifest" -TargetArchive $pkg2.ArchivePath -TargetChecksums $pkg2.ChecksumsPath
+    Assert-True ((($rbDirStopWarns -join " | ") -match 'rolled back cleanly') -and ([System.IO.File]::ReadAllText((Join-Path $rbDirStopRoot "extra\old-out\orphan.txt")) -eq "stop-out`n") -and ([System.IO.File]::ReadAllText((Join-Path $rbDirStopRoot "share\blood\old-in\in.txt")) -eq "stop-in`n") -and (@(& $findOldEntriesExtended $rbDirStopRoot).Count -eq 0)) "Stop before manifest commit restores 6g orphan dirs and 6f files with zero .old-* leftovers"
+
+    # PipelineStoppedException after manifest commit (before step 9) leaves a valid manifest for uninstall.ps1
+    $rbDirPostRoot = Join-Path $WorkDir "rb-od-post"
+    Assert-True ((Invoke-PwshSubprocess -Arguments @("-File", $installScript, "-ArchivePath", $pkg1.ArchivePath, "-ChecksumsPath", $pkg1.ChecksumsPath, "-InstallRoot", $rbDirPostRoot, "-NoPathUpdate", "-SkipDoctor")).ExitCode -eq 0) "Orphan-dir stop-after fixture installed v1 cleanly"
+    New-Item -ItemType Directory -Force -Path (Join-Path $rbDirPostRoot "extra\old-out"), (Join-Path $rbDirPostRoot "share\blood\old-in") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rbDirPostRoot "extra\old-out\orphan.txt"), "post-out`n", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText((Join-Path $rbDirPostRoot "share\blood\old-in\in.txt"), "post-in`n", $utf8NoBom3048)
+    $rbDirPostMp = Join-Path $rbDirPostRoot ".blood-install-manifest.json"
+    $rbDirPostM = [System.IO.File]::ReadAllText($rbDirPostMp) | ConvertFrom-Json
+    $rbDirPostM.owned_dirs = @($rbDirPostM.owned_dirs) + @("extra\old-out", "share\blood\old-in")
+    $rbDirPostM.owned_files = @($rbDirPostM.owned_files) + @("extra\old-out\orphan.txt")
+    [System.IO.File]::WriteAllText($rbDirPostMp, ($rbDirPostM | ConvertTo-Json -Depth 4), $utf8NoBom3048)
+    $rbDirPostWarns = Invoke-BloodStopAtHook -TargetRoot $rbDirPostRoot -HookMode "after-commit" -Tag "od-after-commit" -TargetArchive $pkg2.ArchivePath -TargetChecksums $pkg2.ChecksumsPath
+    Assert-True ((-not (($rbDirPostWarns -join " | ") -match 'roll(?:ing|ed) back')) -and ((& (Join-Path $rbDirPostRoot "bin\blood.exe") --version).Trim() -eq "blood 0.0.2 (mock-v2)")) "Stop after commit with 6g orphan dirs preserves committed v2 without rolling back"
+    $rbDirPostAfter = [System.IO.File]::ReadAllText($rbDirPostMp) | ConvertFrom-Json
+    $rbDirPostDirs = @($rbDirPostAfter.owned_dirs)
+    $rbDirPostTombs = @($rbDirPostAfter.owned_tombstones)
+    $postOutMatches = @($rbDirPostDirs | Where-Object { $_ -like 'extra\.old-out.old-*' })
+    $postInMatches = @($rbDirPostTombs | Where-Object { $_ -like 'share\blood\.old-in.old-*' })
+    Assert-True (($postOutMatches.Count -eq 1) -and (@($rbDirPostTombs | Where-Object { $_ -like 'extra\.old-out.old-*' }).Count -eq 0)) "Step 7 manifest keeps outside 6g dir tombstone in owned_dirs when stopped before step 9"
+    Assert-True (($postInMatches.Count -eq 1) -and (@($rbDirPostDirs | Where-Object { $_ -like 'share\blood\.old-in.old-*' }).Count -eq 0)) "Step 7 manifest keeps share\blood 6g dir tombstone in owned_tombstones when stopped before step 9"
+    Assert-True ((@($rbDirPostTombs | Where-Object { $_ -like 'extra\old-out\*' }).Count -eq 0)) "Step 7 manifest omits dangling 6f file tombstone moved inside a 6g orphan dir"
+    Assert-True ((Test-Path -LiteralPath (Join-Path $rbDirPostRoot $postOutMatches[0]) -PathType Container) -and (Test-Path -LiteralPath (Join-Path $rbDirPostRoot $postInMatches[0]) -PathType Container)) "Both unreaped 6g directory tombstones exist on disk before uninstall"
+    $rbDirPostUn = Invoke-PwshSubprocess -Arguments @("-File", (Join-Path $rbDirPostRoot "uninstall.ps1"), "-InstallRoot", $rbDirPostRoot, "-NoPathUpdate")
+    if ($rbDirPostUn.ExitCode -ne 0) { Write-Host "RB-OD POST UNINSTALL STDOUT: $($rbDirPostUn.Stdout)"; Write-Host "RB-OD POST UNINSTALL STDERR: $($rbDirPostUn.Stderr)" }
+    Assert-True ($rbDirPostUn.ExitCode -eq 0 -and (-not (Test-Path -LiteralPath (Join-Path $rbDirPostRoot "extra\old-out"))) -and (@(Get-ChildItem -LiteralPath (Join-Path $rbDirPostRoot "extra") -Force -ErrorAction SilentlyContinue).Count -eq 0) -and (-not (Test-Path -LiteralPath (Join-Path $rbDirPostRoot "share\blood"))) -and (-not (Test-Path -LiteralPath $rbDirPostMp))) "Uninstall removes all unreaped 6g dir tombstones after stop before step 9"
+
+    # Remove-BloodTombstones reaps >= 248 and >= 260-char dir tombstones via extended paths and skips traversal
+    $longReapRoot = Join-Path $WorkDir "lr"
+    $longReapOutside = Join-Path $WorkDir "lr-outside"
+    try {
+        New-Item -ItemType Directory -Force -Path $longReapRoot, $longReapOutside | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $longReapOutside "keep.txt"), "keep`n", $utf8NoBom3048)
+        $lrStamp = "20261224T000000000Z-abcdef"
+        $lrLeaf = ".d.old-$lrStamp"
+        $lrRels = New-Object 'System.Collections.Generic.List[string]'
+        $lrExts = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($targetLen in @(255, 270)) {
+            $lrNeed = $targetLen - $longReapRoot.Length - 1 - "extra\".Length - 1 - $lrLeaf.Length - 1
+            Assert-True ($lrNeed -ge 2 -and $lrNeed -le 500) "Long-reap fixture fits under WorkDir (root=$($longReapRoot.Length), target=$targetLen, need=$lrNeed)"
+            $lrS1 = [int]($lrNeed / 2)
+            $lrS2 = $lrNeed - $lrS1
+            $lrRel = "extra\" + ("a" * $lrS1) + "\" + ("b" * $lrS2) + "\" + $lrLeaf
+            $lrFull = $longReapRoot + "\" + $lrRel
+            Assert-True ($lrFull.Length -eq $targetLen) "Long-reap fixture has exact length $targetLen (got $($lrFull.Length))"
+            $lrExt = ConvertTo-BloodExtendedPath -Path $lrFull
+            [void][System.IO.Directory]::CreateDirectory($lrExt)
+            [System.IO.File]::WriteAllText(($lrExt + "\nested.txt"), "deep`n", $utf8NoBom3048)
+            $lrRels.Add($lrRel)
+            $lrExts.Add($lrExt)
+        }
+        $lrTravRel = "extra\" + ("x" * 230) + "\..\..\..\lr-outside"
+        Assert-True (($longReapRoot.Length + 1 + $lrTravRel.Length) -ge 248) "Long-reap traversal fixture is >= 248 chars"
+        Assert-True ($null -eq (ConvertTo-BloodContainedExtendedPath -RootFull $longReapRoot -RelativePath $lrTravRel)) "ConvertTo-BloodContainedExtendedPath rejects >= 248-char traversal entry"
+        Remove-BloodTombstones -Root $longReapRoot -OwnedTombstones @($lrRels[0], $lrTravRel, $lrRels[1])
+        Assert-True (($null -eq (Get-BloodAttributesOrNull -Path $lrExts[0])) -and ($null -eq (Get-BloodAttributesOrNull -Path $lrExts[1]))) "Remove-BloodTombstones reaps 255-char and 270-char dir tombstones across traversal entry"
+        Assert-True ([System.IO.File]::ReadAllText((Join-Path $longReapOutside "keep.txt")) -eq "keep`n") "Remove-BloodTombstones skips >= 248-char traversal entry"
+    } finally {
+        if (Test-Path -LiteralPath $longReapRoot) { Remove-BloodPathForce -Root $WorkDir -Path $longReapRoot }
+        if (Test-Path -LiteralPath $longReapOutside) { Remove-BloodPathForce -Root $WorkDir -Path $longReapOutside }
+    }
+
+    # Step 6f tombstone path allocation preserves \\?\ root form so step 7 prefix-matching records it
+    # (full -InstallRoot \\?\X:\ runs hit unrelated pre-existing Join-Path / archive-extract limits).
+    $extUnitRoot = ConvertTo-BloodExtendedPath -Path (Join-Path $WorkDir "rb-ext-unit")
+    $extUnitPrefix = $extUnitRoot.TrimEnd('\') + '\'
+    $extUnitRel = "extra\" + ("e" * 230) + ".txt"
+    $extUnitContained = ConvertTo-BloodContainedExtendedPath -RootFull $extUnitRoot -RelativePath $extUnitRel
+    $extUnitAlloc = Resolve-BloodUnusedOrphanTombstone -ParentDir ($extUnitPrefix + "extra") -LeafName ("e" * 230) -Stamp "20261224T000000000Z-abcdef" -Label $extUnitRel -FallbackDirs @($extUnitRoot) -Extension ".txt" -ShortTag "f"
+    Assert-True (($extUnitContained -eq ($extUnitPrefix + $extUnitRel)) -and $extUnitAlloc.Path.StartsWith($extUnitPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and ($extUnitAlloc.ExtendedPath -eq $extUnitAlloc.Path)) "Extended-root (\\?\) 6f tombstone helpers preserve root prefix without double-prefixing"
+
+    # 7e. Real CTRL_C_EVENT against install.ps1 -File exits 130 (non-zero) instead of 0
+    $ctrlCDir = Join-Path $WorkDir "ctrlc-exit"
+    New-Item -ItemType Directory -Force -Path "$ctrlCDir\stage\bin","$ctrlCDir\stage\share\blood\std-store\k2-std\deadbeef" | Out-Null
+    $ctrlCReady = Join-Path $ctrlCDir "smoke.ready"
+    $ctrlCRelease = Join-Path $ctrlCDir "smoke.release"
+    $slowSrc = Join-Path $ctrlCDir "slow_blood.c"
+    $slowCode = @"
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <stdio.h>
+$writeReadyHelperC
+int main(void) {
+    wchar_t ready[32768];
+    wchar_t release[32768];
+    DWORD rn = GetEnvironmentVariableW(L"BLOOD_TEST_CTRLC_READY", ready, 32768);
+    DWORD ln = GetEnvironmentVariableW(L"BLOOD_TEST_CTRLC_RELEASE", release, 32768);
+    if (rn > 0 && rn < 32768) { write_ready_w(ready); }
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < 30000ULL) {
+        if (ln > 0 && ln < 32768 && GetFileAttributesW(release) != INVALID_FILE_ATTRIBUTES) { break; }
+        Sleep(25);
+    }
+    puts("blood 0.0.9");
+    return 0;
+}
+"@
+    [System.IO.File]::WriteAllText($slowSrc, $slowCode, $utf8NoBom3048)
+    $ccTest = Find-TestClangExe
+    $ccTarget = "$(Get-HostWindowsCanonicalArch)-pc-windows-msvc"
+    & $ccTest -O1 -fms-runtime-lib=dll "--target=$ccTarget" -fuse-ld=lld "-Wl,/Brepro,/NODEFAULTLIB:libcmt" $slowSrc -lmsvcrt -lucrt -lvcruntime -llegacy_stdio_definitions -lkernel32 -o "$ctrlCDir\stage\bin\blood.exe"
+    Assert-True ($LASTEXITCODE -eq 0) "Compiled slow mock blood.exe for CTRL_C_EVENT check"
+    $sendSrc = Join-Path $ctrlCDir "send_ctrlc.c"
+    $sendCode = @'
+#include <windows.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
+    FreeConsole();
+    if (!AttachConsole(pid)) return 3;
+    SetConsoleCtrlHandler(NULL, TRUE);
+    BOOL ok = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+    Sleep(200);
+    FreeConsole();
+    return ok ? 0 : 4;
+}
+'@
+    [System.IO.File]::WriteAllText($sendSrc, $sendCode, $utf8NoBom3048)
+    $sendExe = Join-Path $ctrlCDir "send_ctrlc.exe"
+    & $ccTest -O1 -fms-runtime-lib=dll "--target=$ccTarget" -fuse-ld=lld "-Wl,/Brepro,/NODEFAULTLIB:libcmt" $sendSrc -lmsvcrt -lucrt -lvcruntime -lkernel32 -o $sendExe
+    Assert-True ($LASTEXITCODE -eq 0) "Compiled send_ctrlc.exe helper"
+    [System.IO.File]::WriteAllText("$ctrlCDir\stage\share\blood\std-store\sysroot.k2", "k2-slow", $utf8NoBom3048)
+    [System.IO.File]::WriteAllText("$ctrlCDir\stage\share\blood\std-store\k2-std\deadbeef\std.pack", "pack-slow", $utf8NoBom3048)
+    $slowZip = Join-Path $ctrlCDir "blood-0.0.9-windows-$(Get-HostWindowsCanonicalArch).zip"
+    $slowSums = Join-Path $ctrlCDir "SHA256SUMS.txt"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory("$ctrlCDir\stage", $slowZip)
+    $slowSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $slowZip).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText($slowSums, "$slowSha  $([System.IO.Path]::GetFileName($slowZip))`n", $utf8NoBom3048)
+    $ctrlCRoot = Join-Path $ctrlCDir "root"
+    $shellExe = (Get-Process -Id $PID).Path
+    $prevCtrlCReady = $env:BLOOD_TEST_CTRLC_READY
+    $prevCtrlCRelease = $env:BLOOD_TEST_CTRLC_RELEASE
+    $env:BLOOD_TEST_CTRLC_READY = $ctrlCReady
+    $env:BLOOD_TEST_CTRLC_RELEASE = $ctrlCRelease
+    $ctrlCProc = $null
+    $sendProc = $null
+    try {
+        $ctrlCProc = Start-Process -FilePath $shellExe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$installScript`" -ArchivePath `"$slowZip`" -ChecksumsPath `"$slowSums`" -InstallRoot `"$ctrlCRoot`" -NoPathUpdate -SkipDoctor" -WindowStyle Hidden -PassThru
+        for ($w = 0; $w -lt 1200 -and -not (Test-Path -LiteralPath $ctrlCReady) -and -not $ctrlCProc.HasExited; $w++) { Start-Sleep -Milliseconds 25 }
+        Assert-True ((Test-Path -LiteralPath $ctrlCReady) -and (-not $ctrlCProc.HasExited)) "CTRL_C_EVENT fixture reached staged smoke check"
+        $sendProc = Start-Process -FilePath $sendExe -ArgumentList "$($ctrlCProc.Id)" -WindowStyle Hidden -PassThru
+        $sendDone = $sendProc.WaitForExit(10000)
+        if (-not $sendDone) { try { $sendProc.Kill() } catch {} }
+        Assert-True ($sendDone -and ($sendProc.ExitCode -eq 0)) "send_ctrlc.exe delivered CTRL_C_EVENT (done=$sendDone, exit=$(if ($sendDone) { $sendProc.ExitCode } else { 'timeout' }))"
+        [System.IO.File]::WriteAllText($ctrlCRelease, "release", $utf8NoBom3048)
+        $ctrlCExited = $ctrlCProc.WaitForExit(15000)
+        Assert-True ($ctrlCExited -and ($ctrlCProc.ExitCode -eq 130)) "install.ps1 -File exits 130 on CTRL_C_EVENT (exited=$ctrlCExited, exit=$(if ($ctrlCExited) { $ctrlCProc.ExitCode } else { 'timeout' }))"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $ctrlCRoot "bin\blood.exe"))) "install.ps1 -File did not install payload after CTRL_C_EVENT"
+        $ctrlCStages = @(Get-ChildItem -LiteralPath $ctrlCRoot -Filter ".stage-*" -Force -ErrorAction SilentlyContinue)
+        Assert-True ($ctrlCStages.Count -eq 0) "install.ps1 -File removed .stage-* after CTRL_C_EVENT"
+    } finally {
+        try { [System.IO.File]::WriteAllText($ctrlCRelease, "release", $utf8NoBom3048) } catch {}
+        $env:BLOOD_TEST_CTRLC_READY = $prevCtrlCReady
+        $env:BLOOD_TEST_CTRLC_RELEASE = $prevCtrlCRelease
+        if ($null -ne $sendProc) {
+            if (-not $sendProc.HasExited) { try { $sendProc.Kill() } catch {} }
+            $sendProc.Dispose()
+        }
+        if ($null -ne $ctrlCProc) {
+            if (-not $ctrlCProc.HasExited) {
+                try { & taskkill.exe /T /F /PID $ctrlCProc.Id 2>$null | Out-Null } catch {}
+                try { $ctrlCProc.Kill() } catch {}
+            }
+            $ctrlCProc.Dispose()
+        }
+    }
     $hkcuAfter = Get-RegistryPathSnapshot -SubKey "Environment"
-    Assert-True ($hkcuBefore.Exists -eq $hkcuAfter.Exists -and $hkcuBefore.Kind -eq $hkcuAfter.Kind -and $hkcuBefore.Value -eq $hkcuAfter.Value) "Real HKCU\Environment\Path is byte-for-byte untouched"
+    $hkcuSameValue = (($null -eq $hkcuBefore.Value) -eq ($null -eq $hkcuAfter.Value)) -and [string]::Equals([string]$hkcuBefore.Value, [string]$hkcuAfter.Value, [System.StringComparison]::Ordinal)
+    Assert-True ($hkcuBefore.Exists -eq $hkcuAfter.Exists -and $hkcuBefore.Kind -eq $hkcuAfter.Kind -and $hkcuSameValue) "Real HKCU\Environment\Path is byte-for-byte untouched"
 
     Write-Host ""
     Write-Host "ALL $passCount INSTALLER SELF-TESTS PASSED!"

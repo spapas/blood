@@ -1,5 +1,19 @@
 namespace bsqlite
 
+/// Fused swap check for an already-decoded wholly local cell (`begin`, `old_len`).
+/// Avoids re-decoding `ne_span` and returning a 96-byte `SlabFree` struct, and tracks
+/// exact first-fit slack so `frags > 57` still takes a `>= nbyte + 4` freeblock directly.
+priv fn slab_check_swap_known(page: [u8], low: u64, usable: u64, width: u64, count: u64, content: u64,
+                         begin: u64, old_len: u64, src: CellSrc, data: [u8], cell_len: u64) -> SlabCheck fails { Error } {
+    let fp = empty_free_plan()
+    let k = slab_check_swap_into(page, low, usable, width, count, content, begin, old_len, src, data, cell_len, mut fp)?
+    if k == SWAP_NOOP { .Noop }
+    else if k == SWAP_SAME { .Direct(begin, true, empty_free_plan()) }
+    else if k == SWAP_DIRECT { .Direct(begin, false, fp) }
+    else if k == SWAP_REJECT { .Reject }
+    else { .Fallback }
+}
+
 priv fn w8_open(path: str, fast: bool) -> Database needs { std.sys.Fs } fails { Error } {
     let db = Database.open_writer(path, "")?
     db.session.pager.fast_paths = fast
@@ -819,7 +833,7 @@ priv fn w8_hints16_all_zero(hints: [u16]) -> bool {
 
 priv fn w8_class_state_eq(a: ClassCounts, b: ClassCounts) -> bool {
     match (a, b) {
-        (.Unavailable, .Unavailable) => true,
+        (.Unavailable, .Unavailable) | (.Zero, .Zero) => true,
         (.Ready(ca), .Ready(cb)) | (.Collecting(ca), .Collecting(cb)) => {
             if ca.len() != cb.len() { return false }
             for k in 0..ca.len() { if ca[k] != cb[k] { return false } }
@@ -1257,49 +1271,51 @@ test "fd_ready memo caches rowid readiness and invalidates on DDL, savepoint, ta
 
         // Warm memo for p with foreign_keys = OFF; verify repeated hit and
         // non-ready sibling tables (CHECK, WITHOUT ROWID) do not alias p's slot.
-        assert fd_ready(mut db.session, p_id)
+        assert fd_ready(mut db.session, p_id, .Forbid)
         assert db.session.insert.ready.epoch == ep0 && db.session.insert.ready.table == p_id && db.session.insert.ready.fk_mode == .Off
-        assert fd_ready(mut db.session, p_id)
-        assert !fd_ready(mut db.session, chk_id)
-        assert !fd_ready(mut db.session, wr_id)
-        assert fd_ready(mut db.session, c_id)
+        assert fd_ready(mut db.session, p_id, .Forbid)
+        assert !fd_ready(mut db.session, chk_id, .Forbid)
+        assert fd_ready(mut db.session, chk_id, .Allow)
+        assert !fd_ready(mut db.session, chk_id, .Forbid)
+        assert !fd_ready(mut db.session, wr_id, .Forbid)
+        assert fd_ready(mut db.session, c_id, .Forbid)
         assert db.session.insert.ready.table == c_id && db.session.insert.ready.fk_mode == .Off
 
         // Same-epoch foreign_keys toggle must miss the .Off memo entry and
         // reject both child and referenced parent tables (while keeping p/c
         // uncached for .On).
         db.session.rules.foreign_keys = true
-        assert !fd_ready(mut db.session, c_id)
-        assert !fd_ready(mut db.session, p_id)
+        assert !fd_ready(mut db.session, c_id, .Forbid)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
         assert db.session.insert.ready.fk_mode == .Off
         db.session.rules.foreign_keys = false
-        assert fd_ready(mut db.session, p_id)
+        assert fd_ready(mut db.session, p_id, .Forbid)
 
         // DDL inside a savepoint bumps schema_epoch and invalidates the memo;
         // rolling back the savepoint advances schema_epoch again and restores readiness.
         let _ = db.exec("SAVEPOINT sp; CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT INTO log VALUES(NEW.id); END;")?
         let ep1 = db.session.pager.schema_epoch
         assert ep1.raw > ep0.raw
-        assert !fd_ready(mut db.session, p_id)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
         w8_exec_args(mut db, "INSERT INTO p VALUES(?1, ?2)", [.Int(3), .Int(30)])?
         assert tp_rows(mut db, "SELECT x FROM log") == "3"
         let _ = db.exec("ROLLBACK TO sp; RELEASE sp;")?
         let ep2 = db.session.pager.schema_epoch
         assert ep2.raw > ep1.raw
         // Catalog stays at ep1 until the next fresh_catalog reload, so fd_ready fails closed first.
-        assert !fd_ready(mut db.session, p_id)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
         fresh_catalog(mut db.session)?
-        assert fd_ready(mut db.session, p_id)
+        assert fd_ready(mut db.session, p_id, .Forbid)
         assert db.session.insert.ready.epoch == ep2 && db.session.insert.ready.fk_mode == .Off
 
         // Missing catalog and stale catalog epoch must fail closed even if memo matches.
         let saved_cat = std.mem.replace(mut db.session.catalog, .None)
-        assert !fd_ready(mut db.session, p_id)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
         db.session.catalog = move saved_cat
         db.session.pager.schema_epoch = Epoch { raw: ep2.raw + 1 }
-        assert !fd_ready(mut db.session, p_id)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
         db.session.pager.schema_epoch = ep2
-        assert fd_ready(mut db.session, p_id)
+        assert fd_ready(mut db.session, p_id, .Forbid)
 
         // Cross-transaction PRAGMA foreign_keys = ON rejects a dangling insert
         // and updates the memo to .On for an unrelated table (log).
@@ -1308,9 +1324,9 @@ test "fd_ready memo caches rowid readiness and invalidates on DDL, savepoint, ta
         let .Some(cat1) = db.session.catalog else { fail Error.Corrupt }
         let .Some(li) = cat1.schema.table_index("log") else { fail Error.Corrupt }
         let log_id = TableId { raw: li.to_u32() }
-        assert fd_ready(mut db.session, log_id)
+        assert fd_ready(mut db.session, log_id, .Forbid)
         assert db.session.insert.ready.table == log_id && db.session.insert.ready.fk_mode == .On
-        assert !fd_ready(mut db.session, c_id)
+        assert !fd_ready(mut db.session, c_id, .Forbid)
         assert !w8_try_args(mut db, "INSERT INTO c VALUES(?1, ?2)", [.Int(1), .Int(999)])?
         w8_exec_args(mut db, "INSERT INTO c VALUES(?1, ?2)", [.Int(1), .Int(1)])?
         let _ = db.exec("COMMIT;")?

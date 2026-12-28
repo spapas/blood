@@ -29,24 +29,48 @@ priv fn se_slot_for(id: blood_core.DefId, iface: bool) -> blood.Slot {
     blood.Slot { target: sig_identity(id), iface, body: !iface, calls: false }
 }
 
-priv fn se_import_derive(std_src: str, app_src: str) -> (Map<str, blood_core.DefId>, Vec<RuntimeRoot>) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+priv fn stage_derive_owner(
+    std_src: str,
+    app_src: str,
+    dep_src: str = "",
+) -> blood.store_v2.Session
+    needs { std.sys.Fs }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
     let owner = blood.store_v2.recover_tip("/store")?
     let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false }
     let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
     let names = Map.new<blood.PackageId, str>()
     names.insert(std_pkg.id, "std")
     names.insert(app_pkg.id, "app")
-    let delta = blood.ingest.IngestDelta {
-        pkgs: [std_pkg, app_pkg]
-        ops: [
-            .Upsert { unit: blood.ingest.SourceUnit { path: "std/probe.blood", batch: "std", text: std_src.clone() } }
-            .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app_src.clone() } }
-        ]
+    let pkgs: Vec<blood.PkgMeta> = [std_pkg, app_pkg]
+    let ops: Vec<blood.ingest.DeltaOp> = [
+        .Upsert { unit: blood.ingest.SourceUnit { path: "std/probe.blood", batch: "std", text: std_src.clone() } }
+        .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app_src.clone() } }
+    ]
+    if dep_src.len() != 0 {
+        let dep_pkg = blood.PkgMeta { id: blood.PackageId.of_root("dep"), root: "dep", entry: "", trust: .User, allow_ffi: false }
+        names.insert(dep_pkg.id, "dep")
+        pkgs.push(dep_pkg)
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "dep/lib.blood", batch: "dep", text: dep_src.clone() } })
     }
+    let delta = blood.ingest.IngestDelta { pkgs, ops }
     let registry: Vec<blood.drive.V2Decl> = []
     let sites = blood.drive.ImportSites {}
     let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
     let _ = ingest_k2(mut owner, move edits)?
+    owner
+}
+
+priv fn se_import_derive(
+    std_src: str,
+    app_src: str,
+    dep_src: str = "",
+) -> (Map<str, blood_core.DefId>, Vec<RuntimeRoot>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
+    let owner = stage_derive_owner(std_src, app_src, dep_src)?
     let ids = Map.new<str, blood_core.DefId>()
     let runtime: Vec<RuntimeRoot> = []
     for e in owner.admit_catalog()? {
@@ -549,7 +573,7 @@ bundle Outer = { Inner }
                 let memo = read_memo(mut ran.reader.cache, blood_core.Probe { domain: q.domains.at(.Emit), product: emit_p })? ?? fail NotFound {}
                 let out = read_blob(mut ran.reader.cache, output_key(emit_p, .Behavior), memo.outputs[0].blob)?
                 let .Ready(raw) = out.answer else { assert false; return }
-                let (_, dec, _) = reflect_decode_bytes(raw.view_of())?
+                let dec = reflect_decode_bytes(raw.view_of())?.def
                 if dep_id == outer_id {
                     let .Bundle { items } = dec.kind else { assert false; return }
                     assert items.len() == 1
@@ -946,7 +970,10 @@ priv fn se_refl_raw(label: str, field_name: str, tag: u8) -> (Vec<u8>, Reflectio
         origin, type_params: [], ownership: .Affine, fields: [field]
         repr: .Default, align: 0, interior_mut: false
     }
-    let header = reflect_declaration(se_member(label, .Ordinary, []), move def)?
+    let own = se_member(label, .Ordinary, [])
+    own.sidecar.docs = "$label doc"
+    own.sidecar.member_docs.insert(field_name.clone(), "$field_name doc")
+    let header = reflect_declaration(own, move def)?
     let raw = blood_core.packed(header.clone())
     (move raw, move header)
 }
@@ -963,10 +990,8 @@ priv fn se_refl_publish(mut r: WaveRecorder, id: blood_core.DefId, raw: [u8]) ->
 
 priv fn se_refl_plant(mut r: WaveRecorder, id: blood_core.DefId, label: str) {
     let .Some(old) = r.memo.reflections.remove(id) else { assert false; return }
-    r.memo.reflections.insert(id, HotReflection {
-        at: old.at, read: old.read, raw: move old.raw
-        name: label.clone(), def: move old.def, names: move old.names
-    })
+    let entry = DecodedReflection { name: label.clone(), ..move old.entry }
+    r.memo.reflections.insert(id, HotReflection { at: old.at, read: old.read, raw: move old.raw, entry })
 }
 
 priv fn se_refl_run_cached(mut r: WaveRecorder, id: blood_core.DefId) fails { blood_core.ReadFault } {
@@ -999,6 +1024,8 @@ priv fn se_refl_worlds_match(a: blood.eval.World, b: blood.eval.World, h: blood.
     std.bytes.eq(ea.view_of(), eb.view_of())
         && a.blobs.get_cloned(h) == b.blobs.get_cloned(h)
         && a.names.by_hash.get_cloned(h) == b.names.by_hash.get_cloned(h)
+        && a.docs.get_cloned(h) == b.docs.get_cloned(h)
+        && blood_core.packed(a.member_docs.get_cloned(h)) == blood_core.packed(b.member_docs.get_cloned(h))
 }
 
 priv fn se_refl_fill_memo(mut memo: FrontMemo, count: u64, at: blood_core.SnapshotId, raw: [u8]) {
@@ -1010,7 +1037,7 @@ priv fn se_refl_fill_memo(mut memo: FrontMemo, count: u64, at: blood_core.Snapsh
         let id = se_id(10_000 + i)
         memo.reflections.insert(id, HotReflection {
             at, read: dummy_read, raw: raw.to_vec()
-            name: "app.Fill", def: blood.codec.empty_def(), names: []
+            entry: DecodedReflection { name: "app.Fill", def: blood.codec.empty_def(), names: [] }
         })
     }
 }
@@ -1050,6 +1077,10 @@ test "reflection cache reuses validated decodes, invalidates on byte digest and 
     let w_hit = eval_world("x86_64-unknown-linux-gnu")
     reflect_member_cached(mut warm, mut w_hit, id)?
     assert se_refl_name(w_hit, h) == "cached.sentinel"
+    assert w_hit.docs.get_cloned(h) == .Some("Alpha doc")
+    let .Some(hm) = w_hit.member_docs.get_cloned(h) else { assert false; return }
+    assert hm.len() == 1
+    assert hm[0].text == "alpha doc"
     assert warm.reads == [want_v1] && !warm.invalid
 
     // Payload change with updated digest invalidates and re-decodes.
@@ -1059,7 +1090,9 @@ test "reflection cache reuses validated decodes, invalidates on byte digest and 
     WaveRecorder.retry(mut warm)
     let w_v2 = eval_world("x86_64-unknown-linux-gnu")
     reflect_member_cached(mut warm, mut w_v2, id)?
-    assert se_refl_name(w_v2, h) == hdr_v2.name && warm.reads == [want_v2]
+    assert se_refl_name(w_v2, h) == hdr_v2.name
+    assert w_v2.docs.get_cloned(h) == .Some("Beta doc")
+    assert warm.reads == [want_v2]
 
     // Payload change even with a stale digest still invalidates because raw bytes are checked.
     se_refl_plant(mut warm, id, "stale.digest.sentinel")
@@ -1230,7 +1263,12 @@ test "reflection cache on shared Horizon reuses decodes, revalidates witness and
     WaveRecorder.retry(mut warm)
     let w_hit = eval_world("x86_64-unknown-linux-gnu")
     reflect_member_cached(mut warm, mut w_hit, id_ok)?
-    assert se_refl_name(w_hit, h_ok) == "hz.sentinel" && warm.reads == [want_ok]
+    assert se_refl_name(w_hit, h_ok) == "hz.sentinel"
+    assert w_hit.docs.get_cloned(h_ok) == .Some("HorizonAlpha doc")
+    assert warm.reads == [want_ok]
+    let .Some(hzm) = w_hit.member_docs.get_cloned(h_ok) else { assert false; return }
+    assert hzm.len() == 1
+    assert hzm[0].text == "x doc"
 
     // Matching bytes but stale stored witness digest: re-decodes without pushing a duplicate read.
     let fake_dig = blood_core.input_digest(b"stale-hz-dig")
@@ -1238,7 +1276,7 @@ test "reflection cache on shared Horizon reuses decodes, revalidates witness and
     warm.memo.reflections.insert(id_ok, HotReflection {
         at: saved.at
         read: blood_core.Read { selector: .Output(ok_key), seen: .Present(fake_dig) }
-        raw: move saved.raw, name: "hz.dig.sentinel", def: move saved.def, names: move saved.names
+        raw: move saved.raw, entry: DecodedReflection { name: "hz.dig.sentinel", ..move saved.entry }
     })
     WaveRecorder.retry(mut warm)
     let w_redig = eval_world("x86_64-unknown-linux-gnu")
@@ -1260,7 +1298,7 @@ test "reflection cache on shared Horizon reuses decodes, revalidates witness and
     // Blocked sibling, missing digest-only, absent, non-ready, corrupt: match uncached and evict prior entry.
     let stale = HotReflection {
         at: fence.head, read: want_ok, raw: []
-        name: "stale", def: blood.codec.empty_def(), names: []
+        entry: DecodedReflection { name: "stale", def: blood.codec.empty_def(), names: [] }
     }
     warm.memo.reflections.insert(id_blk, stale.clone())
     warm.memo.reflections.insert(id_abs, stale.clone())
@@ -1337,7 +1375,8 @@ test "reflection cache is bounded in Lane.trim and capped at WARM_REFLECT_LIMIT 
     reflect_member_cached(mut r, mut w_upd, existing_id)?
     assert se_refl_name(w_upd, sig_identity(existing_id)) == hdr_v2.name
     assert r.memo.reflections.len() == WARM_REFLECT_LIMIT
-    assert r.memo.reflections.get_view(existing_id) is .Some(e) && e.name == hdr_v2.name
+    let .Some(e) = r.memo.reflections.get_view(existing_id) else { assert false; return }
+    assert e.entry.name == hdr_v2.name
 }
 
 test "stage_expand preserves byte-identical outputs, read sets, diagnostics, and derive-cycle results across cold and warm caches" {
@@ -1673,6 +1712,154 @@ test "reflect_declaration strips trait default method bodies" {
     assert defaults is .None && ops.len() == 1 && ops[0].name == "ping"
 }
 
+test "stage_expand populates Field.may_borrow from checked signatures and seals variant types" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let app_src = """
+namespace d
+pub struct V<T> { pub items: buf<T> }
+pub struct DId { pub id: u64 }
+pub struct TId { pub id: u64 }
+pub struct Fld { pub name: str, pub ty: TId, pub born: str, pub attrs: V<u8>, pub refined: u8, pub defv: u8, pub doc: str, pub is_priv: bool, pub may_borrow: bool }
+pub struct Var { pub name: str, pub fields: V<Fld>, pub attrs: V<u8>, pub doc: str, pub positional: bool, pub is_priv: bool }
+pub enum Shp { Struct { linear: bool, fields: V<Fld> }, Enum { linear: bool, variants: V<Var> }, Other }
+pub struct Inf { pub name: str, pub has_origin: bool, pub shape: Shp, pub path: str, pub generic_path: str, pub type_args: V<TId> }
+pub struct Sch { pub target: DId, pub trait_def: DId, pub defs: V<Inf>, pub types: V<u8>, pub implemented: V<TId>, pub uses: V<DId> }
+pub enum Plan { Emit { types: V<u8>, pats: V<u8>, exprs: V<u8>, fns: V<u8> }, Refuse { field: str, reason: str } }
+pub fn first_borrow(fs: V<Fld>) -> (bool, str) {
+    let n = std.test_probe.blen(fs.items)
+    let i: u64 = 0
+    while i < n {
+        let f = std.test_probe.bget(fs.items, i)
+        if f.may_borrow { return (true, f.name.clone()) }
+        i = i + 1
+    }
+    (false, "")
+}
+pub fn check_borrow(sc: Sch) -> Plan {
+    let info = std.test_probe.bget(sc.defs.items, 0)
+    match info.shape {
+        .Struct { fields, .. } => {
+            let (hit, name) = first_borrow(fields)
+            if hit { return .Refuse { field: name, reason: "borrows" } }
+        }
+        .Enum { variants, .. } => {
+            let vn = std.test_probe.blen(variants.items)
+            let vi: u64 = 0
+            while vi < vn {
+                let (hit, name) = first_borrow(std.test_probe.bget(variants.items, vi).fields)
+                if hit { return .Refuse { field: name, reason: "borrows" } }
+                vi = vi + 1
+            }
+        }
+        .Other => ()
+    }
+    .Refuse { field: "", reason: "clean" }
+}
+@deriver(check_borrow) pub trait BorrowProbe {}
+pub struct UseInner { pub b: [u8] }
+pub struct UseBorrow { pub inner: UseInner }
+pub fn check_use(sc: Sch) -> Plan {
+    let u = std.test_probe.bget(sc.uses.items, 0)
+    let info = std.test_probe.bget(sc.defs.items, u.id)
+    if info.shape is .Struct { fields, .. } {
+        let (hit, name) = first_borrow(fields)
+        if hit { return .Refuse { field: name, reason: "use-borrows" } }
+    }
+    .Refuse { field: "", reason: "use-clean" }
+}
+@deriver(check_use, outputs: ["struct {T}.Out"], uses: [UseBorrow]) pub trait UseProbe {}
+
+pub struct Inner { pub s: [u8] }
+pub struct OwnedInner { pub x: u64 }
+pub struct Wrap<T = [u8]> { pub v: T }
+pub struct WrapInner<T = Inner> { pub v: T }
+pub struct OwnedWrap<T = OwnedInner> { pub v: T }
+pub struct Phantom<T> { pub tag: u64 }
+pub enum Choice { Empty, Data { bytes: [u8] } }
+pub enum State { Open, Closed }
+pub struct B<T> { pub a: T, pub pad: [[[[[[[[[[[[[[u64; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1] }
+pub struct S { pub x: B<B<B<B<[u64; 1]>>>> }
+pub struct W1 { pub s: S }
+pub struct W2 { pub w: W1 }
+
+// Placed in `uses` behind a borrowing/owned target to exercise non-target signature rows,
+// tuples, empty self-reference paths, and multi-hop omitted type-arg defaults.
+pub struct UseCleanInner { pub n: u64 }
+pub struct UseClean { pub pair: (u64, str), pub inner: UseCleanInner, pub ow: OwnedWrap, pub kids: V<UseClean> }
+@deriver(check_use, outputs: ["struct {T}.Out"], uses: [UseClean]) pub trait UseCleanProbe {}
+pub struct UseRecBorrow { pub kids: V<UseRecBorrow>, pub w: WrapInner }
+@deriver(check_use, outputs: ["struct {T}.Out"], uses: [UseRecBorrow]) pub trait UseRecProbe {}
+pub struct UseTupleBorrow { pub pair: (u64, [u64]) }
+@deriver(check_use, outputs: ["struct {T}.Out"], uses: [UseTupleBorrow]) pub trait UseTupleProbe {}
+
+@derive(BorrowProbe) pub struct HasView { pub a: u64, pub v: view str }
+@derive(BorrowProbe) pub struct HasSlice { pub b: [u8] }
+@derive(BorrowProbe) pub struct HasNested { pub inner: Inner }
+@derive(BorrowProbe) pub struct HasDefault { pub w: Wrap }
+@derive(BorrowProbe) pub struct HasDefaultInner { pub w: WrapInner }
+@derive(BorrowProbe) pub struct HasGenView<T> { pub v: view T }
+@derive(BorrowProbe) pub enum HasEnum { None, Some { payload: [u8] } }
+@derive(BorrowProbe) pub struct HasRecBorrow { pub kids: V<HasRecBorrow>, pub bytes: [u8] }
+@derive(BorrowProbe) pub struct OkOwned { pub x: u64, pub name: str, pub w: Wrap<u64>, pub p: Phantom<[u8]>, pub cb: fn([u8]) -> u64 }
+@derive(BorrowProbe) pub struct OkDefaultInner { pub w: OwnedWrap }
+@derive(BorrowProbe) pub struct OkGen<T> { pub x: T, pub tag: u64 }
+@derive(BorrowProbe) pub struct OkRec { pub kids: V<OkRec>, pub tag: u64 }
+@derive(BorrowProbe) pub struct HasVariant { pub d: Choice.Data }
+@derive(BorrowProbe) pub struct OkEmptyVariant { pub d: Choice.Empty }
+@derive(BorrowProbe) pub struct HasState { pub d: State.Open }
+@derive(BorrowProbe) pub struct OkDeepShell { pub w: W2 }
+@derive(UseProbe) pub struct CheckUse { pub x: u64 }
+@derive(UseCleanProbe) pub struct CheckUseClean { pub b: [u8] }
+@derive(UseRecProbe) pub struct CheckUseRec { pub x: u64 }
+@derive(UseTupleProbe) pub struct CheckUseTuple { pub x: u64, pub y: str }
+"""
+            let (ids, runtime) = se_import_derive(LIVE_DERIVER_STD_SRC, app_src)?
+            let cases: [(str, str); 20] = [
+                ("BorrowProbe_for_HasView", "rejected derive_attr: v: borrows"),
+                ("BorrowProbe_for_HasSlice", "rejected derive_attr: b: borrows"),
+                ("BorrowProbe_for_HasNested", "rejected derive_attr: inner: borrows"),
+                ("BorrowProbe_for_HasDefault", "rejected derive_attr: w: borrows"),
+                ("BorrowProbe_for_HasDefaultInner", "rejected derive_attr: w: borrows"),
+                ("BorrowProbe_for_HasGenView", "rejected derive_attr: v: borrows"),
+                ("BorrowProbe_for_HasEnum", "rejected derive_attr: payload: borrows"),
+                ("BorrowProbe_for_HasRecBorrow", "rejected derive_attr: kids: borrows"),
+                ("BorrowProbe_for_OkOwned", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_OkDefaultInner", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_OkGen", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_OkRec", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_HasVariant", "rejected derive_attr: d: borrows"),
+                ("BorrowProbe_for_OkEmptyVariant", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_HasState", "rejected derive_attr: clean"),
+                ("BorrowProbe_for_OkDeepShell", "rejected derive_attr: clean"),
+                ("UseProbe_for_CheckUse", "rejected derive_attr: inner: use-borrows"),
+                ("UseCleanProbe_for_CheckUseClean", "rejected derive_attr: use-clean"),
+                ("UseRecProbe_for_CheckUseRec", "rejected derive_attr: kids: use-borrows"),
+                ("UseTupleProbe_for_CheckUseTuple", "rejected derive_attr: pair: use-borrows"),
+            ]
+            let roots: Vec<blood_core.Product> = []
+            for (label, _) in cases {
+                let sid = ids.get_cloned(label) ?? fail NotFound {}
+                roots.push(member_product(sid, .Expand))
+            }
+            let q = cutoff_request()
+            q.scope = .Roots(roots)
+            q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }))
+            let cs = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, q)?
+            for (label, want) in cases {
+                let sid = ids.get_cloned(label) ?? fail NotFound {}
+                let raw = se_issue_bytes(cs.result.issues, sid)?
+                let fault = blood_core.unpacked<blood.drive_core.Fault>(raw.view_of())?
+                let got = blood.drive_core.render_why_human(fault.why)
+                std.test.assert_msg(got == want, "$label: got `$got`, want `$want`")
+            }
+        }
+    }
+}
+
 test "stage_expand deriver close with RowNames.None stamps std.meta.Schema and std.meta.DerivePlan through wire decode" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -1736,6 +1923,399 @@ pub trait StubStamp {}
             let stub_has_sch = for row in stub_m.names { if row.name == compiler.STD_META_SCHEMA_NAME { break true } } else { false }
             let stub_has_plan = for row in stub_m.names { if row.name == compiler.STD_META_PLAN_NAME { break true } } else { false }
             assert !stub_has_sch && !stub_has_plan
+        }
+    }
+}
+
+priv fn generated_str_lit(
+    mut cache: Cache,
+    domain: blood_core.DomainDigest,
+    stub_id: blood_core.DefId,
+    label: str,
+) -> str needs { std.sys.Fs } fails { CacheFault, blood_core.ReadFault, NotFound } {
+    let prod = member_product(stub_id, .Expand)
+    let memo = read_memo(mut cache, blood_core.Probe { domain, product: prod })? ?? fail NotFound {}
+    let out = read_blob(mut cache, output_key(prod, .Generated), memo.outputs[0].blob)?
+    let .Ready(raw) = out.answer else { fail NotFound {} }
+    let member = decode_form(blood.store_v2.named("app", "app", label), decode_answer<blood_core.DefContent>(raw)?)?
+    let def = expand_hydrate(member) ?? fail NotFound {}
+    for expr in def.exprs {
+        if expr is .Lit { lit: .Str { value } } { return value.clone() }
+    }
+    fail NotFound {}
+}
+
+test "reflect_declaration carries canonical schema docs and drops unobservable ones" {
+    let d_struct = blood.codec.empty_def()
+    d_struct.types = [.Scalar { kind: .U64 }]
+    d_struct.kind = .Struct { origin: [7; 16], type_params: [], ownership: .Affine, fields: [], repr: .Default, align: 0, interior_mut: false }
+    let m_fwd = se_member("S", .Ordinary, [])
+    m_fwd.sidecar.docs = "/// literal"
+    for pair in [("b", "second"), ("empty", ""), ("a", "first")] { m_fwd.sidecar.member_docs.insert(pair.0.clone(), pair.1.clone()) }
+    let m_rev = se_member("S", .Ordinary, [])
+    m_rev.sidecar.docs = "/// literal"
+    for pair in [("a", "first"), ("b", "second")] { m_rev.sidecar.member_docs.insert(pair.0.clone(), pair.1.clone()) }
+    let r_fwd = reflect_declaration(m_fwd, d_struct.clone())?
+    let r_rev = reflect_declaration(m_rev, d_struct.clone())?
+    assert blood_core.packed(r_fwd.clone()) == blood_core.packed(r_rev)
+    assert r_fwd.doc == "/// literal"
+    assert r_fwd.member_docs.len() == 2
+    assert r_fwd.member_docs[0].member == .Field { variant: .None, name: "a" }
+    assert r_fwd.member_docs[1].member == .Field { variant: .None, name: "b" }
+
+    // Overwriting a documented hash with an undocumented reflection clears stale docs.
+    let w = eval_world("x86_64-unknown-linux-gnu")
+    let h = sig_identity(se_id(77))
+    reflect_into(mut w, h, move r_fwd)?
+    assert w.docs.get_cloned(h) == .Some("/// literal")
+    assert w.member_docs.contains(h)
+    reflect_insert(mut w, h, DecodedReflection { name: "app.S", def: move d_struct, names: [] })
+    assert !w.docs.contains(h)
+    assert !w.member_docs.contains(h)
+
+    // Enum, union Struct, Service (dependency vs target), Trait, Fn, Layer, Const, and Impl retention matrix.
+    let d_enum = blood.codec.empty_def()
+    let v_hit = blood.DefVariant { name: "Hit", private: false, fields: [], attrs: [] }
+    d_enum.kind = .Enum { origin: [8; 16], type_params: [], ownership: .Affine, variants: [v_hit], repr: .Default, align: 0 }
+    let d_union = blood.codec.empty_def()
+    d_union.kind = .Struct { origin: [12; 16], type_params: [], ownership: .Affine, fields: [], repr: .Union, align: 0, interior_mut: false }
+    let d_svc = blood.codec.empty_def()
+    d_svc.kind = .Service { origin: [9; 16], ops: [], attrs: [] }
+    let svc_own = se_member("Svc", .Ordinary, [])
+    svc_own.sidecar.docs = "doc"
+    svc_own.sidecar.member_docs.insert("Hit", "v")
+    let svc_default = reflect_declaration(svc_own, d_svc.clone())?
+    assert svc_default.doc == "doc"
+    assert svc_default.member_docs.len() == 0
+    let d_trait = blood.codec.empty_def()
+    d_trait.kind = .Trait { origin: [10; 16], type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    let d_const = blood.codec.empty_def()
+    d_const.types = [.Unit]
+    d_const.exprs = [.Lit { lit: .Unit }]
+    d_const.kind = .Const { origin: [11; 16], ty: std.meta.Ty { id: 0 }, budget: .None, value: std.meta.Expr { id: 0 }, export_name: .None }
+    let cases: Vec<(blood.Def, MemberDocScope, str, u64)> = [
+        (d_enum, .Dependency, "doc", 2),
+        (d_union.clone(), .Dependency, "doc", 0),
+        (d_union, .Target, "doc", 0),
+        (d_svc.clone(), .Dependency, "doc", 0),
+        (d_svc, .Target, "doc", 1),
+        (d_trait, .Dependency, "doc", 0),
+        (quote_fn_def([], []), .Dependency, "doc", 0),
+        (se_layer_def(1, 2, 3), .Dependency, "doc", 0),
+        (d_const, .Dependency, "doc", 0),
+        (se_impl_def(true), .Dependency, "", 0),
+    ]
+    for (def, scope, want_doc, want_members) in move cases {
+        let is_enum = def.kind is .Enum
+        let is_target_svc = def.kind is .Service && scope is .Target
+        let own = se_member("X", .Ordinary, [])
+        own.sidecar.docs = "doc"
+        own.sidecar.member_docs.insert("Hit", "v")
+        if is_enum { own.sidecar.member_docs.insert("Hit.0", "f") }
+        let got = reflect_declaration_in(own, move def, scope)?
+        assert got.doc == want_doc
+        assert got.member_docs.len() == want_members
+        if is_enum {
+            assert got.member_docs[0].member == .Variant { name: "Hit" }
+            assert got.member_docs[1].member == .Field { variant: .Some("Hit"), name: "0" }
+        }
+        if is_target_svc { assert got.member_docs[0].member == .Op { name: "Hit" } }
+    }
+}
+
+test "stage_expand reflects non-target docs across packages, generics, enums, and cycles and invalidates on edit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let std_src = """
+${LIVE_DERIVER_STD_SRC}
+namespace std.rt
+pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+namespace std.test_probe
+pub fn spush(mut s: str, x: str) = @intrinsic("str_push")
+"""
+            let dep_v1 = """
+namespace dep
+/// Remote.
+pub struct Remote {
+    /// Host.
+    pub host: u64,
+    pub bare: u64,
+}
+"""
+            let dep_v2 = std.text.replace(dep_v1, "Host.", "Host v2.")
+            let app_src = """
+namespace app
+pub struct V<T> { pub items: buf<T> }
+priv struct DId { priv id: u64 }
+priv struct TId { priv id: u64 }
+priv struct EId { priv id: u64 }
+priv enum Any { Empty }
+priv enum TyN { Unit, Bool, Scalar { k: Any }, Str, Named { def: DId, args: V<TId> } }
+priv struct Fld {
+    priv name: str, priv ty: TId, priv born: str, priv attrs: V<Any>,
+    priv refined: Any, priv defv: Any, priv doc: str, priv private: bool,
+}
+priv struct Var {
+    priv name: str, priv fields: V<Fld>, priv attrs: V<Any>,
+    priv doc: str, priv positional: bool, priv private: bool,
+}
+priv struct PSig { priv name: str, priv ty: TId, priv conv: Any, priv attrs: V<Any>, priv refined: Any }
+priv struct FSig { priv name: str, priv params: V<PSig>, priv ret: TId, priv fails: V<DId>, priv needs: V<DId> }
+priv struct OSig { priv sig: FSig, priv suspends: bool, priv attrs: V<Any>, priv doc: str }
+priv enum Shp {
+    Struct { linear: bool, fields: V<Fld> },
+    Enum { linear: bool, variants: V<Var> },
+    Trait { fns: V<FSig> },
+    Fn { sig: FSig, doc: str },
+    Other,
+    Service { ops: V<OSig>, mounts: V<Any>, attrs: V<Any>, doc: str },
+}
+priv struct Inf {
+    priv name: str, priv has_origin: bool, priv shape: Shp, priv path: str,
+    priv generic_path: str, priv type_args: V<TId>, priv doc: str,
+}
+priv struct Sch {
+    priv target: DId, priv trait_def: DId, priv defs: V<Inf>,
+    priv types: V<TyN>, priv implemented: V<TId>, priv uses: V<DId>,
+}
+priv enum Lit {
+    Unit, Bool { value: bool },
+    U8 { value: u8 }, U16 { value: u16 }, U32 { value: u32 }, U64 { value: u64 },
+    I8 { value: i8 }, I16 { value: i16 }, I32 { value: i32 }, I64 { value: i64 },
+    F32 { bits: u32 }, F64 { bits: u64 }, Float { bits: u64 },
+    Int { high: i64, low: u64 }, Char { code: u32 }, Str { value: str },
+}
+priv enum ENode { Lit { lit: Lit } }
+priv enum Ovf { Default }
+priv struct IFn { priv name: str, priv overflow: Ovf, priv body: EId, priv always_inline: bool = false }
+priv enum Plan {
+    Emit { types: V<TyN>, pats: V<Any>, exprs: V<ENode>, fns: V<IFn> },
+    Refuse { field: str, reason: str },
+    Define {
+        types: V<TyN>, pats: V<Any>, exprs: V<ENode>,
+        params: V<PSig>, ret: TId, overflow: Ovf, body: EId,
+    },
+}
+priv fn push_fields(mut out: str, fs: V<Fld>) {
+    let n = std.test_probe.blen(fs.items)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let f = std.test_probe.bget(fs.items, i)
+        std.test_probe.spush(mut out, f.name)
+        std.test_probe.spush(mut out, "=")
+        std.test_probe.spush(mut out, f.doc)
+        std.test_probe.spush(mut out, ";")
+        continue(i + 1)
+    }
+}
+priv fn push_def(mut out: str, sc: Sch, d: DId) {
+    let info = std.test_probe.bget(sc.defs.items, d.id)
+    std.test_probe.spush(mut out, info.name)
+    std.test_probe.spush(mut out, "[")
+    std.test_probe.spush(mut out, info.doc)
+    std.test_probe.spush(mut out, "]{")
+    match info.shape {
+        .Struct { fields, .. } => push_fields(mut out, fields)
+        .Enum { variants, .. } => {
+            let n = std.test_probe.blen(variants.items)
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                let v = std.test_probe.bget(variants.items, i)
+                std.test_probe.spush(mut out, v.name)
+                std.test_probe.spush(mut out, "=")
+                std.test_probe.spush(mut out, v.doc)
+                std.test_probe.spush(mut out, "(")
+                push_fields(mut out, v.fields)
+                std.test_probe.spush(mut out, ")")
+                continue(i + 1)
+            }
+        }
+        .Trait | .Fn | .Other | .Service => ()
+    }
+    std.test_probe.spush(mut out, "}|")
+}
+priv fn push_ty(mut out: str, sc: Sch, t: TId) {
+    if std.test_probe.bget(sc.types.items, t.id) is .Named { def, args } {
+        push_def(mut out, sc, def)
+        if std.test_probe.blen(args.items) > 0 {
+            let arg0 = std.test_probe.bget(args.items, 0)
+            if std.test_probe.bget(sc.types.items, arg0.id) is .Named { def: inner, .. } {
+                push_def(mut out, sc, inner)
+            }
+        }
+    }
+}
+priv fn see(sc: Sch) -> Plan {
+    let out = ""
+    let info = std.test_probe.bget(sc.defs.items, sc.target.id)
+    let es: buf<ENode> = std.test_probe.bnew()
+    match info.shape {
+        .Struct { fields, .. } => {
+            push_def(mut out, sc, sc.target)
+            let n = std.test_probe.blen(fields.items)
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                push_ty(mut out, sc, std.test_probe.bget(fields.items, i).ty)
+                continue(i + 1)
+            }
+            std.test_probe.bpush(mut es, .Lit { lit: .Str { value: out } })
+            let fs: buf<IFn> = std.test_probe.bnew()
+            std.test_probe.bpush(mut fs, IFn { name: "seen", overflow: .Default, body: EId { id: 0 } })
+            .Emit {
+                types: V<TyN> { items: std.test_probe.bnew() },
+                pats: V<Any> { items: std.test_probe.bnew() },
+                exprs: V<ENode> { items: es },
+                fns: V<IFn> { items: fs },
+            }
+        }
+        .Fn { sig, doc } => {
+            std.test_probe.spush(mut out, doc)
+            std.test_probe.spush(mut out, "|")
+            push_ty(mut out, sc, std.test_probe.bget(sig.params.items, 0).ty)
+            push_def(mut out, sc, std.test_probe.bget(sc.uses.items, 0))
+            std.test_probe.bpush(mut es, .Lit { lit: .Str { value: out } })
+            let ts: buf<TyN> = std.test_probe.bnew()
+            std.test_probe.bpush(mut ts, .Str)
+            .Define {
+                types: V<TyN> { items: ts },
+                pats: V<Any> { items: std.test_probe.bnew() },
+                exprs: V<ENode> { items: es },
+                params: V<PSig> { items: std.test_probe.bnew() },
+                ret: TId { id: 0 }, overflow: .Default, body: EId { id: 0 },
+            }
+        }
+        .Service { ops, doc, .. } => {
+            std.test_probe.spush(mut out, doc)
+            std.test_probe.spush(mut out, "|")
+            std.test_probe.spush(mut out, std.test_probe.bget(ops.items, 0).doc)
+            std.test_probe.bpush(mut es, .Lit { lit: .Str { value: out } })
+            let ts: buf<TyN> = std.test_probe.bnew()
+            std.test_probe.bpush(mut ts, .Str)
+            .Define {
+                types: V<TyN> { items: ts },
+                pats: V<Any> { items: std.test_probe.bnew() },
+                exprs: V<ENode> { items: es },
+                params: V<PSig> { items: std.test_probe.bnew() },
+                ret: TId { id: 0 }, overflow: .Default, body: EId { id: 0 },
+            }
+        }
+        .Enum | .Trait | .Other => .Refuse { field: "", reason: "unsupported" }
+    }
+}
+/// Tag.
+pub const TAG: u64 = 1
+@deriver(see, uses: [TAG]) pub trait Seen { fn seen() -> str }
+/// A look.
+pub struct Look {
+    /// Cam.
+    pub camera: u64,
+    pub raw: u64,
+}
+/// Impl doc v1.
+impl Seen for Look { fn seen() -> str { "" } }
+/// Wrap.
+pub struct Wrap<T> {
+    /// Item.
+    pub item: T,
+    pub tag: u64,
+}
+/// Ev.
+pub enum Ev {
+    /// Hit.
+    Hit {
+        /// X.
+        x: u64,
+        y: u64,
+    },
+    Miss { x: u64 },
+    Pair(
+        /// First.
+        u64,
+        u64,
+    ),
+}
+/// NodeA.
+@derive(Seen)
+pub struct NodeA {
+    /// Next.
+    pub next: V<NodeB>,
+}
+/// NodeB.
+pub struct NodeB {
+    /// Back.
+    pub back: NodeA,
+}
+@derive(Seen)
+pub struct Outer {
+    pub look: Look,
+    pub remote: dep.Remote,
+    pub wrap: Wrap<u64>,
+    pub ev: Ev,
+    pub node: NodeA,
+}
+/// /// Lit.
+@derive(Seen)
+pub fn step(a: Look) -> u64 { 0 }
+/// Svc.
+@derive(Seen)
+pub service Svc {
+    /// Ping.
+    fn ping()
+}
+"""
+            let (ids, runtime) = se_import_derive(std_src, app_src, dep_v1)?
+            let outer_s = ids.get_cloned("Seen_for_Outer") ?? fail NotFound {}
+            let step_s = ids.get_cloned("Seen_for_step") ?? fail NotFound {}
+            let node_s = ids.get_cloned("Seen_for_NodeA") ?? fail NotFound {}
+            let svc_s = ids.get_cloned("Seen_for_Svc") ?? fail NotFound {}
+            let svc_id = ids.get_cloned("Svc") ?? fail NotFound {}
+            let q = cutoff_request()
+            let outer_p = member_product(outer_s, .Expand)
+            let step_p = member_product(step_s, .Expand)
+            let node_p = member_product(node_s, .Expand)
+            let svc_p = member_product(svc_s, .Expand)
+            let svc_emit = member_product(svc_id, .Emit)
+            q.scope = .Workspace([outer_p, step_p, node_p, svc_p, svc_emit])
+            q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }))
+            let dom = q.domains.at(.Expand)
+
+            let r1 = run_query(blood.store_v2.recover_tip("/store")?, QueryStage<WaveRecorder> {}, q.clone(), .WhenClean)?
+            assert r1.result.issues.len() == 0
+            let want_outer = "Outer[]{look=;remote=;wrap=;ev=;node=;}|Look[A look.]{camera=Cam.;raw=;}|Remote[Remote.]{host=Host.;bare=;}|Wrap[Wrap.]{item=Item.;tag=;}|Ev[Ev.]{Hit=Hit.(x=X.;y=;)Miss=(x=;)Pair=(0=First.;1=;)}|NodeA[NodeA.]{next=Next.;}|"
+            assert generated_str_lit(mut r1.reader.cache, dom, outer_s, "Seen_for_Outer")? == want_outer
+            assert generated_str_lit(mut r1.reader.cache, dom, step_s, "Seen_for_step")? == "/// Lit.|Look[A look.]{camera=Cam.;raw=;}|TAG[Tag.]{}|"
+            assert generated_str_lit(mut r1.reader.cache, dom, node_s, "Seen_for_NodeA")? == "NodeA[NodeA.]{next=Next.;}|V[]{items=;}|NodeB[NodeB.]{back=Back.;}|"
+            assert generated_str_lit(mut r1.reader.cache, dom, svc_s, "Seen_for_Svc")? == "Svc.|Ping."
+            let svc_memo = read_memo(mut r1.reader.cache, blood_core.Probe { domain: q.domains.at(.Emit), product: svc_emit })? ?? fail NotFound {}
+            let svc_out = read_blob(mut r1.reader.cache, output_key(svc_emit, .Behavior), svc_memo.outputs[0].blob)?
+            let .Ready(svc_raw) = svc_out.answer else { assert false; return }
+            let svc_refl = reflect_decode_bytes(svc_raw.view_of())?
+            assert svc_refl.doc == "Svc."
+            assert svc_refl.member_docs.len() == 0
+            r1.reader.close()
+
+            // Editing only an imported struct's field doc invalidates Outer's Expand, not step's.
+            let o2 = stage_derive_owner(std_src, app_src, dep_v2)?
+            let r2 = run_query(move o2, QueryStage<WaveRecorder> {}, q.clone(), .WhenClean)?
+            assert r2.result.issues.len() == 0
+            assert r2.result.stats.rebuilds == 0
+            assert r2.reader.wave.produced.contains(outer_p)
+            assert !r2.reader.wave.produced.contains(step_p)
+            assert generated_str_lit(mut r2.reader.cache, dom, outer_s, "Seen_for_Outer")? == std.text.replace(want_outer, "host=Host.;", "host=Host v2.;")
+            r2.reader.close()
+
+            // Editing only a candidate impl's doc keeps Expand cached (Impl docs are unobservable).
+            let o3 = stage_derive_owner(std_src, std.text.replace(app_src, "Impl doc v1.", "Impl doc v2."), dep_v2)?
+            let r3 = run_query(move o3, QueryStage<WaveRecorder> {}, q, .WhenClean)?
+            assert r3.result.issues.len() == 0
+            assert r3.result.stats.rebuilds == 0
+            assert !r3.reader.wave.produced.contains(outer_p)
+            assert !r3.reader.wave.produced.contains(step_p)
+            r3.reader.close()
         }
     }
 }

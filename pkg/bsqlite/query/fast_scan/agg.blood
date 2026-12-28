@@ -7,7 +7,7 @@ namespace bsqlite
 @derive(Copy, Eq)
 priv enum FastAggOp { CountStar, CountCol, Sum, Total, Avg, Min, Max }
 
-/// Unary scalar wrapped directly around a local column in `fast_agg`.
+/// Unary scalar wrapped directly around a local column in `fast_agg_with_key`.
 @derive(Copy, Eq)
 priv enum FastUnaryOp { None, Length, Octets, Abs }
 
@@ -515,31 +515,37 @@ priv fn fast_agg_slot(col: LocalCol) -> Option<u8> {
     }
 }
 
-/// Pack the inline leaf-scan shape when it can execute every row without the
-/// general filter or per-row field decode.
-priv fn pack_fast_agg_int(plan: FastAggPlan) -> (bool, FastAggPreds, FastAggTerms) {
-    let n_terms = plan.terms.len()
-    if !(plan.mode is .Ungrouped) || plan.has_unary || plan.term_arith.len() != 0 ||
-       plan.need > 8 || n_terms < 1 || n_terms > FAST_AGG_MAX_TERMS { return (false, FastAggPreds {}, FastAggTerms {}) }
-    let n_preds = plan.filter.base.preds.len()
-    if plan.filter.base.sets.len() != 0 || plan.filter.likes.len() != 0 ||
-       plan.filter.arith.len() != 0 || n_preds > FAST_AGG_MAX_PREDS { return (false, FastAggPreds {}, FastAggTerms {}) }
+/// Pack a set-free `LocalFilter` of up to `FAST_AGG_MAX_PREDS` integer
+/// predicates over the first `need <= 8` record fields (or rowid).
+priv fn pack_fast_int_preds(filter: LocalFilter, need: u64) -> Option<FastAggPreds> {
+    let n_preds = filter.preds.len()
+    if need > 8 || filter.sets.len() != 0 || n_preds > FAST_AGG_MAX_PREDS { return .None }
     let fp = FastAggPreds {}
     for k in 0..n_preds {
-        let pr = plan.filter.base.preds[k]
-        let .Some(slot) = fast_agg_slot(pr.col()) else { return (false, FastAggPreds {}, FastAggTerms {}) }
-        if slot != RANGE_ROWID && slot.to_u64() >= plan.need { return (false, FastAggPreds {}, FastAggTerms {}) }
-        let op: u8 = match pr {
-            .Cmp { op, .. } => match op { .Eq => 0u8, .Ne => 1u8, .Lt => 2u8, .Le => 3u8, .Gt => 4u8, .Ge => 5u8 },
-            .IsNull(_) => 6u8,
-            .IsNotNull(_) => 7u8,
+        let pr = filter.preds[k]
+        let .Some(slot) = fast_agg_slot(pr.col()) else { return .None }
+        if slot != RANGE_ROWID && slot.to_u64() >= need { return .None }
+        let (op, rhs): (u8, i64) = match pr {
+            .Cmp { op, rhs, .. } => (match op { .Eq => 0u8, .Ne => 1u8, .Lt => 2u8, .Le => 3u8, .Gt => 4u8, .Ge => 5u8 }, rhs),
+            .IsNull(_) => (6u8, 0i64),
+            .IsNotNull(_) => (7u8, 0i64),
         }
-        let rhs: i64 = match pr { .Cmp { rhs, .. } => rhs, .IsNull(_) => 0i64, .IsNotNull(_) => 0i64 }
         fp.slot[k] = slot
         fp.op[k] = op
         fp.rhs[k] = rhs
     }
     fp.len = n_preds.to_u8()
+    .Some(fp)
+}
+
+/// Pack the inline leaf-scan shape when it can execute every row without the
+/// general filter or per-row field decode.
+priv fn pack_fast_agg_int(plan: FastAggPlan) -> (bool, FastAggPreds, FastAggTerms) {
+    let n_terms = plan.terms.len()
+    if !(plan.mode is .Ungrouped) || plan.has_unary || plan.term_arith.len() != 0 ||
+       plan.filter.likes.len() != 0 || plan.filter.arith.len() != 0 ||
+       n_terms < 1 || n_terms > FAST_AGG_MAX_TERMS { return (false, FastAggPreds {}, FastAggTerms {}) }
+    let .Some(fp) = pack_fast_int_preds(plan.filter.base, plan.need) else { return (false, FastAggPreds {}, FastAggTerms {}) }
     let ft = FastAggTerms {}
     for k in 0..n_terms {
         let tm = plan.terms[k]
@@ -640,6 +646,61 @@ priv fn fast_agg_hdr_probe(hc: FastAggHdrCache, key: u64, total: u64) -> Option<
         return .Some((hc.types[ci], hc.offs[ci]))
     }
     .None
+}
+
+/// Resolve packed `(types, offs)` for a short local record via `hc`, falling
+/// back to `fast_agg_hdr_miss` on a cache miss. Caller keeps `need` constant.
+@inline(always) @overflow(wrap)
+priv fn fast_agg_hdr_lookup(page: [u8], u: u64, body: u64, total: u64, need: u64,
+                            mut hc: FastAggHdrCache) -> Option<(u64, u64)> {
+    if total < 128 && u - body >= 8 {
+        let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+        if key != 0 {
+            if fast_agg_hdr_probe(hc, key, total) is .Some(pair) { return .Some(pair) }
+        }
+    }
+    fast_agg_hdr_miss(page, body, total, need, mut hc)
+}
+
+@derive(Copy)
+priv enum FastPredMatch { Match, Miss, Bail }
+
+/// Evaluate packed integer predicates against one decoded local record.
+/// Caller guarantees `fp.len <= fp.slot.len()` and every non-rowid slot `< need`.
+@inline(always) @overflow(wrap)
+priv fn fast_int_preds_match(page: [u8], u: u64, body: u64, rowid: i64,
+                             types: u64, offs: u64, fp: FastAggPreds) -> FastPredMatch {
+    let n_preds = fp.len.to_u64()
+    let pi = 0u64
+    while pi < n_preds {
+        let sl = fp.slot[pi]
+        let op = fp.op[pi]
+        if sl == RANGE_ROWID {
+            if op >= 6 {
+                if op == 6 { return .Miss }
+            } else if !fast_int_cmp(op, rowid, fp.rhs[pi]) {
+                return .Miss
+            }
+        } else {
+            let sh = (sl.to_u64() & 7) << 3
+            let st = ((types >> sh) & 0xff).to_u8()
+            if op >= 6 {
+                if st == 0 {
+                    if op == 7 { return .Miss }
+                } else {
+                    if st == 7 { return .Bail }
+                    if op == 6 { return .Miss }
+                }
+            } else {
+                if st == 0 { return .Miss }
+                if st == 7 || st > 9 { return .Bail }
+                let v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+                if !fast_int_cmp(op, v, fp.rhs[pi]) { return .Miss }
+            }
+        }
+        pi += 1
+    }
+    .Match
 }
 
 /// Single-pass leaf scan for unbounded, unfiltered, `COUNT`/`SUM`/`TOTAL`/`AVG`
@@ -891,65 +952,20 @@ priv fn fast_agg_leaf_general(page: [u8], first: u64, content: u64, start: u64, 
         let types = 0u64
         let offs = 0u64
         if need > 0 {
-            let hit = false
-            if total < 128 && u - body >= 8 {
-                let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
-                if key != 0 {
-                    if fast_agg_hdr_probe(hc, key, total) is .Some((ct, co)) {
-                        types = ct
-                        offs = co
-                        hit = true
-                    }
-                }
-            }
-            if !hit {
-                let .Some((mt, mo)) = fast_agg_hdr_miss(page, body, total, need, mut hc) else { break }
-                types = mt
-                offs = mo
-            }
+            let .Some((ct, co)) = fast_agg_hdr_lookup(page, u, body, total, need, mut hc) else { break }
+            types = ct
+            offs = co
         }
-        let matched = true
-        let bail = false
-        let pi = 0u64
-        while pi < n_preds {
-            let sl = fp.slot[pi]
-            let op = fp.op[pi]
-            if sl == RANGE_ROWID {
-                if op >= 6 {
-                    if op == 6 { matched = false; break }
-                } else {
-                    let v = rowid
-                    let rhs = fp.rhs[pi]
-                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
-                }
-            } else {
-                let sh = (sl.to_u64() & 7) << 3
-                let st = ((types >> sh) & 0xff).to_u8()
-                if op >= 6 {
-                    if st == 0 {
-                        if op == 7 { matched = false; break }
-                    } else {
-                        if st == 7 { bail = true; break }
-                        if op == 6 { matched = false; break }
-                    }
-                } else {
-                    if st == 0 { matched = false; break }
-                    if st == 7 || st > 9 { bail = true; break }
-                    let foff = (offs >> sh) & 0xff
-                    let v = fast_page_int_short(page, u, body + foff, st)
-                    let rhs = fp.rhs[pi]
-                    if !fast_int_cmp(op, v, rhs) { matched = false; break }
-                }
+        match fast_int_preds_match(page, u, body, rowid, types, offs, fp) {
+            .Bail => break,
+            .Miss => {
+                has_last = true
+                last_id = rowid
+                ptr += 2
+                i += 1
+                continue
             }
-            pi += 1
-        }
-        if bail { break }
-        if !matched {
-            has_last = true
-            last_id = rowid
-            ptr += 2
-            i += 1
-            continue
+            .Match => (),
         }
         if !ung_ready { break }
         let skip_mask = 0u64
@@ -1198,11 +1214,6 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
     }
     if held && buckets.groups.len() > 0 { release_terms(regs, plan.terms.len(), mut buckets.groups[0]) }
     .Some(buckets)
-}
-
-/// Keyed entry is `fast_agg_with_key`; passes the all-zero `SipKey`.
-priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
-    fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
 }
 
 /// The aggregate fast path's entry. A late `.BailToGeneric` skips every other

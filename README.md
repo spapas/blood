@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
 
-Blood is a systems programming language. It compiles to native code and WebAssembly.
+Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
 - **Incremental checks.** `blood check` reuses earlier results, and `blood test` skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.
 - **Easy to test.** Functions list the services they use, such as the file system or the clock, so tests can replace them. The compiler resolves service calls at compile time.
@@ -37,8 +37,7 @@ Blood is a systems programming language. It compiles to native code and WebAssem
 Run these commands in a terminal:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood new hello && cd hello
@@ -128,7 +127,7 @@ The `ui` library draws native windows on the GPU and includes controls, layout, 
 
 <img src="docs/assets/ui.png" alt="A release checklist app with four switches, a progress bar and a Publish button" width="400">
 
-This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 64 lines.
+This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 59 lines.
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>

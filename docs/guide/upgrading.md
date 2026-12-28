@@ -15,7 +15,7 @@ blood toolchain use X.Y.Z # pin manifest (pass --from in step 4 if run first)
 
 ## 2. Notes, API diff, and skill
 
-Archives ship migrations and a stamped skill (also GitHub Release assets: `UPGRADE.md`, `api-diff.txt`):
+Archives ship migrations and skill (also release assets `UPGRADE.md`, `api-diff.txt`):
 
 | Platform | Default root | Migrations | Skill |
 |---|---|---|---|
@@ -27,12 +27,12 @@ Read `UPGRADE.md` and `api-diff.txt` first. Skill dir: `SKILL.md`, `references/`
 ## 3. Packages
 
 ```sh
-blood pkg update [NAME] # re-resolve all/one; rewrites package.lock only
-blood pkg fetch # fetch and verify existing package.lock
+blood pkg update [NAME] # rewrites package.lock only
+blood pkg fetch # fetch/verify package.lock
 ```
 
-- `source: .Blood` locks to active `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; refuses `--frozen`) after switching compilers.
-- `blood pkg fetch` (`--offline`) never rewrites `package.lock`; `--frozen` verifies cache read-only, no network.
+- `source: .Blood` locks to `refs/tags/v<X.Y.Z>` (no `@ref`/`--tag`/`--branch`/`--rev`). Run `blood pkg update` (`--dry-run`, `--offline`; no `--frozen`); if still on an older pin, prefix `BLOOD_TOOLCHAIN=X.Y.Z` (or `local`).
+- `blood pkg fetch` (`--offline`) keeps `package.lock`; `--frozen` checks cache read-only, offline.
 
 ## 4. `blood rewrite`
 
@@ -44,33 +44,35 @@ blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
 ```
 
 - `--to`/`--pass`/`RULES.blood`: Linux/macOS live fs only (Windows exits 2); repeatable relative `--in DIR`; `--json` ok. `--list` rejects other flags.
-- `--pass` and pass-only `RULES.blood` commit per file (earlier edits stay on error); `--to` commits in one batch and bumps an existing `toolchain:` pin (skipped with `--in`; unpinned or pre-bumped needs `--from`).
-- `--apply` needs a clean Git tree (untracked counts; commit prior edits or pass `--allow-dirty`; one untracked `RULES.blood` is allowed).
+- Syntax-only `--pass`/`RULES.blood` commit per file (earlier edits stay on error); planned runs (incl. `leading-dot`) and `--to` commit as one batch (`--to` bumps `toolchain:` unless `--in`; unpinned/pre-bumped needs `--from`).
+- `--apply` needs a clean Git tree (untracked counts; pass `--allow-dirty`; one untracked `RULES.blood` allowed).
 
 Idempotent passes:
 
 | Pass | Rewrites |
 |---|---|
-| `namespace-semicolon` | Strips trailing `;` on top-level `namespace` lines |
-| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and bare fields of non-`priv` structs |
+| `namespace-semicolon` | Strips trailing `;` on `namespace` lines |
+| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and non-`priv` struct fields |
 | `bare-match-variant` | Drops empty `{}`/`{ .. }` on leading-dot variants in `match`, `is`, `let ... else` |
-| `callable-type` | Pipe closure types to arrow (`A -> R`); drops redundant single-param parens |
+| `leading-dot` | Shortens `E.V` to `.V` where type-check stays clean (batch) |
+| `callable-type` | Pipe closure types to `A -> R`; drops extra single-param parens |
 | `attribute-syntax` | `=`-keyed attr args (`@target(os = "linux")`) to `:`; drops empty `@attr()` parens |
 
-**`flip-visibility` is disabled:** reserved one-shot, non-idempotent cutover for private-by-default; omitted from `--list` and refused by `blood rewrite` (exit 2) until the flip.
+**`flip-visibility` is disabled:** reserved non-idempotent private-by-default cutover; omitted from `--list`, refused (exit 2).
 
 `Migration` (`schema_version` default `1`; optional `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
 ```text
 Migration { rules: [
   .Rename { from: "cache.Old", to: "cache.New", origin: .Blood }
+  .Replace { pattern: r#"cache.old($x)"#, to: r#"cache.new($x)"# }
   .Note { symbol: "cache.gone", message: "use cache.New", origin: .Blood }
   .Pass { name: "namespace-semicolon" }
 ] }
 ```
 
-- `RULES.blood` matches staged public symbols (skips absent; run before bumping). `--to` also overlays removed external symbols. `.Rename` re-stages in memory (blocked: exit 1, nothing written); `.Pass` runs after `.Rename`.
-- Not shipped: `.Replace`. Dot-calls (`x.method()`) are not rewritten (block unpaired local moves; note external/merge; paired owner+companion allowed).
+- Order: `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; before bumping), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred, skipped, or unbound (`std`, present pkg, bare).
+- `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify
 

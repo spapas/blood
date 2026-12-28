@@ -698,8 +698,15 @@ priv fn read_descriptor_offset(
     .Some(at)
 }
 
-/// Reads the 20-byte import descriptor at RVA `import_rva + index * 20` and returns
-/// `(ilt, name_rva, iat)` when it maps contiguously and is not the all-zero terminator.
+/// Outcome of reading one 20-byte eager `IMAGE_IMPORT_DESCRIPTOR` slot.
+priv enum PeImportDesc {
+    Entry { ilt: u32, name_rva: u32, iat: u32 }
+    Terminator
+    Invalid
+}
+
+/// Reads the 20-byte import descriptor at RVA `import_rva + index * 20`, distinguishing the
+/// all-zero terminator from an unmapped, truncated, or section-straddling slot.
 priv fn read_import_descriptor(
     bytes: [u8],
     file: view PeFile,
@@ -707,17 +714,17 @@ priv fn read_import_descriptor(
     mut slot: PeRvaSlot,
     import_rva: u32,
     index: u64,
-) -> Option<(u32, u32, u32)> {
-    let at = read_descriptor_offset(
+) -> PeImportDesc {
+    let .Some(at) = read_descriptor_offset(
         bytes, file, sorted, mut slot, import_rva, index, PE_IMPORT_DESCRIPTOR_SIZE,
-    )?
+    ) else { return .Invalid }
     let ilt = std.bytes.load_u32_le(bytes, at)
     let stamp = std.bytes.load_u32_le(bytes, at + 4)
     let chain = std.bytes.load_u32_le(bytes, at + 8)
     let name_rva = std.bytes.load_u32_le(bytes, at + 12)
     let iat = std.bytes.load_u32_le(bytes, at + 16)
-    if ilt == 0 && stamp == 0 && chain == 0 && name_rva == 0 && iat == 0 { return .None }
-    .Some((ilt, name_rva, iat))
+    if ilt == 0 && stamp == 0 && chain == 0 && name_rva == 0 && iat == 0 { return .Terminator }
+    .Entry { ilt, name_rva, iat }
 }
 
 /// Cursor over a PE import directory, sharing its cached section lookup and DLL-name byte budget
@@ -762,12 +769,12 @@ priv fn open_import_cursor(file: view PeFile) -> Option<PeImportCursor> {
 @inline
 priv fn next_import_descriptor(bytes: [u8], file: view PeFile, mut cursor: PeImportCursor) -> PeImportStep {
     if cursor.index >= cursor.max { return .Done }
-    let desc: (u32, u32, u32) = match read_import_descriptor(bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, cursor.import_rva, cursor.index) {
-        .Some(d) => d,
-        .None => return .Done,
+    let (ilt, name_rva, iat): (u32, u32, u32) = match read_import_descriptor(bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, cursor.import_rva, cursor.index) {
+        .Entry { ilt, name_rva, iat } => (ilt, name_rva, iat),
+        .Terminator | .Invalid => return .Done,
     }
     let dll_name: str = ""
-    if desc.1 != 0u32 && rva_to_offset_cached(file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, desc.1) is .Some(off) {
+    if name_rva != 0u32 && rva_to_offset_cached(file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, name_rva) is .Some(off) {
         let exhausted: bool = false
         if read_import_name(bytes, off, PE_MAX_IMPORT_STRING_BYTES - cursor.dll_string_bytes, mut exhausted) is .Some(name) {
             cursor.dll_string_bytes += name.len
@@ -775,7 +782,7 @@ priv fn next_import_descriptor(bytes: [u8], file: view PeFile, mut cursor: PeImp
         }
         if exhausted { return .BudgetFull }
     }
-    let thunk_rva: u32 = if desc.0 != 0u32 { desc.0 } else { desc.2 }
+    let thunk_rva: u32 = if ilt != 0u32 { ilt } else { iat }
     cursor.index += 1u64
     .Entry { dll_name: dll_name, thunk_rva: thunk_rva }
 }
@@ -891,59 +898,105 @@ priv fn scan_delay_imported_dlls(
         let name_rva = (w0 >> 32).to_u32()
         // Require RVA-based descriptors with all reserved attribute bits clear and a non-zero name.
         if attrs != PE_DELAY_ATTR_RVA || name_rva == 0 { return false }
-        let .Some((name_off, name_avail)) = rva_contiguous_span(
-            bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, name_rva,
-        ) else { return false }
-        let name_cap = if name_avail < PE_MAX_IMPORT_NAME_BYTES {
-            name_avail
-        } else {
-            PE_MAX_IMPORT_NAME_BYTES
+        let .Some(name) = read_strict_import_name(bytes, file, mut cursor, name_rva) else {
+            return false
         }
-        let name_end = name_off + name_cap
-        let nul = std.bytes.find_byte(bytes, name_off, name_end, 0)
-        if nul == name_off || nul >= name_end { return false }
-        let exhausted = false
-        let rem_bytes = PE_MAX_IMPORT_STRING_BYTES - cursor.dll_string_bytes
-        let .Some(name) = decode_import_name_bytes(
-            bytes[name_off..nul], rem_bytes, mut exhausted,
-        ) else { return false }
-        cursor.dll_string_bytes += name.len()
         out.push(name)
     }
     seen_term
 }
 
+/// Decodes a required, non-empty, NUL-terminated DLL name at `name_rva` inside one contiguous
+/// raw-backed span, charging `cursor.dll_string_bytes` against `PE_MAX_IMPORT_STRING_BYTES`.
+priv fn read_strict_import_name(
+    bytes: [u8],
+    file: view PeFile,
+    mut cursor: PeImportCursor,
+    name_rva: u32,
+) -> Option<str> {
+    if name_rva == 0 { return .None }
+    let .Some((name_off, name_avail)) = rva_contiguous_span(
+        bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, name_rva,
+    ) else { return .None }
+    let name_cap = if name_avail < PE_MAX_IMPORT_NAME_BYTES {
+        name_avail
+    } else {
+        PE_MAX_IMPORT_NAME_BYTES
+    }
+    let name_end = name_off + name_cap
+    let nul = std.bytes.find_byte(bytes, name_off, name_end, 0)
+    if nul == name_off || nul >= name_end { return .None }
+    let exhausted = false
+    let rem_bytes = PE_MAX_IMPORT_STRING_BYTES - cursor.dll_string_bytes
+    let .Some(name) = decode_import_name_bytes(
+        bytes[name_off..nul], rem_bytes, mut exhausted,
+    ) else { return .None }
+    cursor.dll_string_bytes += name.len()
+    .Some(name)
+}
+
+/// Appends eager DLL names (data directory 1, 20-byte `IMAGE_IMPORT_DESCRIPTOR` entries) in
+/// descriptor order, reusing `cursor`'s section cache and DLL-name byte budget. Returns `false`
+/// when `import_rva == 0` is paired with a non-zero `import_size`, when `0 < import_size < 20`, on
+/// an unmapped, truncated, section-straddling, or unterminated table, on a zero, unmapped, empty,
+/// or non-NUL-terminated DLL name, or on cap/budget exhaustion.
+priv fn scan_eager_imported_dlls(
+    bytes: [u8],
+    file: view PeFile,
+    mut cursor: PeImportCursor,
+    mut out: Vec<str>,
+) -> bool {
+    if file.import_rva == 0 { return file.import_size == 0 }
+    if file.import_size != 0 && file.import_size.to_u64() < PE_IMPORT_DESCRIPTOR_SIZE {
+        return false
+    }
+    let max_slots = if file.import_size != 0 {
+        let declared = file.import_size.to_u64() / PE_IMPORT_DESCRIPTOR_SIZE
+        if declared > PE_MAX_IMPORT_DESCRIPTORS + 1 {
+            PE_MAX_IMPORT_DESCRIPTORS + 1
+        } else {
+            declared
+        }
+    } else {
+        PE_MAX_IMPORT_DESCRIPTORS + 1
+    }
+    for i in 0..max_slots {
+        match read_import_descriptor(
+            bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot, file.import_rva, i,
+        ) {
+            .Terminator => return true,
+            .Invalid => return false,
+            .Entry { ilt: _, name_rva, iat: _ } => {
+                if cursor.index >= PE_MAX_IMPORT_DESCRIPTORS { return false }
+                let .Some(name) = read_strict_import_name(bytes, file, mut cursor, name_rva) else {
+                    return false
+                }
+                cursor.index += 1
+                out.push(name)
+            },
+        }
+    }
+    false
+}
+
 /// Walks eager (directory 1) and delay-load (directory 13) import descriptors without decoding
 /// thunks or function names, returning DLL names in descriptor order together with `complete`.
 /// `complete` is `false` when the shared `PE_MAX_IMPORT_STRING_BYTES` budget or
-/// `PE_MAX_IMPORT_DESCRIPTORS` cap is exceeded, or when a delay-load directory is malformed.
+/// `PE_MAX_IMPORT_DESCRIPTORS` cap is exceeded, or when either import directory is malformed,
+/// truncated, unmapped, or unterminated.
 priv fn scan_imported_dlls(bytes: [u8], file: view PeFile) -> (Vec<str>, bool) {
     let out: Vec<str> = []
-    let eager_max = import_dir_limit(file)
     let delay_dir = read_delay_import_dir(bytes, file.header)
     let delay_rva = match delay_dir {
         .Some((rva, _)) => rva,
         .None => 0,
     }
-    if eager_max is .None && delay_rva == 0 { return (out, delay_dir is .Some) }
-    let cursor = new_import_cursor(file, file.import_rva, eager_max ?? 0)
-    if eager_max is .Some {
-        loop {
-            match next_import_descriptor(bytes, file, mut cursor) {
-                .Entry { dll_name, thunk_rva: _ } => out.push(dll_name),
-                .Done => break,
-                .BudgetFull => return (out, false),
-            }
-        }
-        let has_more_slots = file.import_size == 0
-            || file.import_size.to_u64() / PE_IMPORT_DESCRIPTOR_SIZE > PE_MAX_IMPORT_DESCRIPTORS
-        if cursor.index == PE_MAX_IMPORT_DESCRIPTORS && has_more_slots
-            && read_import_descriptor(
-                bytes, file, cursor.sorted_secs.view_of(), mut cursor.rva_slot,
-                cursor.import_rva, PE_MAX_IMPORT_DESCRIPTORS,
-            ) is .Some {
-            return (out, false)
-        }
+    if file.import_rva == 0 && file.import_size == 0 && delay_rva == 0 {
+        return (out, delay_dir is .Some)
+    }
+    let cursor = new_import_cursor(file, file.import_rva, PE_MAX_IMPORT_DESCRIPTORS)
+    if !scan_eager_imported_dlls(bytes, file, mut cursor, mut out) {
+        return (out, false)
     }
     let .Some((d_rva, d_size)) = delay_dir else { return (out, false) }
     if d_rva == 0 { return (out, true) }
@@ -955,9 +1008,10 @@ priv fn scan_imported_dlls(bytes: [u8], file: view PeFile) -> (Vec<str>, bool) {
 }
 
 /// Every eager and delay-loaded DLL name in descriptor order, or `None` when the shared descriptor
-/// cap or `PE_MAX_IMPORT_STRING_BYTES` DLL-name budget is exhausted, or when the delay-load
-/// directory is malformed or non-RVA. Does not decode thunk tables or function names; call
-/// [[parse_imports]] when eager import symbol names are required.
+/// cap or `PE_MAX_IMPORT_STRING_BYTES` DLL-name budget is exhausted, or when the eager or
+/// delay-load directory is malformed, truncated, unmapped, unterminated, or non-RVA. Does not
+/// decode thunk tables or function names; call [[parse_imports]] when eager import symbol names
+/// are required.
 pub fn try_imported_dlls(bytes: [u8], file: view PeFile) -> Option<Vec<str>> {
     match scan_imported_dlls(bytes, file) {
         (dlls, true) => .Some(dlls),
@@ -966,7 +1020,7 @@ pub fn try_imported_dlls(bytes: [u8], file: view PeFile) -> Option<Vec<str>> {
 }
 
 /// Every eager and delay-loaded DLL name in descriptor order. Returns the prefix decoded before
-/// stopping on budget exhaustion or a malformed delay-load directory; use [[try_imported_dlls]] to
+/// stopping on budget exhaustion or a malformed or unterminated eager or delay-load directory; use [[try_imported_dlls]] to
 /// fail closed.
 pub fn imported_dlls(bytes: [u8], file: PeFile) -> Vec<str> {
     scan_imported_dlls(bytes, file).0
@@ -974,7 +1028,7 @@ pub fn imported_dlls(bytes: [u8], file: PeFile) -> Vec<str> {
 
 /// Every eager or delay-loaded DLL the Windows gate refuses (MinGW/MSYS/libgcc/libstdc++ and
 /// friends). Calls [[imported_dlls]]; use [[try_imported_dlls]] to fail closed on exhaustion or a
-/// malformed delay-load directory.
+/// malformed or unterminated eager or delay-load directory.
 pub fn forbidden_dll_imports(bytes: [u8], file: PeFile) -> Vec<str> {
     let dlls: Vec<str> = imported_dlls(bytes, file)
     let out: Vec<str> = []

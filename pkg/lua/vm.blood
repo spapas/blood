@@ -279,7 +279,8 @@ priv fn lua_tostring_value(mut vm: VmState, value: Val) -> Val needs { Host } fa
     let string_id = match value {
         .Str(id) => id,
         .Num(number) => intern_vec(mut vm, format_num_lua(mut vm.budget, number)?)?,
-        .Nil | .Bool | .Table | .Closure | .Native => intern_vec(mut vm, value_to_bytes_raw(vm, value))?,
+        .Nil | .Bool | .Table | .Closure | .Native =>
+            intern_vec(mut vm, value_to_bytes_raw(vm.strings, value))?,
     }
     .Str(string_id)
 }
@@ -298,9 +299,9 @@ priv fn VmState.arith(
     b: Val,
     op: ArithOp,
 ) -> Val needs { Host } fails { LuaErr } {
-    let ax: Option<f64> = value_to_num(mut vm, a)?
+    let ax = value_to_num(mut vm.budget, vm.strings, a)?
     if ax is .Some(x) {
-        if value_to_num(mut vm, b)? is .Some(y) {
+        if value_to_num(mut vm.budget, vm.strings, b)? is .Some(y) {
             let r: f64 = match op {
                 .Add => x + y,
                 .Sub => x - y,
@@ -324,22 +325,9 @@ priv fn VmState.concat(mut vm: VmState, a: Val, b: Val) -> Val needs { Host } fa
     let a_ok: bool = a is .Str(_) || a is .Num(_)
     let b_ok: bool = b is .Str(_) || b is .Num(_)
     if a_ok && b_ok {
-        if a is .Str(sa) {
-            if b is .Str(sb) {
-                let la: u64 = vm.strings[sa.to_u64()].len()
-                let lb: u64 = vm.strings[sb.to_u64()].len()
-                if la == 0 { return b }
-                if lb == 0 { return a }
-                let total = std.u64.saturating_add(la, lb)
-                budget_charge_byte_steps(mut vm.budget, total)?
-                let cbytes = std.u64.saturating_add(32, total)
-                budget_charge_mem(mut vm.budget, cbytes)?
-                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
-                out.push_bytes(vm.strings[sa.to_u64()])
-                out.push_bytes(vm.strings[sb.to_u64()])
-                budget_release_mem(mut vm.budget, cbytes)
-                return .Str(intern_vec(mut vm, out.into_vec())?)
-            }
+        if a is .Str(sa) && b is .Str(sb) {
+            if vm.strings[sa.to_u64()].is_empty() { return b }
+            if vm.strings[sb.to_u64()].is_empty() { return a }
         }
         let ab_num: Vec<u8> = match a {
             .Num(x) => format_num_lua(mut vm.budget, x)?,
@@ -355,7 +343,7 @@ priv fn VmState.concat(mut vm: VmState, a: Val, b: Val) -> Val needs { Host } fa
         budget_charge_byte_steps(mut vm.budget, total)?
         let cbytes = std.u64.saturating_add(32, total)
         budget_charge_mem(mut vm.budget, cbytes)?
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+        let out: Vec<u8> = Vec.with_capacity<u8>(total)
         match a {
             .Str(sa) => out.push_bytes(vm.strings[sa.to_u64()]),
             _ => out.push_bytes(ab_num),
@@ -365,7 +353,7 @@ priv fn VmState.concat(mut vm: VmState, a: Val, b: Val) -> Val needs { Host } fa
             _ => out.push_bytes(bb_num),
         }
         budget_release_mem(mut vm.budget, cbytes)
-        return .Str(intern_vec(mut vm, out.into_vec())?)
+        return .Str(intern_vec(mut vm, move out)?)
     }
     let mm: Val = vm.get_mm_bin(a, b, "__concat")?
     if mm is .Nil {
@@ -471,13 +459,31 @@ priv fn VmState.place_results(
     }
 }
 
-priv fn VmState.finish_frame(mut vm: VmState, move results: Vec<Val>) fails { LuaErr } {
+/// Move `count` slots from `src` to `dst` (both ranges within `0..vm.stack.len()`), truncate to
+/// `dst + count`, clear nil-field hints from `dst`, and pad with `.Nil` up to `dst + total`
+/// (`count <= total`).
+/// Requires `reserve_stack` to cover `dst + total` and no open upvalue at or above `dst`.
+priv fn VmState.move_stack_to(mut vm: VmState, dst: u64, src: u64, count: u64, total: u64) {
+    vm.stack.copy_within(dst, src, count)
+    vm.stack.truncate(dst + count)
+    vm.clear_nil_hint_from(dst)
+    for _ in count..total {
+        vm.stack.push(.Nil)
+    }
+}
+
+priv fn VmState.pop_frame(mut vm: VmState) -> (u64, u16) fails { LuaErr } {
     let frame: CallFrame = try { vm.frames.pop()? } catch {
-        std.NotFound {} => fail runtime_err("internal VM error: empty call frame"),
+        std.NotFound => fail runtime_err("internal VM error: empty call frame"),
     }
     budget_release_mem(mut vm.budget, frame.vararg_bytes)
     vm.close_upvals(frame.base)
-    vm.place_results(frame.fn_slot, frame.retc, move results)?
+    (frame.fn_slot, frame.retc)
+}
+
+priv fn VmState.finish_frame(mut vm: VmState, move results: Vec<Val>) fails { LuaErr } {
+    let (dst, retc) = vm.pop_frame()?
+    vm.place_results(dst, retc, move results)?
 }
 
 priv fn VmState.take_call_args(
@@ -553,12 +559,6 @@ priv fn VmState.enter_lua_call(
     let num_locals: u64 = vm.protos[pi].num_locals.to_u64()
     let is_vararg: bool = vm.protos[pi].is_vararg
     let fixed_n: u64 = if argc < num_params { argc } else { num_params }
-    let param_bytes = std.u64.saturating_mul(fixed_n, 16)
-    budget_charge_mem(mut vm.budget, param_bytes)?
-    let params: Vec<Val> = Vec.with_capacity(fixed_n)
-    for i in 0..fixed_n {
-        params.push(vm.stack[fn_slot + 1 + i])
-    }
     let va_bytes: u64 = 0
     let varargs: Vec<Val> = []
     let prep_res: Result<(), LuaErr> = try {
@@ -587,16 +587,13 @@ priv fn VmState.enter_lua_call(
                 let old_va_bytes: u64 = vm.frames[fi].vararg_bytes
                 vm.reserve_stack(old_fn_slot, 1 + need)?
                 vm.close_upvals(old_base)
-                vm.truncate_stack(old_fn_slot)
-                vm.stack.push(.Closure(cid))
-                let new_base: u64 = vm.stack.len()
-                for pv in move params { vm.stack.push(pv) }
-                for _ in fixed_n..need { vm.stack.push(.Nil) }
+                // `vm.stack[fn_slot]` already holds `.Closure(cid)` (including after `__call`).
+                vm.move_stack_to(old_fn_slot, fn_slot, 1 + fixed_n, 1 + need)
                 vm.frames[fi] = CallFrame {
                     closure: cid,
                     proto: proto_idx,
                     pc: 0,
-                    base: new_base,
+                    base: old_fn_slot + 1,
                     fn_slot: old_fn_slot,
                     retc: old_retc,
                     varargs: move varargs,
@@ -617,10 +614,8 @@ priv fn VmState.enter_lua_call(
                     budget_charge_mem(mut vm.budget, delta)?
                     vm.frame_peak = next_frames
                 }
-                vm.truncate_stack(fn_slot + 1)
-                let new_base: u64 = vm.stack.len()
-                for pv in move params { vm.stack.push(pv) }
-                for _ in fixed_n..need { vm.stack.push(.Nil) }
+                let new_base: u64 = fn_slot + 1
+                vm.move_stack_to(new_base, new_base, fixed_n, need)
                 vm.frames.push(CallFrame {
                     closure: cid,
                     proto: proto_idx,
@@ -635,7 +630,6 @@ priv fn VmState.enter_lua_call(
             },
         }
     }
-    budget_release_mem(mut vm.budget, param_bytes)
     if va_bytes > 0 {
         budget_release_mem(mut vm.budget, va_bytes)
     }
@@ -851,16 +845,15 @@ priv fn VmState.record_nil_field(mut vm: VmState, val: Val, key: Val) {
 }
 
 priv fn VmState.return_top(mut vm: VmState, n: u64) fails { LuaErr } {
-    let bytes = std.u64.saturating_mul(n, 16)
-    budget_charge_mem(mut vm.budget, bytes)?
+    let (dst, retc) = vm.pop_frame()?
     let start: u64 = vm.stack.len() - n
-    let results: Vec<Val> = Vec.with_capacity(n)
-    for i in 0..n {
-        results.push(vm.stack[start + i])
+    let need: u64 = if retc == 0 { n } else { (retc - 1).to_u64() }
+    vm.reserve_stack(dst, need)?
+    let copy_n: u64 = if n < need { n } else { need }
+    vm.move_stack_to(dst, start, copy_n, need)
+    if retc == 0 {
+        vm.last_ret = n
     }
-    let res: Result<(), LuaErr> = try { vm.finish_frame(move results)? }
-    budget_release_mem(mut vm.budget, bytes)
-    res?
 }
 
 priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fails { LuaErr } {
@@ -988,7 +981,7 @@ priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fai
             },
             .Unm => {
                 let a: Val = vm.pop_val()?
-                if value_to_num(mut vm, a)? is .Some(x) {
+                if value_to_num(mut vm.budget, vm.strings, a)? is .Some(x) {
                     vm.push_val(.Num(-x))?
                 } else {
                     let mm: Val = vm.get_mm(a, "__unm")?
@@ -1110,13 +1103,13 @@ priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fai
             .CloseUpvals(slot) => vm.close_upvals(fbase + slot.to_u64()),
             .ForPrep { base, off } => {
                 let b0: u64 = fbase + base.to_u64()
-                let .Some(init) = value_to_num(mut vm, vm.stack[b0])? else {
+                let .Some(init) = value_to_num(mut vm.budget, vm.strings, vm.stack[b0])? else {
                     fail runtime_err("'for' initial value must be a number")
                 }
-                let .Some(limit) = value_to_num(mut vm, vm.stack[b0 + 1])? else {
+                let .Some(limit) = value_to_num(mut vm.budget, vm.strings, vm.stack[b0 + 1])? else {
                     fail runtime_err("'for' limit must be a number")
                 }
-                let .Some(step) = value_to_num(mut vm, vm.stack[b0 + 2])? else {
+                let .Some(step) = value_to_num(mut vm.budget, vm.strings, vm.stack[b0 + 2])? else {
                     fail runtime_err("'for' step must be a number")
                 }
                 vm.stack[b0] = .Num(init)
@@ -1177,7 +1170,15 @@ priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fai
 // ============================================================================
 
 priv fn empty_table() -> Table {
-    Table { entries: [], buckets: [], metatable: .None, live_count: 0 }
+    Table {
+        array: [],
+        array_live: 0,
+        entries: [],
+        buckets: [],
+        metatable: .None,
+        live_count: 0,
+        len_hint: 0,
+    }
 }
 
 priv fn empty_closure() -> Closure {
@@ -1196,12 +1197,6 @@ priv fn empty_proto() -> LoadedProto {
         consts: [],
         upvals: [],
     }
-}
-
-priv fn new_mark_vec(n: u64) -> Vec<bool> {
-    let m: Vec<bool> = Vec.with_capacity(n)
-    for _ in 0..n { m.push(false) }
-    m
 }
 
 priv fn mark_id(id: u32, mut mark: Vec<bool>, mut wl: Vec<u32>) {
@@ -1226,11 +1221,11 @@ priv struct GcMark {
 
 priv fn GcMark.new(vm: VmState) -> GcMark {
     GcMark {
-        tbl: new_mark_vec(vm.tables.len()),
-        cls: new_mark_vec(vm.closures.len()),
-        uv: new_mark_vec(vm.upvals.len()),
-        str_m: new_mark_vec(vm.strings.len()),
-        proto: new_mark_vec(vm.protos.len()),
+        tbl: Vec.filled(vm.tables.len(), false),
+        cls: Vec.filled(vm.closures.len(), false),
+        uv: Vec.filled(vm.upvals.len(), false),
+        str_m: Vec.filled(vm.strings.len(), false),
+        proto: Vec.filled(vm.protos.len(), false),
         wl_tbl: [],
         wl_cls: [],
         wl_uv: [],
@@ -1252,15 +1247,6 @@ priv fn GcMark.value(mut m: GcMark, v: Val) {
     }
 }
 
-priv fn GcMark.key(mut m: GcMark, k: Key) {
-    match k {
-        .Table(t) => mark_id(t, mut m.tbl, mut m.wl_tbl),
-        .Closure(c) => mark_id(c, mut m.cls, mut m.wl_cls),
-        .Str(s) => m.str_id(s),
-        _ => (),
-    }
-}
-
 priv fn GcMark.drain(mut m: GcMark, vm: VmState) {
     while m.wl_tbl.len() > 0 || m.wl_cls.len() > 0 || m.wl_uv.len() > 0 || m.wl_proto.len() > 0 {
         while m.wl_tbl.len() > 0 {
@@ -1268,10 +1254,16 @@ priv fn GcMark.drain(mut m: GcMark, vm: VmState) {
             if vm.tables[ti].metatable is .Some(mt) {
                 mark_id(mt, mut m.tbl, mut m.wl_tbl)
             }
+            for ai in 0..vm.tables[ti].array.len() {
+                let av = vm.tables[ti].array[ai]
+                if !(av is .Nil) {
+                    m.value(av)
+                }
+            }
             for ei in 0..vm.tables[ti].entries.len() {
                 let ev: Val = vm.tables[ti].entries[ei].val
                 if !(ev is .Nil) {
-                    m.key(vm.tables[ti].entries[ei].key)
+                    m.value(key_to_value(vm.tables[ti].entries[ei].key))
                     m.value(ev)
                 }
             }
@@ -1438,17 +1430,69 @@ priv fn VmState.collect_gc(mut vm: VmState) -> u64 {
     let dummy_b: Budget = vm.budget
 
     for tbl in mut vm.tables {
-        live_bytes = std.u64.saturating_add(live_bytes, 64)
+        live_bytes = std.u64.saturating_add(live_bytes, TABLE_BYTES)
         if any_tbl_moved {
             tbl.metatable = match tbl.metatable {
                 .Some(mt) => .Some(remap.tbl[mt.to_u64()]),
                 .None => .None,
             }
         }
+        let alen = tbl.array.len()
+        let new_alen = alen
+        while new_alen > 0 && tbl.array[new_alen - 1] is .Nil {
+            new_alen -= 1
+        }
         let elen: u64 = tbl.entries.len()
         let live_n: u64 = tbl.live_count
-        if live_n < elen || any_val_moved {
-            let new_entries: Vec<TableEntry> = Vec.with_capacity(live_n)
+        let arr_live = tbl.array_live
+        let arr_bytes = table_array_bytes(new_alen)
+        let old_bcap = if live_n == 0 { 0 } else { min_buckets(live_n) }
+        let cand_live = std.u64.saturating_add(live_n, arr_live)
+        let demote = if new_alen > 0 && cand_live <= MAX_ARENA_LEN
+            && std.u64.saturating_mul(arr_live, 2) < new_alen
+        {
+            let extra_buckets = std.u64.saturating_sub(min_buckets(cand_live), old_bcap)
+            let added_hash = std.u64.saturating_add(
+                std.u64.saturating_mul(arr_live, TABLE_ENTRY_BYTES),
+                std.u64.saturating_mul(extra_buckets, BUCKET_BYTES),
+            )
+            added_hash < arr_bytes
+        } else {
+            false
+        }
+        let final_live = if demote { cand_live } else { live_n }
+        if !demote {
+            if new_alen == 0 {
+                if alen > 0 { tbl.array = [] }
+            } else if new_alen < alen {
+                let shrunk: Vec<Val> = Vec.with_capacity(new_alen)
+                for ai in 0..new_alen {
+                    let av = tbl.array[ai]
+                    shrunk.push(if any_val_moved { remap.value(av) } else { av })
+                }
+                tbl.array = move shrunk
+            } else if any_val_moved {
+                for ai in 0..new_alen {
+                    tbl.array[ai] = remap.value(tbl.array[ai])
+                }
+            }
+            live_bytes = std.u64.saturating_add(live_bytes, arr_bytes)
+        }
+        if demote || live_n < elen || any_val_moved {
+            let new_entries: Vec<TableEntry> = Vec.with_capacity(final_live)
+            if demote {
+                for ai in 0..new_alen {
+                    let av = tbl.array[ai]
+                    if !(av is .Nil) {
+                        let k: Key = .Num(num_key_bits((ai + 1).to_f64()))
+                        let v = if any_val_moved { remap.value(av) } else { av }
+                        new_entries.push(TableEntry { key: k, val: v })
+                    }
+                }
+                tbl.array = []
+                tbl.array_live = 0
+                tbl.live_count = final_live
+            }
             for ei in 0..elen {
                 let ev: Val = tbl.entries[ei].val
                 if !(ev is .Nil) {
@@ -1463,9 +1507,13 @@ priv fn VmState.collect_gc(mut vm: VmState) -> u64 {
             }
             tbl.entries = move new_entries
         }
-        let bcap: u64 = if live_n == 0 { 0 } else { min_buckets(live_n) }
+        let bcap: u64 = if final_live == 0 { 0 } else { min_buckets(final_live) }
         let _ = rehash_table(mut tbl, vm.hash_key, bcap, mut dummy_b, .Unmetered, .Keep)
-        live_bytes = std.u64.saturating_add(live_bytes, std.u64.saturating_add(std.u64.saturating_mul(live_n, 48), std.u64.saturating_mul(bcap, BUCKET_BYTES)))
+        let hash_bytes = std.u64.saturating_add(
+            std.u64.saturating_mul(final_live, TABLE_ENTRY_BYTES),
+            std.u64.saturating_mul(bcap, BUCKET_BYTES),
+        )
+        live_bytes = std.u64.saturating_add(live_bytes, hash_bytes)
     }
 
     for elem in mut vm.closures {
@@ -1611,7 +1659,7 @@ priv fn VmState.format_err(vm: VmState, kind: ErrorKind, msg: str, user_limits: 
     }
     let text: str = match vm.error_val {
         .Some(.Str(sid)) => decode_utf8_bounded(vm.strings[sid.to_u64()], cap),
-        .Some(ev) => decode_utf8_bounded(value_to_bytes_raw(vm, ev), cap),
+        .Some(ev) => decode_utf8_bounded(value_to_bytes_raw(vm.strings, ev), cap),
         .None => bound_err_msg(msg, cap),
     }
     Error { kind, message: move text }
@@ -1659,11 +1707,20 @@ priv fn value_to_public_inner(
                 }
             }
             let ti: u64 = tid.to_u64()
-            let live: u64 = vm.tables[ti].live_count
+            let live: u64 = table_total_live(vm.tables[ti])
             budget_charge_mem(mut vm.budget, std.u64.saturating_mul(live, 64))?
             visiting.push(tid)
-            let en: u64 = vm.tables[ti].entries.len()
             let entries: Vec<Entry> = Vec.with_capacity(live)
+            let an = vm.tables[ti].array.len()
+            for ai in 0..an {
+                budget_charge_steps(mut vm.budget, 1)?
+                let av = vm.tables[ti].array[ai]
+                if !(av is .Nil) {
+                    let pv = value_to_public_inner(mut vm, av, depth + 1, mut visiting)?
+                    entries.push(Entry { key: .Num((ai + 1).to_f64()), value: move pv })
+                }
+            }
+            let en: u64 = vm.tables[ti].entries.len()
             for ei in 0..en {
                 budget_charge_steps(mut vm.budget, 1)?
                 let vv: Val = vm.tables[ti].entries[ei].val
@@ -1703,6 +1760,13 @@ priv fn value_from_public(mut vm: VmState, v: Value, depth: u64) -> Val fails { 
         },
         .Function => fail runtime_err("cannot pass opaque function value into Lua"),
     }
+}
+
+priv fn reserve_public_vals(mut budget: Budget, count: u64) -> u64 fails { LuaErr } {
+    budget_charge_steps(mut budget, 1 + count / 16)?
+    let bytes = std.u64.saturating_mul(count, VAL_BYTES)
+    budget_charge_mem(mut budget, bytes)?
+    bytes
 }
 
 priv fn create_vm(
@@ -2002,22 +2066,14 @@ priv fn VmState.call_global(
         if callee is .Nil {
             fail runtime_err("attempt to call global '$name' (a nil value)")
         }
-        budget_charge_steps(mut vm.budget, 1 + args.len() / 16)?
-        let arg_bytes = std.u64.saturating_mul(args.len(), 16)
-        budget_charge_mem(mut vm.budget, arg_bytes)?
-        let lua_args_res: Result<Vec<Val>, LuaErr> = try {
+        let arg_bytes = reserve_public_vals(mut vm.budget, args.len())?
+        let lua_args: Vec<Val> = {
+            errdefer budget_release_mem(mut vm.budget, arg_bytes)
             let tmp: Vec<Val> = Vec.with_capacity(args.len())
             for i in 0..args.len() {
                 tmp.push(value_from_public(mut vm, args[i], 0)?)
             }
             tmp
-        }
-        let lua_args: Vec<Val> = match lua_args_res {
-            .Ok(vs) => vs,
-            .Err(e) => {
-                budget_release_mem(mut vm.budget, arg_bytes)
-                fail e
-            },
         }
         let cv: ChargedVals = call_sync_releasing_args(mut vm, callee, move lua_args, arg_bytes)?
         .Ok(vm.finish_convert(move cv, .FirstOnly)?)

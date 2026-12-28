@@ -470,6 +470,24 @@ test "Wave 3 bare holes infer return and settled let types with located diagnost
         assert blood.diag.hole_arg_text(d.args[1], blood.drive_core.slot_names_of(Option.None)) == "u64"
         assert d.args.len() >= 5
     }
+    // A typed hole in divisor position is not literal 0, so later holes are still collected.
+    let div_cases: Vec<(str, Vec<str>, str)> = [
+        ("fn f(x: u64) -> u64 { let a = x / $$div; let b = x % $$rem; a + b + $$after }", ["div", "rem", "after"], "u64"),
+        ("fn f(x: i32) -> i32 { x / ($$div: i32) + x % ($$rem: i32) }", ["div", "rem"], "i32"),
+        ("fn f(x: u64) -> u64 { (10 / $$div) + x + $$after }", ["div", "after"], "u64"),
+    ]
+    for (source, names, want_ty) in div_cases {
+        let diags = try { let _ = cp_source(source)?; fail missing(blood.Site.Whole, blood.Construct.Malformed) } catch {
+            blood.Rejected { diags } => diags
+            _ => ?
+        }
+        assert diags.len() == names.len()
+        for i in 0..names.len() {
+            assert diags[i].code is blood.Code.TypedHole
+            assert diags[i].args[0] is blood.DiagArg.Word { text } && text == names[i]
+            assert blood.diag.hole_arg_text(diags[i].args[1], blood.drive_core.slot_names_of(Option.None)) == want_ty
+        }
+    }
 }
 test "Wave 3 diagnostic wire preserves old tags and appends TypedHole" {
     let old = cp_bytes(blood.Code.ManifestRefused)
@@ -870,4 +888,188 @@ test "for_range accepts compound untyped bounds and evaluates flipped start befo
     let div_lhs = "namespace fr\npub fn entry() -> u64 { for _ in (return 77u64)..(1 >> 128) {} }\n"
     assert check_k2_run([], div_lhs, "fr.entry", 200000)? == 77
     assert sc_div_zero_word("fn f() { for _ in (1 / 0)..4u8 {} }").contains("integer division by zero")
+}
+
+test "SIMD binary ops bind open-inferred scalar literal locals to the lane type" {
+    for ok_src in [
+        "fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; a + k }",
+        "fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; k + a }",
+        "fn f(a: simd<u32, 4>) -> simd<bool, 4> { let k = 1; a == k }",
+        "fn f(a: simd<u32, 4>) -> simd<bool, 4> { let k = 1; k == a }",
+        "fn f(a: simd<u32, 4>) -> simd<bool, 4> { let k = 1; a < k }",
+        "fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; a << k }",
+        "fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; let r = a + k; let _ = k + 0u32; r }",
+        "fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; let m = k + 2; m + a }",
+        "fn f(mut a: simd<u32, 4>) -> simd<u32, 4> { let k = 1; a += k; a }",
+        "fn f(a: simd<i32, 4>) -> simd<i32, 4> { let k = -1; a + k }",
+        "fn f(a: simd<i32, 4>) -> simd<i32, 4> { let k = 1; (-k) + a }",
+        "fn f(a: simd<f32, 4>) -> simd<f32, 4> { let k = 1.5; k * a }",
+        "fn f(a: simd<f32, 4>) -> simd<bool, 4> { let k = 1.5; a == k }",
+        "fn f(a: simd<u8, 4>) -> simd<bool, 4> { let k = 'a'; a == k }",
+    ] {
+        assert sc_div_zero_word(ok_src) == "accepted"
+        let _ = seal_recheck_traits(ok_src)?
+    }
+    for (bad_src, want) in [
+        ("fn f(a: simd<u32, 4>) { let k = 1; let _ = a + k; let _ = k + 0u64 }", "type_mismatch"),
+        ("fn f(a: simd<u8, 4>) -> simd<u8, 4> { let k = 300; a + k }", "literal_out_of_range"),
+        ("fn f(a: simd<f32, 4>) -> simd<f32, 4> { let k = 1; a + k }", "type_mismatch"),
+        ("fn f(a: simd<u32, 4>) -> simd<u32, 4> { let k = 1.5; a + k }", "type_mismatch"),
+        ("fn f(a: simd<bool, 4>) -> simd<bool, 4> { let k = 1; a == k }", "type_mismatch"),
+    ] {
+        assert sc_div_zero_word(bad_src) == want
+    }
+    let simd_std = """
+        namespace std
+        pub fn splat4(x: u32) -> simd<u32, 4> = @intrinsic("simd_splat")
+        pub fn lane4(v: simd<u32, 4>, i: u64) -> u32 = @intrinsic("simd_lane")
+        pub fn mask4(m: simd<bool, 4>) -> u32 = @intrinsic("simd_movemask")
+        """
+    let run_src = """
+        namespace sv
+        fn entry() -> u64 {
+            let a = std.splat4(10u32)
+            let k = 3
+            let r1 = a + k
+            let j = 5
+            let r2 = j + a
+            let m = 10
+            let eq = a == m
+            let ok = std.lane4(r1, 0) == 13u32 && std.lane4(r2, 3) == 15u32
+                && std.mask4(eq) == 15u32
+            if ok { 1u64 } else { 0u64 }
+        }
+        """
+    assert check_k2_run([("simd.blood", simd_std)], run_src, "sv.entry", 200000)? == 1
+
+    // Stacked open `view view ?T` must peel every view layer so lowering sees the bare lane type.
+    let vv_env = fx_env([
+        .Binary { op: .Add, lhs: fx_e(1), rhs: fx_e(2) },
+        .Param { index: 0 },
+        .Param { index: 1 },
+    ], fx_sig([], .Test { params: [] }))
+    let vs = fx_state(vv_env)
+    let u32_t = ty(mut vs, .Int { signed: false, bits: 32 }, fx_at(0))?
+    let vec_t = ty(mut vs, .Simd { lane: u32_t, width: 4 }, fx_at(0))?
+    let (_, lit_t) = elab_fresh(mut vs, .Slot { site: fx_at(2) }, .IntLit { high: 0, low: 4 })?
+    let v1_t = ty(mut vs, .View { elem: lit_t }, fx_at(2))?
+    let v2_t = ty(mut vs, .View { elem: v1_t }, fx_at(2))?
+    let _ = new_local_as(mut vs, blood.cfg.CfgLocal { ty: vec_t, binder: .View })
+    let _ = new_local_as(mut vs, blood.cfg.CfgLocal { ty: v2_t, binder: .View })
+    vs.param_count = 2
+    vs.elab.open_locals = [1]
+    vs.elab.managed = true
+    let vv_req = Request { expr: fx_e(0), scope: [], ctx: ordinary(.None, .Whole) }
+    let vv_root = expr(vv_env, mut vs, vv_req)?
+    elab_finalize(vv_env, mut vs)?
+    let blood.cfg.Op.Pure { scalar: .Binary { op: .Add }, args, .. } = ss_value_op(vs, vv_root)?
+        else { fail missing(.Whole, .Malformed) }
+    let rhs_ty = vs.b.g.temp_ty(ss_arg_temp(args[1])?)
+    assert blood.Ordinal.index(rhs_ty) == blood.Ordinal.index(u32_t)
+    assert !ty_open(mut vs, vs.b.g.locals.rows[1].ty)
+}
+
+priv fn sc_diag_msg(src: str) -> str {
+    try {
+        let _ = cp_source(src)?
+        "accepted"
+    } catch {
+        blood.Rejected { diags } => impl_op_diag_message(diags)
+        blood.Unsupported { feature, .. } => "unsup:${feature.name()}"
+    }
+}
+
+test "untyped scalar literals auto-borrow into view slots and negative mismatch reports i64" {
+    let ok_src = """
+namespace vl
+fn take_vu64(x: view u64) -> u64 { x }
+fn take_vi8(x: view i8) -> i8 { x }
+fn take_vf64(x: view f64) -> f64 { x }
+fn take_vf32(x: view f32) -> f32 { x }
+fn take_vu8(x: view u8) -> u8 { x }
+fn take_vu32(x: view u32) -> u32 { x }
+fn entry() -> u64 {
+    let a = take_vu64(42)
+    let b = take_vi8(-1)
+    let c = take_vf64(1.5)
+    let d = take_vf32(1.5)
+    let e = take_vu8('a')
+    let f = take_vu32('\\u{e9}')
+    let g: view u64 = 7
+    let h: view i8 = -3
+    let i: view f64 = 2.5
+    let j: view u8 = 'z'
+    if a == 42u64 && b == -1i8 && c == 1.5f64 && d == 1.5f32
+        && e == 97u8 && f == 0xe9u32 && g == 7u64 && h == -3i8
+        && i == 2.5f64 && j == 122u8 { 1u64 } else { 0u64 }
+}
+"""
+    assert check_k2_run([], ok_src, "vl.entry", 200000)? == 1
+    let _ = seal_check_last(ok_src)?
+    assert coerce_own_verdict("fn bad() -> view u64 { 42 }", ".bad")? == "view_escapes"
+
+    for (src, want) in [
+        ("fn f() { let _: str = -1 }", "rejected type_mismatch: expected `str`, found `i64`"),
+        ("fn f() { let _: str = 1 }", "rejected type_mismatch: expected `str`, found `u64`"),
+        ("fn f() { let _: view str = -1 }", "rejected type_mismatch: expected `view str`, found `i64`"),
+        ("fn f() { let _: view str = 1.5 }", "rejected type_mismatch: expected `view str`, found `f64`"),
+        ("fn f() { let _: view str = 'a' }", "rejected type_mismatch: expected `view str`, found `u64`"),
+        ("fn f() { let _: view str = '\\u{e9}' }", "rejected type_mismatch: expected `view str`, found `u32`"),
+        ("fn f() { let _: view f32 = -2 }", "rejected type_mismatch: expected `view f32`, found `i64`; write a float literal such as `-2.0`"),
+        (
+            "fn f() { let _: view u64 = 1.5 }",
+            "rejected type_mismatch: expected `view u64`, found `f64`",
+        ),
+        ("struct P {}\nfn f() { let _: P = -1 }", "rejected type_mismatch: expected another type, found `i64`"),
+        ("type Pos = u8 where self > 0\nfn f() { let _: view Pos = 1 }", "rejected type_mismatch: expected another type, found `u64`"),
+        ("type Pos = u8 where self > 0\nfn f() { let _: view Pos = 1.5 }", "rejected type_mismatch: expected another type, found `f64`"),
+        ("type Pos = u32 where self > 0\nfn f() { let _: view Pos = '\\u{e9}' }", "rejected type_mismatch: expected another type, found `u32`"),
+        ("fn f() { let _: view view u64 = 42 }", "rejected type_mismatch: expected `view view u64`, found `u64`"),
+    ] {
+        assert sc_diag_msg(src) == want
+    }
+
+    for bad in [
+        "fn take(x: view u8) -> u8 { x }\nfn f() { let _ = take(256) }",
+        "fn take(x: view u64) -> u64 { x }\nfn f() { let _ = take(-1) }",
+        "fn take(x: view u8) -> u8 { x }\nfn f() { let _ = take('\\u{e9}') }",
+        "fn take(x: view f32) -> f32 { x }\nfn f() { let _ = take(1e40) }",
+    ] {
+        assert sc_diag_msg(bad).contains("literal_out_of_range")
+    }
+    let oor_peeled = try {
+        let _ = cp_source("fn take(x: view u64) -> u64 { x }\nfn f() { let _ = take(-1) }")?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() > 0 && diags[0].code is .LiteralOutOfRange
+            && diags[0].args.len() >= 1 && diags[0].args[0] is .Ty { ty }
+            && blood.Ordinal.index(ty.root) < ty.types.nodes.len()
+            && ty.types.nodes[blood.Ordinal.index(ty.root)] is .Int { signed: false, bits: 64 }
+        _ => ?
+    }
+    assert oor_peeled
+
+    // Deferred literals stay exact-typed in `literal`, rejecting `move` view and double-borrow.
+    let single_view = "fn f<T>(v: view T, y: T) -> u64 { 0 }\nfn g() -> u64 { f(5, 1u64) }"
+    assert sc_diag_msg(single_view) == "accepted"
+    let move_view = "fn f(move v: view u64) -> u64 { 0 }\nfn g() -> u64 { f(5) }"
+    let move_want = "rejected type_mismatch: expected `view u64`, found `u64`"
+    assert sc_diag_msg(move_view).starts_with(move_want)
+    for deferred_bad in [
+        "fn f<T>(move v: view T, y: T) -> u64 { 0 }\nfn g() -> u64 { f(5, 1u64) }",
+        "fn f<T>(move a: T, move b: T) {}\nfn g(move w: view u64) { f(9, move w) }",
+        "fn f<T>(v: view view T, y: T) -> u64 { 0 }\nfn g() -> u64 { f(5, 1u64) }",
+        "fn f<T>(v: view T, w: T) -> u64 { 0 }\nfn g(w: view u64) -> u64 { f(5, w) }",
+    ] {
+        let env = blood.Sigs.empty()
+        let draft = seal_draft_last(deferred_bad, mut env)?
+        let got = try {
+            let _ = check_draft(draft, fill_restore_dot_slots(draft, env))?
+            "accepted"
+        } catch {
+            blood.Rejected { diags } => if diags.len() > 0 { diags[0].code.name() } else { "empty" }
+            _ => ?
+        }
+        assert got == "type_mismatch"
+    }
 }

@@ -184,6 +184,7 @@ priv fn sat_fn_unit_with_hash(sh: compiler.SymbolHash, seed: u64) -> (blood.quer
         unit_refs: [],
         refs: [],
         counted: false,
+        step_impure: false,
         uses_arena_cone: true,
         uses_frame_cone: true,
     }
@@ -303,7 +304,11 @@ priv fn sat_export_fn_unit(sym_name: str, seed: u64, export_name: Option<str>, a
     let strs: Vec<str> = []
     let body = blood.link.write_function(f, mut strs, compiler.WIRE_VERSION)?
     let unit = blood.Unit { hash: h, strings: strs, body, types: [.Scalar(.U64)], refs: [.Here], type_args: [] }
-    DirectFnUnit { fname: compiler.symbol_fn_file_name(sh), id: uid, content: h, unit, unit_refs: [.Some(h)], refs: [], counted: false, uses_arena_cone: arena, uses_frame_cone: frame }
+    DirectFnUnit {
+        fname: compiler.symbol_fn_file_name(sh), id: uid, content: h, unit,
+        unit_refs: [.Some(h)], refs: [], counted: false, step_impure: false,
+        uses_arena_cone: arena, uses_frame_cone: frame,
+    }
 }
 
 test "std_archive_key normalizes Dev/Test vs Release, distinguishes O1/O3, and ignores version/backend/paths" {
@@ -1795,7 +1800,8 @@ test "std_archive_stage_verified_at handles unaged dst, memo backfill, and corru
         let memo_st = std.os.lstat(memo_path)?
         assert (std.sys.stat_mode(memo_st) & 0o7777) == 0o400
         assert std.sys.stat_nlink(memo_st) == 1
-        let saved_memo = blood.codec.unpack<StdArchiveCacheMemo>(sat_read_bytes(memo_path)?)?
+        let saved_raw = sat_read_bytes(memo_path)?
+        let saved_memo = blood.codec.unpack_bytes<StdArchiveCacheMemo>(saved_raw.view_of())?
         assert saved_memo.src_gen == source_gen
         assert saved_memo.dst_gen == dst_gen
         assert saved_memo.content == digest
@@ -1833,7 +1839,8 @@ test "std_archive_stage_verified_at handles unaged dst, memo backfill, and corru
         dx_chmod_file(memo_path, 0o400)?
         let .Some(repaired_hit) = std_archive_stage_verified_at_in(key_fd, archive_name, digest, stage_dir, false, cache_dir, sat_aged_pair(source_gen, replaced_gen)) else { assert false; return }
         assert repaired_hit == cached_path
-        let repaired_memo = blood.codec.unpack<StdArchiveCacheMemo>(sat_read_bytes(memo_path)?)?
+        let repaired_raw = sat_read_bytes(memo_path)?
+        let repaired_memo = blood.codec.unpack_bytes<StdArchiveCacheMemo>(repaired_raw.view_of())?
         assert repaired_memo.src_gen == source_gen
         assert repaired_memo.dst_gen == replaced_gen
         assert repaired_memo.content == digest
@@ -1901,8 +1908,10 @@ test "std_archive_stage_verified_at avoids eager cache creation and rejects bad 
         if blood.drive_core.host_geteuid() != 0 {
             dx_chmod_dir(cache_dir, 0o500)?
             defer { dx_chmod_dir(cache_dir, 0o700) ?? () }
-            let .Some((opened_fd, _, _)) = std_archive_open_private_cache_dir(cache_dir, true) else { assert false; return }
-            std.os.DirFd.close_quiet(move opened_fd)
+            match blood.host.open_private_cache_dir(cache_dir, STD_ARCHIVE_SUBDIR, .CreateMissing) {
+                .Open { dir, .. } => std.os.DirFd.close_quiet(move dir),
+                .Missing | .Invalid => { assert false; return }
+            }
             let .Some(ro_hit) = std_archive_stage_verified_at_in(key_fd, archive_name, digest, stage_dir, false, cache_dir, sat_aged_pair(valid_gen, dst_gen)) else { assert false; return }
             assert ro_hit == cached_path
             assert std.os.list_dir(stage_dir)?.len() == 0
@@ -1940,6 +1949,54 @@ test "std_archive_stage_verified_at avoids eager cache creation and rejects bad 
             assert std_archive_stage_verified_at_in(key_fd, archive_name, digest, stage_dir, false, cache_dir, tampered_now) is .None
             assert std.os.list_dir(stage_dir)?.len() == 0
         }
+
+        // Unusable cache dirs return .Invalid and skip pre-hashing arch_fd; missing dirs under
+        // creatable ancestors return .Missing and still reject a mismatched source before mkdir.
+        let lax_cache = "$tmp/lax-cache"
+        std.os.mkdir(lax_cache, 0o700)?
+        std.os.mkdir("$lax_cache/$STD_ARCHIVE_SUBDIR", 0o700)?
+        dx_chmod_dir("$lax_cache/$STD_ARCHIVE_SUBDIR", 0o755)?
+        let file_anc = "$tmp/file-anc"
+        sat_write_bytes(file_anc, b"x")?
+        let dangling_anc = "$tmp/dangling-anc"
+        std.os.symlink("$tmp/does-not-exist", dangling_anc)?
+        let invalid_dirs: Vec<str> = [group_cache.clone(), lax_cache, "$file_anc/cache", "$dangling_anc/cache", "relative/cache", "/"]
+        if blood.drive_core.host_geteuid() != 0 {
+            let root_st = std.os.lstat("/")?
+            if std.sys.stat_uid(root_st) != blood.drive_core.host_geteuid()
+                && (std.sys.stat_mode(root_st) & blood.host.STICKY_BIT) == 0 {
+                invalid_dirs.push("/blood-std-archive-missing-root-probe/cache")
+            }
+        }
+        let rflags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let arch_name_bytes = std.bytes.of_str(archive_name)
+        let bad_fd = key_fd.open_at_bytes(arch_name_bytes.view_of(), rflags, 0u32)?
+        defer std.os.close_quiet(move bad_fd)
+        let _ = bad_fd.lseek(1i64, std.os.SEEK_SET)?
+        for bad_dir in invalid_dirs {
+            match blood.host.open_private_cache_dir(bad_dir, STD_ARCHIVE_SUBDIR) {
+                .Invalid => (),
+                .Missing => { assert false; return }
+                .Open { dir, .. } => { std.os.DirFd.close_quiet(move dir); assert false; return }
+            }
+            assert std_archive_try_cache_at(bad_fd, archive_name, digest, false, bad_dir, tampered_now) is .MissFallback
+            assert bad_fd.lseek(0i64, std.os.SEEK_CUR)? == 1u64
+        }
+        for missing_dir in ["$missing_root/nested/cache", cache_empty.clone()] {
+            match blood.host.open_private_cache_dir(missing_dir, STD_ARCHIVE_SUBDIR) {
+                .Missing => (),
+                .Invalid => { assert false; return }
+                .Open { dir, .. } => { std.os.DirFd.close_quiet(move dir); assert false; return }
+            }
+            let _ = bad_fd.lseek(0i64, std.os.SEEK_SET)?
+            assert std_archive_try_cache_at(bad_fd, archive_name, digest, false, missing_dir, tampered_now) is .Reject
+        }
+        assert !std.os.exists(missing_root)?
+        assert !std.os.exists("$cache_empty/$STD_ARCHIVE_SUBDIR")?
+        // Fallback staging still rejects the mismatched source without leaving staged or cache files.
+        assert std_archive_stage_verified_at_in(key_fd, archive_name, digest, stage_dir, false, group_cache, tampered_now) is .None
+        assert std.os.list_dir(stage_dir)?.len() == 0
+        assert !std.os.exists(group_cache)?
     }
 }
 
@@ -1995,6 +2052,7 @@ priv fn sat_sym_direct_unit(
         unit_refs: urefs,
         refs: refs.clone(),
         counted: false,
+        step_impure: false,
         uses_arena_cone: true,
         uses_frame_cone: true,
     }
@@ -2014,7 +2072,7 @@ priv fn sat_node_entry(node: blood.query.CloseNode, id: blood.link.UnitId, bucke
 
 priv fn sat_u64_abi(id: blood.link.UnitId) -> blood.link.CalleeAbi {
     blood.link.CalleeAbi {
-        id, params: [], return_type: 0u32, caller_site: false,
+        id, params: [], return_type: 0u32, caller_site: false, fork_role: .Ordinary,
         types: [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }], defs: [],
     }
 }
@@ -2031,12 +2089,16 @@ priv fn sat_buf_abi_inout(id: blood.link.UnitId) -> blood.link.CalleeAbi {
     blood.link.CalleeAbi {
         id,
         params: [compiler.BirFnParam { ty: 1u32, convention: compiler.ParamConvention.Inout }],
-        return_type: 2u32, caller_site: false, types: sat_buf_types(), defs: [],
+        return_type: 2u32, caller_site: false,
+        fork_role: .Ordinary, types: sat_buf_types(), defs: [],
     }
 }
 
 priv fn sat_buf_abi_unit(id: blood.link.UnitId) -> blood.link.CalleeAbi {
-    blood.link.CalleeAbi { id, params: [], return_type: 2u32, caller_site: false, types: sat_buf_types(), defs: [] }
+    blood.link.CalleeAbi {
+        id, params: [], return_type: 2u32, caller_site: false, fork_role: .Ordinary,
+        types: sat_buf_types(), defs: [],
+    }
 }
 
 priv fn sat_buf_mutator_fn(val: u64) -> compiler.BirFunction {
@@ -3040,7 +3102,7 @@ test "std_archive atomic tmp commit, bounded read/stream, and bucket sym dep hel
         // No stray temp files remain after failed write/publish.
         let leftover: u64 = 0u64
         for e in std.os.list_dir(out_dir)? {
-            if e.name.ends_with(".tmp") { leftover += 1u64 }
+            if e.name.ends_with(".tmp") || e.name.contains(".blood-tmp-") { leftover += 1u64 }
         }
         assert leftover == 0u64
     }

@@ -106,7 +106,8 @@ test "win_pread checks offset and target/descriptor before 0-byte short-circuit,
             assert win_io_test_pread_err(-1i32, mut empty, 0u64) == std.os.ENOSYS
             assert win_io_test_pwrite_err(-1i32, b"", 0u64) == std.os.ENOSYS
             let ov_err: i32 = try {
-                let _ = win_overlapped_complete(0u64, 0u64, 0i32, true)?
+                let accepted: u64 = 0
+                let _ = win_stdio_io_once(0, .Read, 0, 0, .Other, mut accepted)?
                 0i32
             } catch {
                 std.os.Errno { code } => code,
@@ -1112,6 +1113,153 @@ test "Windows truncating open handles hidden and system files and keeps safety g
     }
 }
 
+test "Windows O_NOFOLLOW open returns ELOOP on directory junctions and symlinks" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("win_open_nf_dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let tgt = std.path.join(base, "tgt")
+        let inside = std.path.join(tgt, "inside.txt")
+        let sub = std.path.join(base, "sub")
+        let missing = std.path.join(base, "missing_tgt")
+        std.sys.Fs.create_dir(tgt)?
+        std.sys.write_text(inside, "keep")?
+        std.sys.Fs.create_dir(sub)?
+
+        let dfd = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let sfd = std.os.DirFd.open_dir(sub)?
+        defer std.os.DirFd.close_quiet(move sfd)
+
+        let nf = std.os.o_nofollow()
+        let o_dir = std.os.o_directory()
+        let excl = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        let link_modes = [
+            std.os.O_RDONLY | nf,
+            std.os.O_WRONLY | nf,
+            std.os.O_RDWR | nf,
+            std.os.O_WRONLY | std.os.O_CREAT | nf,
+            std.os.O_WRONLY | std.os.O_TRUNC | nf,
+            std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | nf,
+            std.os.O_RDONLY | o_dir | nf,
+        ]
+
+        // Live NTFS junction: std.os.open, NtCreateFile open_at, and .. wide-path fallback agree.
+        let junc = std.path.join(base, "junc")
+        std.r#test.make_dir_link(junc, tgt)?
+        for mode in link_modes {
+            assert win_open_test_os_err(junc, mode) == std.os.ELOOP
+            assert win_open_test_at_err(dfd, b"junc", mode) == std.os.ELOOP
+        }
+        assert win_open_test_at_err(sfd, b"..\\junc", std.os.O_RDONLY | nf) == std.os.ELOOP
+        assert win_open_test_os_err(junc, excl) == std.os.EEXIST
+        assert win_open_test_os_err(junc, excl | nf) == std.os.EEXIST
+        assert win_open_test_at_err(dfd, b"junc", excl) == std.os.EEXIST
+        assert (win_open_test_attrs(junc) & WIN_ATTR_REPARSE_POINT) != 0
+        assert std.sys.Fs.read_text(inside)? == "keep"
+
+        // Read-only attribute on a junction still reports ELOOP for O_WRONLY | O_NOFOLLOW.
+        win_open_test_set_attrs(junc, WIN_ATTR_DIRECTORY | WIN_ATTR_READONLY)
+        let ro_errno = win_open_test_os_err(junc, std.os.O_WRONLY | nf)
+        let _ = win_open_test_apply_attrs(junc, WIN_ATTR_DIRECTORY)
+        assert ro_errno == std.os.ELOOP
+
+        // Dangling NTFS junction reports ELOOP (and EEXIST for O_CREAT | O_EXCL) without creating.
+        let djunc = std.path.join(base, "djunc")
+        std.r#test.make_dir_link(djunc, missing)?
+        assert win_open_test_os_err(djunc, std.os.O_RDONLY | nf) == std.os.ELOOP
+        assert win_open_test_at_err(dfd, b"djunc", std.os.O_RDONLY | nf) == std.os.ELOOP
+        let w_ct_nf = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | nf
+        assert win_open_test_os_err(djunc, w_ct_nf) == std.os.ELOOP
+        assert win_open_test_at_err(dfd, b"djunc", w_ct_nf) == std.os.ELOOP
+        assert win_open_test_os_err(djunc, excl) == std.os.EEXIST
+        assert win_open_test_at_err(dfd, b"djunc", excl) == std.os.EEXIST
+        assert !std.sys.Fs.exists(missing)?
+
+        // ACL-denied junction: denied list/write probes FILE_READ_ATTRIBUTES and reports ELOOP.
+        // Restore the ACL via `defer` before asserting so a failed assertion cannot leave it set.
+        let denied = std.path.join(base, "denied_junc")
+        std.r#test.make_dir_link(denied, tgt)?
+        let (denied_dir_errno, denied_rd_errno, denied_wr_errno) = {
+            defer WinReparseRemove.clear_deny_ace(denied)
+            WinReparseRemove.deny_ace(denied, "(RD,WD)")?
+            (
+                win_open_test_os_err(denied, std.os.O_RDONLY | o_dir | nf),
+                win_open_test_os_err(denied, std.os.O_RDONLY | nf),
+                win_open_test_os_err(denied, std.os.O_WRONLY | nf),
+            )
+        }
+        assert denied_dir_errno == std.os.EACCES || denied_dir_errno == std.os.ELOOP
+        assert denied_rd_errno == std.os.ELOOP
+        assert denied_wr_errno == std.os.ELOOP
+
+        // Directory symlinks (live and dangling), when symlink creation is permitted.
+        let probe_lnk = std.path.join(base, "probe_file_lnk")
+        if std.r#test.try_make_file_link(probe_lnk, inside)? {
+            let dsym = std.path.join(base, "dsym")
+            let ddsym = std.path.join(base, "ddsym")
+            WinReparseRemove.make_dir_symlink(dsym, tgt)?
+            WinReparseRemove.make_dir_symlink(ddsym, missing)?
+            for mode in link_modes {
+                assert win_open_test_os_err(dsym, mode) == std.os.ELOOP
+                assert win_open_test_at_err(dfd, b"dsym", mode) == std.os.ELOOP
+            }
+            assert win_open_test_os_err(dsym, excl) == std.os.EEXIST
+            assert win_open_test_os_err(ddsym, w_ct_nf) == std.os.ELOOP
+            assert win_open_test_os_err(ddsym, excl) == std.os.EEXIST
+            assert (win_open_test_attrs(dsym) & WIN_ATTR_REPARSE_POINT) != 0
+            assert !std.sys.Fs.exists(missing)?
+        }
+
+        // Real directory stays EISDIR without O_DIRECTORY, EEXIST for O_CREAT | O_EXCL, and opens
+        // with O_DIRECTORY | O_NOFOLLOW.
+        assert win_open_test_os_err(tgt, std.os.O_RDONLY | nf) == std.os.EISDIR
+        assert win_open_test_os_err(tgt, std.os.O_WRONLY | nf) == std.os.EISDIR
+        assert win_open_test_os_err(tgt, w_ct_nf) == std.os.EISDIR
+        assert win_open_test_at_err(dfd, b"tgt", std.os.O_RDONLY | nf) == std.os.EISDIR
+        assert win_open_test_os_err(tgt, excl) == std.os.EEXIST
+        assert win_open_test_at_err(dfd, b"tgt", excl) == std.os.EEXIST
+        assert win_open_test_os_err(tgt, std.os.O_RDONLY | o_dir | nf) == 0
+
+        // Non-surrogate directory reparse point (bit 29 clear) is a directory, not a link.
+        // Restore the ACL and remove the directory before asserting so cleanup runs on failure.
+        let ns_dir = std.path.join(base, "ns_dir")
+        std.sys.Fs.create_dir(ns_dir)?
+        assert WinReparseRemove.set_guid_reparse(ns_dir, 0x0000_0042) == 0
+        let ns_rd = win_open_test_os_err(ns_dir, std.os.O_RDONLY | nf)
+        let ns_wr = win_open_test_os_err(ns_dir, std.os.O_WRONLY | nf)
+        let ns_at = win_open_test_at_err(dfd, b"ns_dir", std.os.O_RDONLY | nf)
+        let ns_open_dir = win_open_test_os_err(ns_dir, std.os.O_RDONLY | o_dir | nf)
+        let (ns_denied_dir, ns_denied_rd) = {
+            defer { let _ = WinReparseRemove.rmdir_errno(ns_dir) }
+            defer WinReparseRemove.clear_deny_ace(ns_dir)
+            WinReparseRemove.deny_ace(ns_dir, "(RD)")?
+            (
+                win_open_test_os_err(ns_dir, std.os.O_RDONLY | o_dir | nf),
+                win_open_test_os_err(ns_dir, std.os.O_RDONLY | nf),
+            )
+        }
+        assert ns_rd == std.os.EISDIR
+        assert ns_wr == std.os.EISDIR
+        assert ns_at == std.os.EISDIR
+        assert ns_open_dir == 0
+        assert ns_denied_dir == std.os.EACCES
+        assert ns_denied_rd == std.os.EISDIR
+        assert !std.sys.Fs.exists(ns_dir)?
+
+        // Regular files still open and create as regular files (never directories).
+        assert win_open_test_os_err(inside, std.os.O_RDONLY | nf) == 0
+        let new_nf = std.path.join(base, "new_nf.txt")
+        let new_excl = std.path.join(base, "new_excl.txt")
+        assert win_open_test_os_err(new_nf, std.os.O_WRONLY | std.os.O_CREAT | nf) == 0
+        assert std.sys.Fs.lstat(new_nf)?.kind is .File
+        assert win_open_test_os_err(new_excl, excl) == 0
+        assert std.sys.Fs.lstat(new_excl)?.kind is .File
+    }
+}
+
 /// Runs `std.sys.Fs.lock` and returns `.None` on success or `.Some(kind)` on failure.
 priv fn win_flock_test_fs_io_kind(
     fd: std.os.Fd,
@@ -1997,11 +2145,11 @@ test "Windows DirFd operations enforce trailing directory suffixes on files, dir
             assert !std.sys.Fs.exists(missing)?
             let sb_w = std.sys.to_win32_wide_path(std.text.concat(sym_bad, "\\"))
             let (sb_trim, _) = win_rename_trim_trailing_sep(sb_w.view_of(), sb_w.len())
-            let sb_nf = win_wide_refine_trailing_notdir(
+            let sb_nf = win_wide_probe_trimmed_errno(
                 sb_w.view_of(), sb_trim, std.os.ENOENT, .NoFollow,
             )
-            let sb_f = win_wide_refine_trailing_notdir(
-                sb_w.view_of(), sb_trim, std.os.ENOENT, .Follow,
+            let sb_f = win_wide_refine_trailing_gle(
+                sb_w.view_of(), sb_trim, WIN_ERR_PATH_NOT_FOUND,
             )
             assert sb_nf == std.os.ENOTDIR
             assert sb_f == std.os.ENOENT
@@ -2018,8 +2166,8 @@ test "Windows DirFd operations enforce trailing directory suffixes on files, dir
             assert !std.sys.Fs.exists(std.path.join(root, "hl_sym"))?
             let sl_w = std.sys.to_win32_wide_path(std.text.concat(sym_loop, "\\"))
             let (sl_trim, _) = win_rename_trim_trailing_sep(sl_w.view_of(), sl_w.len())
-            assert win_wide_refine_trailing_notdir(
-                sl_w.view_of(), sl_trim, std.os.ENOENT, .Follow,
+            assert win_wide_refine_trailing_gle(
+                sl_w.view_of(), sl_trim, WIN_ERR_PATH_NOT_FOUND,
             ) == std.os.ELOOP
         }
     }
@@ -2446,6 +2594,219 @@ test "Windows unlink falls back to DeleteFileW when FILE_READ_ATTRIBUTES is deni
         assert std.sys.stat_meta(box_dir.fstatat("rep_dir", nofollow)?).kind is .Dir
         assert std.sys.stat_meta(box_dir.fstatat("junc", nofollow)?).kind is .Symlink
         assert std.sys.Fs.read_text(sentinel)? == "keep"
+    }
+}
+
+/// Reads a small UTF-8 file through `dir.open_at_bytes` for Windows `DirFd` traversal tests.
+priv fn DirFdTrailingSep.read_at(
+    dir: std.os.DirFd,
+    rel: [u8],
+) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(rel, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let _ = buf.read_from_fd(fd, 128)?
+    try { buf.to_str()? } catch {
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+test "Windows DirFd resolves physical dotdot without list access" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let root = std.os.temp_dir("/tmp", "blood_win_dirfd_dotdot")?
+        defer { let _ = try std.os.remove_all(root) }
+        let real_parent = std.path.join_in(.Windows, root, "real")
+        let real_leaf = std.path.join_in(.Windows, real_parent, "leaf")
+        let sub = std.path.join_in(.Windows, root, "sub")
+        let trav = std.path.join_in(.Windows, root, "trav")
+        let plain = std.path.join_in(.Windows, root, "plain")
+        std.sys.Fs.make_dir_all(real_leaf)?
+        std.sys.Fs.create_dir(sub)?
+        std.sys.Fs.create_dir(trav)?
+        std.sys.Fs.write(std.path.join_in(.Windows, root, "target.txt"), b"lexical")?
+        std.sys.Fs.write(std.path.join_in(.Windows, real_parent, "target.txt"), b"physical")?
+        std.sys.Fs.write(plain, b"file")?
+
+        let hop = std.path.join_in(.Windows, root, "hop")
+        std.r#test.make_dir_link(hop, real_leaf)?
+        let loop_a = std.path.join_in(.Windows, root, "loop_a")
+        let loop_b = std.path.join_in(.Windows, root, "loop_b")
+        std.r#test.make_dir_link(loop_a, loop_b)?
+        std.r#test.make_dir_link(loop_b, loop_a)?
+
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let o_dir = std.os.o_directory()
+
+        // Junction before `..` expands physically for DirFd open, stat, create, mkdir, and unlink,
+        // while keeping `O_NOFOLLOW` on the tail leaf after `..`.
+        assert DirFdTrailingSep.read_at(dir, b"hop\\..\\target.txt")? == "physical"
+        assert DirFdTrailingSep.read_at(dir, b"hop/../target.txt")? == "physical"
+        assert std.sys.stat_meta(dir.fstatat("hop\\..\\target.txt", 0)?).len == 8
+        let creat_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        assert win_open_test_at_err(dir, b"hop\\..\\created.txt", creat_flags) == 0
+        let phys_created = std.path.join_in(.Windows, real_parent, "created.txt")
+        assert std.sys.Fs.exists(phys_created)?
+        assert !std.sys.Fs.exists(std.path.join_in(.Windows, root, "created.txt"))?
+        dir.unlink_at("hop\\..\\created.txt", 0)?
+        assert !std.sys.Fs.exists(phys_created)?
+        dir.mkdir_at_bytes(b"hop\\..\\mk_phys", 493)?
+        assert std.sys.Fs.exists(std.path.join_in(.Windows, real_parent, "mk_phys"))?
+        assert !std.sys.Fs.exists(std.path.join_in(.Windows, root, "mk_phys"))?
+        let nf_dir = std.os.O_RDONLY | o_dir | std.os.o_nofollow()
+        assert win_open_test_at_err(dir, b"sub\\..\\hop", nf_dir) == std.os.ELOOP
+
+        // Missing, regular-file, and looping-junction segments before `..` never fold lexically.
+        assert win_open_test_at_err(dir, b"missing\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ENOENT
+        assert win_open_test_at_err(dir, b"plain\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ENOTDIR
+        assert win_open_test_at_err(dir, b"plain\\child\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ENOTDIR
+        assert win_open_test_at_err(dir, b"loop_a\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ELOOP
+        assert win_open_test_at_err(dir, b"loop_a\\child\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ELOOP
+        assert win_open_test_at_err(dir, b"missing\\plain\\..\\target.txt", std.os.O_RDONLY)
+            == std.os.ENOENT
+
+        // Multi-segment failing chunks exercise both binary-search directions, `.`/repeated-sep
+        // collapsing, and immediate rejection when the chunk leaf itself is a regular file.
+        let deep = std.path.join_in(.Windows, root, "d0\\d1\\d2\\d3\\d4\\d5")
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.Fs.write(std.path.join_in(.Windows, deep, "plain"), b"f")?
+        std.sys.Fs.write(std.path.join_in(.Windows, root, "d0\\plain"), b"f")?
+        for (rel, want) in [
+            ("d0\\d1\\d2\\d3\\d4\\d5\\plain\\missing\\..\\x", std.os.ENOTDIR),
+            ("d0\\d1\\d2\\d3\\d4\\d5\\plain\\..\\x", std.os.ENOTDIR),
+            ("d0\\plain\\m1\\m2\\m3\\m4\\..\\x", std.os.ENOTDIR),
+            ("d0\\\\.\\d1//d2\\d3\\d4\\d5\\plain\\.\\missing\\..\\x", std.os.ENOTDIR),
+            ("d0\\d1\\d2\\d3\\d4\\d5\\missing\\sub\\..\\x", std.os.ENOENT),
+            ("d0\\d1\\missing\\m1\\m2\\m3\\..\\x", std.os.ENOENT),
+        ] {
+            assert win_open_test_at_err(dir, rel, std.os.O_RDONLY) == want
+        }
+
+        // Trailing `..`, `..\`, and `..\.` keep directory-only semantics and a trailing `\`.
+        let root_phys = std.os.physical_path(root)?
+        let root_is_drive = std.path.parse_win_prefix(root_phys).kind is .DriveAbs
+        for rel in ["sub\\..", "sub\\..\\", "sub\\..\\."] {
+            assert win_open_test_at_err(dir, rel, std.os.O_RDONLY) == std.os.EISDIR
+            assert win_open_test_at_err(dir, rel, std.os.O_RDONLY | o_dir) == 0
+            if root_is_drive {
+                let resolved = win_resolve_at_wide_path(dir.raw_fd(), rel)?
+                assert std.sys.utf16_to_utf8(resolved)? == "\\\\?\\$root_phys\\"
+            }
+        }
+
+        // Strict verbatim `\\?\` paths keep `..` literal; single-separator `.Rooted` resolves
+        // physically against `dir`'s drive root.
+        if root_is_drive {
+            let verb_up = "\\\\?\\$root_phys\\sub\\..\\target.txt"
+            assert win_open_test_at_err(dir, verb_up, std.os.O_RDONLY) == std.os.ENOENT
+            let rooted_hop = "${root_phys[2..root_phys.len()]}\\hop\\..\\target.txt"
+            assert DirFdTrailingSep.read_at(dir, rooted_hop)? == "physical"
+        }
+
+        // Non-verbatim stream colons after `..` and drive-relative paths stay rejected with EINVAL
+        // on a directory descriptor, even when a matching ADS exists under `root`.
+        for bad in ["sub\\..\\C:ads", "C:rel/item", "C:.."] {
+            assert (try win_resolve_at_wide_path(dir.raw_fd(), bad))
+                is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+            assert win_open_test_at_err(dir, bad, std.os.O_RDONLY) == std.os.EINVAL
+        }
+        let cwd = std.rt.win_cwd()?
+        if root_is_drive && (std.path.parse_win_prefix(cwd).kind is .DriveAbs) {
+            let drv = cwd[0..1].clone()
+            let ads_decoy = "\\\\?\\$root_phys\\${drv}:blood_drel_absent"
+            let ads_fd = std.os.open(ads_decoy, std.os.O_WRONLY | std.os.O_CREAT, 420)?
+            std.os.close_quiet(move ads_fd)
+            let drel_missing = "${drv}:blood_drel_absent"
+            assert win_open_test_at_err(dir, drel_missing, std.os.O_RDONLY) == std.os.EINVAL
+        }
+
+        // Empty and non-NUL-terminated wide slices fail closed with EINVAL, and opening a regular
+        // file returns `.Rejected(ENOTDIR)` (not `.OpenFailed`) so prefix probing is skipped.
+        let empty_w: Vec<u16> = Vec.new()
+        assert win_open_traverse_dir(empty_w.view_of()) is .Rejected(ec) && ec == std.os.EINVAL
+        let unterm_w: [u16; 2] = [67, 58]
+        assert win_open_traverse_dir(unterm_w) is .Rejected(uc) && uc == std.os.EINVAL
+        let plain_w = std.sys.to_win32_wide_path(plain)
+        assert win_open_traverse_dir(plain_w.view_of()) is .Rejected(pc) && pc == std.os.ENOTDIR
+
+        // `ERROR_PATH_NOT_FOUND` from `VOLUME_NAME_DOS` falls back to `VOLUME_NAME_GUID` (for
+        // volumes without a drive letter), while other errors propagate; `..` resolves and clamps
+        // cleanly against a `\\?\Volume{...}\` base.
+        let (guid_w, denied_errno): (Vec<u16>, i32) = {
+            let pin = win_fd_pin(dir.raw_fd())?
+            defer win_fd_unpin(move pin)
+            let gw = win_final_path_wide_or_guid(pin.handle, .Err(WIN_ERR_PATH_NOT_FOUND))?
+            let de = try {
+                let _ = win_final_path_wide_or_guid(pin.handle, .Err(WIN_ERR_ACCESS_DENIED))?
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            (gw, de)
+        }
+        assert denied_errno == std.os.EACCES
+        let bad_guid = try win_final_path_wide_or_guid(
+            std.os.WIN_INVALID_HANDLE, .Err(WIN_ERR_PATH_NOT_FOUND),
+        )
+        assert bad_guid is .Err(std.os.Errno { code: bg }) && bg == std.os.ENOENT
+        // In-place prefix probing refines `ENOTDIR` to `ENOENT` on an earlier missing prefix and
+        // restores every temporarily NUL-terminated `\` (including on early `.Rejected` return).
+        for (chunk, init_code, want) in [
+            ("d0\\d1\\missing\\sub", std.os.ENOTDIR, std.os.ENOENT),
+            ("d0\\plain\\m1\\m2", std.os.ENOENT, std.os.ENOTDIR),
+        ] {
+            let cand = win_join_wide_rel(guid_w.view_of(), chunk)
+            let saved = cand.clone()
+            assert win_probe_dotdot_prefix(mut cand, guid_w.len() + 1, init_code) == want
+            assert cand == saved
+        }
+        let guid_s = std.sys.utf16_to_utf8(guid_w)?
+        let guid_pfx = "\\\\?\\Volume{"
+        assert guid_s.len() > guid_pfx.len()
+        assert guid_s[0..guid_pfx.len()] == guid_pfx
+        let guid_root_len = win_wide_slice_root_len(guid_w.view_of(), guid_w.len())
+        let guid_root = std.slice.to_vec(guid_w.view_of()[0..guid_root_len])
+        let up_wp = std.path.parse_win_prefix("..")
+        let clamped = win_resolve_dotdot_wide("..", up_wp, guid_root.view_of())?
+        assert std.sys.utf16_to_utf8(clamped)? == std.sys.utf16_to_utf8(guid_root)?
+        let hop_rel = "hop\\..\\target.txt"
+        let hop_wp = std.path.parse_win_prefix(hop_rel)
+        let guid_hop = win_resolve_dotdot_wide(hop_rel, hop_wp, guid_w.view_of())?
+        if root_is_drive {
+            assert std.sys.utf16_to_utf8(guid_hop)? == "\\\\?\\$root_phys\\real\\target.txt"
+        }
+
+        // Traverse-only intermediate dir and junction target (no FILE_LIST_DIRECTORY) still
+        // traverse `..`, while `DirFd.open_dir` keeps requiring list access.
+        let trav_ok = false
+        let junc_ok = false
+        let open_dir_errno = 0
+        {
+            defer WinReparseRemove.clear_deny_ace(real_leaf)
+            defer WinReparseRemove.clear_deny_ace(trav)
+            WinReparseRemove.deny_ace(trav, "(RD)")?
+            WinReparseRemove.deny_ace(real_leaf, "(RD)")?
+            trav_ok = (try DirFdTrailingSep.read_at(dir, b"trav\\..\\target.txt"))
+                is .Ok(tv) && tv == "lexical"
+            junc_ok = (try DirFdTrailingSep.read_at(dir, b"hop\\..\\target.txt"))
+                is .Ok(jv) && jv == "physical"
+            open_dir_errno = try {
+                let td = std.os.DirFd.open_dir(trav)?
+                std.os.DirFd.close_quiet(move td)
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+        assert trav_ok
+        assert junc_ok
+        assert open_dir_errno == std.os.EACCES
     }
 }
 

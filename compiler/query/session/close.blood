@@ -1,11 +1,5 @@
 namespace blood.query;
 
-/// Close a validated `LinkInputs` value using the pinned reader's wave without starting producers.
-priv fn close_link_inputs(mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
-    let (program, _) = close_link_inputs_cached(mut r, link, inputs, .Bypass, .BranchGreen, .None)?
-    program
-}
-
 priv fn close_link_inputs_cached(
     mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs,
     plan: CloseCachePlan, index_kind: IndexKind, replayed_from: Option<CacheStamp>,
@@ -618,15 +612,47 @@ priv fn collect_verified_unit_digests(prior_units: [CloseUnitMeta], inputs_units
     known
 }
 
+priv fn close_merge_opt(prior: Option<blood.drive_core.CloseProfile>, cur: blood.drive_core.CloseProfile) -> Option<blood.drive_core.CloseProfile> {
+    match prior {
+        .Some(a) => .Some(blood.drive_core.CloseProfile.merge(a, cur))
+        .None => .Some(cur)
+    }
+}
+
+priv fn close_set_miss(mut cache: Cache, reason: blood.drive_core.CloseProfile.Reason) {
+    let cur = cache.stats.close ?? blood.drive_core.CloseProfile {}
+    cur.route = .Full
+    cur.reason = .Some(reason)
+    cache.stats.close = .Some(cur)
+}
+
 priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence, mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     wave_sync_admitted_fence(mut wave, pin)
+    let prior_close = cache.stats.close
+    let preopened_before = cache.stats.work.close_preopened
+    cache.stats.close = .None
     let saw_corrupt = false
     let prior_units: Vec<CloseUnitMeta> = []
     if disk_dir != "" {
         if close_try_delta_snapshot_with_prior(mut owner, mut cache, mut wave, inputs, DeltaSnapshotEnv { pin, link, disk_dir, writable, index_kind, replayed_from }, mut saw_corrupt, mut prior_units) is .Some(reused) {
+            let hit = cache.stats.close ?? blood.drive_core.CloseProfile { route: .Delta }
+            hit.route = .Delta
+            hit.reason = .None
+            hit.preopened = std.u64.saturating_sub(cache.stats.work.close_preopened, preopened_before)
+            cache.stats.close = close_merge_opt(prior_close, hit)
             return reused
         }
         if saw_corrupt { prior_units = [] }
+    }
+    let attempt = cache.stats.close ?? blood.drive_core.CloseProfile {}
+    // Restore prior_close while the full close runs so an early `?` fault never loses earlier stats.
+    cache.stats.close = prior_close
+    let miss_reason: blood.drive_core.CloseProfile.Reason = if disk_dir == "" {
+        .Bypass
+    } else if saw_corrupt {
+        .Corrupt
+    } else {
+        attempt.reason ?? .Ineligible
     }
     let recorder = WaveRecorder { at: pin.head, product: link, take_sig: true }
     // The selected directory already tells us every function close_step will visit. Stream lazy
@@ -688,11 +714,30 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     // `UnitSummary.layouts` carries only `key.def`; `close_nominals` also reads each type argument
     // in `key.defs`. Seed them from the predecoded slots so `.Tests` and library closes admit those
     // bindings on pass 1 without scanning every settled `.Bake`/`.Contract` in `wave.computed`.
+    let close_mask = wave_close_target_mask(wave)
+    let dead_preopen: Vec<DevKey> = []
+    let dead_seen = Set.new<blood.Hash>()
     for i in 0..pre.slots.len() {
         if pre.slots[i] is .Some(hit) {
             for key in hit.body.nominals {
                 for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
             }
+            if close_mask != 255u8 {
+                for call in hit.calls {
+                    if !call_live_on(call.target_mask, close_mask) && !pre.index.contains(call.key) && dead_seen.insert(call.id) {
+                        dead_preopen.push(call.key)
+                    }
+                }
+            }
+        }
+    }
+    if dead_preopen.len() != 0 {
+        let live_keys = Set.with_capacity<DevKey>(inputs.units.len())
+        for row in inputs.units { let _ = live_keys.insert(row.key) }
+        for dk in dead_preopen {
+            if live_keys.contains(dk) { continue }
+            seeds.push(dk.id)
+            open_for_close(mut cache, mut wave, output_key(dk.instance(), .CheckedUnit))?
         }
     }
     nodes = Set.new()
@@ -709,7 +754,8 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
         recorder.settled = move wave.computed
         recorder.pinned = move wave.parameters
         recorder.memo = move wave.memo
-        let result = try conduct_close_full_predecoded_with_digests(mut recorder, inputs, mut pre, known_digests)
+        let digest_mode: NominalDigestMode = if track_reads { .Compute } else { .Skip }
+        let result = try conduct_close_full_predecoded_with_digests(mut recorder, inputs, mut pre, known_digests, digest_mode)
         wave.computed = move recorder.settled
         recorder.settled = Map.new()
         wave.parameters = move recorder.pinned
@@ -748,14 +794,23 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
             continue
         }
         match result {
-            .Ok(value) => {
+            .Ok((value, nominal_key_digests, stubs)) => {
                 known_digests = Map.new()
                 let pending: Option<PendingCloseWrite> = if track_reads {
                     close_replay_predecoded_reads(mut recorder, pre, pre_reads)
                     pre = ClosePredecoded {}
                     pre_reads = ClosePredecodedReads {}
-                    close_save_snapshot(disk_dir, index_kind, cache, wave, link, inputs, recorder, value, saw_corrupt)
+                    close_save_snapshot(disk_dir, index_kind, cache, wave, link, inputs, recorder, value, nominal_key_digests.view_of(), stubs.view_of(), saw_corrupt)
                 } else { .None }
+                cache.stats.close = close_merge_opt(prior_close, blood.drive_core.CloseProfile {
+                    route: .Full,
+                    reason: .Some(miss_reason),
+                    clean_units_decoded: attempt.clean_units_decoded,
+                    dirty_units: inputs.units.len(),
+                    buckets_read: attempt.buckets_read,
+                    decompressed_bytes: attempt.decompressed_bytes,
+                    preopened: std.u64.saturating_sub(cache.stats.work.close_preopened, preopened_before),
+                })
                 return (value, move pending)
             }
             .Err(error) => fail QueryFault.Producer { product: link, fault: error }
@@ -835,15 +890,21 @@ priv fn closed_lookup(
     .Miss(.Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable })
 }
 
+priv fn close_commit_if_pending(
+    cs: QuerySession, move pending: Option<PendingCloseWrite>,
+) needs { std.sys.Fs } {
+    if move pending is .Some(write) {
+        let guard = CloseLiveGuard { expected_owner: cs.result.owner, pin: cs.result.evaluated }
+        close_commit_pending_write(move write, cs.reader.owner, cs.reader.cache.pin, guard)
+    }
+}
+
 priv fn closed_finish(
     mut cs: QuerySession, link: blood_core.Product, plan: CloseCachePlan,
     move program: ClosedBundle, move pending: Option<PendingCloseWrite>,
 ) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     live_fence(cs)?
-    if move pending is .Some(write) {
-        let guard = CloseLiveGuard { expected_owner: cs.result.owner, pin: cs.result.evaluated }
-        close_commit_pending_write(move write, cs.reader.owner, cs.reader.cache.pin, guard)
-    }
+    close_commit_if_pending(cs, move pending)
     if plan is .Store && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
         cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_full.insert(link, program.clone())
@@ -973,6 +1034,7 @@ priv fn verify_closed_test_batch(links: Map<blood_core.Product, LinkInputs>, ind
 
 /// Close a canonical `SelectedTestBatch` on this clean pinned session after verifying every
 /// member, cone, case plan, and unit row against `batch.source`'s validated cohort `LinkInputs`.
+/// Reuses and, when writable and past `live_fence`, updates `close-cache` unless bypassed.
 pub fn QuerySession.closed_test_batch(mut cs: QuerySession, batch: SelectedTestBatch) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     if cs.released is .Some(_) { fail QueryFault.Unavailable }
     live_fence(cs)?
@@ -997,9 +1059,17 @@ pub fn QuerySession.closed_test_batch(mut cs: QuerySession, batch: SelectedTestB
             return cached
         }
     }
-    let got = try close_link_inputs(mut cs.reader, link, batch.link)
-    let program = unwrap_session_read(mut cs, move got)?
+    let plan: CloseCachePlan = if bypass {
+        .Bypass
+    } else {
+        .Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable }
+    }
+    let got = try close_link_inputs_cached(
+        mut cs.reader, link, batch.link, plan, cs.index_kind, cs.result.replayed_from,
+    )
+    let (program, pending) = unwrap_session_read(mut cs, move got)?
     live_fence(cs)?
+    close_commit_if_pending(cs, move pending)
     if batch_key is .Some(bk) && program.units.len() <= CLOSE_MEMO_MAX_UNITS && cs.closed_batch.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_batch.insert((link, bk), program.clone())
     }

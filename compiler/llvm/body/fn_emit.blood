@@ -147,10 +147,6 @@ pub struct FnEmitter {
     /// The body of a `@c_fn("sym", signal_safe: true)`: every trap is the bare `@llvm.trap()`
     /// ([[trap_ir]]), never the runtime's `@__blood_trap_*` diagnostic and unwind.
     signal_safe: bool = false
-
-    /// The names a failed assert's cold exit takes, one counter shared by every cold block
-    /// in the function so their value prints cannot clash.
-    prints: u64 = 0
     /// Explicit blame symbol and check-global prefix supplied from `UnitInput` (empty in whole-module mode).
     blame_sym: str = ""
     chk_prefix: str = ""
@@ -194,15 +190,39 @@ pub struct FnEmitter {
     atom_orders: AtomOrderCache = AtomOrderCache {}
     /// Loop-hoisted static-buffer keys detached from `.rodata` for the block being emitted.
     cow_active: Vec<CowBufKey> = Vec.new()
+    /// Whether the shared 24-byte `%buf_cow_tmp` entry alloca has been pushed since the last
+    /// [[take_entry_allocas]].
+    priv has_buf_cow_tmp: bool = false
+    /// Parallel to `glue`: per-type `TypeGlueOp` flags of ownership operations referenced so far.
+    priv glue_ops: Vec<std.Flags8<TypeGlueOp>> = Vec.new()
     /// Lazily populated type-to-index map for `glue` (assumes append-only; shrink triggers rebuild, in-place overwrite unsupported).
     priv glue_index: GlueInternIndex = GlueInternIndex {}
     /// Scoped `!alias.scope` / `!noalias` metadata suffix active for the current validated
     /// triangular-loop element load or store; empty for all other instructions.
     pub active_alias_md: str = ""
-    /// Active stackless suspend call descriptor during continuation-split lowering (`None` otherwise).
-    pub cont_call: Option<ContActiveCall> = Option<ContActiveCall>.None
     priv clmul_override: ClmulOverride = .Auto
     priv clmul_twin_callees: Vec<u32> = []
+    /// Resolved ancestor register for each zero-offset H6 `DestField` (moved from
+    /// [[FrameHomes.cell_roots]]; `std.u32.MAX` or empty otherwise).
+    priv cell_roots: buf<u32> = std.buf.new()
+    /// Bound LLVM pointers for zero-offset H5 `InlinePlace` registers, recorded at their def
+    /// ahead of their sole same-block use (empty until populated).
+    priv inline_cells: Map<u32, str> = Map.new<u32, str>()
+    /// Raw niche-word SSA operands emitted for multi-unit niche tag reads in the current BIR block;
+    /// cleared at each block start in `function.blood`. Assumes one BIR block is a single
+    /// straight-line dominance region; reset this list if mid-block re-entry is ever reintroduced.
+    priv block_niche_tags: Vec<BlockNicheTag> = Vec.new()
+    /// Per-function cache of [[enum_glue_mix]] summaries keyed by enum `def`, keeping repeated
+    /// inline drop/retain guards on large enums O(1) after the first site.
+    priv enum_glue_mix: Map<u32, EnumGlueMix> = Map.new<u32, EnumGlueMix>()
+}
+
+/// Raw integer SSA operand backing an in-block `ExtractEnumTag` or `ReadRecTag` of a multi-unit
+/// niche enum, letting [[try_push_niche_switch]] switch directly on the niche word.
+priv struct BlockNicheTag {
+    priv reg: u32
+    priv enum_hash: u32
+    priv raw: str
 }
 
 @derive(Copy)
@@ -632,7 +652,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
         if own || by_ref { p = p + 1 }
     }
     if abi.ret is RetAbi.Coerced {
-        let rsa: SizeAlign = type_size_align(m, mut memo.abi, f.return_type)
+        let rsa: TypeLayout = type_size_align(m, mut memo.abi, f.return_type)
         if rsa.size < 16 || rsa.align < 8 {
             fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "return buffer")?
             out.push("  %retbuf = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
@@ -645,6 +665,8 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
         fn_check_type_layout(m, mut memo.abi, mut checked_tys, id, "register $i")?
         if uses_reg_cell(m, mut memo.abi, id) {
             let rl = layout_or_gap(m, mut memo.abi, id, "register $i")?
+            // Static entry-block homes resolve directly through `static_home_ptr` with no GEP.
+            if static_home_ptr(homes.regs.view_of(), slots.view_of(), i.to_u32()) is .Some { continue }
             match homes.regs[i] {
                 RegHome.ScratchAlloca => {
                     let (ty, align): (str, u64) = reg_alloca_ty_align(m, mut memo, id)
@@ -653,21 +675,13 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                     out.push("  %areg_"); out.push_u64(i); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
                 }
                 RegHome.Dead | RegHome.BorrowPlace { .. } | RegHome.InlinePlace | RegHome.DestBuf { .. } => ()
-                RegHome.DestSret => {
-                    out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr %__sret, i64 0"); push_inst_end(mut out, fe)
-                }
+                RegHome.DestSret => fail BodyGap { reason: "register $i is homed at sret, which has no storage pointer" }
                 RegHome.BorrowedPtr { slot } => match slots[slot.to_u64()] {
-                    SlotStorage.Ptr { name } => {
-                        out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
-                    }
                     SlotStorage.IndirectPtr { .. } => ()
                     .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
                     _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
                 }
                 RegHome.DestPlace { slot, .. } => match slots[slot.to_u64()] {
-                    SlotStorage.Ptr { name } => {
-                        out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
-                    }
                     .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
                     _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
                 }
@@ -698,12 +712,20 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
             let deferred = reg_state.get(cur) == 3u8 || homes.regs[cur] is RegHome.DestBuf { .. }
             while chain.len() > 0 {
                 let i = chain.pop() ?? break
+                let RegHome.DestField { parent, gep_slot, byte_offset, .. } = homes.regs[i] else { continue }
+                let is_zero = dest_field_is_zero(gep_slot, byte_offset)
+                let want_root = if is_zero { cell_root_reg(homes.cell_roots, parent) } else { i.to_u32() }
+                if cell_root_reg(homes.cell_roots, i.to_u32()) != want_root {
+                    fail BodyGap { reason: "DestField register $i has mismatched resolved cell root" }
+                }
                 if deferred {
                     reg_state.set(i, 3u8)
                     continue
                 }
-                let RegHome.DestField { parent, gep_slot, byte_offset, .. } = homes.regs[i] else { continue }
-                push_dest_field_gep(mut out, fe, m, mut memo, i.to_u32(), parent, gep_slot, byte_offset, f.reg_types[parent.to_u64()])
+                if !is_zero {
+                    let parent_ptr = reg_cell_in(homes.regs.view_of(), homes.cell_roots, slots.view_of(), parent)
+                    push_dest_field_gep(mut out, fe, m, mut memo, i.to_u32(), parent_ptr, gep_slot, byte_offset, f.reg_types[parent.to_u64()])
+                }
                 reg_state.set(i, 2u8)
             }
         }
@@ -748,14 +770,16 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
     slots
 }
 
-/// Binds `%areg_<reg>` to its H6 `DestField` offset inside `%areg_<parent>`.
-pub fn push_dest_field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, reg: u32, parent: u32, gep_slot: Option<u32>, byte_offset: u64, parent_ty: u32) {
+/// Binds `%areg_<reg>` to a non-zero H6 `DestField` offset inside `parent_ptr`; zero-offset
+/// fields resolve directly to their ancestor through [[cell_root_reg]].
+priv fn push_dest_field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, reg: u32, parent_ptr: str, gep_slot: Option<u32>, byte_offset: u64, parent_ty: u32) {
+    if dest_field_is_zero(gep_slot, byte_offset) { return }
     match gep_slot {
         Option.Some(gs) => {
-            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds "); push_mem_ty(mut out, m, mut memo, parent_ty); out.push(", ptr %areg_"); out.push_u64(parent.to_u64()); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width)); out.push(" 0, i32 "); out.push_u64(gs.to_u64()); push_inst_end(mut out, fe)
+            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds "); push_mem_ty(mut out, m, mut memo, parent_ty); out.push(", ptr "); out.push(parent_ptr); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width)); out.push(" 0, i32 "); out.push_u64(gs.to_u64()); push_inst_end(mut out, fe)
         }
         Option.None => {
-            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds i8, ptr %areg_"); out.push_u64(parent.to_u64()); out.push(", i64 "); out.push_u64(byte_offset); push_inst_end(mut out, fe)
+            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds i8, ptr "); out.push(parent_ptr); out.push(", i64 "); out.push_u64(byte_offset); push_inst_end(mut out, fe)
         }
     }
 }
@@ -821,7 +845,7 @@ priv fn push_moved_slice_len_assume(mut out: str, fe: FnEmitter, m: BirModule, m
 pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, f: BirFunction, abi: FnAbi, slots: Vec<SlotStorage>) {
     for i in 0..f.params.len() {
         let p: BirParam = f.params[i]
-        let sa: SizeAlign = type_size_align(m, mut memo, p.ty)
+        let sa: TypeLayout = type_size_align(m, mut memo, p.ty)
         match slots[p.slot.to_u64()] {
             SlotStorage.SsaSlice { ptr, len } => if abi.params[i] is ParamAbi.Scalar {
                 let an = static_arg_name(i)

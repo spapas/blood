@@ -9,7 +9,7 @@ pub enum Mode { Check, Infer }
 @derive(std.Eq, Copy)
 pub enum ProofSite {
     IndexBounds, SliceRange, WordBounds, LaneBounds, BufPop, BufCopy, BufGrow,
-    AddNoWrap, SubNoWrap, MulNoWrap, DivByZero, ShiftRange,
+    AddNoWrap, SubNoWrap, MulNoWrap, DivByZero, ShiftRange, NonEmptyBuf,
 }
 
 @derive(Copy)
@@ -74,6 +74,7 @@ pub struct BirCfg {
     priv read_clean_tys: Vec<u32> = [],
     priv slot_field_local: Vec<bool> = [],
     priv slot_elem_cand: Vec<ElemCand> = [],
+    priv non_empty_vec_defs: Set<u32> = Set.new(),
 }
 
 /// Capability token: an owned `UnitInput` whose body and every attached leaf passed the full
@@ -110,6 +111,7 @@ priv fn apply_infer_edits(
     rollback: InferRollback,
 ) -> (BirCfg, Vec<(u64, u64, compiler.BirInst)>) fails { BirFault } {
     let cfg = build_bir_cfg_structural(m, f, mut om, false, true)?
+    vb_prepare_non_empty_vec(m, f, mut om.abi, mut cfg)
     let saved: Vec<(u64, u64, compiler.BirInst)> = []
     if cfg.flags.has_infer_sites {
         cfg.read_clean_tys = if cfg.flags.has_field_alias_hazard { [] } else { vb_compute_read_clean_tys(m, f, om.abi) }
@@ -168,7 +170,7 @@ priv fn vb_own_memo_with_abi(m: compiler.BirModule, move abi: compiler.AbiMemo) 
 /// Skips retaining rollback snapshots because `f` is discarded on `BirFault`.
 pub fn infer_and_verify_unit(m: compiler.BirModule, move f: compiler.BirFunction) -> compiler.BirFunction fails { BirFault } {
     vb_module_types_ok(m, false)?
-    let om = own_memo(m)
+    let om = OwnMemo { has_entry: false, ..own_memo(m) }
     let baked_consts = VbBakedConsts.Unbuilt
     infer_and_verify_unit_with(m, mut om, mut baked_consts, mut f, .Discard)?
     f
@@ -181,7 +183,7 @@ pub fn infer_and_verify_unit(m: compiler.BirModule, move f: compiler.BirFunction
 /// `Unit`/`Bool`/`Scalar` appended to `m.types`, and `abi.types` empty or sized to `m.types.len()`).
 pub fn infer_and_verify_unit_with_abi(m: compiler.BirModule, move abi: compiler.AbiMemo, move f: compiler.BirFunction) -> compiler.BirFunction fails { BirFault } {
     vb_module_types_ok(m, false)?
-    let om = vb_own_memo_with_abi(m, move abi)
+    let om = OwnMemo { has_entry: false, ..vb_own_memo_with_abi(m, move abi) }
     let baked_consts = VbBakedConsts.Unbuilt
     infer_and_verify_unit_with(m, mut om, mut baked_consts, mut f, .Discard)?
     f
@@ -192,6 +194,7 @@ pub fn infer_and_verify_unit_with_abi(m: compiler.BirModule, move abi: compiler.
 /// build passes `types_verified` and the body never rescans the tables. `baked_consts` caches the
 /// module's baked scalar constant index lazily across bodies and cold subset replays.
 priv fn check_unit_post_cfg(m: compiler.BirModule, f: compiler.BirFunction, mut cfg: BirCfg, mut om: OwnMemo, mut baked_consts: VbBakedConsts) fails { BirFault } {
+    vb_prepare_non_empty_vec(m, f, mut om.abi, mut cfg)
     if cfg.flags.has_proof_sites {
         cfg.read_clean_tys = if cfg.flags.has_field_alias_hazard { [] } else { vb_compute_read_clean_tys(m, f, om.abi) }
         cfg.slot_field_local = vb_compute_slot_field_local_with(m, f, mut om, cfg.read_clean_tys)
@@ -210,8 +213,10 @@ priv fn check_unit_post_cfg(m: compiler.BirModule, f: compiler.BirFunction, mut 
     }
 }
 
-priv fn check_unit_types_checked(m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo, mut baked_consts: VbBakedConsts, mut seen_cbs: Vec<VbSeenCb>) fails { BirFault } {
-    let cfg = build_bir_cfg_structural_cbs(m, f, mut om, true, true, mut seen_cbs)?
+priv fn check_unit_types_checked(m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo,
+    mut baked_consts: VbBakedConsts, mut seen_cbs: Vec<VbSeenCb>,
+    call_headers: CallHeaders = .Optional) fails { BirFault } {
+    let cfg = build_bir_cfg_structural_cbs(m, f, mut om, true, true, mut seen_cbs, call_headers)?
     check_unit_post_cfg(m, f, mut cfg, mut om, mut baked_consts)?
 }
 
@@ -233,7 +238,7 @@ priv fn vb_fn_header_stub(f: compiler.BirFunction) -> compiler.BirFunction {
         budget: Option.None, overflow: Option.None,
         params: f.params.clone(), return_type: f.return_type,
         slots: [], reg_types: [], blocks: [], uses_arena: false,
-        fails: f.fails.clone(), wired: [], needs: [], call_caps: [],
+        fails: f.fails.clone(), wired: [], needs: [], call_caps: [], fork_role: f.fork_role,
     }
 }
 
@@ -246,6 +251,18 @@ priv fn check_header_types(stub: compiler.BirFunction, n_tys: u64, leaf: Option<
         if p.ty.to_u64() >= n_tys { fail BirFault.header(.ParamType, leaf) }
     }
     if stub.return_type.to_u64() >= n_tys { fail BirFault.header(.ReturnType, leaf) }
+    if !fork_role_bounds_ok(stub, n_tys) { fail BirFault.header(.ForkProtocol, leaf) }
+}
+
+priv fn fork_collect_rt_targets(m: compiler.BirModule, mut out: Set<u32>) {
+    for rt in m.runtime {
+        if compiler.ForkHelper.from_symbol(rt.name) is .Some { let _ = out.insert(rt.def) }
+    }
+}
+
+priv fn fork_role_bounds_ok(f: compiler.BirFunction, n_tys: u64) -> bool {
+    if f.fork_role.payload_ty() is .Some(pty) { return pty.to_u64() < n_tys }
+    match f.fork_role { .JobOnce { param } => param.to_u64() < f.params.len(), _ => true }
 }
 
 /// Require an attached leaf sharing a `def` with `callee` to match its core signature
@@ -259,6 +276,7 @@ priv fn check_leaf_matches_callee(m: compiler.BirModule, leaf: compiler.BirFunct
             .ParamCount | .ParamType => .ParamType
             .ParamConvention => .ParamKind
             .FailsDef | .BodyFailsOnly | .CalleeFailsOnly => .FailsShape
+            .ForkRole => .ForkProtocol
         }
         fail BirFault.header(rule, loc)
     }
@@ -276,6 +294,7 @@ priv fn vb_unit_cb_stubs(m: compiler.BirModule, f: compiler.BirFunction, leaves:
     let targets = Set.new<u32>()
     vb_collect_cb_targets(f, mut targets)
     for i in 0..leaves.len() { vb_collect_cb_targets(leaves[i].function, mut targets) }
+    fork_collect_rt_targets(m, mut targets)
     if targets.len() == 0 { return [] }
     let n_tys = m.types.len()
     let stubs: Vec<compiler.BirFunctionEntry> = []
@@ -308,6 +327,14 @@ priv fn vb_unit_cb_stubs(m: compiler.BirModule, f: compiler.BirFunction, leaves:
         }
     }
     stubs
+}
+
+/// Mount direct-unit callee, leaf, and fork-helper header stubs onto `m.functions` in place.
+pub fn populate_direct_stubs(
+    mut m: compiler.BirModule, f: compiler.BirFunction,
+    leaves: Vec<compiler.UnitLeaf>, callees: Vec<compiler.UnitCallee>,
+) fails { BirFault } {
+    m.functions = vb_unit_cb_stubs(m, f, leaves, callees)?
 }
 
 priv fn check_direct_body(mut m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo, mut baked_consts: VbBakedConsts, mut cb_stubs: Vec<compiler.BirFunctionEntry>, mut seen_cbs: Vec<VbSeenCb>) fails { BirFault } {
@@ -348,6 +375,7 @@ pub fn check_direct_bodies(mut m: compiler.BirModule, f: compiler.BirFunction, l
     let has_stubs = cb_stubs.len() > 0u64
     if has_stubs { m.functions = std.mem.take(mut cb_stubs) }
     let om = own_memo(m)
+    om.has_entry = false
     if has_stubs { cb_stubs = std.mem.take(mut m.functions) }
     let baked_consts = VbBakedConsts.Unbuilt
     let seen_cbs: Vec<VbSeenCb> = []
@@ -404,6 +432,7 @@ pub struct VerifiedModule {
     priv memo: OwnMemo
     priv baked_consts: VbBakedConsts
     priv seen_cbs: Vec<VbSeenCb>
+    priv call_headers: CallHeaders
 }
 
 /// Validate `m`'s `types`, `structs`, `enums`, and `refs` tables once and bind `m` immutably to a
@@ -411,8 +440,25 @@ pub struct VerifiedModule {
 /// [[VerifiedModule.check_unit]] calls without cloning or hashing `m`. Fails with
 /// `VerifyRule.DefRange` when the tables are not well-formed.
 pub fn VerifiedModule.new(m: compiler.BirModule) -> VerifiedModule fails { BirFault } {
+    vb_open_module(m, .Required, true, false)?
+}
+
+priv fn vb_open_module(
+    m: compiler.BirModule, call_headers: CallHeaders, has_entry: bool, single_unit_own: bool,
+) -> VerifiedModule fails { BirFault } {
     vb_module_types_ok(m, true)?
-    VerifiedModule { m, memo: own_memo(m), baked_consts: VbBakedConsts.Unbuilt, seen_cbs: [] }
+    let memo = OwnMemo { has_entry, single_unit_own, ..own_memo(m) }
+    VerifiedModule { m, memo, baked_consts: .Unbuilt, seen_cbs: [], call_headers }
+}
+
+/// Bind a direct-unit module with header stubs already mounted via [[populate_direct_stubs]].
+pub fn VerifiedModule.new_direct(m: compiler.BirModule) -> VerifiedModule fails { BirFault } {
+    vb_open_module(m, .Required, false, true)?
+}
+
+/// Bind a pre-pack module with optional callee headers and no real entry point.
+pub fn VerifiedModule.new_prepack(m: compiler.BirModule) -> VerifiedModule fails { BirFault } {
+    vb_open_module(m, .Optional, false, false)?
 }
 
 /// Return whether every `BirTypeNode.Simd` in the bound module has a valid width (`1..=64`).
@@ -455,7 +501,9 @@ pub fn VerifiedModule.set_has_entry(mut vm: VerifiedModule, has_entry: bool) {
 pub fn VerifiedModule.check_unit(mut vm: VerifiedModule, f: compiler.BirFunction) fails { BirFault } {
     let prev_cbs = vm.seen_cbs.len()
     errdefer vm.seen_cbs.truncate(prev_cbs)
-    check_unit_types_checked(vm.m, f, mut vm.memo, mut vm.baked_consts, mut vm.seen_cbs)?
+    check_unit_types_checked(
+        vm.m, f, mut vm.memo, mut vm.baked_consts, mut vm.seen_cbs, vm.call_headers,
+    )?
 }
 
 /// Run `Mode.Infer` promotion on `f` in place against this already-validated module, reusing its

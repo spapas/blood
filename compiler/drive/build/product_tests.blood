@@ -1189,7 +1189,7 @@ fn bp_run_inv(db: str, root: str, format: blood.diag.RenderFormat, frozen: bool,
     blood.dev_x64.enable_test_host_override()
     let lib = QueryStd {}
     let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
-    let inv = CliInvocation { db: db.clone(), branch: "main", format, frozen, cmd: cmd.clone() }
+    let inv = CliInvocation { db: db.clone(), branch: "main", format, read_only_store: frozen, cmd: cmd.clone() }
     let prof = blood.drive_core.RunProfile.off()
     qv2_run(inv, root, mut lib, id, mut prof)?
 }
@@ -1440,7 +1440,10 @@ test "second-chance multi-slot build pins refined CanonInstKey.defs and apple_ob
         // Verify the old closure itself rejects the S1 -> S2 delta on ObjcSvc (independent of the
         // cache-base gate), proving `CanonInstKey.defs` -> `ObjcSvc` is recorded in `closure.defs`.
         let store_dir = "${k2_cache_dir(db)}/build/cursor"
-        let delta_res = build_product_delta_disjoint(store_dir, r2.owner, r1_0.evaluated.snapshot.id(), c1_0.defs.clone())
+        let delta_res = build_product_delta_disjoint(
+            store_dir, r2.owner, r1_0.evaluated.snapshot.id(), c1_0.defs,
+            blood.store_v2.StdBacking.empty(),
+        )
         assert delta_res is .Err(_)
 
         // Rebuild slot 1 at S2: must miss and match slot 2's fresh binary (not serve stale out1).
@@ -1552,21 +1555,42 @@ test "build_product_spec caches FFI symbols by content and gates on frozen and V
     provide { std.os.Libc } {
         let saved_env = bp_quiet()
         defer { bp_restore(saved_env) }
-        let stage = blood.digest("blood.test.bp-stage", "stage-1")
+        let image1 = blood.digest("blood.test.bp-image", "image-1")
+        let image2 = blood.digest("blood.test.bp-image", "image-2")
+        let id1 = blood.emit.BinaryIdentity.from_hash(image1, "")?
+        let id2 = blood.emit.BinaryIdentity {
+            image: image2,
+            stages: id1.stages,
+            emitter: id1.emitter.clone(),
+            query: id1.query,
+        }
+        let id_zero = blood.emit.BinaryIdentity {
+            image: blood.zero_hash(),
+            stages: id1.stages,
+            emitter: id1.emitter.clone(),
+            query: id1.query,
+        }
+        let emit_digest = blood.drive_core.StageId.digest(id1.stages.emit)
+        assert !image1.eq(emit_digest)
         let cmd = Command.Build { entry: "app.main", out: "out/app", dev: false }
         let inv = CliInvocation { db: "store", branch: "main", format: .Compact, cmd }
-        assert build_embedded_emit_stage() is .None
-        assert build_symbols_cache(inv, .None) is .None
-        assert build_symbols_cache(CliInvocation { frozen: true, ..inv.clone() }, .Some(stage)) is .None
-        assert build_symbols_cache(CliInvocation { db: "", ..inv.clone() }, .Some(stage)) is .None
+        assert build_symbols_cache(inv, id1, .Cold) is .None
+        assert build_symbols_cache(inv, id_zero, .Incremental) is .None
+        assert build_symbols_cache(CliInvocation { read_only_store: true, ..inv.clone() }, id1, .Incremental) is .None
+        assert build_symbols_cache(CliInvocation { db: "", ..inv.clone() }, id1, .Incremental) is .None
         blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
-        assert build_symbols_cache(inv, .Some(stage)) is .None
+        assert build_symbols_cache(inv, id1, .Incremental) is .None
         blood.drive_core.host_setenv("BLOOD_VERIFY", "dirty")
-        assert build_symbols_cache(inv, .Some(stage)) is .None
+        assert build_symbols_cache(inv, id1, .Incremental) is .None
         blood.drive_core.host_setenv("BLOOD_VERIFY", "")
-        let cache = build_symbols_cache(inv, .Some(stage))
+        let cache = build_symbols_cache(inv, id1, .Incremental)
         assert match cache {
-            .Some((cdir, cstage)) => cdir == "store/ffi-symbols" && cstage.eq(stage)
+            .Some((cdir, cimage)) => cdir == "store/ffi-symbols" && cimage.eq(image1)
+            .None => false
+        }
+        let cache2 = build_symbols_cache(inv, id2, .Incremental)
+        assert match cache2 {
+            .Some((cdir, cimage)) => cdir == "store/ffi-symbols" && cimage.eq(image2)
             .None => false
         }
 
@@ -1583,8 +1607,8 @@ test "build_product_spec caches FFI symbols by content and gates on frozen and V
         let host = blood.drive_core.host_target_triple()
         let spec1 = build_product_spec(mut d, "repo", stub.clone(), host, .Executable, cache) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected spec1")
         assert spec1.inputs.libs == ["demo"]
-        let key_bytes = blood.codec.pack((stage, src_ok.clone()))
-        let key_hex = blood.digest("b2.ffi.symbols.split.v1", key_bytes.view_of()).hex()
+        let key_bytes = blood.codec.pack((image1, src_ok.clone()))
+        let key_hex = blood.digest("blood.ffi.symbols.split.v2", key_bytes.view_of()).hex()
         let cached_raw = blood.drive_core.disk_read(mut d, "store/ffi-symbols/$key_hex")?
         let (cached_syms, cached_exports) = blood.codec.unpack_bytes<(Vec<str>, Vec<str>)>(
             cached_raw.view_of(),
@@ -1593,11 +1617,21 @@ test "build_product_spec caches FFI symbols by content and gates on frozen and V
         let spec2 = build_product_spec(mut d, "repo", stub.clone(), host, .Executable, cache) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected spec2")
         assert spec2.inputs.libs == ["demo"]
 
+        // A rebuilt compiler with a new image digest misses even when stages.emit is unchanged.
+        let stale: (Vec<str>, Vec<str>) = (["c_no"], [])
+        blood.drive_core.disk_replace(mut d, "store/ffi-symbols/$key_hex", blood.codec.pack(stale))?
+        let emit_key_bytes = blood.codec.pack((emit_digest, src_ok.clone()))
+        let emit_key_hex = blood.digest("blood.ffi.symbols.split.v2", emit_key_bytes.view_of()).hex()
+        blood.drive_core.disk_replace(mut d, "store/ffi-symbols/$emit_key_hex", blood.codec.pack(stale))?
+        assert build_product_spec(mut d, "repo", stub, host, .Executable, cache) is .None
+        let spec3 = build_product_spec(mut d, "repo", stub, host, .Executable, cache2) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected spec3")
+        assert spec3.inputs.libs == ["demo"]
+
         // A same-length edit introducing an ungranted symbol must miss the content-keyed cache.
         let src_bad = "namespace app;\nshareable extern service C { fn c_no() -> u64 = \"c_no\"; }\nfn main() { () }\n"
         assert src_bad.len() == src_ok.len()
         blood.drive_core.disk_replace(mut d, "repo/src/main.blood", std.bytes.of_str(src_bad))?
-        assert build_product_spec(mut d, "repo", stub, host, .Executable, cache) is .None
+        assert build_product_spec(mut d, "repo", stub, host, .Executable, cache2) is .None
     }
 }
 
@@ -1946,9 +1980,9 @@ test "a direct --dev build installs a build_product receipt, misses on provider 
 
         // Tampering with the cached provider .so invalidates the output receipt, and rebuilding repairs it.
         std.sys.Fs.write(so_comp.clone(), std.bytes.of_str("tampered-so"))?
-        assert !blood.emit.verify_output_artifact(out.clone(), rec.installed.output.clone(), mut disk)
+        assert blood.emit.verify_output_artifact(out.clone(), rec.installed.output.clone(), mut disk) is .Miss
         assert bp_build(db1.clone(), root.clone(), cmd.clone())? == 0
-        assert blood.emit.verify_output_artifact(out.clone(), rec.installed.output.clone(), mut disk)
+        assert blood.emit.verify_output_artifact(out.clone(), rec.installed.output.clone(), mut disk) is .Hit
         assert bp_exit(out.clone())? == 7
 
         // Widening the private provider directory causes `check_private_dir` to reject it.
@@ -3191,6 +3225,46 @@ test "build_product_dsym and build_product_verify_installed stamp and guard Appl
     }
 }
 
+test "build --dev --symbols forwards dsymutil failure warning" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-dsym-warn")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let saved_env = bp_save_env(["PATH", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved_env) }
+        let spy_bin = "$dir/bin"
+        let spy = "$spy_bin/dsymutil"
+        bp_write(spy, "#!/bin/sh\necho 'fake dsym fail' >&2\nexit 17\n")?
+        bp_chmod(spy, 0o755)?
+        let prev_path = blood.drive_core.env_text("PATH")
+        let next_path = if prev_path == "" { spy_bin } else { "$spy_bin:$prev_path" }
+        blood.drive_core.host_setenv("PATH", next_path)
+        let root = "$dir/app"
+        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
+        bp_write("$root/main.blood", "namespace app;\nfn main() -> u8 { 7 }\n")?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        for (i, cold) in [(0u64, false), (1u64, true)] {
+            if cold { blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1") }
+            else { bp_unsetenv("BLOOD_QUERY_V2_COLD") }
+            let cmd = Command.Build {
+                entry: "app.main", out: "$dir/out-$i/app", dev: true, symbols: true,
+            }
+            let inv = CliInvocation { db: "$dir/db-$i", branch: "main", format: .Compact, cmd }
+            let lib = QueryStd {}
+            let prof = blood.drive_core.RunProfile.off()
+            let warnings: Vec<str> = []
+            let obs: Option<ObservedBuildCc> = .None
+            let res = qv2_run_with_warnings(
+                inv, root, mut lib, id, mut prof, Qv2RunOpts {}, mut warnings, mut obs,
+            )?
+            assert res.code == 0u8 && warnings.len() == 1u64
+            assert warnings[0].contains("dsymutil exited 17: fake dsym fail") && !warnings[0].ends_with("\n")
+        }
+    }
+}
+
 test "build --symbols hits build_product cache on repeat and misses across --symbols toggles" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         if blood.drive_core.host_target().is_windows() { return }
@@ -3511,7 +3585,7 @@ fn bp_capture_run(db: str, root: str, format: blood.diag.RenderFormat, frozen: b
 }
 
 test "build_product persists and replays pgo_report on first- and second-chance hits" {
-    assert BUILD_PRODUCT_TAG == "blood.drive.artifact.v15"
+    assert BUILD_PRODUCT_TAG == "blood.drive.artifact.v17"
     let empty = BuildProduct {}
     build_product_pgo_report(mut empty, "warning: pgo: x\n")
     assert empty.installed is .None
@@ -3622,7 +3696,8 @@ test "build_product persists and replays pgo_report on first- and second-chance 
         let hit_fb = {
             let saved_fb = bp_capture_stderr_begin(err_fb_path.clone())?
             defer { bp_capture_stderr_end(saved_fb) }
-            build_product_hit(mut p_check, mut disk, inv_json, root.clone(), owner)
+            let id_fb = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+            build_product_hit(mut p_check, mut disk, inv_json, root, owner, id_fb)
         }
         assert hit_fb is .None
         let err_fb_raw = std.sys.Fs.read(err_fb_path)?
@@ -3675,6 +3750,7 @@ priv fn bp_sample_dev_row(id: blood.link.UnitId, lo: u64, move nm: blood_core.De
         signature: zh
         process: false
         counted: false
+        step_impure: false
     }
 }
 

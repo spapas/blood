@@ -63,6 +63,10 @@ pub struct CountResult { pub consumed: u64, pub rows: u64, pub line: u64 }
 /// Zero-allocation field and record consumer monomorphized into [[Cursor.scan_row]] and [[scan_all]].
 /// When `unescape` returns `true`, `Quoting.Escaped` fields arrive in `field` already collapsed
 /// (`""` -> `"`) from a hoisted scratch slice; span-only sinks return `false` for zero unescape work.
+/// `unescape` is sampled once at entry to each scan, [[fold_all]], [[StreamReader.drain_sink]],
+/// feed (including [[StreamReader.feed_projected]]), or finish call; toggling it in `on_field`,
+/// `on_row`, or [[PlainSink]] / [[QuotedSink]] callbacks takes effect on the next call, not
+/// mid-pass.
 pub trait FieldSink {
     fn unescape(s: Self) -> bool
     fn on_field(mut s: Self, field: [u8], opts: Options, span: FieldSpan)
@@ -106,7 +110,7 @@ impl FieldSink for Vec<FieldSpan> {
 /// copy per field), and only a field carrying `""` is rewritten, straight from the parse buffer
 /// into this record's tail. Bounds pairs are plain stores into a fixed-length table.
 pub struct OwnedRecord {
-    priv buf: std.bytes.Bytes
+    priv buf: Vec<u8>
     priv offs: Vec<u64>
     priv raw_len: u64
     priv total: u64
@@ -120,7 +124,7 @@ pub struct OwnedRecord {
 /// An empty record; the first [[for_each_record]] or [[Cursor.next_record]] sizes it to the row.
 pub fn OwnedRecord.new() -> OwnedRecord {
     OwnedRecord {
-        buf: std.bytes.Bytes.new(), offs: Vec.new<u64>(), raw_len: 0, total: 0, nfields: 0,
+        buf: Vec.new<u8>(), offs: Vec.new<u64>(), raw_len: 0, total: 0, nfields: 0,
         clean: false, clean_delim: 0u8, clean_quote: 0u8, spans: Vec.new<FieldSpan>(),
     }
 }
@@ -128,7 +132,7 @@ pub fn OwnedRecord.new() -> OwnedRecord {
 /// An empty record with room for one record of roughly `bytes` field bytes.
 pub fn OwnedRecord.with_capacity(bytes: u64) -> OwnedRecord {
     let r = OwnedRecord.new()
-    r.buf.resize(if bytes > 64u64 { bytes + 64u64 } else { 128u64 }, 0u8)
+    r.buf.resize_u8(if bytes > 64u64 { bytes + 64u64 } else { 128u64 }, 0u8)
     r.offs = Vec.filled(128u64, 0u64)
     r
 }
@@ -170,7 +174,7 @@ pub fn OwnedRecord.clear(mut r: OwnedRecord) {
 priv fn record_buf_grow(mut r: OwnedRecord, want: u64) {
     let next = if r.buf.len() == 0 { 256 } else { r.buf.len() * 2 }
     if next < want { next = want }
-    r.buf.resize(next, 0u8)
+    r.buf.resize_u8(next, 0u8)
 }
 
 @cold
@@ -187,11 +191,11 @@ priv fn record_reserve(mut r: OwnedRecord, fields: u64) {
 
 @cold
 @overflow(wrap)
-priv fn record_fill_escaped(mut buf: std.bytes.Bytes, raw: [u8], qch: u8, tail: u64) -> (u64, u64, u64) {
+priv fn record_fill_escaped(mut buf: Vec<u8>, raw: [u8], qch: u8, tail: u64) -> (u64, u64, u64) {
     let t_want = tail + raw.len + 64
     if buf.len() < t_want {
         let next = if buf.len() * 2 > t_want { buf.len() * 2 } else { t_want }
-        buf.resize(next, 0u8)
+        buf.resize_u8(next, 0u8)
     }
     let dst = buf.slice_mut(tail, buf.len())
     let w = unescape_to_slice(raw, qch, mut dst)
@@ -367,6 +371,7 @@ priv fn cursor_try_plain_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options
 /// growable unescape scratch buffer with zero per-field heap allocations.
 @overflow(wrap)
 pub fn Cursor.scan_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, mut sink: S) -> Option<Row> fails { Error } {
+    let unesc = unescape_mode(sink)
     let at = c.at
     if at >= data.len { return .None }
     if data[at] != o.quote && cursor_try_plain_row(mut c, data, o, o.track_lines, mut sink) is .Some(row) { return .Some(row) }
@@ -392,7 +397,7 @@ pub fn Cursor.scan_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, mut 
         line
     }
     let plan = ScanPlan { start_at: at, start_line, origin, base_offset: 0, blk: b, blk_valid: b_valid }
-    let res = scan_direct(data, mut sink, mut plan, o, mut c.ubuf, OneRow {})?
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut c.ubuf, OneRow {})?
     if line != 0 {
         c.anchor = origin
     }
@@ -476,6 +481,7 @@ priv fn scan_plain<S: FieldSink, L: LinePolicy, C: CrMode>(data: [u8], o: Option
 /// Scan every record of `data` into `sink` using linear 64-byte block streaming and reusable
 /// growable unescape scratch.
 pub fn scan_all<S: FieldSink>(data: [u8], o: Options, mut sink: S) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
     if data.len == 0 { return ScanStats { rows: 0, fields: 0, line: if o.track_lines { 1 } else { 0 } } }
     let pk = plain_all_kind(data, o)
     if pk == 1u8 {
@@ -488,7 +494,7 @@ pub fn scan_all<S: FieldSink>(data: [u8], o: Options, mut sink: S) -> ScanStats 
     }
     let plan = scan_plan(1, 0)
     let ubuf = unesc_buf_new()
-    let res = scan_direct(data, mut sink, mut plan, o, mut ubuf, AllRows {})?
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut ubuf, AllRows {})?
     ScanStats { rows: res.rows, fields: res.fields, line: res.line }
 }
 
@@ -754,7 +760,7 @@ priv fn next_batch_plain(data: [u8], opts: Options, mut plan: ScanPlan, mut batc
 
 priv fn next_batch(data: [u8], opts: Options, mut plan: ScanPlan, mut batch: BatchSink, mut ubuf: UnescBuf) -> PrefixResult fails { Error } {
     batch_sink_reset(mut batch)
-    let res = scan_direct(data, mut batch, mut plan, opts, mut ubuf, RowBatch {})?
+    let res = scan_direct(data, mut batch, mut plan, opts, unescape_mode(batch), mut ubuf, RowBatch {})?
     plan.start_at = res.consumed
     plan.start_line = res.line
     res

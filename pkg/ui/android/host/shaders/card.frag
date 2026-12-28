@@ -8,9 +8,13 @@ layout(push_constant) uniform Pose {
     vec2 stretch;
     vec2 uv_scale;
     float scale;
-    float _pad;
+    float fade_top;
     vec4 clip;
     vec4 clip_radii;
+    float alpha;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 } pose;
 layout(set = 0, binding = 0) uniform sampler2D card;
 layout(location = 0) in vec2 uv;
@@ -76,10 +80,19 @@ float clip_coverage(vec4 c, vec4 cr, vec2 pt, float aa) {
 }
 
 void main() {
-    float cov = 1.0;
+    float cov = (pose.alpha > 0.0) ? min(pose.alpha, 1.0) : 0.0;
+    if (cov <= 0.0005) {
+        discard;
+    }
     if (!all(equal(pose.clip, vec4(0.0)))) {
         float aa = 0.5 / max(pose.scale, 1.0);
-        cov = clip_coverage(pose.clip, pose.clip_radii, v_pt, aa);
+        cov *= clip_coverage(pose.clip, pose.clip_radii, v_pt, aa);
+        if (cov <= 0.0005) {
+            discard;
+        }
+    }
+    if (pose.fade_top > 1e-3) {
+        cov *= clamp((uv.y * pose.rect.w) / pose.fade_top, 0.0, 1.0);
         if (cov <= 0.0005) {
             discard;
         }
@@ -89,6 +102,9 @@ void main() {
         vec2 src = vec2(stretch_coord(uv.x, pose.stretch.x), stretch_coord(uv.y, pose.stretch.y));
         vec2 max_uv = max(pose.uv_scale - 0.5 / vec2(textureSize(card, 0)), vec2(0.0));
         suv = clamp(src * pose.uv_scale, vec2(0.0), max_uv);
+    } else if (pose.uv_scale.x != 1.0 || pose.uv_scale.y != 1.0) {
+        vec2 max_uv = max(pose.uv_scale - 0.5 / vec2(textureSize(card, 0)), vec2(0.0));
+        suv = clamp(uv * pose.uv_scale, vec2(0.0), max_uv);
     }
     // Sampling the attachment's own format filters premultiplied RGBA
     // in the same space the main pass uses for blending.

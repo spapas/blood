@@ -18,7 +18,7 @@ fn kv_app(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 fn kv_inv(dir: str, req: TestRequest, frozen: bool) -> CliInvocation {
-    CliInvocation { db: "$dir/db", branch: "main", frozen, format: .Compact, cmd: .Test { req: req.clone() } }
+    CliInvocation { db: "$dir/db", branch: "main", read_only_store: frozen, format: .Compact, cmd: .Test { req: req.clone() } }
 }
 
 fn kv_run(mut disk: blood.drive_core.Disk, dir: str, root: str, req: TestRequest, frozen: bool) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
@@ -200,6 +200,17 @@ test "K2 run replay: an unchanged request answers without a query, and an edit o
         let warm = kv_remembered(mut disk, dir, root, req)?
         assert warm.ok && warm.replayed && warm.passed == 3 && warm.executed == 0 && warm.cached == 3
         assert warm.head == first.head && warm.scope == first.scope
+        let warm_row = std.json.decode<K2ReceiptRow>(k2_render(warm, .Json).text)?
+        assert first.choices.len() == 3 && warm_row.choices.len() == 3
+        for i in 0..3 { assert first.choices[i].path == "src/suite_tests.blood" && warm_row.choices[i].path == "src/suite_tests.blood" }
+        // Partial replay rejects a recalled choice whose source path changed (e.g. file rename with unchanged DefId/head).
+        let renamed = K2Receipt { choices: [K2Choice { path: "src/renamed_tests.blood", ..c.clone() } for c in first.choices], ..first.clone() }
+        let rec_map = Map.new<str, K2Choice>()
+        rec_map.insert(first.choices[0].id.clone(), K2Choice { cached: true, ..first.choices[0].clone() })
+        let owed_ids = Set.new<str>()
+        for i in 1..3 { let _ = owed_ids.insert(first.choices[i].id.clone()) }
+        let partial = K2PartialReplay { total: 3u64, head: first.head.clone(), evaluated: first.evaluated.clone(), target: first.target.clone(), compiler_hash: first.compiler_hash.clone(), recalled: rec_map, owed: owed_ids, natives: [] }
+        assert !k2_apply_partial_replay(partial, mut renamed)
         // Another request is another record.
         let named = kv_remembered(mut disk, dir, root, TestRequest { targets: ["src/add.blood"] })?
         assert named.ok && !named.replayed && named.picked == 2 && named.cached == 2
@@ -642,8 +653,9 @@ test "K2 verdicts: bare clang resolves executable PATH entries, skips CWD and fa
         let ctx2 = k2_verdict_context_with(id, lib_hash, target, policy, true, true)
         assert ctx2 is .Some(_) && ctx2 != ctx1
 
-        // When `cc` cannot be resolved/digested (`k2_verdict_context is .None`), both per-test
-        // verdicts and whole-run replay fail closed (neither replaying nor recording under `.None`).
+        // When `cc` cannot be resolved/digested (`k2_verdict_context is .None`), whole-run replay
+        // and native/non-pure per-test verdicts fail closed, while toolchain-free pure VM tests
+        // with empty native link inputs still hit and record under `pure_context`.
         kf_seed_std(dir)?
         let app_root = kv_app(dir)?
         let disk = blood.drive_core.system_disk()
@@ -656,14 +668,33 @@ test "K2 verdicts: bare clang resolves executable PATH entries, skips CWD and fa
         blood.drive_core.host_set_knob("CC", "$dir/missing_cc$exe_ext")
         assert k2_verdict_context_with(id, lib_hash, target, policy, true, true) is .None
         let miss0 = kv_remembered(mut disk, dir, app_root, req)?
-        assert miss0.ok && !miss0.replayed && miss0.executed == 3 && miss0.cached == 0
-        let miss1 = kv_remembered(mut disk, dir, app_root, req)?
-        assert miss1.ok && !miss1.replayed && miss1.executed == 3 && miss1.cached == 0
+        assert miss0.ok && !miss0.replayed && miss0.executed == 0 && miss0.cached == 3
+        let fresh_db = "$dir/db_missing_cc"
+        let fresh0 = kv_remembered_db(mut disk, dir, fresh_db, app_root, req)?
+        assert fresh0.ok && !fresh0.replayed && fresh0.executed == 3 && fresh0.cached == 0
+        let fresh1 = kv_remembered_db(mut disk, dir, fresh_db, app_root, req)?
+        assert fresh1.ok && !fresh1.replayed && fresh1.executed == 0 && fresh1.cached == 3
+        assert !(std.sys.Fs.exists("$fresh_db/$K2_RUN_LEAF") ?? true)
 
         blood.drive_core.host_set_knob("CC", "clang")
         blood.drive_core.host_setenv("PATH", "$dir/noexec_bin")
         let miss_noexec = kv_remembered(mut disk, dir, app_root, req)?
-        assert miss_noexec.ok && !miss_noexec.replayed && miss_noexec.executed == 3 && miss_noexec.cached == 0
+        assert miss_noexec.ok && !miss_noexec.replayed && miss_noexec.executed == 0 && miss_noexec.cached == 3
+        let h_nocc = kp_host()?
+        h_nocc.verdicts = k2_verdicts_for(kv_inv(dir, req, false), req, id, lib_hash, target, policy, true)
+        assert h_nocc.verdicts is .On(s) && s.context is .None
+        let mem = blood.drive_core.mem_files()
+        let nm = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+        let tid = blood_core.DefId { hi: 9, lo: 77 }
+        for (tier, eng) in [
+            (blood.query.TestTier.Pure, blood.runner.TestEngine.Native),
+            (blood.query.TestTier.TargetPure, blood.runner.TestEngine.Vm),
+            (blood.query.TestTier.Sandboxed, blood.runner.TestEngine.Vm),
+        ] {
+            let st = kv_selected(tid, "app.np", target, tier, eng)
+            let pr = k2_verdict_probe(mut mem, mut h_nocc, mut nm, tid, st, "src/np_tests.blood")
+            assert pr.key is .None && pr.hit is .None
+        }
     }
 }
 
@@ -694,7 +725,7 @@ test "K2 verdicts: -isystem flags, toolchain env knobs, PATH reorder and K2Verdi
         //    suffixes do not, while reordering compilers on PATH does.
         let knobs: Vec<str> = [
             "SDKROOT", "INCLUDE", "LIBRARY_PATH", "TOOLCHAINS", "COMPILER_PATH",
-            "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH", "CC", "CFLAGS", "LDFLAGS",
+            "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH",
             "CLANG_NO_DEFAULT_CONFIG",
         ]
         let saved_names = knobs.clone()
@@ -718,8 +749,8 @@ test "K2 verdicts: -isystem flags, toolchain env knobs, PATH reorder and K2Verdi
         std.os.mkdir_all("$dir/bin_b")?
         std.os.mkdir_all("$dir/bin_empty")?
         let lld_exe = if std.os.target() is .Windows { "ld.lld.exe" } else { "ld.lld" }
-        let q_lld_a = mtb_sh_quote("$dir/bin_a/$lld_exe")
-        let q_lld_b = mtb_sh_quote("$dir/bin_b/$lld_exe")
+        let q_lld_a = std.os.shell_quote("$dir/bin_a/$lld_exe")
+        let q_lld_b = std.os.shell_quote("$dir/bin_b/$lld_exe")
         std.sys.Fs.write("$dir/bin_a/$exe", std.bytes.of_str("#!/bin/sh\n# fake-clang-alpha\nprintf '%s\\n' $q_lld_a\n"))?
         std.sys.Fs.write("$dir/bin_b/$exe", std.bytes.of_str("#!/bin/sh\n# fake-clang-beta!\nprintf '%s\\n' $q_lld_b\n"))?
         std.sys.Fs.write("$dir/bin_a/$lld_exe", std.bytes.of_str("fake-lld-alpha\n"))?
@@ -1367,6 +1398,7 @@ test "k2 verdicts: ld_flags -L and -Wl,-rpath dirs invalidate fingerprints and f
             prev = after_rm
         }
         assert k2_native_fingerprint(K2NativeRow { ld_flags: ["-pthread", "-lm", "-lpthread", "-Wl,--as-needed"] }) is .Some(_)
+        assert k2_native_fingerprint(K2NativeRow { ld_flags: ["-l", "m", "-lc++"] }) is .Some(_)
 
         let bad: Vec<Vec<str>> = [
             ["-L"], ["-L", ""], ["-L", "-"], ["-L", "=/sysroot/lib"], ["-L", "-pthread"],
@@ -1378,9 +1410,58 @@ test "k2 verdicts: ld_flags -L and -Wl,-rpath dirs invalidate fingerprints and f
             ["-rpath", "$dir/rp_a"], ["-F$dir/lib_a"], ["--library-path=$dir/lib_a"],
             ["-Xlinker", "-L$dir/lib_a"], ["-Tfoo.ld"], ["@extra.rsp"],
             ["-l"], ["-l:libfoo.a"], ["-LIBPATH:$dir/lib_a"],
+            ["-l", ""], ["-l", "to_library"], ["-l", "optional=m"], ["-l", "a/b"], ["-l", "@rsp"],
+            ["-lto_library"], ["-load_hidden"], ["-lazy_library"], ["-lazy_framework"], ["-ld_classic"],
+            ["-library-path=$dir/lib_a"], ["-library-directory=$dir/lib_a"], ["-load-pass-plugin=x.so"], ["-libpath:$dir/lib_a"],
         ]
         for flags in bad {
             assert k2_native_fingerprint(K2NativeRow { ld_flags: flags.clone() }) is .None
+        }
+    }
+}
+
+test "verdicts: exact -Wl,/SUBSYSTEM:WINDOWS is admitted only on Windows" {
+    let flag = blood.drive_core.WINDOWS_GUI_SUBSYSTEM_FLAG
+    let gui_row = K2NativeRow { ld_flags: [flag.clone()] }
+    assert !k2_native_row_is_empty(gui_row)
+    let win_plan = k2_native_dirs_plan(gui_row, .Windows)?
+    assert win_plan.dirs.is_empty()
+    assert win_plan.lib_dirs.is_empty()
+    assert win_plan.rpath_dirs.is_empty()
+    let src_row = K2NativeRow { c_sources: ["add.c"], ld_flags: [flag] }
+    let src_plan = k2_native_dirs_plan(src_row, .Windows)?
+    assert src_plan.dirs == ["."]
+    assert src_plan.lib_dirs.is_empty()
+    assert src_plan.rpath_dirs.is_empty()
+    assert (try k2_native_dirs_plan(gui_row, .Posix)).is_err()
+    for bad in [
+        "-Wl,/subsystem:windows",
+        "/SUBSYSTEM:WINDOWS",
+        "-Wl,/SUBSYSTEM:WINDOWS,10.0",
+        "-Wl,/SUBSYSTEM:WINDOWS,--gc-sections",
+        "-Wl,/SUBSYSTEM:WINDOWS,--plugin,x.so",
+        "-Wl,/SUBSYSTEM:CONSOLE",
+        "-Wl,-subsystem,windows",
+    ] {
+        let bad_row = K2NativeRow { ld_flags: [bad.clone()] }
+        assert (try k2_native_dirs_plan(bad_row, .Windows)).is_err()
+    }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let got = k2_native_fingerprint(gui_row)
+        if std.os.windows() {
+            let .Some(gui_fp) = got else {
+                assert false
+                return
+            }
+            assert gui_fp != blood.zero_hash()
+            let other = K2NativeRow { ld_flags: ["-pthread"] }
+            let .Some(other_fp) = k2_native_fingerprint(other) else {
+                assert false
+                return
+            }
+            assert gui_fp != other_fp
+        } else {
+            assert got is .None
         }
     }
 }
@@ -1538,7 +1619,24 @@ test "verdicts: -L delegates to link proof, rpath skips unrelated ELF subdirs, a
         }
         std.sys.Fs.write("$lib_dir/libhelper.a", std.bytes.of_str("!<thin>\n"))?
         assert native_proof_check(disk, db, host, raw, route, .Writable) is .Unprovable
-        assert native_proof_check(disk, db, host, K2NativeRow { native_objs: ["$dir/huge.a"] }, route, .Writable) is .Unprovable
+        // Zero-extend a valid compiled object so the oversized check isolates
+        // `EMIT_MAX_OBJ_BYTES` instead of failing header inspection at any size.
+        let h_bytes = std.sys.Fs.read("$dir/h.o")?
+        assert h_bytes.len() > 0u64 && h_bytes.len() < over_src
+        let padded_obj = "$dir/padded.o"
+        std.sys.Fs.write(padded_obj, h_bytes)?
+        {
+            let wfd = std.sys.Fs.open(padded_obj, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move wfd)
+            std.sys.Fs.truncate(wfd, over_src)?
+        }
+        assert native_proof_check(disk, db, host, K2NativeRow { native_objs: [padded_obj.clone()] }, route, .Writable) is .Ok { .. }
+        {
+            let wfd = std.sys.Fs.open(padded_obj, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move wfd)
+            std.sys.Fs.truncate(wfd, over_obj)?
+        }
+        assert native_proof_check(disk, db, host, K2NativeRow { native_objs: [padded_obj] }, route, .Writable) is .Unprovable
 
         // 6. Undeclared implicit POSIX system/driver libraries inside `-L` (including a literal
         // backslash directory) fail closed via `prove_native_inputs`.
@@ -1569,7 +1667,7 @@ fn kv_remembered_as(mut disk: blood.drive_core.Disk, db: str, root: str, req: Te
     let base = std.path.parent(db) ?? db
     let lib = kf_open_std(mut disk, base, id)?
     let prof = blood.drive_core.RunProfile.off()
-    let inv = CliInvocation { db: db.clone(), branch: "main", frozen, format: .Compact, cmd: .Test { req: req.clone() } }
+    let inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: frozen, format: .Compact, cmd: .Test { req: req.clone() } }
     k2_test_remembered_with_fs(mut disk, inv, req, root, root, mut lib, id, mut prof, false)?
 }
 
@@ -1589,8 +1687,24 @@ test "K2 list replay: --list and -k hit cached listing across non-default engine
         let req = TestRequest { list: true }
         let cold = kv_remembered(mut disk, dir, root, req)?
         assert cold.ok && cold.listing && cold.listed == 3 && cold.executed == 0 && !cold.replayed
+        assert cold.exec_checks == 0 && cold.exec_producers == 0
         let cold_compact = k2_render(cold, .Compact)
         let cold_json = k2_render(cold, .Json)
+        let cold_row = std.json.decode<K2ReceiptRow>(cold_json.text)?
+        assert cold_row.choices.len() == 3
+        for ch in cold_row.choices {
+            assert ch.path == "src/suite_tests.blood"
+            assert ch.cone == "" && ch.tier == "" && ch.engine == "" && ch.cases == 0 && ch.limit_ms == 0 && ch.first == 0
+            assert ch.widths.len() == 0 && !ch.process && !ch.tape && !ch.fibers && ch.observation is .None
+        }
+        assert !cold_compact.text.contains("unprepared") && cold_compact.text.contains("app.a1 (depth 0, Direct)\n")
+        let prepared = cold.clone()
+        prepared.choices[0].engine = .Some(.Vm)
+        assert !k2_list_storable(prepared)
+        for old_domain in ["b2.drive.k2-list.v1", "blood.drive.k2-list.v2"] {
+            let old_list = k2_pack_enveloped(old_domain, K2ListRecord { key: blood.zero_hash(), scope: .Local, head: "h", generation: 1u64, evaluated: "h", target: "t", compiler_hash: "c", requested_engine: k2_engine_code(.Vm), source: 0u8 }) ?? []
+            assert old_list.len() > 0 && k2_reach_open<K2ListRecord>(K2_LIST_DOMAIN, old_list.view_of()) is .None
+        }
 
         // Repeat `--list` hits `$db/k2-runs` with byte-identical Compact and JSON output.
         let warm = kv_remembered(mut disk, dir, root, req)?
@@ -1700,8 +1814,8 @@ test "K2 run and list replay: --frozen reads read-only, writes zero files, and r
             HostRefusal { text, .. } => text
             _ => "other"
         }
-        assert missing_err == FROZEN_MISSING_HEAD_MESSAGE && missing_err == "--frozen needs an accepted head; run `blood check` first"
-        let cold_test_inv = CliInvocation { db: missing_db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Test { req: TestRequest {} } }
+        assert missing_err == FROZEN_MISSING_HEAD_MESSAGE && missing_err == "--read-only-store needs an accepted head; run `blood check` first"
+        let cold_test_inv = CliInvocation { db: missing_db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: TestRequest {} } }
         let rej_compact = k2_render(k2_rejected(cold_test_inv.clone(), missing_err), .Compact)
         assert rej_compact.code == 2u8 && rej_compact.text.contains("refused request: $FROZEN_MISSING_HEAD_MESSAGE")
         let rej_json = k2_render(k2_rejected(cold_test_inv, missing_err), .Json)
@@ -2698,28 +2812,6 @@ priv layer KvMarkStore(): KvMarkGate {
 /// `write_at` / `truncate` calls for `k2_run_mark_lock` fallback tests.
 priv layer KvMarkFaultFs: std.sys.Fs needs { std.sys.Fs, KvMarkGate } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
-    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
-    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
-    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
-    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
-    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
-    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
-    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
-    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
-    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
-    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         match KvMarkGate.on_write_at() {
             KvMarkWriteMode.Pass => std.sys.Fs.write_at(fd, at, bytes)?
@@ -2731,23 +2823,7 @@ priv layer KvMarkFaultFs: std.sys.Fs needs { std.sys.Fs, KvMarkGate } {
         KvMarkGate.on_truncate(len)
         std.sys.Fs.truncate(fd, len)?
     }
-    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
-    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
-    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
-    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
-    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
-    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
-    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
-    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
-    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
-    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
-    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
-    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
-    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    ..
 }
 
 priv fn kv_run_mark_case(
@@ -2885,6 +2961,8 @@ test "K2 native rows: empty rows skip fingerprinting, recording, and replay walk
             target: "x86_64-unknown-linux-gnu", compiler_hash: "c", exclusions: [], omitted: 0u64
             choices: [choice], owed: [], natives: [K2NativeRow { print: blood.zero_hash() }]
         }
+        let old_run = k2_pack_enveloped("blood.drive.k2-run.v6", rec_ok.clone()) ?? []
+        assert old_run.len() > 0 && k2_reach_open<K2RunRecord>(K2_RUN_DOMAIN, old_run.view_of()) is .None
         let .Some(framed_ok) = k2_pack_enveloped(K2_RUN_DOMAIN, rec_ok.clone()) else { assert false; return }
         let _ = CheckoutFile { path: slot.clone(), limit: K2_RUN_LIMIT }.save(framed_ok)
         let probe = K2RunProbe { dir: "$dir/runs", slot: slot.clone(), key: .Some(rkey) }
@@ -3056,13 +3134,13 @@ test "K2 verdicts: k2_verdict_env_for distinguishes unset, empty, and non-empty 
     if std.os.target_os() == 2u8 { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let saved = bp_save_env([
-            "TZ", "SOURCE_DATE_EPOCH", "BLOOD_COMPTIME_OPT", "BLOOD_CPU",
+            "TZ", "SOURCE_DATE_EPOCH", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_CPU",
             "BLOOD_COLOR", "BLOOD_QUERY_CACHE_MB", "BLOOD_UNRELATED_VERDICT_PROBE",
             "BLOOD_CC", "PATH",
         ])
         defer { bp_restore_env(saved) }
         for k in [
-            "TZ", "SOURCE_DATE_EPOCH", "BLOOD_COMPTIME_OPT", "BLOOD_CPU",
+            "TZ", "SOURCE_DATE_EPOCH", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_CPU",
             "BLOOD_COLOR", "BLOOD_QUERY_CACHE_MB", "BLOOD_UNRELATED_VERDICT_PROBE",
         ] {
             bp_unsetenv(k)
@@ -3084,14 +3162,14 @@ test "K2 verdicts: k2_verdict_env_for distinguishes unset, empty, and non-empty 
         // Semantic BLOOD_* knobs still treat empty as unset, while non-empty values bind by scope.
         let before_native = k2_verdict_env_for(.Native)
         let before_pure = k2_verdict_env_for(.PureVm)
-        blood.drive_core.host_setenv("BLOOD_COMPTIME_OPT", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "")
         blood.drive_core.host_setenv("BLOOD_CPU", "")
         assert k2_verdict_env_for(.Native) == before_native
         assert k2_verdict_env_for(.PureVm) == before_pure
-        blood.drive_core.host_setenv("BLOOD_COMPTIME_OPT", "-O1")
-        assert kv_env_lookup(k2_verdict_env_for(.Native), "BLOOD_COMPTIME_OPT") == .Some("-O1")
-        assert kv_env_lookup(k2_verdict_env_for(.PureVm), "BLOOD_COMPTIME_OPT") == .Some("-O1")
-        bp_unsetenv("BLOOD_COMPTIME_OPT")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        assert kv_env_lookup(k2_verdict_env_for(.Native), "BLOOD_PKG_ALLOW_LOCAL") == .Some("1")
+        assert kv_env_lookup(k2_verdict_env_for(.PureVm), "BLOOD_PKG_ALLOW_LOCAL") == .Some("1")
+        bp_unsetenv("BLOOD_PKG_ALLOW_LOCAL")
         blood.drive_core.host_setenv("BLOOD_CPU", "generic")
         assert kv_env_lookup(k2_verdict_env_for(.Native), "BLOOD_CPU") == .Some("generic")
         assert kv_env_lookup(k2_verdict_env_for(.PureVm), "BLOOD_CPU") is .None
@@ -3136,7 +3214,7 @@ test "K2 verdicts: k2_verdict_env_for distinguishes unset, empty, and non-empty 
         assert k2_verdict_context_with(id.clone(), lib_hash, target.clone(), policy.clone(), false, false) != .Some(ctx_utc)
         assert k2_verdict_pure_context(id.clone(), lib_hash, policy.clone(), false) == pctx_base
         bp_unsetenv("BLOOD_CPU")
-        blood.drive_core.host_setenv("BLOOD_COMPTIME_OPT", "-O2")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
         assert k2_verdict_context_with(id.clone(), lib_hash, target, policy.clone(), false, false) != .Some(ctx_utc)
         assert k2_verdict_pure_context(id, lib_hash, policy, false) != pctx_base
     }
@@ -3820,6 +3898,7 @@ test "K2 verdicts: missing search dirs keep caching and skip reasons are recorde
             .Ok { .. } => { assert false; return }
         }
         assert bad_skip is .InvalidDirs
+        assert k2_native_skip_summary(bad_skip) == "invalid include or library search directories: c_flags: '-I' missing directory argument"
         assert k2_native_fingerprint(K2NativeRow { c_flags: ["-I"] }) is .None
         assert k2_native_fingerprint_outcome(K2NativeRow { ld_flags: ["-LIBPATH:$dir/missing"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
         assert k2_native_fingerprint_outcome(K2NativeRow { ld_flags: ["-Wl,-LibPath:$dir/missing"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
@@ -3932,6 +4011,41 @@ test "K2 verdicts: unsafe search prefixes fail closed and skip notes drop home p
             .Skip { .. } => { assert false; return }
         }
 
+        // 1b. InvalidDirs summaries report the offending field/flag, path, and reason (sanitized).
+        let detail_cases: Vec<(K2NativeRow, str)> = [
+            (K2NativeRow { include_dirs: ["=/sysroot/inc"] }, "include_dirs: sysroot-prefixed path '=/sysroot/inc'"),
+            (K2NativeRow { units: [blood.drive_core.NativeUnitGroup { include_dirs: ["@rsp"] }] }, "units.include_dirs: response-file path '@rsp'"),
+            (K2NativeRow { lib_dirs: ["$$ORIGIN/lib"] }, "lib_dirs: variable-prefixed path '$$ORIGIN/lib'"),
+            (K2NativeRow { c_sources: [""] }, "c_sources: no parent directory for ''"),
+            (K2NativeRow { c_flags: ["-I", ""] }, "-I: empty directory"),
+            (K2NativeRow { c_flags: ["-isystem-after", "/x"] }, "-isystem-after: flag-like path '-after'"),
+            (K2NativeRow { ld_flags: ["-L"] }, "ld_flags: '-L' missing directory argument"),
+            (K2NativeRow { ld_flags: ["-l"] }, "ld_flags: '-l' missing library name"),
+            (K2NativeRow { ld_flags: ["-l", ":libfoo.a"] }, "ld_flags: unsupported '-l' library ':libfoo.a'"),
+            (K2NativeRow { ld_flags: ["-LIBPATH:/x"] }, "ld_flags: unsupported flag '-LIBPATH:/x'"),
+            (K2NativeRow { ld_flags: ["-Wl,"] }, "ld_flags (-Wl,): empty flag"),
+            (K2NativeRow { ld_flags: ["-Wl,-rpath"] }, "ld_flags (-Wl,): '-rpath' missing directory argument"),
+            (K2NativeRow { ld_flags: ["-Wl,-rpath,$$ORIGIN/lib"] }, "ld_flags (-Wl,): -rpath: rpath '$$ORIGIN/lib' contains '$$'"),
+            (K2NativeRow { ld_flags: ["-Wl,-rpath=/a:/b"] }, "ld_flags (-Wl,): -rpath=: rpath '/a:/b' contains ':'"),
+            (K2NativeRow { ld_flags: ["-Wl,-L"] }, "ld_flags (-Wl,): '-L' missing directory argument"),
+            (K2NativeRow { ld_flags: ["-Wl,-LibPath:/x"] }, "ld_flags (-Wl,): unsupported option '-LibPath:/x'"),
+        ]
+        for (row, want) in detail_cases {
+            let .Skip { why } = k2_native_fingerprint_outcome(row, "", false, false, mut memo) else {
+                assert false
+                return
+            }
+            let got = k2_native_skip_summary(why)
+            assert got == "invalid include or library search directories: $want"
+            assert !got.contains("$$$$")
+        }
+        let .Skip { why: ctrl_why } = k2_native_fingerprint_outcome(K2NativeRow { ld_flags: ["-\x1b]0;x\x07\n"] }, "", false, false, mut memo) else {
+            assert false
+            return
+        }
+        let ctrl_text = k2_native_skip_summary(ctrl_why)
+        assert !ctrl_text.contains("\x1b") && !ctrl_text.contains("\x07") && !ctrl_text.contains("\n")
+
         // 2. Skip labels and notes drop internal home keys; raw keys still deduplicate separately.
         assert k2_native_skip_label("home:0:pkg/ui") == "pkg/ui"
         assert k2_native_skip_label("home:12:") == "."
@@ -4004,5 +4118,130 @@ test "k2_run_truncate_revocation treats EPERM like Denied and keeps EIO as Other
         }
         assert (std.sys.Fs.read(rev_path)?).len() == 0
         assert k2_run_revocation_state(runs_dir) is .Invalid
+    }
+}
+test "K2 verdicts: engine-bound cones stay on one engine and reject VM-to-native cutover replay" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "k2-verdict-engine-bound")?
+        defer { std.os.remove_all(dir) ?? () }
+        let store_dir = "$dir/verdicts"
+        let runs_dir = "$dir/runs"
+        let ctx = kv_hash("eb-ctx")
+        let pctx = kv_hash("eb-pctx")
+        let target = blood.drive_core.host_target_triple()
+        let h = kp_host()?
+        h.verdicts = k2_verdicts_open(store_dir.clone(), runs_dir.clone(), .ReadWrite, ctx, pctx)
+        let mem = blood.drive_core.mem_files()
+        let memo = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+        let cut_why = "VM wall-clock cutover (500 ms)"
+        let cut_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1u64, cutover: .Some(cut_why.clone()) }
+        let vm_obs = blood.runner.TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
+        let nat_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1u64 }
+
+        for (lo, tier) in [(1u64, blood.query.TestTier.TargetPure), (2u64, blood.query.TestTier.Sandboxed)] {
+            let id = blood_core.DefId { hi: 91u64, lo }
+            let name = "app.cap_$lo"
+            let t_plain = kv_selected(id, name, target, tier, .Vm)
+            let t_vm = kv_selected(id, name, target, tier, .Vm)
+            t_vm.abi.engine_bound = true
+            let t_nat = kv_selected(id, name, target, tier, .Native)
+            t_nat.abi.engine_bound = true
+            let plain_key = k2_verdict_key(ctx, pctx, id, t_plain, blood.zero_hash())
+            let vm_key = k2_verdict_key(ctx, pctx, id, t_vm, blood.zero_hash())
+            let nat_key = k2_verdict_key(ctx, pctx, id, t_nat, blood.zero_hash())
+            assert vm_key != plain_key && vm_key != nat_key
+
+            let c_vm = K2Choice { name: name.clone(), id: "91:$lo", depth: 0u32, reason: .Direct, recallable: true }
+            k2_fill_choice(mut c_vm, t_vm)
+            assert c_vm.engine_bound
+            let c_cut = K2Choice { observation: .Some(cut_obs.clone()), ..c_vm.clone() }
+            assert !k2_default_pass(c_cut, cut_obs) && !k2_choice_is_recallable(c_cut)
+            let reduced = k2_reduce(K2Receipt { choices: [c_cut.clone()] })
+            assert reduced.exit_code == 2u8 && reduced.passed == 0u64 && reduced.refusals.len() == 1u64
+            assert reduced.refusals[0].why == "wrong execution engine"
+            assert !k2_run_storable(K2Receipt { ok: true, picked: 1u64, choices: [c_cut.clone()] })
+
+            // Settling a simulated cutover never stores it and evicts any prior row at vm_key.
+            let (vm_shard, vm_path) = k2_verdict_path(store_dir, vm_key)
+            let vm_probe = K2VerdictProbe { shard: vm_shard.clone(), path: vm_path.clone(), key: .Some(vm_key) }
+            k2_verdict_settle(mut h, vm_probe, K2Choice { observation: .Some(vm_obs.clone()), ..c_vm })
+            assert k2_verdict_read(vm_path, vm_key) is .Some(_)
+            k2_verdict_settle(mut h, vm_probe, c_cut)
+            assert k2_verdict_read(vm_path, vm_key) is .None
+
+            // A planted cutover row at the exact key is rejected on probe without leaking `cut`.
+            let planted = K2VerdictRow { key: vm_key, name: name.clone(), engine: k2_engine_code(.Native), cutover: .Some(cut_why.clone()), ran: 1u64 }
+            let .Some(framed) = k2_pack_enveloped(K2_VERDICT_DOMAIN, planted) else { assert false; return }
+            std.sys.Fs.make_dir_all(vm_shard)?
+            assert CheckoutFile { path: vm_path, limit: K2_VERDICT_FILE_LIMIT }.save(framed).miss is .None
+            let probed_vm = k2_verdict_probe(mut mem, mut h, mut memo, id, t_vm, "src/t_tests.blood")
+            assert probed_vm.hit is .None && probed_vm.cut is .None
+
+            // A same-engine native pass caches and replays, including through whole-run replay.
+            let c_nat = K2Choice { name: name.clone(), id: "91:$lo", depth: 0u32, reason: .Direct, recallable: true }
+            k2_fill_choice(mut c_nat, t_nat)
+            c_nat.observation = .Some(nat_obs.clone())
+            let (nat_shard, nat_path) = k2_verdict_path(store_dir, nat_key)
+            k2_verdict_settle(mut h, K2VerdictProbe { shard: nat_shard, path: nat_path, key: .Some(nat_key) }, c_nat)
+            let probed_nat = k2_verdict_probe(mut mem, mut h, mut memo, id, t_nat, "src/t_tests.blood")
+            assert probed_nat.hit is .Some(o) && o.engine is .Native && o.cutover is .None
+
+            let slot = "$runs_dir/eb_$lo.slot"
+            let rkey = kv_hash("eb-run-$lo")
+            let rprobe = K2RunProbe { dir: runs_dir.clone(), slot: slot.clone(), key: .Some(rkey), revocation: .Some(.Valid(kv_hash("tok"))) }
+            let rec_in = k2_reduce(K2Receipt { scope: .Local, head: "h", generation: 1u64, evaluated: "h", target: target.clone(), compiler_hash: "c", choices: [c_nat] })
+            assert k2_run_storable(rec_in)
+            k2_run_keep(rprobe, rec_in)
+            let rmemo = K2NativeMemo {}
+            let .Complete(recalled) = k2_run_recall_at(mut mem, "$dir/rdb", false, rprobe, slot, .Some(rkey), [], false, mut rmemo) else { assert false; return }
+            assert recalled.choices.len() == 1u64 && recalled.choices[0].engine_bound && recalled.choices[0].cached
+
+            // Whole-run replay rejects a planted cutover choice when engine_bound is true.
+            let rc_plain = K2RunChoice {
+                index: 0u64, name: name.clone(), id: "91:$lo", depth: 0u32, reason: .Direct
+                cone: "", tier, engine: k2_engine_code(.Vm), limit_ms: 1000u64
+                first: 0u64, cases: 1u64, engine_bound: false, answered: k2_engine_code(.Native)
+                cutover: .Some(cut_why.clone()), ran: 1u64
+            }
+            assert k2_run_choice_decode(rc_plain) is .Some(_)
+            let rc_bad = K2RunChoice { engine_bound: true, ..rc_plain }
+            assert k2_run_choice_decode(rc_bad) is .None
+            let bad_rec = K2RunRecord {
+                key: rkey, scope: .Local, head: "h", generation: 1u64, evaluated: "h"
+                target: target.clone(), compiler_hash: "c", exclusions: [], omitted: 0u64
+                choices: [rc_bad], owed: [], natives: []
+            }
+            let .Some(bad_framed) = k2_pack_enveloped(K2_RUN_DOMAIN, bad_rec) else { assert false; return }
+            let _ = CheckoutFile { path: slot.clone(), limit: K2_RUN_LIMIT }.save(bad_framed)
+            assert k2_run_recall_at(mut mem, "$dir/rdb", false, rprobe, slot, .Some(rkey), [], false, mut rmemo) is .Miss
+        }
+
+        // End-to-end with BLOOD_TEST_VM=1: native std.Vec.cap returns 6 while the BIR VM intercepts
+        // the empty Vec<u32> and returns 0. Auto stays on native (and caches it); --engine vm fails.
+        let saved = bp_save_env(["BLOOD_TEST_VM", "BLOOD_DEV_STRICT", "BLOOD_NO_VERDICT_CACHE"])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_DEV_STRICT")
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        blood.drive_core.host_set_knob("TEST_VM", "1")
+        // `vm_lane_on()` stays false under allocator sanitizer runs (which force native).
+        if blood.runner.vm_lane_on() {
+            let vec_shim = "pub trait Discard {}\npub fn std.buf.new<T: ?Discard>() -> buf<T> = @intrinsic(\"buf_new\")\npub fn std.buf.len<T: ?Discard>(b: buf<T>) -> u64 = @intrinsic(\"buf_len\")\npub fn std.perf.steps() -> u64 = @intrinsic(\"steps\")\npub struct Vec<T> { pub items: buf<T> }\npub fn std.Vec.cap<T: ?Discard>(v: Vec<T>) -> u64 { if std.perf.steps() != 0u64 { return std.buf.len<T>(v.items) }; 6u64 }\nnamespace std.rt;\npub fn buf_flush() {}\npub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {}\npub fn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) { (0, 0, 0) }\n"
+            assert qv2_std_source(dir, "${KF_ASSERTS_SHIM}${vec_shim}")? == 0u8
+            let app = "$dir/cap_app"
+            std.os.mkdir_all("$app/src")?
+            std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"cap_app\", version: \"0.1.0\", src: \"src\" }\n"))?
+            std.sys.Fs.write("$app/src/cap_tests.blood", std.bytes.of_str("namespace cap_app;\ntest \"cap_diverges\" { let v = std.Vec<u32> { items: std.buf.new<u32>() }; assert std.Vec.cap<u32>(v) == 6u64 }\n"))?
+            let disk = blood.drive_core.system_disk()
+            let db = "$dir/cap_db"
+            let r1 = kv_remembered_db(mut disk, dir, db, app, TestRequest {})?
+            assert r1.ok && !r1.replayed && r1.executed == 1u64 && r1.cached == 0u64
+            assert r1.choices.len() == 1u64 && r1.choices[0].tier is .Some(.TargetPure)
+            assert r1.choices[0].engine is .Some(.Native) && r1.choices[0].engine_bound
+            let r2 = kv_remembered_db(mut disk, dir, db, app, TestRequest {})?
+            assert r2.ok && r2.replayed && r2.cached == 1u64 && r2.executed == 0u64
+            assert r2.choices[0].engine is .Some(.Native) && r2.choices[0].engine_bound
+            let r_vm = kv_remembered_db(mut disk, dir, db, app, TestRequest { engine: .Vm })?
+            assert !r_vm.ok && r_vm.failed == 1u64 && r_vm.choices[0].engine is .Some(.Vm)
+        }
     }
 }

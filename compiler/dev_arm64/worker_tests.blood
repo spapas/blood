@@ -6,6 +6,32 @@ priv fn send<T: bind.Pack>(fd: i32, data: T) needs { std.os.Libc } fails { blood
     send_packet_timed(fd, data, PRECOMMIT_SEND_MS)?
 }
 
+/// Create a close-on-exec pipe (shared across `dev_arm64` tests). Linux uses atomic
+/// `pipe2(O_CLOEXEC)`; Darwin holds `std.sys.WatchedSpawn` across `pipe()` and both `FD_CLOEXEC`
+/// calls so no concurrent spawn observes either end while still inheritable.
+priv fn open_cloexec_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { blood.dev.Fallback } {
+    if std.os.target_os() > 1u8 { fail blood.dev.Fallback { reason: "POSIX pipe required" } }
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if std.os.target_os() == 0u8 {
+        try { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?; () } catch {
+            std.os.Errno { code } => fail blood.dev.Fallback { reason: "pipe2(O_CLOEXEC) failed (errno $code)" }
+        }
+        return pair
+    }
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    try { let _ = std.sys.ProcSys.pipe(mut pair)?; () } catch {
+        std.os.Errno { code } => fail blood.dev.Fallback { reason: "pipe() failed (errno $code)" }
+    }
+    if (try std.sys.close_on_exec(pair.read)).is_err()
+        || (try std.sys.close_on_exec(pair.write)).is_err() {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail blood.dev.Fallback { reason: "fcntl(FD_CLOEXEC) on pipe failed" }
+    }
+    pair
+}
+
 priv fn unix_listen_fails(path: str) -> bool needs { std.os.Libc } {
     try {
         let fd: std.os.Fd = std.os.unix_listen(path, 1)?
@@ -899,7 +925,7 @@ test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep n
         let ok_script = "$root/ok.sh"
         let ok_body = std.bytes.of_str("#!/bin/sh\necho \"$$$$\" >&3\nexit 0\n")
         save_executable(ok_script, ok_body.view_of())?
-        let ok_pipe = blood.dev.open_cloexec_pipe()?
+        let ok_pipe = open_cloexec_pipe()?
         let ok_rfd = ok_pipe.read
         let ok_wfd = ok_pipe.write
         defer {
@@ -922,7 +948,7 @@ test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep n
         let fail_script = "$root/fail.sh"
         let fail_body = std.bytes.of_str("#!/bin/sh\nexit 3\n")
         save_executable(fail_script, fail_body.view_of())?
-        let fail_pipe = blood.dev.open_cloexec_pipe()?
+        let fail_pipe = open_cloexec_pipe()?
         defer { std.sys.close_raw(fail_pipe.read); std.sys.close_raw(fail_pipe.write) }
         assert (try spawn_worker_with_ino(fail_pipe.write, fail_script, root, "$root/s", false, 1000i32, .None)) is .Err(.Io(_))
 
@@ -969,26 +995,27 @@ test "open_runtime_lock_bounded times out on contention, acquires after release,
         defer { let _ = (try std.os.remove_all(base)).ok() }
         let root: std.os.DirFd = std.os.DirFd.open_dir(base)?
         defer std.os.DirFd.close_quiet(move root)
-        let first = open_runtime_lock_bounded(root, "held.lock", 1_000u64)?
-        defer std.os.close_quiet(move first)
-        let contended = try {
-            let lfd = open_runtime_lock_bounded(root, "held.lock", 40u64)?
-            std.os.close_quiet(move lfd)
-            false
-        } catch {
-            e => e is .Io(reason) && reason.contains("timed out"),
+        {
+            let first = open_runtime_lock_bounded(root, "held.lock", 1_000u64)?
+            defer blood.host.Lock.release(move first)
+            let contended = try {
+                let lfd = open_runtime_lock_bounded(root, "held.lock", 40u64)?
+                blood.host.Lock.release(move lfd)
+                false
+            } catch {
+                e => e is .Io(reason) && reason.contains("timed out"),
+            }
+            assert contended
         }
-        assert contended
-        std.sys.Fs.lock(first, .Unlock)?
         let fresh = open_runtime_lock_bounded(root, "held.lock", 1_000u64)?
-        std.os.close_quiet(move fresh)
+        blood.host.Lock.release(move fresh)
 
         let decoy = "$base/decoy"
         std.sys.Fs.write(decoy, [9u8])?
         std.os.symlinkat(decoy, root, "sym.lock")?
         let rejected = try {
             let lfd = open_runtime_lock_bounded(root, "sym.lock", 1_000u64)?
-            std.os.close_quiet(move lfd)
+            blood.host.Lock.release(move lfd)
             false
         } catch {
             e => e is .Io(_),
@@ -997,7 +1024,7 @@ test "open_runtime_lock_bounded times out on contention, acquires after release,
     }
 }
 
-test "open_runtime_lock_file rejects non-leaf names without creating files" {
+test "open_runtime_lock_bounded rejects non-leaf names without creating files" {
     if std.os.target_os() > 1 { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-lock-leaf")?
@@ -1017,8 +1044,8 @@ test "open_runtime_lock_file rejects non-leaf names without creating files" {
         ]
         for bad in move bad_names {
             let rejected = try {
-                let lock_fd = open_runtime_lock_file(root, bad, "runtime lock")?
-                std.os.close_quiet(move lock_fd)
+                let lock_fd = open_runtime_lock_bounded(root, bad, 0u64)?
+                blood.host.Lock.release(move lock_fd)
                 false
             } catch {
                 fault => fault is .Io(reason) && reason == "invalid runtime lock name",
@@ -1029,8 +1056,8 @@ test "open_runtime_lock_file rejects non-leaf names without creating files" {
         assert (try std.sys.Fs.read(absolute)).is_err()
         assert (try std.sys.Fs.read(inner)).is_err()
         assert (try std.sys.Fs.read("$nested/bad")).is_err()
-        let valid = open_runtime_lock_file(root, "ok.lock", "runtime lock")?
-        std.os.close_quiet(move valid)
+        let valid = open_runtime_lock_bounded(root, "ok.lock", 1_000u64)?
+        blood.host.Lock.release(move valid)
     }
 }
 
@@ -1185,13 +1212,13 @@ test "normalize_worker_rpath trims trailing slashes and stat_worker_exe follows 
 }
 
 priv fn assert_jobs_declined(
-    move res: Result<std.os.Fd, RunWorkerResult>,
+    move res: Result<blood.host.Lock, RunWorkerResult>,
     needle: str,
-) needs { std.os.Libc } {
+) needs { std.sys.Fs } {
     match move res {
         .Err(.Declined(why)) => assert why.contains(needle)
         .Err(_) => assert false
-        .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+        .Ok(lock) => { blood.host.Lock.release(move lock); assert false }
     }
 }
 
@@ -1250,16 +1277,20 @@ test "acquire_jobs_lock and stat_worker_dylib pin 0700 dirs and reject symlinks 
                 .Ok(fd) => move fd
                 .Err(_) => { assert false; return }
             }
-            defer release_jobs_lock(move held)
+            defer blood.host.Lock.release(move held)
             let lst = std.os.lstat(lock_path)?
             assert (std.sys.stat_mode(lst) & 0xf000u16) == 0x8000u16
             let perm = std.sys.stat_mode(lst).to_u32() & 0o777u32
             assert (perm & 0o177u32) == 0u32 && (perm & 0o600u32) != 0u32
-            std.os.fchmod(held.borrow().raw_fd(), 0o600u32)?
+            {
+                let mfd = std.os.open(lock_path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+                defer std.os.close_quiet(move mfd)
+                std.os.fchmod(mfd.borrow().raw_fd(), 0o600u32)?
+            }
             match acquire_jobs_lock(lock_path, 0u64) {
                 .Err(.Declined(why)) => assert why == "worker lock busy"
                 .Err(_) => assert false
-                .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+                .Ok(fd) => { blood.host.Lock.release(move fd); assert false }
             }
         }
 
@@ -1269,12 +1300,23 @@ test "acquire_jobs_lock and stat_worker_dylib pin 0700 dirs and reject symlinks 
             defer std.os.close_quiet(move lfd)
             std.os.fchmod(lfd.borrow().raw_fd(), 0o620u32)?
             assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "not a private worker lock")
+            if std.os.current_euid() is .Some(uid) && uid != 0u32 {
+                std.os.fchmod(lfd.borrow().raw_fd(), 0o400u32)?
+                assert_jobs_declined(acquire_jobs_lock(lock_path, 0u64), "worker lock:")
+            }
             std.os.fchmod(lfd.borrow().raw_fd(), 0o600u32)?
         }
 
         let sym_lock = "$cache/sym.jobs.lock"
         std.os.symlink(lock_path, sym_lock)?
         assert_jobs_declined(acquire_jobs_lock(sym_lock, 0u64), "open worker lock")
+
+        let sock_lock = "$cache/sock.jobs.lock"
+        {
+            let sfd: std.os.Fd = std.os.unix_listen(sock_lock, 1)?
+            defer std.os.close_quiet(move sfd)
+            assert_jobs_declined(acquire_jobs_lock(sock_lock, 0u64), "worker lock")
+        }
 
         let link_cache = "$base/link-cache"
         std.os.symlink(cache, link_cache)?

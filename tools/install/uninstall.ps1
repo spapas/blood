@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Per-user, zero-UAC Windows uninstaller for Blood.

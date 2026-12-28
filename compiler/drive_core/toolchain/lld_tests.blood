@@ -136,7 +136,8 @@ test "lld: fallback searches std_dirs, PATH, and kegs in priority order" {
         lldt_execs(d, ["std/ld.lld$ext"])?
         assert resolve_elf_lld_for_cc(q) == .Lld
         lldt_execs(d, ["path/ld.lld$ext"])?
-        assert resolve_elf_lld_for_cc(ElfLldQuery { path_env: "$sep$pd$sep", ..q.clone() }) == .Lld
+        let q_path = ElfLldQuery { path_env: "$sep$pd$sep", std_dirs: [], ..q.clone() }
+        assert resolve_elf_lld_for_cc(q_path) == .Lld
         lldt_execs(d, ["k23/ld.lld$ext"])?
         assert resolve_elf_lld_for_cc(q) == .At { path: k23.clone() }
         let qp = ElfLldQuery { path_env: pd, ..q.clone() }
@@ -1636,7 +1637,7 @@ test "lld: slashless POSIX COMPILER_PATH prefix hit fails closed without spawnin
         assert r_cross.lld == .Lld && r_cross.program is .None
         assert dlt_line_count(spawns)? == 0u64
         let probe = probe_elf_lld_toolchain(clang, LINUX_X64, .Lld, false)
-        assert probe.tc is .None
+        assert probe is .Missing
         assert dlt_line_count(spawns)? == 1u64
         let cwd_lld = lldt_p(d, "work/cross-ld.lld")
         assert !elf_cached_direct_lld_valid(clang, LINUX_X64, .Lld, cwd_lld, pathbin, .Posix)
@@ -2021,8 +2022,17 @@ test "lld: live .Absent proves default ELF linker via scrubbed clang -### and fa
         assert resolve_elf_lld_query(ElfLldQuery {
             compiler_path: .Some([cp2]), ..base_q.clone()
         }, .WithHostProbe).program == .Some(other_triple)
+        let dang_pfx = lldt_p(cp_pfx, "cross-")
+        std.os.symlink("missing", dang_pfx)?
+        host_setenv("LLDT_ABSENT_MODE", "cp_cross")
+        assert resolve_elf_lld_query(ElfLldQuery {
+            compiler_path: .Some([dang_pfx.clone()]), ..base_q.clone()
+        }, .WithHostProbe).program is .None
 
         host_setenv("LLDT_ABSENT_MODE", "ok")
+        assert resolve_elf_lld_query(ElfLldQuery {
+            compiler_path: .Some([dang_pfx]), ..base_q.clone()
+        }, .WithHostProbe).program is .None
         let r_unver = resolve_elf_lld_query(ElfLldQuery {
             std_dirs: [unver], ..base_q.clone()
         }, .WithHostProbe)
@@ -2135,5 +2145,102 @@ test "lld: default ELF linker probe accepts wrapper-injected flags before input"
         }, .WithHostProbe)
         assert r.lld == .Absent
         assert r.program == .Some(ld_path)
+    }
+}
+
+test "lld: posix_compiler_prefix_kind classifies prefixes and fails closed on opaque entries" {
+    provide { std.os.Libc } { assert posix_compiler_prefix_kind("")? == .FilePrefix }
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let override_saved = lldt_save_override_envs()
+        defer { lldt_restore_override_envs(override_saved) }
+        let cp_saved = lldt_save_cp()
+        defer { lldt_restore_cp(cp_saved) }
+        let (raw, d) = lldt_dir("lld-pfx-kind")?
+        defer { std.os.remove_all(raw) ?? () }
+
+        let b_dir = "$d/b_dir"
+        let b_lld = "$b_dir/ld.lld"
+        let no_sib_cc = "$d/no_sib/clang"
+        let sib_cc = "$d/llvm-21/bin/clang"
+        let sib_lld = "$d/llvm-21/bin/ld.lld"
+        let dang = "$d/dang"
+        let loop_p = "$d/loop"
+        let spawns = "$d/spawns"
+        let q_spawns = std.os.shell_quote(spawns)
+        lldt_execs(d, ["b_dir/ld.lld", "llvm-21/bin/clang", "llvm-21/bin/ld.lld", "dangld.lld"])?
+        lldt_files(d, ["file"])?
+        for sub in ["$d/no_sib", "$d/a\\b", "$d/locked/sub"] { std.os.mkdir_all(sub)? }
+        dlt_write_exec(no_sib_cc, "#!/bin/sh\necho x >> ${q_spawns}\nexit 0\n")?
+        lldt_links(d, [
+            ("sym_dir", "b_dir"), ("sym_file", "file"), ("dang", "missing"),
+            ("dang_notdir", "file/sub"), ("loop", "loop"),
+        ])?
+
+        for p in ["/", "///", b_dir.clone(), "$b_dir/", "$d/sym_dir", "$d/sym_dir/", "$d/a\\b"] {
+            assert posix_compiler_prefix_kind(p)? == .Dir
+        }
+        for p in ["$d/file", "$d/file/", "$d/file/sub", "$d/sym_file", "$d/absent"] {
+            assert posix_compiler_prefix_kind(p)? == .FilePrefix
+        }
+        for p in [dang.clone(), "$dang/", "$d/dang_notdir"] {
+            assert posix_compiler_prefix_kind(p)? == .DanglingSymlink
+        }
+        assert (try posix_compiler_prefix_kind(loop_p)) is .Err(e) && e.code == std.os.ELOOP
+        assert (try posix_compiler_prefix_kind("a\x00b")) is .Err(e) && e.code == std.os.EINVAL
+
+        let bad_cps: Vec<str> = [dang.clone(), "$dang/", loop_p.clone(), "$dang:$b_dir"]
+        let locked_fd = std.os.open("$d/locked", std.os.O_RDONLY, 0)?
+        defer {
+            let _ = (try std.os.fchmod(locked_fd.borrow().raw_fd(), 0o700)).ok()
+            std.os.close_quiet(move locked_fd)
+        }
+        std.os.fchmod(locked_fd.borrow().raw_fd(), 0o000)?
+        let probe_st = std.sys.zero_stat()
+        if std.os.lstat_code("$d/locked/sub", mut probe_st) == std.os.EACCES {
+            let denied = try posix_compiler_prefix_kind("$d/locked/sub")
+            assert denied is .Err(e) && e.code == std.os.EACCES
+            bad_cps.push("$d/locked/sub:$b_dir")
+        }
+
+        for cp in bad_cps {
+            host_setenv("COMPILER_PATH", cp)
+            for cached in ["${dang}ld.lld", b_lld.clone(), sib_lld.clone()] {
+                assert !elf_cached_direct_lld_valid(sib_cc, LINUX_X64, .Lld, cached, "", .Posix)
+            }
+        }
+        host_setenv("COMPILER_PATH", "$b_dir:$dang")
+        assert elf_cached_direct_lld_valid(sib_cc, LINUX_X64, .Lld, b_lld, "", .Posix)
+
+        let bad_dirs: Vec<Vec<str>> = [[dang.clone(), b_dir.clone()], [loop_p], ["$dang/"]]
+        for dirs in bad_dirs {
+            let r = resolve_elf_lld_query(ElfLldQuery {
+                cc_path: no_sib_cc.clone(), compiler_path: .Some(dirs.clone()), style: .Posix,
+            }, .WithProgram)
+            assert r.lld == .Absent
+            assert r.program is .None
+        }
+        let r_hit = resolve_elf_lld_query(ElfLldQuery {
+            cc_path: no_sib_cc.clone(), compiler_path: .Some([b_dir, dang.clone()]), style: .Posix,
+        }, .WithProgram)
+        assert r_hit.lld == .Lld
+        assert r_hit.program == .Some(b_lld)
+        let r_sib = resolve_elf_lld_query(ElfLldQuery {
+            cc_path: sib_cc, compiler_path: .Some([dang.clone()]), style: .Posix,
+        }, .WithProgram)
+        assert r_sib.lld == .At { path: sib_lld.clone() }
+        assert r_sib.program == .Some(sib_lld)
+
+        let q = ElfLldQuery {
+            cc_path: no_sib_cc, compiler_path: .Some([dang.clone()]), style: .Posix,
+        }
+        let res = ElfLldResolver {
+            cc_dir: "$d/no_sib", rejected: [], min_major: .None, pin_mode: .UnpinSibling,
+            search_dirs: [], compiler_path_dirs: [dang.clone()], path_dirs: [], std_dirs: [],
+            pathext_env: "", target_triple: LINUX_X64.triple(), style: .Posix,
+        }
+        assert default_elf_linker_lookup_name(res, "${dang}ld", "dangld") is .None
+        assert elf_proved_program(q, ld_flags_scan([]), res, .Lld, .WithHostProbe) is .None
+        assert std.os.lstat_code(spawns, mut probe_st) == std.os.ENOENT
     }
 }

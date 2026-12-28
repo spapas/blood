@@ -3,7 +3,6 @@
 namespace diff_fuzz
 
 priv const MAX_REPORT_TEXT: u64 = 4000
-priv const DAEMON_NOT_RUNNING: str = "daemon is not running"
 
 /// Required subset of `K2ObservationRow` (`compiler/drive/test_run/receipt.blood`); omitting field
 /// defaults makes `@derive(std.Json)` reject missing non-`Option` fields, in addition to
@@ -84,49 +83,6 @@ priv struct LintReportJson {
     priv findings: Vec<LintFindingJson> = []
 }
 
-@derive(std.Json, Copy)
-priv struct DaemonStatusJson {
-    priv ok: bool = false
-    priv pid: u32 = 0
-    priv requests: u64 = 0
-}
-
-@derive(Copy, Eq)
-priv struct DaemonSession {
-    priv pid: u32
-    priv requests: u64
-}
-
-@derive(Eq)
-priv struct DaemonTarget {
-    priv workspace: str
-    priv env: Vec<str>
-}
-
-priv struct DaemonStopTarget {
-    priv target: DaemonTarget
-    /// Resolved workspace store paths visible under the target's active cache root (including
-    /// sibling workspaces' stores, which is safe because `stop_all_daemons` stops every tracked
-    /// daemon). Used temporarily with `--db` after a store wipe until #5824 lands (see #3969).
-    priv stores: Vec<str> = []
-}
-
-priv enum DaemonStopOutcome {
-    Stopped
-    NotRunning
-    Failed(str)
-}
-
-priv struct DaemonStopReport {
-    priv stopped: u64 = 0
-    priv errors: Vec<str> = []
-}
-
-priv struct DaemonSessionEntry {
-    priv target: DaemonTarget
-    priv session: DaemonSession
-}
-
 @derive(Eq)
 priv enum ProcessExit {
     Exited(str)
@@ -171,8 +127,6 @@ priv struct StepComparison {
 
 priv struct WarmSession {
     priv dirs: SlotDirs
-    priv daemon_targets: Vec<DaemonStopTarget> = []
-    priv daemon_sessions: Vec<DaemonSessionEntry> = []
     priv seen_roots: Vec<EffectiveCacheRoots> = []
     priv previous_output_id: Option<std.sys.FileId> = .None
 }
@@ -184,12 +138,10 @@ priv struct AcceptedWarmStep {
 
 priv enum WarmStepOutcome {
     AblationNoTarget
-    AblationError(str)
     Ran {
         observation: Observation
         routing_issues: Vec<str>
         control_issues: Vec<str>
-        daemon_issue: Option<str>
     }
 }
 
@@ -1046,209 +998,6 @@ priv fn execute_step_with_env(
     observation
 }
 
-priv fn make_daemon_target(workspace: str, env: Vec<str>) -> DaemonTarget {
-    let sorted = env.clone()
-    sorted.sort()
-    DaemonTarget { workspace: workspace.clone(), env: sorted }
-}
-
-priv fn record_daemon_target(mut targets: Vec<DaemonStopTarget>, workspace: str, env: Vec<str>) -> u64 {
-    let candidate = make_daemon_target(workspace, env)
-    for index in 0..targets.len() {
-        if targets[index].target == candidate { return index }
-    }
-    let slot = targets.len()
-    targets.push(DaemonStopTarget { target: candidate })
-    slot
-}
-
-priv fn record_daemon_stores(
-    mut targets: Vec<DaemonStopTarget>,
-    slot: u64,
-    slot_root: str,
-    current_roots: EffectiveCacheRoots,
-    workspace: str,
-) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let roots: Vec<EffectiveCacheRoots> = [current_roots.clone()]
-    for store in workspace_store_roots(slot_root, roots.view_of(), workspace)? {
-        let resolved = std.sys.Fs.resolve(store)?
-        push_unique_path(mut targets[slot].stores, resolved)
-    }
-}
-
-priv fn find_daemon_session(sessions: [DaemonSessionEntry], target: DaemonTarget) -> Option<u64> {
-    for index in 0..sessions.len() {
-        if sessions[index].target == target { return .Some(index) }
-    }
-    .None
-}
-
-/// Whether ablating `layer` also stops running warm daemons to clear in-memory daemon state
-/// (exhaustive so new `CacheLayer` variants explicitly decide).
-priv fn cache_layer_resets_daemons(layer: CacheLayer) -> bool {
-    match layer {
-        .AllCaches => true
-        .WorkspaceStore | .HostObjects | .ObjectReceipts | .LocalObjects
-        | .LocalAndHostObjects | .FinishedProducts | .PlanSidecars | .QueryCache
-        | .SourcesStat | .TestVerdicts | .TestRuns | .TestVerdictsAndRuns
-        | .TestCache | .RunCache | .ToolchainCache | .ThinLto
-        | .QueryColdEnv | .DevFreshEnv => false
-    }
-}
-
-/// Checks `blood --json daemon status` as evidence that a `.Run` request reached the daemon.
-/// PID continuity is keyed by `(workspace, sorted env)`, while `requests` monotonicity is checked
-/// across every session sharing `status.pid` so distinct `env` vectors hitting the same daemon
-/// (without mirroring the compiler's env-digest filter) cannot skip the advance check. Note that
-/// `compiler/drive/daemon/server.blood` increments `requests` before executing a request, and
-/// `client.blood` can still fall back in-process on a non-`.Ran` reply.
-priv fn verify_daemon_step(
-    mut sessions: Vec<DaemonSessionEntry>,
-    config: IncrementalConfig,
-    workspace: str,
-    env: Vec<str>,
-    step: EditStep,
-    ablation: Option<CacheLayer>,
-) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
-    let ran = run_isolated_process(config.tools.compiler, ["--json", "daemon", "status"], workspace, env, 10)?
-    let exit_text = process_exit_label(ran.status)
-    if exit_text != "code(0)" {
-        let detail = truncate_text(first_line_trim("${ran.stdout}\n${ran.stderr}".trim()), 160)
-        return .Some("daemon status failed ($exit_text): $detail")
-    }
-    let payload = last_json_line(ran.stdout)
-    let .Ok(status) = (try std.json.decode<DaemonStatusJson>(payload)) else {
-        return .Some("daemon status returned invalid JSON: ${truncate_text(payload, 160)}")
-    }
-    if !status.ok || status.pid == 0 || status.requests == 0 {
-        return .Some("daemon did not record a received request (ok=${status.ok} pid=${status.pid} requests=${status.requests})")
-    }
-    let allow_restart = step.actions.contains(.WipeWorkspaceStore)
-        || ablation is .Some(.WorkspaceStore)
-        || ablation is .Some(.AllCaches)
-    let target = make_daemon_target(workspace, env)
-    let slot = find_daemon_session(sessions.view_of(), target)
-    if slot is .Some(index) {
-        let previous = sessions[index].session
-        if !allow_restart && status.pid != previous.pid {
-            return .Some("daemon session changed pid (${previous.pid} -> ${status.pid})")
-        }
-    }
-    let max_pid_requests: Option<u64> = .None
-    for entry in sessions {
-        if entry.session.pid == status.pid {
-            let prev = max_pid_requests ?? 0
-            if max_pid_requests is .None || entry.session.requests > prev {
-                max_pid_requests = .Some(entry.session.requests)
-            }
-        }
-    }
-    if max_pid_requests is .Some(prev) && status.requests <= prev {
-        return .Some("daemon request count did not advance ($prev -> ${status.requests}); request did not reach daemon")
-    }
-    for index in 0..sessions.len() {
-        if sessions[index].session.pid == status.pid {
-            sessions[index].session.requests = status.requests
-        }
-    }
-    let next_session = DaemonSession { pid: status.pid, requests: status.requests }
-    match slot {
-        .Some(index) => sessions[index].session = next_session
-        .None => sessions.push(DaemonSessionEntry { target, session: next_session })
-    }
-    .None
-}
-
-priv fn run_daemon_stop(
-    config: IncrementalConfig,
-    workdir: str,
-    target: DaemonTarget,
-    store: Option<str>,
-) -> DaemonStopOutcome needs { std.sys.Process } fails { std.sys.IoError } {
-    let args: Vec<str> = match store {
-        .Some(db) => {
-            // compat: expires: 2027-01-23 (#3969, #5824) remove with DaemonStopTarget.stores and record_daemon_stores once exec_daemon .Stop handles ENOENT stores and the pinned seed includes it
-            ["--json", "--db", db.clone(), "daemon", "stop"]
-        }
-        .None => ["--json", "daemon", "stop"]
-    }
-    let ran = run_isolated_process(config.tools.compiler, args, workdir, target.env, 10)?
-    let exit_text = process_exit_label(ran.status)
-    if exit_text == "code(0)" { return .Stopped }
-    let combined = "${ran.stdout}\n${ran.stderr}"
-    if combined.contains(DAEMON_NOT_RUNNING) { return .NotRunning }
-    let detail = truncate_text(first_line_trim(combined.trim()), 160)
-    let suffix = match store {
-        .Some(db) => " (db=$db)"
-        .None => ""
-    }
-    .Failed("daemon stop failed for ${target.workspace}$suffix ($exit_text): $detail")
-}
-
-priv fn mark_tried_daemon_store(mut tried: Vec<DaemonTarget>, store: str, env: Vec<str>) -> bool {
-    for seen in tried {
-        if seen.workspace == store && seen.env == env { return false }
-    }
-    tried.push(DaemonTarget { workspace: store.clone(), env: env.clone() })
-    true
-}
-
-/// Stops one recorded daemon target. When a workspace store was wiped, `blood daemon stop` without
-/// `--db` resolves the absent store to `daemon is not running` while the server stays alive (#5824),
-/// so retry once per `(store, env)` with each resolved pre-wipe store path in `entry.stores`.
-priv fn stop_daemon_target(
-    config: IncrementalConfig,
-    fallback_dir: str,
-    entry: DaemonStopTarget,
-    mut tried_stores: Vec<DaemonTarget>,
-) -> DaemonStopOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let workspace_exists = std.sys.Fs.exists(entry.target.workspace)?
-    let workdir = if workspace_exists { entry.target.workspace.clone() } else { fallback_dir.clone() }
-    if workspace_exists || entry.stores.len() == 0 {
-        match run_daemon_stop(config, workdir, entry.target, .None)? {
-            .Stopped => return .Stopped
-            .Failed(message) => return .Failed(message)
-            .NotRunning => ()
-        }
-    }
-    let stopped = false
-    let errors: Vec<str> = []
-    for store in entry.stores {
-        if !mark_tried_daemon_store(mut tried_stores, store, entry.target.env) { continue }
-        match run_daemon_stop(config, workdir, entry.target, .Some(store.clone()))? {
-            .Stopped => stopped = true
-            .NotRunning => ()
-            .Failed(message) => errors.push(message)
-        }
-    }
-    if errors.len() > 0 {
-        .Failed(std.text.join(errors, "; "))
-    } else if stopped {
-        .Stopped
-    } else {
-        .NotRunning
-    }
-}
-
-priv fn stop_all_daemons(mut targets: Vec<DaemonStopTarget>, config: IncrementalConfig, fallback_dir: str) -> DaemonStopReport needs { std.sys.Fs, std.sys.Process } {
-    let pending = std.mem.take(mut targets)
-    let tried_stores: Vec<DaemonTarget> = []
-    let report = DaemonStopReport {}
-    for entry in pending {
-        let outcome: DaemonStopOutcome = try {
-            stop_daemon_target(config, fallback_dir, entry, mut tried_stores)?
-        } catch {
-            std.sys.IoError { kind, path } => .Failed("daemon stop I/O error ($path: $kind)")
-        }
-        match outcome {
-            .Stopped => report.stopped += 1
-            .NotRunning => ()
-            .Failed(message) => report.errors.push(message)
-        }
-    }
-    report
-}
-
 priv fn join_with_cleanup(primary: str, cleanup: [str]) -> str {
     let out = primary.clone()
     for message in cleanup {
@@ -1721,7 +1470,7 @@ priv fn evaluate_warm_prefix_step(
     if issues.len() > 0 { .FixtureIssues(issues) } else { .Accepted }
 }
 
-/// Validates one replay prefix step against [[evaluate_warm_prefix_step]], daemon/routing checks,
+/// Validates one replay prefix step against [[evaluate_warm_prefix_step]], routing checks,
 /// warm-hit/verdict-cache controls, and (when provided) the original or control accepted warm step
 /// (including `ForbidCached` and `--strict-bytes` artifact-hash agreement via
 /// [[evaluate_step_mismatch]]). Step 0 must always pass fixture expectations and controls because
@@ -1734,15 +1483,11 @@ priv fn validate_replay_prefix_step(
     observed: Observation,
     routing_issues: [str],
     control_issues: [str],
-    daemon_issue: Option<str>,
     prior_observations: [Observation],
     expected: Option<AcceptedWarmStep>,
     byte_check: ByteCheckMode,
 ) -> Option<str> {
     let tag = "prefix step[$step_index:${step.label}]"
-    if daemon_issue is .Some(why) {
-        return .Some("$tag $why")
-    }
     if routing_issues.len() > 0 {
         return .Some("$tag ${routing_issues[0]}")
     }
@@ -1778,9 +1523,9 @@ priv fn validate_replay_prefix_step(
 }
 
 /// Single owner of the warm-step execution protocol (sleep, environment resolution, effective-root
-/// tracking, actions, workspace edit, optional cache-layer ablation, inactive-root snapshot, daemon
-/// registration/status check, subprocess execution, routing check, and warm-hit/cache controls),
-/// shared by live runs and shrink/bisect replays.
+/// tracking, actions, workspace edit, optional cache-layer ablation, inactive-root snapshot,
+/// subprocess execution, routing check, and warm-hit/cache controls), shared by live runs and
+/// shrink/bisect replays.
 priv fn run_warm_step(
     mut session: WarmSession,
     config: IncrementalConfig,
@@ -1797,17 +1542,8 @@ priv fn run_warm_step(
     apply_step_actions(step.actions.view_of(), session.dirs.root, session.seen_roots.view_of(), context)?
     apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
     if ablation is .Some(layer) {
-        let stopped_daemon = false
-        if cache_layer_resets_daemons(layer) {
-            let stop_report = stop_all_daemons(mut session.daemon_targets, config, session.dirs.root)
-            session.daemon_sessions.clear()
-            if stop_report.errors.len() > 0 {
-                return .AblationError(join_with_cleanup("daemon stop failed during ${cache_layer_name(layer)} ablation", stop_report.errors.view_of()))
-            }
-            stopped_daemon = stop_report.stopped > 0
-        }
         let disk_applied = apply_cache_layer(layer, session.dirs.root, session.seen_roots.view_of(), context.workspace, env_pairs.view_of())?
-        if !disk_applied && !stopped_daemon {
+        if !disk_applied {
             return .AblationNoTarget
         }
         if env_ablation_override(layer) is .Some((key, value)) {
@@ -1816,23 +1552,10 @@ priv fn run_warm_step(
     }
     let inactive_before = snapshot_inactive_roots(step.routing_check, session.seen_roots.view_of(), current_roots)?
     let env = format_env_pairs(env_pairs.view_of())
-    let daemon_slot: Option<u64> = if step.daemon is .On {
-        .Some(record_daemon_target(mut session.daemon_targets, context.workspace, env))
-    } else {
-        .None
-    }
     let observation = execute_step_with_env(config, session.dirs, context, step, env)?
-    if daemon_slot is .Some(slot) {
-        record_daemon_stores(mut session.daemon_targets, slot, session.dirs.root, current_roots, context.workspace)?
-    }
-    let daemon_issue: Option<str> = if step.daemon is .On && observation.timeout is .None && !is_crash_exit(observation.command_exit) {
-        verify_daemon_step(mut session.daemon_sessions, config, context.workspace, env, step, ablation)?
-    } else {
-        .None
-    }
     let routing_issues = check_cache_routing(step.routing_check, current_roots, inactive_before.view_of(), context.workspace)?
     let control_issues = check_warm_controls(mut session.previous_output_id, step, context, observation)
-    .Ran { observation, routing_issues, control_issues, daemon_issue }
+    .Ran { observation, routing_issues, control_issues }
 }
 
 priv fn run_oracle_arm(
@@ -1877,14 +1600,10 @@ priv fn replay_warm_sequence_body(
         let step = steps[index]
         let ablation: Option<CacheLayer> = if index == last_index { final_ablation } else { .None }
         let stepped = run_warm_step(mut session, config, step, ablation)?
-        let (observation, routing_issues, control_issues, daemon_issue) = match stepped {
-            .Ran { observation, routing_issues, control_issues, daemon_issue } => (observation, routing_issues, control_issues, daemon_issue)
+        let (observation, routing_issues, control_issues) = match stepped {
+            .Ran { observation, routing_issues, control_issues } => (observation, routing_issues, control_issues)
             .AblationNoTarget => {
                 outcome.ablation_applied = false
-                return outcome
-            }
-            .AblationError(message) => {
-                outcome.io_error = .Some(message)
                 return outcome
             }
         }
@@ -1899,7 +1618,6 @@ priv fn replay_warm_sequence_body(
                 observation,
                 routing_issues.view_of(),
                 control_issues.view_of(),
-                daemon_issue,
                 prior_observations.view_of(),
                 expected,
                 config.byte_check,
@@ -1910,10 +1628,6 @@ priv fn replay_warm_sequence_body(
             prior_observations.push(observation.clone())
             outcome.prefix_steps.push(AcceptedWarmStep { observation, control_issues })
         } else {
-            if daemon_issue is .Some(why) {
-                outcome.prefix_error = .Some("step[$index:${step.label}] $why")
-                return outcome
-            }
             outcome.routing_issues = routing_issues
             outcome.final_observation = observation
         }
@@ -1921,9 +1635,9 @@ priv fn replay_warm_sequence_body(
     outcome
 }
 
-/// Runs `steps` in a fresh private warm slot and unconditionally stops every started daemon once
-/// before removing `slot_root`, retaining both any body/I/O error and any daemon-stop errors across
-/// every exit path (including `NoTarget`, invalid prefix, and `IoError`).
+/// Runs `steps` in a fresh private warm slot and unconditionally removes `slot_root`, retaining
+/// both any body/I/O error and any slot-cleanup error across every exit path (including
+/// `NoTarget`, invalid prefix, and `IoError`).
 priv fn replay_warm_sequence(
     config: IncrementalConfig,
     slot_root: str,
@@ -1939,13 +1653,11 @@ priv fn replay_warm_sequence(
     let outcome = match created {
         .Ok(dirs) => {
             let session = WarmSession { dirs }
-            let ran = try {
+            try {
                 replay_warm_sequence_body(mut session, config, steps, expected_prefix, final_ablation)?
             } catch {
                 std.sys.IoError { kind, path } => ReplayOutcome { io_error: .Some("$path: $kind") }
             }
-            ran.cleanup_errors = stop_all_daemons(mut session.daemon_targets, config, session.dirs.root).errors
-            ran
         }
         .Err(message) => ReplayOutcome { io_error: .Some(message) }
     }
@@ -2157,7 +1869,7 @@ priv fn append_case_error(mut result: CaseResult, message: str) {
 }
 
 /// Case status precedence: `Error` (any non-empty `result.error`, including oracle timeouts,
-/// skipped-step warm timeouts, compiler crashes on either arm, I/O errors, and daemon-stop
+/// skipped-step warm timeouts, compiler crashes on either arm, I/O errors, and slot-cleanup
 /// failures) > `Mismatch` > `FixtureWarn` > `OracleDiff` > `Pass`.
 priv fn resolve_case_status(result: CaseResult) -> CaseStatus {
     if result.error.len() > 0 { return .Error }
@@ -2165,18 +1877,6 @@ priv fn resolve_case_status(result: CaseResult) -> CaseStatus {
     if result.fixture_issues.len() > 0 { return .FixtureWarn }
     if result.oracle_diffs.len() > 0 { return .OracleDiff }
     .Pass
-}
-
-priv fn finalize_daemon_cleanup(
-    mut daemon_targets: Vec<DaemonStopTarget>,
-    mut result: CaseResult,
-    config: IncrementalConfig,
-    fallback_dir: str,
-) needs { std.sys.Fs, std.sys.Process } {
-    let stop_report = stop_all_daemons(mut daemon_targets, config, fallback_dir)
-    for message in stop_report.errors {
-        append_case_error(mut result, message)
-    }
 }
 
 priv fn run_history_case_body(
@@ -2195,19 +1895,12 @@ priv fn run_history_case_body(
         let step = history.steps[index]
         let tag = "step[$index:${step.label}]"
         let stepped = run_warm_step(mut session, config, step, .None)?
-        let (warm, routing_issues, control_issues, daemon_issue) = match stepped {
-            .Ran { observation, routing_issues, control_issues, daemon_issue } => (observation, routing_issues, control_issues, daemon_issue)
+        let (warm, routing_issues, control_issues) = match stepped {
+            .Ran { observation, routing_issues, control_issues } => (observation, routing_issues, control_issues)
             .AblationNoTarget => {
                 append_case_error(mut result, "$tag unexpected missing ablation target")
                 break
             }
-            .AblationError(message) => {
-                append_case_error(mut result, "$tag $message")
-                break
-            }
-        }
-        if daemon_issue is .Some(why) {
-            result.fixture_issues.push("$tag $why")
         }
         for issue in control_issues {
             result.fixture_issues.push("$tag $issue")
@@ -2348,10 +2041,6 @@ priv fn run_history_case_body(
         reference_observations.push(oracle)
     }
 
-    // Stop the main warm session's daemons before launching shrink/bisect probes; if stopping
-    // fails, `result.error` becomes non-empty and skips further probes.
-    finalize_daemon_cleanup(mut session.daemon_targets, mut result, config, session.dirs.root)
-
     if result.error.len() == 0 && first_fail is .Some((fail_index, fail_oracle, signature)) {
         let kept: Vec<u64> = []
         if config.shrink is .On && fail_index > 0 {
@@ -2416,7 +2105,6 @@ priv fn run_history_case_inner(
             if io_failure is .Some(message) {
                 append_case_error(mut result, message)
             }
-            finalize_daemon_cleanup(mut session.daemon_targets, mut result, config, session.dirs.root)
         }
         .Err(message) => append_case_error(mut result, message)
     }

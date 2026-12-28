@@ -35,7 +35,7 @@ pub fn sig_ty_is_closed(types: blood.Types, root: blood.TyId, reject_self: bool)
     if ridx >= n { return false }
     let rnode = types.nodes[ridx]
     if rnode is blood.TyNode.Param { return false }
-    if reject_self && rnode is blood.TyNode.Named { slot, .. } && slot.slots.len() == 0 { return false }
+    if reject_self && rnode is blood.TyNode.Named { slot, .. } && is_self_slot(slot) { return false }
     if blood.ty_child_at(rnode, 0) is Option.None { return true }
     let seen = Vec.filled<bool>(n, false)
     let work: Vec<blood.TyId> = [root]
@@ -48,7 +48,7 @@ pub fn sig_ty_is_closed(types: blood.Types, root: blood.TyId, reject_self: bool)
         seen[k] = true
         let node = types.nodes[k]
         if node is blood.TyNode.Param { return false }
-        if reject_self && node is blood.TyNode.Named { slot, .. } && slot.slots.len() == 0 { return false }
+        if reject_self && node is blood.TyNode.Named { slot, .. } && is_self_slot(slot) { return false }
         let cj: u64 = 0
         while blood.ty_child_at(node, cj) is Option.Some(child) {
             work.push(child)
@@ -166,10 +166,9 @@ pub fn sig_fill_named_args(
         match src_opt {
             Option.Some(src_types) => return sig_fill_from_defaults(deps, self_prefix, src_types, defs.view_of(), move args, TySelfMap.Keep, mut table, mut ix)?
             Option.None => {
-                let any_param = false
-                for k in args.len()..defs.len() {
-                    if defs[k] is Option.Some(dty) && !sig_ty_is_closed(table, dty, false) { any_param = true; break }
-                }
+                let any_param = for k in args.len()..defs.len() {
+                    if defs[k] is Option.Some(dty) && !sig_ty_is_closed(table, dty, false) { break true }
+                } else { false }
                 if !any_param {
                     args.reserve(defs.len() - args.len())
                     for k in args.len()..defs.len() {
@@ -206,7 +205,7 @@ priv fn sig_fill_named_slot_args(
             sig_fill_named_args(deps, blood.SlotPath { slots: [s] }, move args, mut table, mut ix)?
         }
     }
-    for i in written..filled.len() { sig_ty_forbid_closure(deps, table, filled[i])? }
+    for i in written..filled.len() { sig_ty_forbid_closure(deps, ix, table, filled[i])? }
     filled
 }
 
@@ -238,26 +237,16 @@ pub fn sig_fill_trait_args(
     mut table: blood.Types,
     mut ix: TypeInterner,
 ) -> Vec<blood.TyId> fails { blood.Unsupported } {
-    sig_fill_slot_args(deps, slot, move args, SigFillKind.Trait, self_param, self_ty, mut table, mut ix)?
+    let written = args.len()
+    let filled = sig_fill_slot_args(
+        deps, slot, move args, SigFillKind.Trait, self_param, self_ty, mut table, mut ix,
+    )?
+    for i in written..filled.len() { sig_ty_forbid_closure(deps, ix, table, filled[i])? }
+    filled
 }
 
 @derive(Copy)
 pub enum SigTypeVisit { Fresh, Active, Done { id: blood.TyId } }
-
-priv fn sig_visit_start(mut ix: TypeInterner, n: u64) -> u32 {
-    if ix.visit_epoch == std.u32.MAX {
-        ix.visit_buf.truncate(0)
-        ix.visit_epoch = 1u32
-    } else {
-        ix.visit_epoch += 1u32
-    }
-    if ix.visit_buf.len() == 0 && n != 0 {
-        ix.visit_buf = Vec.filled(n, SigVisitSlot {})
-    } else {
-        while ix.visit_buf.len() < n { ix.visit_buf.push(SigVisitSlot {}) }
-    }
-    ix.visit_epoch
-}
 
 /// Resolve `Named` type arguments and `Tuple` elements, refusing closure-bearing types in both
 /// (matching `Slice`, `Array`, `Buf`, `View`, and `Mut`).
@@ -265,7 +254,7 @@ priv fn sig_type_items_ix(d: blood.Def, deps: blood.Sigs, items: Vec<std.meta.Ty
     let out: Vec<blood.TyId> = ty_ix_take_ids(mut ix, items.len())
     for item in items {
         let id = sig_type_walk_ix(d, deps, item, mut table, mut ix, epoch)?
-        sig_ty_forbid_closure(deps, table, id)?
+        sig_ty_forbid_closure(deps, ix, table, id)?
         out.push(id)
     }
     out
@@ -467,8 +456,14 @@ priv fn sig_ty_has_closure_node(sc: ClosureScope, home: ClosureHome, idx: u64, n
     }
 }
 
-priv fn sig_ty_forbid_closure(deps: blood.Sigs, table: blood.Types, id: blood.TyId) fails { blood.Unsupported } {
-    sig_ty_forbid_closure_at(deps, table, id, .Whole)?
+priv fn sig_ty_forbid_closure(
+    deps: blood.Sigs, ix: TypeInterner, table: blood.Types, id: blood.TyId,
+) fails { blood.Unsupported } {
+    if ix.closure_free_env {
+        sig_ty_forbid_closure_at(blood.Sigs.empty(), table, id, .Whole)?
+    } else {
+        sig_ty_forbid_closure_at(deps, table, id, .Whole)?
+    }
 }
 
 priv fn sig_ty_forbid_closure_at(deps: blood.Sigs, table: blood.Types, id: blood.TyId, site: blood.Site) fails { blood.Unsupported } {
@@ -481,6 +476,16 @@ priv fn sig_ty_forbid_closure_at(deps: blood.Sigs, table: blood.Types, id: blood
     }
     let seen: Vec<u32> = []
     if sig_ty_has_closure_in(deps, table, std.u32.MAX, id, 0u32, mut seen) {
+        // `sig_ty_has_closure_in` also returns `true` at its 128-depth cap (e.g. when `seal_rebase`
+        // or generic-arg checking walks a 65-struct `buf` ring); if `deps` holds no closure in any
+        // data row, only a closure (or deep chain) inside `table` itself can be a real hit.
+        if deps.sig_count() != 0 && !sig_wf_env_has_closure(deps) {
+            let local_seen: Vec<u32> = []
+            let empty = blood.Sigs.empty()
+            if !sig_ty_has_closure_in(empty, table, std.u32.MAX, id, 0u32, mut local_seen) {
+                return
+            }
+        }
         fail blood.Unsupported { feature: .Closure, site }
     }
 }
@@ -517,38 +522,55 @@ priv fn sig_type_walk_ix(d: blood.Def, deps: blood.Sigs, t: std.meta.Ty, mut tab
             SigTypeVisit.Fresh => ()
         }
     }
+    if sig_type_leaf_node(d, deps, t, mut table, mut ix)? is Option.Some(id) {
+        ix.visit_buf[t.id] = SigVisitSlot { epoch, visit: SigTypeVisit.Done { id } }
+        return id
+    }
     ix.visit_buf[t.id] = SigVisitSlot { epoch, visit: SigTypeVisit.Active }
     let node: blood.TyNode = match d.types[t.id] {
-        std.meta.TyNode.Unit => blood.TyNode.Unit
-        std.meta.TyNode.Bool => blood.TyNode.Bool
-        std.meta.TyNode.Scalar { kind } => sig_type_scalar(kind)
-        std.meta.TyNode.Str => blood.TyNode.Str
-        std.meta.TyNode.Param { index } => blood.TyNode.Param { index }
         std.meta.TyNode.Named { def, args } => {
             let slot = sig_type_slot_of(d, deps, def)?
             let resolved_args = sig_type_items_ix(d, deps, args, mut table, mut ix, epoch)?
             let filled = sig_fill_named_slot_args(deps, slot, move resolved_args, mut table, mut ix)?
             blood.TyNode.Named { slot: ty_ix_slot_path_opt(mut ix, slot), args: filled }
         }
-        std.meta.TyNode.Variant { target, variant } => sig_type_variant_ix(d, deps, target, variant, mut ix)?
         std.meta.TyNode.Tuple { items } => blood.TyNode.Tuple { items: sig_type_items_ix(d, deps, items, mut table, mut ix, epoch)? }
-        std.meta.TyNode.Slice { elem } => { let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?; sig_ty_forbid_closure(deps, table, eid)?; blood.TyNode.Slice { elem: eid } }
-        std.meta.TyNode.Array { len, elem } => { let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?; sig_ty_forbid_closure(deps, table, eid)?; blood.TyNode.Array { len, elem: eid } }
-        std.meta.TyNode.Buf { elem } => { let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?; sig_ty_forbid_closure(deps, table, eid)?; blood.TyNode.Buf { elem: eid } }
-        std.meta.TyNode.View { elem } => { let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?; sig_ty_forbid_closure(deps, table, eid)?; blood.TyNode.View { elem: eid } }
-        std.meta.TyNode.Mut { elem } => { let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?; sig_ty_forbid_closure(deps, table, eid)?; blood.TyNode.Mut { elem: eid } }
-        std.meta.TyNode.Simd { lane, width } => blood.TyNode.Simd { lane: sig_type_intern_owned(mut table, mut ix, sig_type_lane(lane))?, width }
+        std.meta.TyNode.Slice { elem } => {
+            let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?
+            sig_ty_forbid_closure(deps, ix, table, eid)?
+            blood.TyNode.Slice { elem: eid }
+        }
+        std.meta.TyNode.Array { len, elem } => {
+            let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?
+            sig_ty_forbid_closure(deps, ix, table, eid)?
+            blood.TyNode.Array { len, elem: eid }
+        }
+        std.meta.TyNode.Buf { elem } => {
+            let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?
+            sig_ty_forbid_closure(deps, ix, table, eid)?
+            blood.TyNode.Buf { elem: eid }
+        }
+        std.meta.TyNode.View { elem } => {
+            let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?
+            sig_ty_forbid_closure(deps, ix, table, eid)?
+            blood.TyNode.View { elem: eid }
+        }
+        std.meta.TyNode.Mut { elem } => {
+            let eid = sig_type_walk_ix(d, deps, elem, mut table, mut ix, epoch)?
+            sig_ty_forbid_closure(deps, ix, table, eid)?
+            blood.TyNode.Mut { elem: eid }
+        }
         std.meta.TyNode.Fn { ty } => {
             if ty.from.rows.len() != 0 { fail sig_gap(blood.Construct.FnTypeFrom) }
             let params = sig_type_params_ix(d, deps, ty.params, mut table, mut ix, epoch)?
             let ret = sig_type_walk_ix(d, deps, ty.ret, mut table, mut ix, epoch)?
-            sig_ty_forbid_closure(deps, table, ret)?
+            sig_ty_forbid_closure(deps, ix, table, ret)?
             .Fn { params, ret }
         }
         std.meta.TyNode.Closure { ty } => {
             let params = sig_type_params_ix(d, deps, ty.params, mut table, mut ix, epoch)?
             let ret = sig_type_walk_ix(d, deps, ty.ret, mut table, mut ix, epoch)?
-            sig_ty_forbid_closure(deps, table, ret)?
+            sig_ty_forbid_closure(deps, ix, table, ret)?
             .Closure { params, ret, forwards_fails: ty.forwards_fails }
         }
         // A written ceiling is a named function's parameter's alone (`resolve_param_type_with`):
@@ -570,10 +592,10 @@ priv fn sig_type_walk_ix(d: blood.Def, deps: blood.Sigs, t: std.meta.Ty, mut tab
 /// the closure type it would be without one, so a ceiling never makes two closure types differ.
 pub fn resolve_param_type_with(d: blood.Def, deps: blood.Sigs, ty: std.meta.Ty, mut table: blood.Types, mut ix: TypeInterner) -> blood.TyId fails { blood.Unsupported } {
     if ty.id < d.types.len() && d.types[ty.id] is std.meta.TyNode.ClosureFrom { ty: cl, .. } {
-        let epoch = sig_visit_start(mut ix, d.types.len())
+        let epoch = sig_epoch_start(mut ix.visit_epoch, mut ix.visit_buf, d.types.len(), SigVisitSlot {})
         let params = sig_type_params_ix(d, deps, cl.params, mut table, mut ix, epoch)?
         let ret = sig_type_walk_ix(d, deps, cl.ret, mut table, mut ix, epoch)?
-        sig_ty_forbid_closure(deps, table, ret)?
+        sig_ty_forbid_closure(deps, ix, table, ret)?
         return sig_type_intern_probe(mut table, mut ix, blood.TyNode.Closure { params, ret, forwards_fails: cl.forwards_fails })?
     }
     resolve_type_with(d, deps, ty, mut table, mut ix)?
@@ -582,7 +604,7 @@ pub fn resolve_param_type_with(d: blood.Def, deps: blood.Sigs, ty: std.meta.Ty, 
 pub fn resolve_type_with(d: blood.Def, deps: blood.Sigs, ty: std.meta.Ty, mut table: blood.Types, mut ix: TypeInterner) -> blood.TyId fails { blood.Unsupported } {
     if ty.id >= d.types.len() { fail sig_gap(blood.Construct.Malformed) }
     if sig_type_leaf_node(d, deps, ty, mut table, mut ix)? is Option.Some(id) { return id }
-    let epoch = sig_visit_start(mut ix, d.types.len())
+    let epoch = sig_epoch_start(mut ix.visit_epoch, mut ix.visit_buf, d.types.len(), SigVisitSlot {})
     sig_type_walk_ix(d, deps, ty, mut table, mut ix, epoch)?
 }
 

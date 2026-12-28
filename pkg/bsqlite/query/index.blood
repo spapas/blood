@@ -504,14 +504,22 @@ priv fn apply_cmp_edge(op: u8, edge: KeyEdge, aff: Affinity, coll: Collation, li
 
 priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_params: bool,
                    e: ExprId, mut n: ColNarrow) {
-    if n.equal { return }
+    if n.equal && n.lo is .Some(e0) && e0.value is .Lit(.Null) { return }
     let lits = q.lits.view_of()
     let expr: ExprKind = q.exprs[e.raw].kind
     if expr is .And(x, y) {
         narrow_col(q, t, key, aff, allow_params, x, mut n)
         narrow_col(q, t, key, aff, allow_params, y, mut n)
-    } else if expr is .CmpCol(x) && x.col == key.column && x.coll == key.coll && !(x.lit is .Null) {
-        if x.op == CMP_NE || x.op < CMP_EQ || x.op > CMP_GE { return }
+    } else if expr is .CmpCol(x) && x.col == key.column && x.coll == key.coll {
+        if !rowid_op(x.op) { return }
+        if x.lit is .Null {
+            // `col <op> NULL` is always UNKNOWN; `compare` returns `.None` and
+            // `access_col_order_slow` maps it to `.Less`, yielding an empty seek.
+            let edge = KeyEdge { value: .Lit(.Null), inclusive: true }
+            apply_cmp_edge(CMP_EQ, edge, n.aff, key.coll, lits, .None, mut n)
+            return
+        }
+        if n.equal { return }
         if x.aff != n.aff {
             let can_switch = aff is .Text && (x.aff is .Blob | .Text) &&
                 ((n.lo is .None && n.hi is .None) || x.op == CMP_EQ)
@@ -521,6 +529,8 @@ priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_pa
         let edge = KeyEdge { value: .Lit(x.lit), inclusive: x.op != CMP_LT && x.op != CMP_GT }
         let tag: Option<ExprId> = if x.aff == aff && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
         apply_cmp_edge(x.op, edge, n.aff, key.coll, lits, tag, mut n)
+    } else if n.equal {
+        return
     } else if n.aff == aff && expr is .Bin(bn) &&
         bn.op != CMP_NE && bn.op >= CMP_EQ && bn.op <= CMP_GE {
         let (col_e, other_e, op) = if q.exprs[bn.lhs.raw].kind is .Col {
@@ -600,11 +610,20 @@ priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
     if n.hi_expr is .Some(id) { strip.add(id) }
 }
 
-priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
-                    mut strip: ExprStripSet) -> Option<IndexAccess> {
-    if keys.len == 0 { return .None }
+/// Result of narrowing an index key prefix with at most one `IN`/`OR` slot.
+priv struct NarrowedKeys {
+    priv spec: CompositeSpec,
+    priv in_slot: Option<(u64, Vec<Val>)>,
+}
+
+priv fn narrow_keys(
+    q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
+    disj: Option<DisjunctiveLimit>, mut strip: ExprStripSet,
+) -> Option<NarrowedKeys> {
+    if keys.len() == 0 { return .None }
     let spec = CompositeSpec {}
-    let limit = std.num.min(keys.len, MAX_INDEX_EQ + 1)
+    let in_slot: Option<(u64, Vec<Val>)> = .None
+    let limit = std.num.min(keys.len(), MAX_INDEX_EQ + 1)
     let k = 0u64
     while k < limit {
         let key = keys[k]
@@ -622,8 +641,28 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
             spec.eq_vals[slot] = edge.value
             spec.eq_count += 1
             record_col_strip(n, mut strip)
+            if edge.value is .Lit(.Null) { break }
             k += 1
             continue
+        }
+        if in_slot is .None {
+            if disj is .Some(lim) {
+                if spec.eq_count.to_u64() < MAX_INDEX_EQ {
+                    if extract_col_in_or(q, t, key, aff, fe, lim) is .Some(vals) {
+                        let slot = spec.eq_count.to_u64()
+                        spec.eq_keys[slot] = key
+                        spec.eq_affs[slot] = aff
+                        spec.eq_count += 1
+                        if vals.len() == 0 {
+                            return .Some(NarrowedKeys { spec, in_slot: .Some((slot, [])) })
+                        }
+                        spec.eq_vals[slot] = .Lit(vals[0])
+                        in_slot = .Some((slot, move vals))
+                        k += 1
+                        continue
+                    }
+                }
+            }
         }
         if n.lo is .Some || n.hi is .Some {
             spec.has_range = true
@@ -637,5 +676,5 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
         break
     }
     if spec.eq_count == 0 && !spec.has_range { return .None }
-    .Some(pack_access(spec))
+    .Some(NarrowedKeys { spec, in_slot: move in_slot })
 }

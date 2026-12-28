@@ -1428,31 +1428,69 @@ test "worker pool probes fail closed on indeterminate listeners and missing dire
     }
 }
 
-test "lock_exclusive_bounded times out on contention and acquires after release" {
-    if std.os.target_os() > 1u8 { return }
-    provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "blood-x64-lock-wait")?
+/// Fails the first `Fs.lock` with `WouldBlock` (consuming `marker`) while keeping `native_fd` live.
+priv layer BusyOnceFs(marker: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists(marker) ?? false {
+            std.sys.Fs.remove(marker)?
+            fail std.sys.io(.WouldBlock, "")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "acquire_worker_busy requires existing file, exposes raw_fd, and bounds contention" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-busy-lock")?
         defer { let _ = try std.os.remove_all(dir) }
-        let lock_path = "$dir/lock"
-        let first = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
-        defer { std.sys.Fs.close(move first) ?? () }
-        let second = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
-        defer { std.sys.Fs.close(move second) ?? () }
-        std.sys.Fs.lock(first, .Exclusive)?
-        let started = std.rt.monotonic_ns()
-        assert blood.dev.lock_exclusive_bounded(second, 40u64) is .TimedOut
-        let elapsed = std.rt.monotonic_ns() - started
-        assert elapsed >= 30_000_000u64 && elapsed < 2_000_000_000u64
-        let zero_start = std.rt.monotonic_ns()
-        assert blood.dev.lock_exclusive_bounded(second, 0u64) is .TimedOut
-        assert std.rt.monotonic_ns() - zero_start < 200_000_000u64
-        let bad: std.os.Fd = std.os.from_raw(-1i32)
-        defer { let _ = std.os.into_raw(move bad) }
-        let bad_start = std.rt.monotonic_ns()
-        assert blood.dev.lock_exclusive_bounded(bad, 1_000u64) is .Failed(_)
-        assert std.rt.monotonic_ns() - bad_start < 200_000_000u64
-        std.sys.Fs.lock(first, .Unlock)?
-        assert blood.dev.lock_exclusive_bounded(second, 100u64) is .Acquired
+        let busy_path = "$dir/w.busy"
+        match (try acquire_worker_busy(busy_path, 0u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(_) => ()
+        }
+        assert !(std.sys.Fs.exists(busy_path) ?? true)
+        {
+            let dfd = blood.dev.open_private_dir(dir)?
+            defer std.os.DirFd.close_quiet(move dfd)
+            std.os.close_quiet(blood.host.open_private_rw_at(dfd, "w.busy")?)
+        }
+        let want_ino = std.sys.stat_ino(std.os.lstat(busy_path)?)
+        // `std.i64.MAX` ms overflows `std.time.millis` if saturation is dropped.
+        let first = acquire_worker_busy(busy_path, std.i64.MAX.to_u64())?
+        let .Some(rfd) = first.raw_fd() else {
+            blood.host.Lock.release(move first); assert false; return
+        }
+        assert rfd >= 0i32
+        {
+            let view_fd: std.os.Fd = std.os.from_raw(rfd)
+            let got_st = (try view_fd.fstat()).ok()
+            let _ = std.os.into_raw(move view_fd)
+            assert got_st is .Some(st) && std.sys.stat_ino(st) == want_ino
+        }
+        let started = std.sys.Clock.now()
+        match (try acquire_worker_busy(busy_path, 40u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("timeout")
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 40_000_000u64 && elapsed < 2_000_000_000u64
+        let zero_start = std.sys.Clock.now()
+        match (try acquire_worker_busy(busy_path, 0u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("timeout")
+        }
+        assert std.sys.Clock.now() - zero_start < 500_000_000u64
+        blood.host.Lock.release(move first)
+        // `std.u64.MAX` must retry across `WouldBlock`, not wrap negative in `to_i64()`.
+        let marker = "$dir/once"
+        std.sys.Fs.write(marker, std.bytes.of_str("1"))?
+        let retried = provide { BusyOnceFs(marker.clone()) } {
+            acquire_worker_busy(busy_path, std.u64.MAX)?
+        }
+        blood.host.Lock.release(move retried)
+        assert !(std.sys.Fs.exists(marker) ?? true)
     }
 }
 
@@ -1811,28 +1849,6 @@ test "shared dev helpers bound reply send budget, idle deadline, and child reap"
     assert zero == 0i32 && zero_dl == .Some(dl)
     let (capped, cap_dl) = blood.dev.remaining_idle_ms_at(1_000_000_000u64, .Some(2_000_000_000u64), 50i32)
     assert capped == 50i32 && cap_dl == .Some(2_000_000_000u64)
-}
-
-test "shared lock wait preserves IoKind on failure" {
-    if std.os.target_os() > 1u8 { return }
-    provide { std.os.Libc, std.sys.SystemFs } {
-        let bad: std.os.Fd = std.os.from_raw(-1i32)
-        defer { let _ = std.os.into_raw(move bad) }
-        let expected_kind: std.sys.IoKind = match (try std.sys.Fs.lock(bad, .ExclusiveNonBlocking)) {
-            .Err(err) => err.kind
-            .Ok(_) => {
-                assert false
-                std.sys.IoKind.Other { code: 0 }
-            }
-        }
-        let res = blood.dev.lock_exclusive_bounded(bad, 10u64)
-        assert res is .Failed(_)
-        match res {
-            .Failed(kind) => assert std.Eq.eq(kind, expected_kind),
-            .Acquired => assert false,
-            .TimedOut => assert false,
-        }
-    }
 }
 
 test "receive_entered_stream bounds payload under the same monotonic deadline" {

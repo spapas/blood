@@ -89,6 +89,84 @@ priv fn ma_check_src_id(h: Heap, w: MaWalk, id: CellId) -> CellId fails { Gap } 
     cid
 }
 
+/// Rejects a `Val.StrRef` whose backing cell or byte bank is invalid or was synthesized after
+/// `ma_apply` started (`>= w.src_cells` / `>= w.src_byte_banks`).
+@inline
+priv fn ma_check_src_str(h: Heap, w: MaWalk, v: Val) fails { Gap } {
+    if v is .StrRef { id, start, len, .. } {
+        let cid = ma_check_src_id(h, w, id)?
+        ma_check_src_bank(h, cid, w)?
+        let _ = heap_str_ref_bank(h, cid, start, len)?
+    }
+}
+
+priv fn ma_check_field_str(h: Heap, w: MaWalk, cell_id: CellId, k: u64) fails { Gap } {
+    match h.cells[cell_id.raw.to_u64()] {
+        .Plain(.Record(fields)) | .Plain(.Enum { fields, .. }) => {
+            if k < fields.len() { ma_check_src_str(h, w, fields[k])? }
+        }
+        _ => (),
+    }
+}
+
+priv fn ma_check_holder_str(h: Heap, w: MaWalk, holder: CellId, k: u64) fails { Gap } {
+    match h.cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => ma_check_src_str(h, w, old)?,
+        .Prefix { bank, .. } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.banks.len() && k < h.banks[bk].len() {
+                ma_check_src_str(h, w, h.banks[bk][k])?
+            }
+        }
+        .Plain(.Buf(items)) => if k < items.len() { ma_check_src_str(h, w, items[k])? },
+        .Plain(.Record(fields)) => if k < fields.len() { ma_check_src_str(h, w, fields[k])? },
+        _ => (),
+    }
+}
+
+priv fn ma_check_buf_view_str_at(h: Heap, w: MaWalk, bview: HeapBufView, i: u64) fails { Gap } {
+    match bview {
+        .Bytes | .Scalars | .Ids => (),
+        .Plain { cell, start } => ma_check_holder_str(h, w, cell, start + i)?,
+        .Prefix { bank, start } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.banks.len() && start + i < h.banks[bk].len() {
+                ma_check_src_str(h, w, h.banks[bk][start + i])?
+            }
+        }
+        .Held { holders, start } => if i < holders.len() {
+            ma_check_holder_str(h, w, holders[i], start + i)?
+        },
+    }
+}
+
+priv fn ma_check_buf_view_strs(
+    h: Heap,
+    w: MaWalk,
+    buf_id: CellId,
+    bview: HeapBufView,
+    n_len: u64,
+) fails { Gap } {
+    if bview is .Bytes | .Scalars { return }
+    if bview is .Ids {
+        let (holders, held, newest) = heap_buf_holders_range(h, buf_id, 0, n_len)?
+        let .View { base, start, len: vlen } = h.cells[newest.raw.to_u64()] else { return }
+        let take = if vlen < n_len { vlen } else { n_len }
+        let base_view: HeapBufView = if take > 0 {
+            heap_buf_inspect_view(h, base, start, take, take)?
+        } else { .Scalars }
+        for i in 0..n_len {
+            if held[i] {
+                ma_check_holder_str(h, w, holders[i], i)?
+            } else if i < take {
+                ma_check_buf_view_str_at(h, w, base_view, i)?
+            }
+        }
+        return
+    }
+    for i in 0..n_len { ma_check_buf_view_str_at(h, w, bview, i)? }
+}
+
 /// Pre-checks `Diff`/`View` chain cells stay within `w.src_cells` and bank-backed leaves stay
 /// within `w.src_banks` / `w.src_byte_banks`, so synthesized output cells and banks appended
 /// during `ma_apply` are never read as guest input. Bounded by cycle detection, the remaining
@@ -238,7 +316,7 @@ priv fn ma_preflight_agg_str(h: Heap, agg_cid: CellId, mut w: MaWalk, strings: S
                 ma_charge(mut w, fields.len())?
                 if strings is .Collect {
                     for x in fields {
-                        w.cloned_str_bytes = ma_add_str_bytes(w.cloned_str_bytes, val_host_str_bytes(x))?
+                        w.cloned_str_bytes = ma_add_str_bytes(w.cloned_str_bytes, val_mat_str_bytes(x))?
                     }
                 }
             },
@@ -384,6 +462,9 @@ priv fn ma_check_enter(
             let flat_exp = ma_add_exp(base_exp, n_len)?
             let bview = heap_buf_inspect(h, buf_id, n_len)?
             if elem_identity {
+                if !head.is_bytes && !pf.is_bytes {
+                    ma_check_buf_view_strs(h, w, buf_id, bview, n_len)?
+                }
                 let str_bytes: u64 = if head.is_diff {
                     if pf.is_bytes { 0 } else { pf.str_bytes }
                 } else if head.is_bytes {
@@ -412,7 +493,8 @@ priv fn ma_check_enter(
             } else if tag == src_some {
                 if arity != 1 { fail Gap { what: "reflection: expected 1 field on Option.Some, got ${arity}" } }
                 if plan.nodes[elem.to_u64()] is .Identity {
-                    let str_bytes = ma_add_str_bytes(0, plan_field_str_bytes(h, cell_id, 0))?
+                    ma_check_field_str(h, w, cell_id, 0)?
+                    let str_bytes = ma_add_str_bytes(0, plan_field_str_bytes(h.cells, cell_id, 0))?
                     let cost = PlanCost { height: 1, expanded: 2, str_bytes }
                     return ma_check_node_done(depth, key, cost, mut w)?
                 }
@@ -483,7 +565,9 @@ priv fn ma_check_row_advance(
         match row.slots[idx] {
             .Copy { src: field_src, node } => {
                 if plan.nodes[node.to_u64()] is .Identity {
-                    plan_cost_fold(mut st.cost, PlanCost { height: 0, expanded: 1, str_bytes: plan_field_str_bytes(h, st.cell_id, field_src.to_u64()) })?
+                    ma_check_field_str(h, w, st.cell_id, field_src.to_u64())?
+                    let str_bytes = plan_field_str_bytes(h.cells, st.cell_id, field_src.to_u64())
+                    plan_cost_fold(mut st.cost, PlanCost { height: 0, expanded: 1, str_bytes })?
                 } else {
                     let child_opt = heap_field_cell_id(h, st.cell_id, field_src.to_u64())
                     frames.push(.Row { src, wrap, state: st })
@@ -614,6 +698,7 @@ priv fn ma_check_guest_opt_cost(
 /// bypassing `MA_MAX_DEPTH`, `MA_MAX_WORK`, or `VM_MAX_BYTES` inside `plan_of`.
 priv fn ma_check_guest(h: Heap, plan: MaPlan, nid: u32, v: Val, mut w: MaWalk, depth: u64) -> PlanCost fails { Gap } {
     if plan.nodes[nid.to_u64()] is .Identity {
+        ma_check_src_str(h, w, v)?
         return plan_value_leaf(v)?
     }
     ma_check_guest_opt_cost(h, plan, nid, heap_val_cell_id(v), mut w, depth)?

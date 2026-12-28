@@ -603,7 +603,7 @@ test "guard post-commit repin keeps poisoned state on lost slot unlock" {
             let _ = w1.exec(setup)?
             let w2 = Database.open_writer("/db-sticky-rw", "/")?
             defer Database.close(move w2)
-            repin_live(mut w1.session.pager)?
+            repin_live_until(mut w1.session.pager, guard_deadline(w1.session.pager))?
             let .Live(pin1) = w1.session.pager.lease.guard else { fail Error.Corrupt }
             let slot1 = read_lock_index(pin1.slot)
             let _ = w2.exec("INSERT INTO t VALUES(3, 30)")?
@@ -618,13 +618,16 @@ test "guard post-commit repin keeps poisoned state on lost slot unlock" {
             assert w1.session.pager.phase is .Poisoned
             let w1_head = w1.session.pager.snap.head
             let w1_succ = w1.session.pager.observed.successors
-            assert (try install_successor(mut w1.session.pager, w1_head, .Wal)) is .Err(.Io)
+            let ins = try install_successor_with(
+                mut w1.session.pager, w1_head, .Wal, SuccessorOptions {},
+            )
+            assert ins is .Err(.Io)
             assert w1.session.pager.phase is .Poisoned && w1.session.pager.observed.successors == w1_succ
 
             let wa = Database.open_writer("/db-sticky-ab", "/")?
             defer Database.close(move wa)
             let _ = wa.exec(setup)?
-            repin_live(mut wa.session.pager)?
+            repin_live_until(mut wa.session.pager, guard_deadline(wa.session.pager))?
             let .Live(pin_a) = wa.session.pager.lease.guard else { fail Error.Corrupt }
             let slot_a = read_lock_index(pin_a.slot)
             begin(mut wa.session.pager, .Explicit)?
@@ -1171,6 +1174,45 @@ priv fn sg_range_is_excl_locked(
     true
 }
 
+priv fn shm_race_after_create_new(
+    path: str, move fd: std.os.Fd,
+) -> std.os.Fd needs { std.sys.Fs, SgShmRaceControl } fails { std.sys.IoError } {
+    errdefer std.sys.close_quiet(move fd)
+    match SgShmRaceControl.mode_for(path) {
+        .Off | .FailTruncateCheckLockedRemove => fd,
+        .PopulateLive => {
+            sg_populate_live_peer(path)?
+            fd
+        }
+        .PopulateOnReopen => {
+            SgShmRaceControl.arm_pending_rw()
+            fd
+        }
+        .PopulateBeforeRecoverLock => {
+            SgShmRaceControl.arm_pending_recover()
+            fd
+        }
+        .PopulateShortExclusive => {
+            let peer = std.sys.Fs.open(path, .ReadWrite)?
+            errdefer std.sys.close_quiet(move peer)
+            let id = std.sys.Fs.stat_fd(peer)?.file_id()
+            std.sys.Fs.lock(peer, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+            std.sys.Fs.write_all(peer, [1, 2, 3, 4])?
+            sg_save_race_peer(move peer, id)
+            fd
+        }
+        .FailReopen => {
+            let peer = std.sys.Fs.open(path, .ReadWrite)?
+            errdefer std.sys.close_quiet(move peer)
+            let id = std.sys.Fs.stat_fd(peer)?.file_id()
+            std.sys.Fs.lock(peer, .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+            sg_save_race_peer(move peer, id)
+            SgShmRaceControl.arm_pending_rw()
+            fd
+        }
+    }
+}
+
 priv layer SgShmRaceFs: std.sys.Fs needs { std.sys.Fs, SgShmRaceControl } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if how is .ReadWrite {
@@ -1186,40 +1228,12 @@ priv layer SgShmRaceFs: std.sys.Fs needs { std.sys.Fs, SgShmRaceControl } {
         }
         let fd = std.sys.Fs.open(path, how)?
         if !(how is .CreateNew) { return fd }
-        errdefer std.sys.close_quiet(move fd)
-        match SgShmRaceControl.mode_for(path) {
-            .Off | .FailTruncateCheckLockedRemove => fd,
-            .PopulateLive => {
-                sg_populate_live_peer(path)?
-                fd
-            }
-            .PopulateOnReopen => {
-                SgShmRaceControl.arm_pending_rw()
-                fd
-            }
-            .PopulateBeforeRecoverLock => {
-                SgShmRaceControl.arm_pending_recover()
-                fd
-            }
-            .PopulateShortExclusive => {
-                let peer = std.sys.Fs.open(path, .ReadWrite)?
-                errdefer std.sys.close_quiet(move peer)
-                let id = std.sys.Fs.stat_fd(peer)?.file_id()
-                std.sys.Fs.lock(peer, .RangeExclusive { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
-                std.sys.Fs.write_all(peer, [1, 2, 3, 4])?
-                sg_save_race_peer(move peer, id)
-                fd
-            }
-            .FailReopen => {
-                let peer = std.sys.Fs.open(path, .ReadWrite)?
-                errdefer std.sys.close_quiet(move peer)
-                let id = std.sys.Fs.stat_fd(peer)?.file_id()
-                std.sys.Fs.lock(peer, .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
-                sg_save_race_peer(move peer, id)
-                SgShmRaceControl.arm_pending_rw()
-                fd
-            }
-        }
+        shm_race_after_create_new(path, move fd)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if !(how is .CreateNew) { return fd }
+        shm_race_after_create_new(path.to_str_lossy(), move fd)?
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         if how is .RangeExclusive { start, len } && start == GUARD_WAL_RECOVER_LOCK && len == 1 {
@@ -1278,7 +1292,7 @@ priv fn sg_classify_create_shm(
     SgShmRaceControl.arm(mode, shm, "")
     defer sg_close_race_peer()
     provide { SgShmRaceFs } {
-        match guard_create_shm(shm, .Required)? {
+        match guard_create_shm(shm, .Required, DEFAULT_FILE_MODE)? {
             .Created(file) => {
                 let slot: Option<FileRef> = .Some(file)
                 close_slot(mut slot)

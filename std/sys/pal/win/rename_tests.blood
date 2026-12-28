@@ -1187,3 +1187,116 @@ test "classic FileRenameInfo fallback stays bound to the checked source handle" 
         assert std.sys.Fs.read_text(lk_other)? == "keep-other"
     }
 }
+
+/// Runs `icacls` on `path` with `/L /Q` to add or remove a non-inheriting `Everyone` deny ACE.
+/// Fails with `IoError` rather than asserting so callers' `defer` ACL-cleanup hooks still run.
+priv fn RenameReleaseJob.icacls(
+    path: str,
+    flag: str,
+    spec: str,
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("icacls")
+    std.sys.arg(mut cmd, std.text.replace(path, "/", "\\"))
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, spec)
+    std.sys.arg(mut cmd, "/L")
+    std.sys.arg(mut cmd, "/Q")
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() }
+    }
+}
+
+test "failed replacing rename restores FILE_ATTRIBUTE_READONLY on destination" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("win_ren_ro_restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        // End-to-end Fs.rename: deny both parent DC and child DE so NTFS returns ACCESS_DENIED
+        // even after stripping READONLY. Collect results inside the ACL-denied scope and assert
+        // only after `defer` removes both ACEs, because a failed `assert` bypasses `defer`.
+        let src = std.path.join(base, "src.txt")
+        let dst_dir = std.path.join(base, "dstdir")
+        let dst = std.path.join(dst_dir, "dst.txt")
+        std.sys.Fs.create_dir(dst_dir)?
+        std.sys.write_text(src, "source")?
+        std.sys.write_text(dst, "original")?
+        assert RenameReleaseJob.set_readonly(dst)
+        let before_mode: u16 = 0
+        let after_mode: u16 = 0
+        let ren_err: Option<std.sys.IoKind> = .None
+        {
+            defer { let _ = win_open_test_apply_attrs(dst, WIN_ATTR_NORMAL) }
+            defer { let _ = try RenameReleaseJob.icacls(dst, "/remove:d", "*S-1-1-0") }
+            defer { let _ = try RenameReleaseJob.icacls(dst_dir, "/remove:d", "*S-1-1-0") }
+            RenameReleaseJob.icacls(dst_dir, "/deny", "*S-1-1-0:(DC)")?
+            RenameReleaseJob.icacls(dst, "/deny", "*S-1-1-0:(DE)")?
+            before_mode = std.sys.Fs.lstat(dst)?.mode
+            ren_err = ren_test_err(src, dst)
+            after_mode = std.sys.Fs.lstat(dst)?.mode
+        }
+        assert (before_mode & 0o200) == 0
+        assert ren_err == .Some(.Denied)
+        assert (after_mode & 0o200) == 0
+        assert std.sys.Fs.read_text(dst)? == "original"
+        assert std.sys.Fs.read_text(src)? == "source"
+
+        // Retry path: stripping READONLY on ACCESS_DENIED then failing preserves the distinct
+        // retry outcome and restores READONLY across both PosixEx and Classic modes.
+        let c_dst = std.path.join(base, "c_dst.txt")
+        std.sys.write_text(c_dst, "held")?
+        defer { let _ = win_open_test_apply_attrs(c_dst, WIN_ATTR_NORMAL) }
+        let h_src = RenameReleaseJob.open_raw(
+            src, WIN_DELETE | WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+        )
+        assert h_src != std.os.WIN_INVALID_HANDLE
+        defer win_rename_close(h_src)
+        let h_hold = RenameReleaseJob.open_raw(c_dst, WIN_GENERIC_READ, 3)
+        assert h_hold != std.os.WIN_INVALID_HANDLE
+        defer win_rename_close(h_hold)
+        let c_dst_w = std.sys.to_win32_wide_path(c_dst)
+        let c_dst_len = c_dst_w.len() - 1
+        let c_dst_ptr = win_fs_u16_ptr(c_dst_w.view_of())
+        let c_dst_slice = c_dst_w.view_of()[0..c_dst_len]
+        let probe = win_rename_handle_once(h_src, c_dst_slice, .Allow, .PosixEx)
+        let want_posix: WinPosixRenameOutcome = match probe {
+            .Retryable(g) | .Failed(g) => .Failed(g),
+            .Unsupported(g) => .Unsupported(g),
+            .Renamed => .Renamed,
+        }
+        assert !(want_posix is .Renamed)
+        assert RenameReleaseJob.set_readonly(c_dst)
+        let b_posix = WIN_BACKOFF_MS.len()
+        let out_posix = win_retry_rename_handle(
+            h_src, .File, c_dst_ptr, c_dst_slice, .Allow, .PosixEx,
+            WIN_ERR_ACCESS_DENIED, mut b_posix,
+        )
+        assert out_posix == want_posix
+        assert (std.sys.Fs.lstat(c_dst)?.mode & 0o200) == 0
+
+        // Distinct terminal error (PATH_NOT_FOUND != ACCESS_DENIED) proves the Classic retry runs
+        // after stripping READONLY, returns the retry's error, and restores READONLY on failure.
+        let miss_w = std.sys.to_win32_wide_path(std.path.join(base, "no_such_dir/dst.txt"))
+        let b_classic = WIN_BACKOFF_MS.len()
+        let out_classic = win_retry_rename_handle(
+            h_src, .File, c_dst_ptr, miss_w.view_of()[0..miss_w.len() - 1], .Allow, .Classic,
+            WIN_ERR_ACCESS_DENIED, mut b_classic,
+        )
+        assert c_dst_w[c_dst_len] == 0
+        assert miss_w[miss_w.len() - 1] == 0
+        assert out_classic == .Failed(WIN_ERR_PATH_NOT_FOUND)
+        assert (std.sys.Fs.lstat(c_dst)?.mode & 0o200) == 0
+
+        // Mismatched FileId leaves a different writable file untouched.
+        let .Some(hold_id) = win_query_file_id_info(h_hold) else {
+            assert false
+            return
+        }
+        let src_w = std.sys.to_win32_wide_path(src)
+        win_restore_readonly_wide(win_fs_u16_ptr(src_w.view_of()), hold_id, .NonDirectoryOnly)
+        assert src_w[src_w.len() - 1] == 0
+        assert (std.sys.Fs.lstat(src)?.mode & 0o200) != 0
+    }
+}

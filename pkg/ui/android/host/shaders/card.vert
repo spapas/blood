@@ -8,9 +8,13 @@ layout(push_constant) uniform Pose {
     vec2 stretch;
     vec2 uv_scale;
     float scale;
-    float _pad;
+    float fade_top;
     vec4 clip;
     vec4 clip_radii;
+    float alpha;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 } pose;
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec2 v_pt;

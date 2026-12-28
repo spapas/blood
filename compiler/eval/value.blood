@@ -137,18 +137,30 @@ pub struct Heap {
     /// Cells whose address `AtomicAddr` handed out (`heap_expose_cell`): the only cells a
     /// `hi == 0` atomic address may name.
     priv exposed: Vec<bool> = [],
-    /// Marks live header cells allocated by `heap_rt_block` (cleared in `heap_rt_wipe`): GC pins
-    /// them and their slots in place, and a plain two-field tuple cannot pass as an `rt_alloc` header.
-    priv rt_headers: Vec<bool> = [],
     /// Monotonic `rt_alloc` handle counter (`0..std.u32.MAX`, tokens encode `(handle + 1) << 32`).
     /// Rewound by [[heap_rollback]]: handles below it that are absent from `rt_live` were freed.
     priv rt_next_handle: u32 = 0,
-    /// Live `rt_alloc` handle to pinned header cell index in `cells` (removed in `heap_rt_wipe`).
+    /// Live `rt_alloc` handle to header cell index in `cells` (removed in `heap_rt_wipe`), so plain
+    /// two-field records cannot pass as `rt_alloc` headers; GC pins these headers and their slots in place.
     priv rt_live: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
     /// Set once any `Val.Str` with `cap > 0` enters `h`, so `cap == 0` runs skip recursive walks in O(1).
     priv has_reserved_str: bool = false,
     /// Set once any `Cell.Enum` enters `h`, so clone paths walk boxed recursive-enum cells even with no reserved strings.
     priv has_enum_cell: bool = false,
+    /// Per-bank conservative flag set once any `.Arena` or `.Writable` `Prefix` references `banks[b]`.
+    /// Empty until the first aliased prefix is created, stays conservatively `true` across rollback
+    /// for surviving banks, and slides with `banks` during GC compaction.
+    priv aliased_banks: Vec<bool> = [],
+    /// Monotonic counter bumped on every `heap_rollback` and GC compaction (saturating at `u64.MAX`,
+    /// where callers stop trusting cached `(CellId, BufBank)` identities).
+    priv layout_epoch: u64 = 0,
+    /// Per-byte-bank provenance flag set only for valid-UTF-8, append-only string banks created by
+    /// `heap_put_str_bank` (never exposed as `Val.Cell`). Truncated on rollback and slid by GC.
+    priv str_banks: Vec<bool> = [],
+    /// Interned non-inline `StrConst` literal cells keyed by `std.Hash.hash(s)` (weak across GC).
+    priv str_lits: Map<u64, Vec<CellId>> = Map.new(),
+    /// Insertion order of `str_lits` keys so [[heap_rollback]] unwinds only newly interned literals.
+    priv str_lit_log: Vec<u64> = [],
     /// In-place mutation undo entries; [[heap_rollback]] unwinds everything past its mark.
     priv undo: Vec<HeapUndo> = [],
     /// Program-mode mark-compact GC and per-entry billing state (inactive outside program runs).
@@ -429,14 +441,15 @@ priv fn heap_bank_count(h: Heap) -> u64 { h.banks.len() }
 priv fn val_strip_str_cap(move v: Val) -> Val {
     match v {
         .Str { s, meta, cap } => if cap != 0 { .Str { s, meta, cap: 0 } } else { .Str { s, meta, cap } }
+        .StrRef { id, meta, start, len, cap } => if cap != 0 { .StrRef { id, meta, start, len, cap: 0 } } else { .StrRef { id, meta, start, len, cap } }
         other => other
     }
 }
-/// Zeroes `cap` on every `Val.Str` element with `cap != 0`, in place. Leaves `vs` untouched
-/// and allocates nothing when every string already has `cap == 0`.
+/// Zeroes `cap` on every `Val.Str` / `Val.StrRef` element with `cap != 0`, in place. Leaves `vs`
+/// untouched and allocates nothing when every string already has `cap == 0`.
 priv fn vals_strip_str_caps(mut vs: Vec<Val>) {
     for i in 0..vs.len() {
-        if vs[i] is .Str { cap, .. } && cap != 0 {
+        if val_str_cap(vs[i]) != 0 {
             let v = std.mem.replace(mut vs[i], .Unit)
             vs[i] = val_strip_str_cap(move v)
         }
@@ -575,17 +588,19 @@ priv fn bank_check_copy(h: Heap, count: u64) fails { Gap } {
         if count > left { fail Gap { what: "VM buffer copy cap spent (${left} remaining)" } }
     }
 }
-priv fn bank_copied(mut h: Heap) {
-    h.copies += 1
-    h.total_copies += 1
-}
+priv fn bank_copied(mut h: Heap) { bank_copied_n(mut h, 1) }
 priv fn bank_copied_n(mut h: Heap, count: u64) {
     if count > 0 {
-        h.copies += count
+        h.copies = seq_cap_add(h.copies, count)
         h.total_copies = seq_cap_add(h.total_copies, count)
     }
 }
 priv fn bank_aliased(kind: BankKind) -> bool { kind is .Arena | .Writable }
+@inline
+priv fn heap_bank_is_aliased(h: Heap, bank: BufBank) -> bool {
+    let bk = bank.raw.to_u64()
+    bk < h.aliased_banks.len() && h.aliased_banks[bk]
+}
 priv fn bank_view_len(h: Heap, bank: BufBank, kind: BankKind) -> u64 {
     match kind { .Fixed(len) => len, .Arena | .Writable => h.banks[bank.raw.to_u64()].len() }
 }
@@ -682,13 +697,13 @@ priv fn heap_view_mut_bank(h: Heap, id: CellId, base: CellId) -> Option<BufBank>
 }
 @inline
 priv fn heap_note_val(mut h: Heap, v: Val) {
-    if !h.has_reserved_str && v is .Str { cap, .. } && cap > 0 { h.has_reserved_str = true }
+    if !h.has_reserved_str && val_str_cap(v) > 0 { h.has_reserved_str = true }
 }
 
 priv fn heap_note_vals(mut h: Heap, vs: Vec<Val>) {
     if h.has_reserved_str { return }
     for v in vs {
-        if v is .Str { cap, .. } && cap > 0 {
+        if val_str_cap(v) > 0 {
             h.has_reserved_str = true
             return
         }
@@ -698,7 +713,7 @@ priv fn heap_note_vals(mut h: Heap, vs: Vec<Val>) {
 @inline
 priv fn heap_val_may_clone_str(h: Heap, v: Val) -> bool {
     match v {
-        .Str { cap, .. } => cap > 0
+        .Str { cap, .. } | .StrRef { cap, .. } => cap > 0
         .Cell => h.has_reserved_str
         _ => false
     }
@@ -715,8 +730,8 @@ priv struct HeapMark {
     priv byte_caps: u64,
     priv byte_newest: u64,
     priv byte_olders: u64,
-    priv rt_headers: u64,
     priv rt_next_handle: u32,
+    priv str_lits: u64,
     priv undo: u64,
     priv bill_log: u64,
     priv copies: u64,
@@ -727,10 +742,11 @@ priv struct HeapMark {
 }
 
 priv fn heap_mark(h: Heap) -> HeapMark {
-    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_headers: h.rt_headers.len(), rt_next_handle: h.rt_next_handle, undo: h.undo.len(), bill_log: h.gc.bill_log.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, frozen_banks_at: h.frozen_banks_at }
+    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_next_handle: h.rt_next_handle, str_lits: h.str_lit_log.len(), undo: h.undo.len(), bill_log: h.gc.bill_log.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, frozen_banks_at: h.frozen_banks_at }
 }
 
-/// Reports whether any rollback log unwound by `heap_rollback` holds pending entries.
+/// Reports whether `undo` or `gc.bill_log` holds pending entries for `heap_rollback`.
+/// Excludes `str_lit_log`, which GC preserves across collections via `gc.entry_str_lits`.
 @inline
 priv fn heap_has_pending_undo(h: Heap) -> bool {
     h.undo.len() > 0 || h.gc.bill_log.len() > 0
@@ -783,8 +799,8 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     h.byte_newest.truncate(mk.byte_newest)
     h.byte_olders.truncate(mk.byte_olders)
     h.byte_caps.truncate(mk.byte_caps)
+    heap_rollback_str_lits(mut h, mk.str_lits)
     heap_bill_rollback(mut h, mk)
-    if h.rt_headers.len() > mk.rt_headers { h.rt_headers.truncate(mk.rt_headers) }
     while h.rt_next_handle > mk.rt_next_handle {
         h.rt_next_handle -= 1
         let _ = h.rt_live.remove(h.rt_next_handle)
@@ -792,6 +808,8 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     if h.sealed.len() > mk.cells { h.sealed.truncate(mk.cells) }
     if h.exposed.len() > mk.cells { h.exposed.truncate(mk.cells) }
     if h.bank_locked_hint.len() > mk.banks { h.bank_locked_hint.truncate(mk.banks) }
+    if h.aliased_banks.len() > mk.banks { h.aliased_banks.truncate(mk.banks) }
+    if h.str_banks.len() > mk.bytes { h.str_banks.truncate(mk.bytes) }
     if cells_shrunk {
         for b in 0..h.bank_locked_hint.len() {
             if h.bank_locked_hint[b] is .Tracked { top, .. } && top.raw.to_u64() >= mk.cells {
@@ -813,11 +831,19 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     h.total_copies = mk.total_copies
     h.has_reserved_str = mk.has_reserved_str
     h.has_enum_cell = mk.has_enum_cell
+    h.layout_epoch = seq_cap_add(h.layout_epoch, 1)
 }
 
 /// Sole `h.cells.push` site in `compiler/eval/`; keeps `h.gc.cell_billed` aligned while active.
 priv fn heap_entry(mut h: Heap, move e: HeapEntry, billed: u64 = 0) -> Val {
     if !h.has_enum_cell && e is .Plain(.Enum) { h.has_enum_cell = true }
+    if e is .Prefix { bank, kind } && bank_aliased(kind) {
+        let bk = bank.raw.to_u64()
+        if bk < h.banks.len() {
+            compiler.grow_to(mut h.aliased_banks, bk + 1, false)
+            h.aliased_banks[bk] = true
+        }
+    }
     let id = CellId { raw: h.cells.len().to_u32() }
     let resolves = h.bank_locked_unknown && (e is .Prefix | .View | .Diff)
     h.cells.push(e)
@@ -883,7 +909,7 @@ priv fn heap_replace_empty_bytes(mut h: Heap, id: CellId, move bytes: Vec<u8>, l
 /// Retires an owned cell's logical capacity when an in-capacity re-back replaces its backing
 /// bank without charging a native allocation, so the superseded snapshot reports `heap_cap == None`.
 priv fn heap_retire_cap(mut h: Heap, id: CellId) {
-    let next = CellId { raw: h.cells.len().to_u32() }
+    let next = CellId { raw: std.u32.MAX }
     match h.cells[id.raw.to_u64()] {
         .Bytes { bank, .. } => {
             let bk = bank.to_u64()
@@ -975,6 +1001,11 @@ pub fn heap_put(mut h: Heap, c: Cell) -> Val { heap_own_raw(mut h, move c.clone(
 /// Unbilled materializer for an owned cell: moves `c` onto `h` with no copy.
 pub fn heap_put_move(mut h: Heap, move c: Cell) -> Val { heap_own_raw(mut h, move c) }
 
+@inline
+priv fn heap_buf_spend(len: u64) -> Spend {
+    Spend { host_bytes: buf_host_bytes(len, seq_cap_mul(8, len)), native_allocs: if len > 0 { 1 } else { 0 } }
+}
+
 /// Reserves `c`'s cost and inserts it onto `h`. Plain cells bill host bytes only; empty buffers
 /// and byte banks bill `EMPTY_BUF_BYTES` with `0` native allocations (matching the billing of
 /// [[heap_reserve_empty_buf]] and [[heap_reserve_empty_bytes]]), while non-empty buffers, byte
@@ -985,7 +1016,7 @@ pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame) -> 
         .Record(fields) | .Enum { fields, .. } => Spend { host_bytes: heap_cell_bytes(fields.len()), native_allocs: 0 }
         .StackClosure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: 0 }
         .Closure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: if captures.len() > 0 { 1 } else { 0 } }
-        .Buf(items) => Spend { host_bytes: buf_host_bytes(items.len(), seq_cap_mul(8, items.len())), native_allocs: if items.len() > 0 { 1 } else { 0 } }
+        .Buf(items) => heap_buf_spend(items.len())
         .Bytes(bytes) => Spend { host_bytes: buf_host_bytes(bytes.len(), bytes.len()), native_allocs: if bytes.len() > 0 { 1 } else { 0 } }
     }
     let extra_str: u64 = match c {
@@ -994,16 +1025,18 @@ pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame) -> 
         .Buf(items) => vals_host_str_bytes(items)
         .StackClosure | .Bytes => 0
     }
+    heap_check_str_tables(h, extra_str)?
     let total_host = heap_charge_with_host(mut clk, f, spend, extra_str)?
-    heap_own_billed(mut h, move c, total_host)
+    if extra_str == 0 { return heap_own_billed(mut h, move c, total_host) }
+    let (promoted_cell, promoted) = heap_promote_cell_strs(mut h, move c)
+    heap_own_billed(mut h, move promoted_cell, std.u64.saturating_sub(total_host, promoted))
 }
 
 pub fn heap_alloc_record_fill(mut h: Heap, len: u64, item: Val, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     if len > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
-    let host_bytes = seq_cap_add(heap_cell_bytes(len), seq_cap_mul(val_host_str_bytes(item), len))
-    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
-    if len > 0 { heap_note_val(mut h, item) }
-    heap_entry(mut h, .Plain(.Record(Vec.filled(len, item.clone()))), host_bytes)
+    let (fill, billed) = heap_charge_promote_str(mut h, item, len, Spend { host_bytes: heap_cell_bytes(len), native_allocs: 0 }, mut clk, f)?
+    if len > 0 { heap_note_val(mut h, fill) }
+    heap_entry(mut h, .Plain(.Record(Vec.filled(len, fill))), billed)
 }
 
 priv fn heap_alloc_array_repeat_with_cell(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, check_cell: bool, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
@@ -1023,6 +1056,7 @@ pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: 
         let i = r.to_u64()
         if f.kinds[i] is .Boxed { extra_str = seq_cap_add(extra_str, val_host_str_bytes(f.boxed[i])) }
     }
+    if extra_str > 0 && !heap_byte_tables_aligned(h) { return .None }
     let cell_hb = heap_cell_bytes(n)
     if !heap_try_reserve_with_host(mut clk, f.lent_bytes, Spend { host_bytes: cell_hb, native_allocs: 0 }, extra_str) { return .None }
     let vs: Vec<Val> = Vec.with_capacity(n)
@@ -1031,8 +1065,10 @@ pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: 
         heap_note_val(mut h, v)
         vs.push(v)
     }
+    let promoted = if extra_str > 0 { heap_promote_strs(mut h, mut vs) } else { 0 }
     let cell: Cell = match variant { .Some(v) => .Enum { variant: v, fields: vs }, .None => .Record(vs) }
-    .Some(heap_entry(mut h, .Plain(cell), seq_cap_add(cell_hb, extra_str)))
+    let billed = std.u64.saturating_sub(seq_cap_add(cell_hb, extra_str), promoted)
+    .Some(heap_entry(mut h, .Plain(cell), billed))
 }
 
 priv fn heap_alloc_empty_buf_billed(mut h: Heap, billed: u64) -> Val {
@@ -1060,8 +1096,9 @@ pub fn heap_alloc_str_bytes(mut h: Heap, s: str, start: u64, end: u64, mut clk: 
     let n = end - start
     let host_bytes = buf_host_bytes(n, n)
     heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+    let sb: [u8] = s
     let out: Vec<u8> = Vec.with_capacity(n)
-    for i in start..end { out.push(s.byte(i)) }
+    out.push_bytes(sb[start..end])
     heap_put_bytes(mut h, move out, n, host_bytes)
 }
 

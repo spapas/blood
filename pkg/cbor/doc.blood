@@ -23,6 +23,7 @@ pub fn NodeId.index(id: NodeId) -> u64 { id.raw.to_u64() }
 pub fn NodeId.root() -> NodeId { NodeId { raw: 0 } }
 
 priv const NODE_TAG_MASK: u64 = 0x1f
+// `NODE_UINT` and `NODE_NEG` must match `MAJOR_UNSIGNED` (0) and `MAJOR_NEGATIVE` (1).
 priv const NODE_UINT: u64 = 0
 priv const NODE_NEG: u64 = 1
 priv const NODE_BYTES_SPAN: u64 = 2
@@ -84,12 +85,6 @@ priv fn TapeNode.tag(node: TapeNode) -> u64 { node.meta & NODE_TAG_MASK }
 priv fn TapeNode.high(node: TapeNode) -> u64 { node.meta >> 8 }
 
 @inline(always)
-priv fn TapeNode.has_len(node: TapeNode) -> bool {
-    let tag = node.tag()
-    tag >= NODE_BYTES_SPAN && tag <= NODE_MAP
-}
-
-@inline(always)
 priv fn TapeNode.after(node: TapeNode, index: u64) -> u64 {
     let tag = node.tag()
     if tag >= NODE_ARRAY && tag <= NODE_TAG {
@@ -100,26 +95,14 @@ priv fn TapeNode.after(node: TapeNode, index: u64) -> u64 {
 }
 
 @inline(always)
-priv fn TapeNode.slice_in(node: TapeNode, buf: [u8]) -> Option<[u8]> from { buf } {
-    let start = node.payload
-    let len = node.high()
-    if start <= buf.len() && len <= buf.len() - start { .Some(buf[start..start + len]) }
-    else { .None }
-}
-
-@inline(always)
 priv fn TapeNode.encode_span_into(
-    node: TapeNode, major_bits: u8, buf: [u8], mut out: std.bytes.Bytes,
+    node: TapeNode, major_bits: u8, buf: [u8], mut out: Vec<u8>,
 ) {
-    if node.slice_in(buf) is .Some(bytes) { push_head_and_slice(mut out, major_bits, bytes) }
-    else { out.push_byte(major_bits) }
-}
-
-@inline(always)
-priv fn TapeNode.encode_simple_into(node: TapeNode, mut out: std.bytes.Bytes) {
-    let v = node.payload.to_u8()
-    if v < 24 { out.push_byte(0xe0 | v) }
-    else { out.push_u16_be(0xf800 | v.to_u16()) }
+    if span_slice(buf, node.payload, node.high()) is .Some(bytes) {
+        push_head_and_slice(mut out, major_bits, bytes)
+    } else {
+        out.push_byte(major_bits)
+    }
 }
 
 @inline
@@ -150,7 +133,7 @@ priv fn TapeNode.kind(node: TapeNode) -> Kind {
 /// [[Doc.as_str_bytes]]'s UTF-8 guarantee).
 pub struct Doc {
     priv nodes: Vec<TapeNode>
-    priv scratch: std.bytes.Bytes
+    priv scratch: Vec<u8>
     priv consumed: u64
 }
 
@@ -203,15 +186,15 @@ priv fn Doc.string_bytes(
 ) -> Option<[u8]> from { doc, data } {
     let .Some(node) = doc.node(id) else { return .None }
     let tag = node.tag()
-    if tag == span_tag { node.slice_in(data) }
-    else if tag == scratch_tag { node.slice_in(doc.scratch.view_of()) }
+    if tag == span_tag { span_slice(data, node.payload, node.high()) }
+    else if tag == scratch_tag { span_slice(doc.scratch.view_of(), node.payload, node.high()) }
     else { .None }
 }
 
 /// An empty `Doc` ready for [[Doc.parse_into]].
 @inline
 pub fn Doc.new() -> Doc {
-    Doc { nodes: Vec.new<TapeNode>(), scratch: std.bytes.Bytes.new(), consumed: 0 }
+    Doc { nodes: Vec.new<TapeNode>(), scratch: Vec.new<u8>(), consumed: 0 }
 }
 
 /// Parses one complete CBOR item from `data` under [[Options.standard]].
@@ -256,10 +239,7 @@ pub fn Doc.parse_into(mut doc: Doc, data: [u8], options: Options) fails { Error 
     let est = estimate_node_cap(data, options.max_items)
     if doc.nodes.cap() < est { doc.nodes.reserve(est) }
     errdefer doc.clear()
-    let is_fast = !options.require_canonical
-        && !options.require_sorted_keys
-        && !options.reject_duplicate_keys
-    if is_fast {
+    if is_plain_policy(options) {
         parse_fast(mut doc, data, options)?
     } else if options.require_sorted_keys {
         parse_general_sorted(mut doc, data, options)?
@@ -466,7 +446,7 @@ priv fn key_tracker_new() -> KeyTracker {
 @inline
 priv fn key_tracker_enter_map(mut t: KeyTracker) {
     if t.has_active { t.saved.push(t.active) }
-    t.active = KeyScope { node_base: t.nodes.len(), root: DUP_NONE, key_base: t.keys.len() }
+    t.active = KeyScope { node_base: t.nodes.len(), key_base: t.keys.len() }
     t.has_active = true
 }
 
@@ -481,6 +461,13 @@ priv fn key_tracker_leave_map(mut t: KeyTracker) {
     t.nodes.truncate(t.active.node_base)
     t.keys.out.truncate(t.active.key_base)
     if t.saved.try_pop() is .Some(prev) { t.active = prev } else { t.has_active = false }
+}
+
+priv fn key_tracker_insert(mut t: KeyTracker, key_start: u64, off: u64, end: u64) fails { Error } {
+    let .Some(new_root) = dup_insert(mut t.nodes, t.active.root, t.keys.view_of(), off, end) else {
+        fail err_duplicate_key(key_start)
+    }
+    t.active.root = new_root
 }
 
 priv fn KeyTracker.record_key(
@@ -498,10 +485,7 @@ priv fn KeyTracker.record_key(
         )?
     }
     let end = t.keys.len()
-    let .Some(new_root) = dup_insert(mut t.nodes, t.active.root, t.keys.view_of(), off, end) else {
-        fail err_duplicate_key(key_start)
-    }
-    t.active.root = new_root
+    key_tracker_insert(mut t, key_start, off, end)?
 }
 
 /// Wire-offset state for one open map under `require_sorted_keys`.
@@ -549,9 +533,6 @@ priv fn sorted_tracker_leave_map(mut s: SortedTracker, buf: [SortedKey]) {
     }
 }
 
-@inline(always)
-priv fn sorted_tracker_begin_key(mut s: SortedTracker, at: u64) { s.active.key_start = at }
-
 @inline
 priv fn sorted_tracker_check(mut s: SortedTracker, data: [u8], key_end: u64) fails { Error } {
     let ks = s.active.key_start
@@ -590,13 +571,14 @@ priv const EMPTY_FAST_FRAME: FastFrame = FastFrame { node_idx: 0, kind: 0, rem: 
 /// containers, and `1` for semantic tags.
 @derive(Copy)
 priv struct ParseFrame {
-    priv node_idx: u32
-    priv kind: u8
-    priv expect_val: bool
-    priv track_dups: bool
-    priv rem: u64
+    priv node_idx: u32 = 0
+    priv kind: u8 = 0
+    priv expect_val: bool = false
+    priv track_dups: bool = false
+    priv rem: u64 = 0
 }
 
+// Kept as a const so `[EMPTY_PARSE_FRAME; 64]` and fallback pops avoid per-field default stores.
 priv const EMPTY_PARSE_FRAME: ParseFrame = ParseFrame {
     node_idx: 0, kind: 0, expect_val: false, track_dups: false, rem: 0,
 }
@@ -607,12 +589,11 @@ priv fn ParseFrame.from_fast(f: FastFrame) -> ParseFrame {
         // Odd undeducted remaining item count means the key is parsed and its value comes next.
         let odd = f.rem & 1
         ParseFrame {
-            node_idx: f.node_idx, kind: f.kind, expect_val: odd == 1,
-            rem: (f.rem >> 1) + odd, ..EMPTY_PARSE_FRAME
+            node_idx: f.node_idx, kind: f.kind, expect_val: odd == 1, rem: (f.rem >> 1) + odd,
         }
     } else {
         let rem = if f.kind == FRAME_ARRAY_DEF { f.rem } else { 1 }
-        ParseFrame { node_idx: f.node_idx, kind: f.kind, rem, ..EMPTY_PARSE_FRAME }
+        ParseFrame { node_idx: f.node_idx, kind: f.kind, rem }
     }
 }
 
@@ -928,9 +909,7 @@ priv fn parse_general(
     let req_canon = opts.require_canonical
     let req_sorted = opts.require_sorted_keys
     let float_check: FloatCheck = if req_canon { .Canonical } else { .Any }
-    let track_dups = opts.reject_duplicate_keys
-        && !(req_sorted && req_canon && !opts.allow_indefinite)
-
+    let track_dups = needs_dup_tracking(opts)
     let track_keys = req_sorted || track_dups
 
     let frames = frame_stack_new()
@@ -971,10 +950,8 @@ priv fn parse_general(
             if track_keys && depth > 0 && !cur.expect_val
                 && (cur.kind == FRAME_MAP_DEF || cur.kind == FRAME_MAP_INDEF)
             {
-                if req_sorted { sorted_tracker_begin_key(mut sorted, at) }
-                if cur.track_dups {
-                    key_tracker_begin_key(mut tracker, at, doc.nodes.len().to_u32())
-                }
+                if req_sorted { sorted.active.key_start = at }
+                if cur.track_dups { key_tracker_begin_key(mut tracker, at, node_count.to_u32()) }
             }
             let after_ib = at + 1
             let major = ib >> 5
@@ -1005,7 +982,7 @@ priv fn parse_general(
                     }
                     let kind = if is_map { FRAME_MAP_INDEF } else { FRAME_ARRAY_INDEF }
                     cur = ParseFrame {
-                        node_idx: idx.to_u32(), kind, track_dups: want_dups, ..EMPTY_PARSE_FRAME
+                        node_idx: idx.to_u32(), kind, track_dups: want_dups,
                     }
                     depth += 1
                     at = after_ib
@@ -1019,8 +996,7 @@ priv fn parse_general(
                 // decode_arg yields next <= n; the intraprocedural prover needs a local bound.
                 if next > n { fail err_eof(at) }
                 if major <= MAJOR_NEGATIVE {
-                    let tag = if major == MAJOR_UNSIGNED { NODE_UINT } else { NODE_NEG }
-                    doc.nodes.push(TapeNode.leaf(tag, arg))
+                    doc.nodes.push(TapeNode.leaf(major.to_u64(), arg))
                     at = next
                 } else if major <= MAJOR_TEXT {
                     if arg > max_str { fail err_string_too_large(at, arg, max_str) }
@@ -1055,7 +1031,6 @@ priv fn parse_general(
                         let kind = if is_map { FRAME_MAP_DEF } else { FRAME_ARRAY_DEF }
                         cur = ParseFrame {
                             node_idx: idx.to_u32(), kind, track_dups: want_dups, rem: arg,
-                            ..EMPTY_PARSE_FRAME
                         }
                         depth += 1
                         continue
@@ -1066,9 +1041,7 @@ priv fn parse_general(
                     let idx = doc.nodes.len()
                     doc.nodes.push(TapeNode.leaf(NODE_TAG, arg))
                     if depth > 0 { frame_stack_push(mut frames, cur) }
-                    cur = ParseFrame {
-                        node_idx: idx.to_u32(), kind: FRAME_TAG, rem: 1, ..EMPTY_PARSE_FRAME
-                    }
+                    cur = ParseFrame { node_idx: idx.to_u32(), kind: FRAME_TAG, rem: 1 }
                     depth += 1
                     at = next
                     continue
@@ -1082,14 +1055,12 @@ priv fn parse_general(
 
         // Complete one child of `cur` and unwind finished parent containers and tags.
         while depth > 0 {
-            if cur.kind == FRAME_TAG {
-                doc.close_node(cur.node_idx, FRAME_TAG)
-            } else if cur.kind == FRAME_ARRAY_DEF {
+            if cur.kind == FRAME_ARRAY_DEF || cur.kind == FRAME_TAG {
                 if cur.rem > 1 {
                     cur.rem -= 1
                     break
                 }
-                doc.close_node(cur.node_idx, FRAME_ARRAY_DEF)
+                doc.close_node(cur.node_idx, cur.kind)
             } else if cur.kind == FRAME_ARRAY_INDEF {
                 if cur.rem < max_items { cur.rem += 1 }
                 break
@@ -1162,7 +1133,8 @@ pub fn Doc.next_sibling(doc: Doc, id: NodeId) -> NodeId {
 @inline
 pub fn Doc.len(doc: Doc, id: NodeId) -> u64 {
     let .Some(node) = doc.node(id) else { return 0 }
-    if node.has_len() { node.high() } else { 0 }
+    let tag = node.tag()
+    if tag >= NODE_BYTES_SPAN && tag <= NODE_MAP { node.high() } else { 0 }
 }
 
 /// Unsigned 64-bit integer value if `id` is major type 0.
@@ -1409,7 +1381,11 @@ priv fn encode_rare_node(scratch: [u8], meta: u64, payload: u64, mut enc: Encode
     match node.tag() {
         NODE_BYTES_SCRATCH => node.encode_span_into(0x40, scratch, mut enc.out),
         NODE_TEXT_SCRATCH => node.encode_span_into(0x60, scratch, mut enc.out),
-        _ => node.encode_simple_into(mut enc.out),
+        _ => {
+            let v = payload.to_u8()
+            if v < 24 { enc.out.push_byte(0xe0 | v) }
+            else { enc.out.push_u16_be(0xf800 | v.to_u16()) }
+        },
     }
 }
 
@@ -1539,12 +1515,36 @@ priv fn cmp_det_key(buf: [u8], a: DetKeyEntry, b: DetKeyEntry) -> Ordering {
     std.bytes.cmp(buf[ao + 8..ao + al], buf[bo + 8..bo + bl])
 }
 
-/// Sorts `entries[base..end]` by bytewise lexicographic order of their encoded keys in `buf`
-/// using `std.slice.sort_unstable_by`.
-priv fn sort_det_keys_range(mut entries: Vec<DetKeyEntry>, base: u64, end: u64, buf: [u8]) {
-    if base >= end || end > entries.len() || end - base <= 1 { return }
+@inline(always)
+priv fn push_det_key_entry(
+    mut entries: Vec<DetKeyEntry>, kbuf: [u8], koff: u64, val_idx: u32,
+) fails { Error } {
+    let total = kbuf.len()
+    let klen = if total >= koff { total - koff } else { 0 }
+    check_det_key_span(koff, klen, total)?
+    let prefix = key_prefix_be(kbuf, koff, klen)
+    entries.push(DetKeyEntry {
+        prefix, key_off: koff.to_u32(), key_len: klen.to_u32(), val_idx, _pad: 0,
+    })
+}
+
+/// Sorts `entries[base..]` by bytewise lexicographic order of their encoded keys in `kbuf` and
+/// rejects duplicate keys (RFC 8949 Section 4.2.1).
+priv fn sort_and_check_det_keys(
+    mut entries: Vec<DetKeyEntry>, base: u64, kbuf: [u8],
+) fails { Error } {
+    let end = entries.len()
+    if base >= end || end - base <= 1 { return }
     let slice = entries.slice_mut(base, end)
-    std.slice.sort_unstable_by(mut slice) { a, b => cmp_det_key(buf, a, b) }
+    std.slice.sort_unstable_by(mut slice) { a, b => cmp_det_key(kbuf, a, b) }
+    let view = entries.view_of()
+    if base >= view.len() { return }
+    let sorted = view[base..view.len()]
+    for j in 1..sorted.len() {
+        if cmp_det_key(kbuf, sorted[j - 1], sorted[j]) is .Equal {
+            fail err_duplicate_key(0)
+        }
+    }
 }
 
 /// Iterative work item for deterministic encoding. `target == 0` writes to the caller's `Encoder`;
@@ -1603,32 +1603,6 @@ priv fn DetScratch.restore(mut s: DetScratch, mark: ScratchMark) {
     s.key_enc.out.truncate(mark.keys)
     s.frames.truncate(mark.frames)
     s.key_bufs.truncate(mark.bufs)
-}
-
-@inline(always)
-priv fn DetScratch.push_key_entry(mut s: DetScratch, koff: u64, val_idx: u32) fails { Error } {
-    let total = s.key_enc.len()
-    let klen = if total >= koff { total - koff } else { 0 }
-    check_det_key_span(koff, klen, total)?
-    let prefix = key_prefix_be(s.key_enc.view_of(), koff, klen)
-    s.entries.push(DetKeyEntry {
-        prefix, key_off: koff.to_u32(), key_len: klen.to_u32(), val_idx, _pad: 0,
-    })
-}
-
-priv fn DetScratch.sort_and_check_keys(mut s: DetScratch, ent_base: u64) fails { Error } {
-    let ent_end = s.entries.len()
-    if ent_end <= ent_base { return }
-    let kbuf = s.key_enc.view_of()
-    sort_det_keys_range(mut s.entries, ent_base, ent_end, kbuf)
-    let view = s.entries.view_of()
-    if ent_base >= view.len() { return }
-    let sorted = view[ent_base..view.len()]
-    for j in 1..sorted.len() {
-        if cmp_det_key(kbuf, sorted[j - 1], sorted[j]) is .Equal {
-            fail err_duplicate_key(0)
-        }
-    }
 }
 
 @inline(always)
@@ -1700,9 +1674,11 @@ priv fn collect_map_keys(
                 return .Span { target: buf_target, cur: kstop.to_u32(), end: k_end.to_u32() }
             }
         }
-        scratch.push_key_entry(koff, k_end.to_u32())?
+        let kbuf = scratch.key_enc.view_of()
+        push_det_key_entry(mut scratch.entries, kbuf, koff, k_end.to_u32())?
     }
-    scratch.sort_and_check_keys(ent_base)?
+    let kbuf = scratch.key_enc.view_of()
+    sort_and_check_det_keys(mut scratch.entries, ent_base, kbuf)?
     .MapEmit { target, key_base, ent_base, cur: ent_base, end: scratch.entries.len() }
 }
 
@@ -1718,10 +1694,8 @@ priv fn emit_sorted_map(
         let entry = scratch.entries[pos]
         pos += 1
         let kbuf = scratch.key_enc.view_of()
-        let ko = entry.key_off.to_u64()
-        let kl = entry.key_len.to_u64()
-        if ko <= kbuf.len() && kl <= kbuf.len() - ko {
-            scratch.emit_raw(target, kbuf[ko..ko + kl], mut enc)
+        if span_slice(kbuf, entry.key_off.to_u64(), entry.key_len.to_u64()) is .Some(kb) {
+            scratch.emit_raw(target, kb, mut enc)
         }
         let vi = entry.val_idx.to_u64()
         if vi >= nodes.len() { continue }
@@ -1784,7 +1758,8 @@ priv fn doc_encode_det_with_scratch(
                 if scratch.key_bufs.try_pop() is .Some(buf) {
                     scratch.key_enc.raw(buf.view_of())
                 }
-                scratch.push_key_entry(koff, val_idx)?
+                let kbuf = scratch.key_enc.view_of()
+                push_det_key_entry(mut scratch.entries, kbuf, koff, val_idx)?
                 .Some(.MapKeys { target, key_base, ent_base, cur, end })
             },
             .MapKeys { target, key_base, ent_base, cur, end } => {
@@ -1826,7 +1801,7 @@ pub fn Doc.encode_deterministic(doc: Doc, data: [u8]) -> Vec<u8> fails { Error }
 /// Appends an already-validated exact single-item CBOR wire slice verbatim when its deterministic
 /// encoding is byte-identical to the input (minimal integers, minimal definite strings, simple
 /// values, and canonical IEEE 754 floats including Section 4.2.2 single NaN).
-priv fn push_canonical_scalar(mut out: std.bytes.Bytes, wire: [u8]) -> bool {
+priv fn push_canonical_scalar(mut out: Vec<u8>, wire: [u8]) -> bool {
     let n = wire.len()
     if n == 0 { return false }
     let ib = wire[0]
@@ -1837,20 +1812,12 @@ priv fn push_canonical_scalar(mut out: std.bytes.Bytes, wire: [u8]) -> bool {
         let .Ok((arg, head_len)) = try decode_arg(wire, 0, ai, true) else { return false }
         if major <= MAJOR_NEGATIVE { n == head_len } else { n >= head_len && n - head_len == arg }
     } else if major == MAJOR_SIMPLE {
-        if ai <= 23 {
+        if ai <= SIMPLE_UNDEFINED {
             n == 1
+        } else if ai == AI_UINT64 {
+            n == 9 && f64_is_canonical(std.f64.from_bits(std.bytes.load_u64_be(wire, 1)))
         } else {
-            match ai {
-                AI_UINT8 => n == 2 && wire[1] >= 32,
-                AI_UINT16 => n == 3 && f16_is_canonical(std.bytes.load_u16_be(wire, 1)),
-                AI_UINT32 => {
-                    n == 5 && f32_is_canonical(std.f32.from_bits(std.bytes.load_u32_be(wire, 1)))
-                },
-                AI_UINT64 => {
-                    n == 9 && f64_is_canonical(std.f64.from_bits(std.bytes.load_u64_be(wire, 1)))
-                },
-                _ => false,
-            }
+            (try decode_major7_rare(wire, 0, ai, .Canonical)) is .Ok((_, end)) && end == n
         }
     } else {
         false
@@ -1876,7 +1843,7 @@ priv fn key_canon_scratch_empty() -> KeyCanonScratch {
 /// canonical, definite, and sorted ordering.
 @cold
 priv fn canonicalize_key_wire_with(
-    wire: [u8], opts: Options, mut scratch: KeyCanonScratch, mut out: std.bytes.Bytes,
+    wire: [u8], opts: Options, mut scratch: KeyCanonScratch, mut out: Vec<u8>,
 ) fails { Error } {
     if push_canonical_scalar(mut out, wire) { return }
     let key_opts = Options {

@@ -459,7 +459,6 @@ pub fn for_seq(env: Env, mut s: State, r: Request, declared: Option<blood.TyId>,
         .Param if view_depth == 0 => fail gap(at, .TraitCall)
         _ => fail for_bad_seq(env, s, raw, access, at)?
     }
-    if declared is .Some(t) { expect_same(env, s.b.g.types, t, elem, Rel.Read, site(r.expr))? }
     let hold_ty = for_hold_view_ty(s.b.g.types, raw, source, view_depth, at)?
     // `PlainBits` leaves scope-bound `@derive(Copy)` origins (`CancelToken`, `BorrowedFd`) to
     // `NoReferences`; requiring both guarantees `implicit_copy && !holds_ref` in `blood.own`.
@@ -540,7 +539,10 @@ pub fn for_mut_seq(env: Env, mut s: State, r: Request, declared: Option<blood.Ty
     let src = assign_address(env, mut s, child(r, seq, Option.None))?
     let source = known_ty(mut s, src, at)?
     let elem = for_mut_elem(env, s, source, at)?
-    if declared is .Some(t) { expect_same(env, s.b.g.types, t, elem, Rel.Read, site(r.expr))? }
+    if declared is .Some(t) {
+        let goal = UnifyGoal { code: blood.Code.TypeMismatch, rel: Rel.Write, origin: ExpectOrigin.Binding { site: site(r.expr) } }
+        let _ = unify_rel(env, s.b.g.types, TyPair { left: t, right: elem }, goal)?
+    }
     let word = index_ty(mut s, at)?
     let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, at)?
     // The walk's length, read from the source before it is lent for the loop.
@@ -701,8 +703,82 @@ pub fn for_count_turn(env: Env, mut s: State, r: Request, w: ForWalk, ef: EmitLo
     ForTurn { item, exhausted: no, cont: Option.Some(cont) }
 }
 
+/// Alias a live read-only sequence turn's indexed element place into a fresh view local before
+/// borrowing it as a `view` or slice annotation, so `str_slice`, `buf_slice`, and `lend` borrow
+/// the saved source element directly instead of a spill local refilled on every iteration.
+priv fn for_alias_declared_item(
+    env: Env,
+    mut s: State,
+    item: u32,
+    want: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if s.b.is_dead() { return item }
+    let want_idx = blood.Ordinal.index(want)
+    if want_idx >= s.b.g.types.nodes.len() { return item }
+    if !(s.b.g.types.nodes[want_idx] is .View | .Slice) { return item }
+    if coerce_pure_place(s, item) is .Some { return item }
+    let at = site(origin)
+    let actual = known_ty(mut s, item, at)?
+    if ty_same(env, s.b.g.types, want, actual, .Exact, at)? { return item }
+    let .Some(place) = for_source_place(env, mut s, item, actual, at)? else { return item }
+    if !(s.b.g.place_view(place).root is .Local) { return item }
+    let alias = new_view_local(mut s, actual)
+    s.b.alias_local(blood.Ordinal.of(alias.to_u64()), place)
+    v_local_use(mut s, alias, [], actual, origin)
+}
+
+/// Adapt one turn's non-aliased `for` item to an explicit binder annotation `want`, matching
+/// `let x: want = item` (refinement widening, plus `str -> [u8]` lending, `T -> view T`, and
+/// `Vec<T>`/`Bytes`/`[T; N] -> [T]` auto-borrows on read walks), then check it under `Rel.Write`
+/// so viewness is honored.
+priv fn for_declared_item(
+    env: Env,
+    mut s: State,
+    item: u32,
+    want: blood.TyId,
+    access: blood.Binder,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let actual = known_ty(mut s, item, at)?
+    if ty_same(env, s.b.g.types, want, actual, .Exact, at)? { return item }
+    if for_is_scalar_peel(env, s, actual, want, at)? {
+        return for_peel_scalar_item(env, mut s, item, want, origin)?
+    }
+    let m = if access is .View {
+        coerce_view(env, mut s, item, want, blood.Binder.View, origin)?
+    } else {
+        item
+    }
+    let skip_text_lend = access is .Move
+        && lend_side(s.b.g.types, actual) is .Text
+        && lend_side(s.b.g.types, want) is .Bytes
+    if !skip_text_lend {
+        m = refine_read(env, mut s, m, want, blood.Binder.View, origin)?
+    }
+    let _ = elab_expect(env, mut s, m, want, Rel.Write, ExpectOrigin.Binding { site: at }, blood.Code.TypeMismatch)?
+    m
+}
+
+priv fn for_is_bare_bind(d: blood.Def, binder: std.meta.Pat) -> bool {
+    binder.id < d.pats.len() && d.pats[binder.id] is std.meta.PatNode.Bind
+}
+
+priv fn for_is_scalar_peel(env: Env, s: State, actual: blood.TyId, want: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let peeled = scalar_bind_ty(s.b.g.types, actual)
+    peeled != actual && ty_same(env, s.b.g.types, want, peeled, .Exact, at)?
+}
+
+priv fn for_peel_scalar_item(env: Env, mut s: State, item: u32, want: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    match v_value_as(env, mut s, item, want)? {
+        .Some(temp) => v_temp(mut s, temp, want, origin)
+        .None => v_dead(mut s, want, origin)
+    }
+}
+
 /// The test of an iterator turn: its `next` asked, the item bound from `Some`.
-pub fn for_iter_turn(env: Env, mut s: State, r: Request, w: ForWalk, declared: Option<blood.TyId>) -> ForTurn fails { blood.Rejected, blood.Unsupported } {
+priv fn for_iter_turn(env: Env, mut s: State, r: Request, w: ForWalk) -> ForTurn fails { blood.Rejected, blood.Unsupported } {
     let ForStep.Iter { cursor } = w.step else { fail missing(site(r.expr), blood.Construct.Malformed) }
     let seq_at = site(r.expr)
     let step = iter_step(env, mut s, cursor, wiring_of(r, ImplNeed.All), r.expr)?
@@ -720,16 +796,7 @@ pub fn for_iter_turn(env: Env, mut s: State, r: Request, w: ForWalk, declared: O
     let .Some(place) = v_path(env, mut s, whole, [VStep.VariantField { variant: 1, index: 0, ty: step.item }])? else { fail missing(seq_at, blood.Construct.Malformed) }
     let use_site = s.b.next_use(place, blood.cfg.Use.View)
     let _ = s.b.emit(blood.cfg.Op.Bind { local: blood.Ordinal.of(got.to_u64()), site: use_site })?
-    let read = v_local_use(mut s, got, move [], step.item, r.expr)
-    let item = match declared {
-        .Some(t) => {
-            let m = refine_read(env, mut s, read, t, blood.Binder.View, r.expr)?
-            let mt = known_ty(mut s, m, site(r.expr))?
-            expect_same(env, s.b.g.types, t, mt, Rel.Read, site(r.expr))?
-            m
-        }
-        .None => read
-    }
+    let item = v_local_use(mut s, got, move [], step.item, r.expr)
     ForTurn { item, exhausted: none, cont: Option.None, item_local: Option.Some(got) }
 }
 
@@ -744,7 +811,8 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
     let consume = owned_item && linear
     let access = if consume { PatInput.Consume } else { PatInput.View }
     let plan = pat_walk(env, mut s, each.binder, PatPlace { path: [], t: elem, input: access }, at, PatTrail { ids: [] })?
-    let pat = pat_scope(mut s, plan, binder)
+    let keep_bare = !open_for(env.open, r.expr.id.to_u32()) && for_is_bare_bind(env.d, each.binder)
+    let pat = pat_scope_with(mut s, plan, binder, if keep_bare { .Keep } else { .Peel })
     let borrow = !(binder is blood.Binder.Mut) && access is PatInput.View && pat_peel_has_linear(env, mut s, elem, at)?
     if borrow { pat_downgrade_linear_views(env, mut s, mut pat.bindings, at)? }
     let apart = consume && pat_opens(env.d.pats, each.binder, PatTrail { ids: [] })
@@ -757,7 +825,14 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
         } else if v_lent(env, s, turn.item) is .Some(p) {
             v_place_of(env, mut s, p, VForming.Read)?
         } else { .None }
-        if place is .Some(p) { frame.element = .Some((pat.bindings[0].binding.local, p)) }
+        let bind_local = pat.bindings[0].binding.local
+        if place is .Some(p)
+            && s.b.g.place_view(p).root is .Local
+            && v_same_ty(env, s, s.b.g.place_view(p).ty, elem)
+            && v_same_ty(env, s, s.b.g.locals.rows[bind_local.to_u64()].ty, elem)
+        {
+            frame.element = .Some((bind_local, p))
+        }
     }
     // The item is bound to its root here; the pattern's tree is written here once the body is.
     // An exclusive walk (`for x in mut xs`) binds no value at all: its root and every binding name
@@ -765,6 +840,16 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
     let root = if apart { pat_root(mut s, elem, blood.PatternExit.Apart) } else { new_view_local(mut s, elem) }
     if binder is blood.Binder.Mut {
         let .Some(place) = v_place_of(env, mut s, turn.item, VForming.Hold)? else { fail missing(at, blood.Construct.Malformed) }
+        // Keep the loop-source handle borrowed each turn with an erased marker, matching a
+        // read-only walk's bind, so `check_loop_sources` and liveness observe it even when the
+        // body leaves the binder unused.
+        let blood.cfg.Root.Local { local: src_local } = s.b.g.place_view(place).root else { fail missing(at, blood.Construct.Malformed) }
+        if !s.b.is_dead() {
+            let src_place = s.b.local(src_local)?
+            v_at(mut s, r.expr.id.to_u32())
+            let src_site = s.b.next_use(src_place, blood.cfg.Use.Mut)
+            let _ = s.b.emit(blood.cfg.Op.SpliceMut { site: src_site })?
+        }
         s.b.alias_local(blood.Ordinal.of(root.to_u64()), place)
         for item in mut pat.bindings {
             let .Some(sub) = v_path(env, mut s, place, item.path.clone())? else { fail missing(at, blood.Construct.Malformed) }
@@ -830,9 +915,28 @@ pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u
     }
     let loop_elab: Mode = if each.else_body is .None { Mode.Check { expected: unit, origin: ExpectOrigin.LoopBreak { site: at } } } else { r.ctx.elab }
     let ef = loop_open(mut s, r.expr, loop_elab, state, init)?
+    let item_access = if each.source is .Seq { access: .Move, .. } { blood.Binder.Move } else { blood.Binder.View }
     let turn = match w.step {
-        .Count => for_count_turn(env, mut s, r, w, ef)?
-        .Iter => for_iter_turn(env, mut s, r, w, declared)?
+        .Count => {
+            let ct = for_count_turn(env, mut s, r, w, ef)?
+            if !w.alias && declared is .Some(t) {
+                let ct_ty = known_ty(mut s, ct.item, at)?
+                let item = if each.source is .Seq && item_access is .View && !for_is_scalar_peel(env, s, ct_ty, t, at)? {
+                    for_alias_declared_item(env, mut s, ct.item, t, r.expr)?
+                } else {
+                    ct.item
+                }
+                ct.item = for_declared_item(env, mut s, item, t, item_access, r.expr)?
+            }
+            ct
+        }
+        .Iter => {
+            let it = for_iter_turn(env, mut s, r, w)?
+            if declared is .Some(t) {
+                it.item = for_declared_item(env, mut s, it.item, t, item_access, r.expr)?
+            }
+            it
+        }
         .Dead { elem } => {
             let exhausted = s.b.new_block()
             if !s.b.is_dead() {
@@ -843,7 +947,18 @@ pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u
         }
     }
     let elem = known_ty(mut s, turn.item, at)?
-    if declared is .None { seal_patch(mut s, SealPatch.ForTy { expr: r.expr.id.to_u32(), ty: elem }) }
+    if declared is .None {
+        // Peel before sealing so re-checking the sealed loop matches the unannotated CFG and
+        // does not mistake a sealed `view <scalar>` for an explicit binder annotation.
+        if !w.alias && for_is_bare_bind(env.d, each.binder) {
+            let peeled = scalar_bind_ty(s.b.g.types, elem)
+            if peeled != elem {
+                turn.item = for_peel_scalar_item(env, mut s, turn.item, peeled, r.expr)?
+                elem = peeled
+            }
+        }
+        seal_patch(mut s, SealPatch.ForTy { expr: r.expr.id.to_u32(), ty: elem })
+    }
     let next: Option<u32> = match w.step {
         .Count { cursor, .. } => .Some(cursor)
         .Iter | .Dead => .None

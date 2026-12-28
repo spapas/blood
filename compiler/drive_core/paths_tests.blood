@@ -725,7 +725,25 @@ test "mountinfo_contains detects Linux bind mounts, overmounts, and octal escape
     ]
     assert mountinfo_matching_root(member_table, [ws_only], "/data/b", "/data/b/cache") is .None
     assert mountinfo_matching_root(member_table, ws_and_member.view_of(), "/data/b", "/data/b/cache") == .Some("/ws/pkg/b")
+    assert mountinfo_matching_root(member_table, ws_and_member.view_of(), "/data/b", "/data/b") == .Some("/ws/pkg/b")
     assert mountinfo_matching_root(member_table, ws_and_member.view_of(), "/data/other", "/data/other/cache") is .None
+    assert mountinfo_matching_root(member_table, [], "/data/b", "/data/b") is .None
+    // A malformed or relative root on a longer/overmounted line is skipped without clobbering an earlier match.
+    let bad_root_table = std.text.join([
+        "20 1 8:1 / / rw - ext4 /dev/sda1 rw",
+        "21 20 8:1 /repo /mnt rw - ext4 /dev/sda1 rw",
+        "22 21 8:2 /bad\\089 /mnt rw - ext4 /dev/sda2 rw",
+        "23 21 8:2 rel /mnt/sub rw - ext4 /dev/sda2 rw",
+        "24 21 8:1 \\057repo /oct rw - ext4 /dev/sda1 rw",
+    ], "\n")
+    assert mountinfo_contains(bad_root_table, "/repo", "/mnt/sub")
+    assert mountinfo_contains(bad_root_table, "/repo", "/oct/cache")
+}
+
+priv fn mountinfo_contains(table: str, boundary: str, candidate: str) -> bool {
+    let .Some((b_dev, b_fs)) = mountinfo_resolve(table, boundary) else { return false }
+    let .Some((c_dev, c_fs)) = mountinfo_resolve(table, candidate) else { return false }
+    mountinfo_resolved_contains(b_dev, b_fs, c_dev, c_fs)
 }
 
 test "WorkspaceStore.resolve manages layout, slots, read-only mode, origin matching, and locks" {
@@ -742,6 +760,12 @@ test "WorkspaceStore.resolve manages layout, slots, read-only mode, origin match
         assert (try WorkspaceStore.resolve(repo, .Some("bad..slot"), .ReadWrite, cache_opt)) is .Err(.InvalidSlot)
         assert (try WorkspaceStore.resolve(repo, .None, .ReadWrite, .Some("$repo/cache"))) is .Err(.CacheInsideCheckout)
         assert (try WorkspaceStore.resolve(repo, .None, .ReadWrite, .Some("rel/cache"))) is .Err(.Unusable)
+        let file_root = "$repo/main.blood"
+        provide { std.sys.SystemFs } { std.sys.Fs.write(file_root, b"fn main() {}\n")? }
+        let file_res = try WorkspaceStore.resolve(file_root, .None, .ReadWrite, cache_opt)
+        let .Err(file_error) = file_res else { assert false; return }
+        assert file_error is .NotADir
+        assert file_error.message().contains("workspace path")
 
         // ReadOnly never creates the cache directory or slot, and returns empty store_dir.
         let ro_absent = WorkspaceStore.resolve(repo, .None, .ReadOnly, cache_opt)?
@@ -1042,6 +1066,36 @@ test "WorkspaceStore: read-only fallback probing and statx birth error propagati
         assert (try resolve_workspace_store_in(ws_member, .None, .ReadWrite, .None, bad_home_env, { => [ws_fb.clone()] }, .Some(ws_dir))) is .Err(.CacheInsideCheckout)
         assert (try std.os.lstat(ws_fb)).is_err()
 
+        // `extra_boundary` need not enclose `root` and guards fallback roots, `v1` subdirs, and
+        // the target slot across absent, invalid, and unwritable default cache environments.
+        let extra_fb = "$scratch/extra-fb"
+        let extra_v1 = "$extra_fb/v1"
+        ensure_cache_dir(extra_v1)?
+        let absent_env = blood.host.CacheEnv {}
+        for fb_env in [absent_env.clone(), bad_home_env.clone(), ro_env.clone()] {
+            let res = try resolve_workspace_store_in(ws_member, .None, .ReadWrite, .None, fb_env, { => [extra_fb.clone()] }, .None, .Some(extra_v1.clone()))
+            assert res is .Err(.CacheInsideCheckout)
+        }
+        assert (try std.os.lstat("$extra_v1/ws")).is_err()
+        assert (try std.os.lstat("$extra_v1/locks")).is_err()
+        let extra_ok_fb = "$scratch/extra-ok-fb"
+        let extra_ok = resolve_workspace_store_in(ws_member, .None, .ReadWrite, .None, absent_env, { => [extra_ok_fb.clone()] }, .None, .Some("$scratch/other"))?
+        assert extra_ok.state is .Created
+        let extra_slot = "$extra_fb/v1/ws/${extra_ok.key}"
+        ensure_cache_dir(extra_slot)?
+        std.os.replace_file("$extra_slot/keep", b"1", .RenameOnly)?
+        let slot_res = try resolve_workspace_store_in(ws_member, .None, .ReadWrite, .None, absent_env, { => [extra_fb.clone()] }, .None, .Some(extra_slot.clone()))
+        assert slot_res is .Err(.CacheInsideCheckout)
+        assert (try std.os.lstat("$extra_slot/keep")).is_ok()
+        let extra_nested = "$extra_slot/launch"
+        ensure_cache_dir(extra_nested)?
+        std.os.replace_file("$extra_nested/keep", b"1", .RenameOnly)?
+        let nested_res = try resolve_workspace_store_in(ws_member, .None, .ReadWrite, .None, absent_env, { => [extra_fb.clone()] }, .None, .Some(extra_nested.clone()))
+        assert nested_res is .Err(.Unusable)
+        assert (try std.os.lstat("$extra_nested/keep")).is_ok()
+        assert (try std.os.lstat("$extra_fb/v1/locks")).is_err()
+        assert (try std.os.lstat("$extra_fb/v1/tmp")).is_err()
+
         // On Linux, a search-only (`0111`) checkout fails `.Io` instead of resetting a slot.
         if std.os.linux() {
             let cache = "$scratch/cache"
@@ -1247,49 +1301,6 @@ test "resolve_package_cache_for_checkout prefers existing fallback v1/pkgs over 
         // .ReadWrite creates fallback fb/v1/pkgs; subsequent .ReadOnly prefers it over primary.
         assert resolve_package_cache_for_checkout_in(repo, .ReadWrite, "", env, { => [fb.clone()] })? == fb_pkgs
         assert resolve_package_cache_for_checkout_in(repo, .ReadOnly, "", env, { => [fb.clone()] })? == fb_pkgs
-    }
-}
-
-@target(os: "linux", os: "macos")
-test "is_safe_cache_ancestor checks directory kind, owner, and sticky bit" {
-    provide { std.os.Libc } {
-        assert STICKY_BIT == 0o1000
-        let euid = dir_cache_euid()
-        let other_uid = if euid == 1 { 2 } else { 1 }
-        let scratch = scratch_work_dir("blood-cache-ancestor")?
-        defer { std.os.remove_all(scratch) ?? () }
-
-        let dir = "$scratch/dir"
-        std.os.mkdir(dir, 0o700)?
-        defer { CachePathFixture.chmod_dir(dir, 0o700) ?? () }
-
-        for allowed_mode in [0o700u32, 0o755, 0o1770, 0o1777] {
-            CachePathFixture.chmod_dir(dir, allowed_mode)?
-            assert is_safe_cache_ancestor(std.os.lstat(dir)?, euid)
-        }
-        for rejected_mode in [0o770u32, 0o702, 0o777] {
-            CachePathFixture.chmod_dir(dir, rejected_mode)?
-            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, euid)
-        }
-
-        if euid != 0 {
-            CachePathFixture.chmod_dir(dir, 0o700)?
-            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, other_uid)
-            CachePathFixture.chmod_dir(dir, 0o1777)?
-            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, other_uid)
-        }
-
-        let root_stat = std.os.lstat("/")?
-        if std.sys.stat_uid(root_stat) == 0
-            && (std.sys.stat_mode(root_stat) & blood.dev.GROUP_OTHER_WRITE_MASK) == 0
-        {
-            assert is_safe_cache_ancestor(root_stat, other_uid)
-        }
-
-        let file = "$scratch/file"
-        let fd = std.os.open(file, std.os.O_RDWR | std.os.O_CREAT, 0o600)?
-        std.os.close_quiet(move fd)
-        assert !is_safe_cache_ancestor(std.os.lstat(file)?, euid)
     }
 }
 
@@ -1524,5 +1535,57 @@ test "WorkspaceStore.probe_origin_at: live, deleted, replaced, unmounted dev, an
             std.sys.Fs.symlink(ext, origin_path)?
             assert WorkspaceStore.probe_origin_at(slot_fd) is .Unknown
         }
+    }
+}
+
+test "cache fallback warnings are emitted at most once per process" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let scratch = scratch_work_dir("cache-warn-once")?
+        defer { std.os.remove_all(scratch) ?? () }
+        let xdg = "$scratch/xdg"
+        let loose = "$xdg/blood"
+        let repo = "$scratch/repo"
+        let fb = "$scratch/fb"
+        std.os.mkdir(xdg, 0o700)?
+        std.os.mkdir(loose, 0o700)?
+        CachePathFixture.chmod_dir(loose, 0o775)?
+        std.os.mkdir(repo, 0o700)?
+        std.os.mkdir(fb, 0o700)?
+
+        let (dir_status, dir_err) = std.r#test.child_report() {
+            provide { std.os.Libc } {
+                std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_COMPILER_WARN_ONCE), 0, .Release)
+                host_unsetenv("BLOOD_CACHE_DIR")
+                host_unsetenv("LOCALAPPDATA")
+                host_unsetenv("USERPROFILE")
+                host_unsetenv("HOME")
+                host_setenv("XDG_CACHE_HOME", xdg)
+                let r1 = resolve_cache_root()
+                let tc = toolchain_cache_dir()
+                let r2 = resolve_cache_root()
+                assert r1 == r2 && tc == "$r1/toolchain" && r1 != loose
+                let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+                assert (try resolve_workspace_store_in(repo, .None, .ReadWrite, .None, env, { => [fb.clone()] })).is_ok()
+            }
+        }?
+        assert (dir_status & 127) == 0 && ((dir_status >> 8) & 255) == 0
+        assert std.text.split(dir_err, "ignoring cache directory").len() == 2
+
+        let (var_status, var_err) = std.r#test.child_report() {
+            provide { std.os.Libc } {
+                std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_COMPILER_WARN_ONCE), 0, .Release)
+                host_unsetenv("BLOOD_CACHE_DIR")
+                host_unsetenv("LOCALAPPDATA")
+                host_unsetenv("USERPROFILE")
+                host_unsetenv("HOME")
+                host_setenv("XDG_CACHE_HOME", "/tmp/../bad-cache")
+                let _ = resolve_cache_root()
+                let _ = toolchain_cache_dir()
+                let _ = resolve_cache_root()
+            }
+        }?
+        assert (var_status & 127) == 0 && ((var_status >> 8) & 255) == 0
+        assert std.text.split(var_err, "ignoring XDG_CACHE_HOME").len() == 2
     }
 }

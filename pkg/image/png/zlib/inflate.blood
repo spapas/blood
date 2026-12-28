@@ -109,13 +109,6 @@ pub fn read_dyn_lengths(body: [u8], mut b: FastBits, mut lengths: [u8; 320]) -> 
     .Some((hlit, hdist, lit_mass))
 }
 
-/// 12/13-bit SoA zlib inflater for literal-dominant streams. Parses block 0's
-/// Huffman header before allocating `out` and bails out with `.None` when
-/// `min_len0 < 4` or literal probability mass is below `32_000 / 32_768`.
-/// Blocks with `min_len >= 5` use the 13-bit pair-fused `(u8[8192], u16[8192])`
-/// table (24 KiB); `min_len < 5` blocks use the 12-bit triple-fused table.
-/// Returns `.None` when `expected` or `min_cap` exceeds `image.MAX_RASTER_PIXELS * 4`
-/// (or `min_cap > expected + (expected >> 1) + 4096`) so callers fall back without trapping.
 priv struct SoaInflateHead {
     window: u64,
     head0: u64,
@@ -127,29 +120,30 @@ priv struct SoaInflateHead {
     b: FastBits,
 }
 
+@inline
+priv fn soa_lit_stats(lengths: [u8; 320], hlit: u64) -> (u8, u64, u64) {
+    let min_len: u8 = 16u8
+    let c6: u64 = 0u64
+    let c7: u64 = 0u64
+    for s in 0..hlit {
+        let w = lengths[s]
+        if w != 0u8 && w < min_len { min_len = w }
+        if s < 256u64 {
+            if w == 6u8 { c6 += 1u64 } else if w == 7u8 { c7 += 1u64 }
+        }
+    }
+    (min_len, c6, c7)
+}
+
 priv fn try_soa_zlib_parse_head(z: [u8], expected: u64, max_blocks: u64, min_cap: u64, mut lengths: [u8; 320]) -> Option<SoaInflateHead> {
-    if z.len() < 6u64 || !min_cap_hint_ok(expected, min_cap) || max_blocks == 0u64 { return .None }
-    let cmf = z[0].to_u32()
-    let flg = z[1].to_u32()
-    if (cmf & 15u32) != 8u32 || (cmf >> 4u32) > 7u32 || (cmf * 256u32 + flg) % 31u32 != 0u32 { return .None }
-    if (flg & 0x20u32) != 0u32 { return .None }
-    if expected / (258u64 * 4u64) > z.len() - 2u64 { return .None }
-    let window = 1u64 << ((cmf >> 4u32) + 8u32).to_u64()
+    if !min_cap_hint_ok(expected, min_cap) || max_blocks == 0u64 { return .None }
+    let .Ok(window) = try parse_zlib_window(z, expected) else { return .None }
     let body = z[2..z.len() - 4u64]
     let b = FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
     let head0 = match fast_take(body, mut b, 3u64) { .Some(v) => v, .None => return .None }
     if (head0 >> 1u64) != 2u64 { return .None }
     let (hlit0, hdist0, lit_mass0) = match read_dyn_lengths(body, mut b, mut lengths) { .Some(v) => v, .None => return .None }
-    let min_len0: u8 = 16u8
-    let c6_0: u64 = 0u64
-    let c7_0: u64 = 0u64
-    for s in 0..hlit0 {
-        let w = lengths[s]
-        if w != 0u8 && w < min_len0 { min_len0 = w }
-        if s < 256u64 {
-            if w == 6u8 { c6_0 += 1u64 } else if w == 7u8 { c7_0 += 1u64 }
-        }
-    }
+    let (min_len0, c6_0, c7_0) = soa_lit_stats(lengths, hlit0)
     if min_len0 < 4u8 || lit_mass0 < 32_000u32 { return .None }
     .Some(SoaInflateHead { window, head0, hlit0, hdist0, min_len0, c6_0, c7_0, b })
 }
@@ -166,8 +160,7 @@ priv fn try_soa_zlib_inflate_slice(z: [u8], expected: u64, max_blocks: u64, h: S
     let dist: Vec<u32> = Vec.filled(GEN_DIST_CAP, GNL_BAD)
     let pos: u64 = 0u64
     let blocks: u64 = 0u64
-    let adler_a: u32 = 1u32
-    let adler_b: u32 = 0u32
+    let adler: u32 = 1u32
     let have_first = true
     while true {
         blocks += 1u64
@@ -204,14 +197,10 @@ priv fn try_soa_zlib_inflate_slice(z: [u8], expected: u64, max_blocks: u64, h: S
                 let (hl, hd, _) = match read_dyn_lengths(body, mut b, mut lengths) { .Some(v) => v, .None => return false }
                 hlit = hl
                 hdist = hd
-                blk_min = 16u8
-                for s in 0..hlit {
-                    let w = lengths[s]
-                    if w != 0u8 && w < blk_min { blk_min = w }
-                    if s < 256u64 {
-                        if w == 6u8 { blk_c6 += 1u64 } else if w == 7u8 { blk_c7 += 1u64 }
-                    }
-                }
+                let (mn, c6, c7) = soa_lit_stats(lengths, hlit)
+                blk_min = mn
+                blk_c6 = c6
+                blk_c7 = c7
             }
             if kind == 2u64 && !validate_dist_lengths(lengths, hlit, hdist) { return false }
             let dist_ready = false
@@ -252,25 +241,22 @@ priv fn try_soa_zlib_inflate_slice(z: [u8], expected: u64, max_blocks: u64, h: S
         } else {
             return false
         }
-        if pos > block_start {
-            let (na, nb) = adler32_update(adler_a, adler_b, out_slice[block_start..pos])
-            adler_a = na
-            adler_b = nb
-        }
-        if (head & 1u64) != 0u64 {
-            if pos != expected { return false }
-            let pad = b.cnt & 7u64
-            b.buf >>= pad
-            b.cnt -= pad
-            if b.at - (b.cnt >> 3u64) != body.len() { return false }
-            let trailer = z.len() - 4u64
-            let want = std.bytes.load_u32_le(z, trailer).swap_bytes()
-            return ((adler_b << 16u32) | adler_a) == want
+        if finish_zlib_block(
+            z, body.len(), expected, head, block_start, pos, out_slice, mut b, mut adler,
+        ) is .Some(ok) {
+            return ok
         }
     }
     false
 }
 
+/// 12/13-bit SoA zlib inflater for literal-dominant streams. Parses block 0's
+/// Huffman header before allocating `out` and bails out with `.None` when
+/// `min_len0 < 4` or literal probability mass is below `32_000 / 32_768`.
+/// Blocks with `min_len >= 5` use the 13-bit pair-fused `(u8[8192], u16[8192])`
+/// table (24 KiB); `min_len < 5` blocks use the 12-bit triple-fused table.
+/// Returns `.None` when `expected` or `min_cap` exceeds `image.MAX_RASTER_PIXELS * 4`
+/// (or `min_cap > expected + (expected >> 1) + 4096`) so callers fall back without trapping.
 pub fn try_soa_zlib_inflate_cap(z: [u8], expected: u64, max_blocks: u64, min_cap: u64) -> Option<Vec<u8>> {
     let lengths = [0u8; 320]
     let .Some(h) = try_soa_zlib_parse_head(z, expected, max_blocks, min_cap, mut lengths) else { return .None }
@@ -301,7 +287,9 @@ priv fn try_soa_zlib_inflate_into(z: [u8], expected: u64, max_blocks: u64, min_c
     ok
 }
 
-priv fn validate_zlib_rows_header(z: [u8], expected: u64, chunks: u64) -> u64 fails { image.Error } {
+/// Validates 6-byte zlib framing, CMF/FLG/FCHECK, absence of FDICT, and the 1032:1 DEFLATE
+/// expansion bound, returning the sliding-window size in bytes.
+priv fn parse_zlib_window(z: [u8], expected: u64) -> u64 fails { image.Error } {
     if z.len() < 6 { fail image.Error.Malformed }
     let cmf = z[0].to_u32()
     let flg = z[1].to_u32()
@@ -310,8 +298,17 @@ priv fn validate_zlib_rows_header(z: [u8], expected: u64, chunks: u64) -> u64 fa
     }
     if (flg & 0x20u32) != 0u32 { fail image.Error.Unsupported }
     if expected / (258 * 4) > z.len() - 2 { fail image.Error.Malformed }
+    1u64 << ((cmf >> 4) + 8u32).to_u64()
+}
+
+priv fn validate_zlib_rows_header(z: [u8], expected: u64, chunks: u64) -> u64 fails { image.Error } {
+    let _ = parse_zlib_window(z, expected)?
     let limit = std.compress.deflate.DEFAULT_MAX_BLOCKS
     std.num.min<u64>(limit, expected + std.num.min<u64>(chunks, limit))
+}
+
+priv fn accepted_min_cap(expected: u64, min_cap: u64) -> u64 {
+    if min_cap > expected && min_cap_hint_ok(expected, min_cap) { min_cap } else { expected }
 }
 
 /// Decode one zlib stream of exactly `expected` row bytes. PNG 3 §11.2.3
@@ -327,14 +324,14 @@ pub fn inflate_rows(z: [u8], expected: u64, chunks: u64) -> Vec<u8> fails { imag
 /// (plus fast-path slack where applicable).
 pub fn inflate_rows_with_cap(z: [u8], expected: u64, min_cap: u64, chunks: u64) -> Vec<u8> fails { image.Error } {
     let max_blocks = validate_zlib_rows_header(z, expected, chunks)?
+    let hint = accepted_min_cap(expected, min_cap)
     if z[0] == 0x78 && z[1] == 0x01 && z.len() * 10u64 < expected * 9u64 {
-        if try_fast_inflate_cap(z, expected, max_blocks, min_cap) is .Some(bytes) { return bytes }
+        if try_fast_inflate_cap(z, expected, max_blocks, hint) is .Some(bytes) { return bytes }
     }
     if expected >= 4096u64 && z.len() * 100u64 >= expected * 30u64 && (z[1] != 0x01u8 || z.len() * 100u64 > expected * 88u64) {
-        if try_soa_zlib_inflate_cap(z, expected, max_blocks, min_cap) is .Some(bytes) { return bytes }
+        if try_soa_zlib_inflate_cap(z, expected, max_blocks, hint) is .Some(bytes) { return bytes }
     }
-    let cap = if min_cap > expected && min_cap_hint_ok(expected, min_cap) { min_cap } else { expected }
-    let out = Vec.with_capacity_u8(cap)
+    let out = Vec.with_capacity_u8(hint)
     inflate_stream(z, expected, max_blocks, mut out)?
     out
 }
@@ -343,21 +340,20 @@ pub fn inflate_rows_with_cap(z: [u8], expected: u64, min_cap: u64, chunks: u64) 
 /// available) and restoring `out.len()` on failure.
 pub fn inflate_rows_into(z: [u8], expected: u64, min_cap: u64, chunks: u64, mut out: Vec<u8>) fails { image.Error } {
     let max_blocks = validate_zlib_rows_header(z, expected, chunks)?
+    let hint = accepted_min_cap(expected, min_cap)
     let base = out.len()
     errdefer out.truncate(base)
     if z[0] == 0x78 && z[1] == 0x01 && z.len() * 10u64 < expected * 9u64 {
-        if try_fast_inflate_into(z, expected, max_blocks, min_cap, mut out) { return }
+        if try_fast_inflate_into(z, expected, max_blocks, hint, mut out) { return }
     }
     if expected >= 4096u64 && z.len() * 100u64 >= expected * 30u64 && (z[1] != 0x01u8 || z.len() * 100u64 > expected * 88u64) {
-        if try_soa_zlib_inflate_into(z, expected, max_blocks, min_cap, mut out) { return }
+        if try_soa_zlib_inflate_into(z, expected, max_blocks, hint, mut out) { return }
     }
-    let want = if min_cap > expected && min_cap_hint_ok(expected, min_cap) {
-        std.num.max<u64>(min_cap, expected + 32u64)
-    } else {
-        0u64
-    }
-    if want > 0u64 && out.cap() - base < want {
-        out.reserve_u8(want)
+    if hint > expected {
+        let want = std.num.max<u64>(hint, expected + 32u64)
+        if out.cap() - base < want {
+            out.reserve_u8(want)
+        }
     }
     inflate_stream(z, expected, max_blocks, mut out)?
 }

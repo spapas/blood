@@ -46,7 +46,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `region_escape_assign` | a slice assigned to a name outside its `Arena` block | bind it inside the block |
 | `region_escape_loop_control` | a slice carried out of a loop by `break` or `continue`, or a `break` / `continue` inside a closure or inline closure trying to leave an enclosing loop | carry an owned value, or move the `break` / `continue` out of the closure |
 | `worker_violation` | a thread worker takes or returns something that cannot cross a thread | pass scalars or owned values |
-| `totality_violation` | a function that may not return does | make every path diverge or return |
+| `totality_violation` | a `requires`, `ensures` or `where` rule calls a function the compiler cannot show always returns | keep the helper pure and bounded: no recursion, closures, failing or mutating calls, or loops other than `for x in xs` and `for i in a..b` |
 | `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint unsigned `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state value, in order |
 | `loop_break_type_mismatch` | `break` values of different types in one loop | make every `break` one type |
@@ -114,3 +114,4 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
 | `sealed_field_read` | a private field read without the declaring package's authority or the std/compiler bridge | read it through a `pub` method in the type's namespace |
 | `dbg_in_external` | an external dependency calls `dbg` or `std.dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |
+| `undeclared_dep` | a direct reference names a package missing from `deps` (or `test_deps` for tests), or `std` names another package | add `Dep { name: "..." }` to `deps` or `test_deps` in `package.blood` (include `source`/`caps` for external deps; remove any prior `Grant` when promoting a transitive dep) |

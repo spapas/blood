@@ -64,15 +64,39 @@ priv fn in_table(s: str, table: [str]) -> bool {
     false
 }
 
+/// Byte length of a WGSL line-break code point (LF, VT, FF, CR, U+0085, U+2028, U+2029) at
+/// `s[i..end]`, or 0 otherwise.
+priv fn wgsl_line_break_len(s: str, i: u64, end: u64) -> u64 {
+    if i >= end { return 0 }
+    match s.byte(i) {
+        '\n' | 0x0b | 0x0c | '\r' => 1,
+        0xc2 if i + 1 < end && s.byte(i + 1) == 0x85 => 2,
+        0xe2 if i + 2 < end && s.byte(i + 1) == 0x80 && (s.byte(i + 2) | 1) == 0xa9 => 3,
+        _ => 0,
+    }
+}
+
+/// Byte length of a WGSL blankspace code point (Pattern_White_Space: space, HT, U+200E, U+200F,
+/// or any WGSL line break) at `s[i..end]`, or 0 otherwise.
+priv fn wgsl_blank_len(s: str, i: u64, end: u64) -> u64 {
+    if i >= end { return 0 }
+    match s.byte(i) {
+        ' ' | '\t' => 1,
+        0xe2 if i + 2 < end && s.byte(i + 1) == 0x80 && (s.byte(i + 2) | 1) == 0x8f => 3,
+        _ => wgsl_line_break_len(s, i, end),
+    }
+}
+
 /// Advances past a `//` or nested `/* ... */` comment at `s[i..end]`, updating `line` for LF
 /// bytes inside block comments. Returns `.None` when `s[i..end]` does not start a comment; a `//`
-/// comment stops before its terminating `\n` so callers handle line breaks themselves.
+/// comment stops before its terminating WGSL line break so callers handle line breaks themselves.
 priv fn skip_wgsl_comment(s: str, i: u64, end: u64, mut line: u64) -> Option<u64> fails { Error } {
     if i + 1 >= end || s.byte(i) != '/' { return .None }
     let next = s.byte(i + 1)
     if next == '/' {
-        let bs: [u8] = s
-        return .Some(std.bytes.find_byte(bs, i + 2, end, '\n'))
+        let j = i + 2
+        while j < end && wgsl_line_break_len(s, j, end) == 0 { j += 1 }
+        return .Some(j)
     }
     if next != '*' { return .None }
     let depth: u64 = 1
@@ -101,13 +125,10 @@ pub fn lex(s: str) -> Vec<Tok> fails { Error } {
     let n: u64 = s.len()
     while i < n {
         let c: u8 = s.byte(i)
-        if c == '\n' {
-            line += 1
-            i += 1
-            continue
-        }
-        if c == ' ' || c == '\t' || c == '\r' {
-            i += 1
+        let blank = wgsl_blank_len(s, i, n)
+        if blank > 0 {
+            if c == '\n' { line += 1 }
+            i += blank
             continue
         }
         if skip_wgsl_comment(s, i, n, mut line)? is .Some(end) {
@@ -116,7 +137,13 @@ pub fn lex(s: str) -> Vec<Tok> fails { Error } {
         }
         if is_alpha(c) || c >= 128 {
             let a: u64 = i
-            while i < n && (is_alpha(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) >= 128) { i += 1 }
+            while i < n {
+                let ch = s.byte(i)
+                if !(is_alpha(ch) || is_digit(ch) || (ch >= 128 && wgsl_blank_len(s, i, n) == 0)) {
+                    break
+                }
+                i += 1
+            }
             out.push(Tok { kind: T_IDENT, a, b: i, line, fv: 0.0, iv: 0, ik: K_A })
             continue
         }
@@ -325,14 +352,68 @@ pub struct Prog {
 /// The host's `Frame` uniform fields, in binding order (`frame.<name>`).
 pub const FRAME_FIELDS: [str; 6] = ["resolution", "time", "dpr", "pointer", "seed", "pad0"]
 
+/// Declared WGSL type code for `FRAME_FIELDS[i]`.
+priv fn frame_field_ty(i: u64) -> u8 {
+    ty_of(K_F, if i == 0 || i == 3 { 2 } else { 1 })
+}
+
 // ---------------------------------------------------------------- types
 
 pub fn ty_of(k: u8, n: u8) -> u8 { k * 8 + n }
 pub fn ty_k(t: u8) -> u8 { t / 8 }
 pub fn ty_n(t: u8) -> u8 { t % 8 }
 
+/// Placeholder element kind for an unsuffixed `vec2`/`vec3`/`vec4` before `<T>` or argument
+/// inference selects a concrete scalar kind.
+priv const K_INFER: u8 = 7
+
+/// True when `t` is an unsuffixed `vec2`/`vec3`/`vec4` awaiting element-kind inference.
+priv fn is_inferred_vec(t: u8) -> bool {
+    ty_k(t) == K_INFER && ty_n(t) >= 2 && ty_n(t) <= 4
+}
+
+priv fn is_concrete_kind(k: u8) -> bool {
+    k == K_F || k == K_I || k == K_U || k == K_B
+}
+
+/// Advances an inferred vector element kind from `K_INFER` to the first concrete argument kind.
+priv fn step_ctor_kind(cur: u8, arg_k: u8) -> u8 {
+    if cur == K_INFER && is_concrete_kind(arg_k) { arg_k } else { cur }
+}
+
+/// Finalizes an inferred vector element kind after folding arguments; all-abstract constructors
+/// stay `K_F` because `V` stores only scalar abstract values.
+priv fn finish_ctor_kind(cur: u8) -> u8 {
+    if is_concrete_kind(cur) { cur } else { K_F }
+}
+
+/// Validates one constructor argument's concrete kind and abstract-float eligibility against
+/// resolved constructor type `cty` when `nu > 1`.
+priv fn check_ctor_arg(cty: u8, nu: u64, arg_ty: u8, line: u64) fails { Error } {
+    if nu <= 1 { return }
+    let ck = ty_k(cty)
+    let ak = ty_k(arg_ty)
+    if !is_abs(ak) && ak != ck {
+        let cn = ty_show(cty)
+        let want = ty_show(ty_of(ck, 1))
+        let got = ty_show(arg_ty)
+        fail serr("type mismatch in $cn constructor: expected $want, got $got", line)
+    }
+    if ak == K_AF && ck != K_F {
+        fail serr("float literal cannot convert to integer or bool", line)
+    }
+}
+
+/// Validates total lane count for a constructor of resolved type `cty`, allowing scalar splats.
+priv fn check_ctor_lanes(cty: u8, nu: u64, lanes: u64, line: u64) fails { Error } {
+    let dn = ty_n(cty).to_u64()
+    if nu > 0 && lanes != dn && !(dn >= 2 && nu == 1 && lanes == 1) {
+        fail serr("${ty_show(cty)} constructor expects $dn lane(s), got $lanes", line)
+    }
+}
+
 /// The scalar/vector type a name spells (`f32`, `vec3f`, `vec2u`, ...), or 0. `vec2`/`vec3`/
-/// `vec4` alone answer lanes with kind 7 (to be completed by `<T>`).
+/// `vec4` alone answer lanes with `K_INFER` (completed by `<T>` or constructor arguments).
 priv fn type_name(s: str) -> u8 {
     if s == "f32" { return ty_of(K_F, 1) }
     if s == "i32" { return ty_of(K_I, 1) }
@@ -348,9 +429,9 @@ priv fn type_name(s: str) -> u8 {
         if c == 'u' { return ty_of(K_U, n) }
         return 0
     }
-    if s == "vec2" { return ty_of(7, 2) }
-    if s == "vec3" { return ty_of(7, 3) }
-    if s == "vec4" { return ty_of(7, 4) }
+    if s == "vec2" { return ty_of(K_INFER, 2) }
+    if s == "vec3" { return ty_of(K_INFER, 3) }
+    if s == "vec4" { return ty_of(K_INFER, 4) }
     0
 }
 

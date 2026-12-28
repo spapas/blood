@@ -15,18 +15,19 @@ priv fn DrainRaceTest.create_event(signaled: i32) -> u64 {
     }
 }
 
-priv fn DrainRaceTest.dup_without_sync(handle: u64) -> u64 {
+priv fn DrainRaceTest.dup_handle(handle: u64, options: u32) -> u64 {
     if std.os.target() is .Windows {
         let out: u64 = 0
         let ok = provide { std.rt.WinKernelSys } {
             let cur = std.rt.WinKernelSys.get_current_process()
-            std.rt.WinKernelSys.duplicate_handle(cur, handle, cur, mut out, 0, 0, 0)
+            std.rt.WinKernelSys.duplicate_handle(cur, handle, cur, mut out, 0, 0, options)
         }
         if ok != 0 { out } else { 0 }
     } else {
         0
     }
 }
+
 
 priv fn DrainRaceTest.write_sync(handle: u64, bytes: [u8]) -> bool {
     if std.os.target() is .Windows {
@@ -97,6 +98,77 @@ priv fn DrainRaceTest.make_slot(index: u64, child: WinChild) -> WinBatchSlot {
     }
 }
 
+/// Pairs a synthetic non-process `h_process` with a real Job Object so `winp_kill_child_tree`
+/// calls `TerminateJobObject` instead of passing a non-process handle to `TerminateProcess`.
+priv fn DrainRaceTest.make_grouped_stub(h_process: u64) -> WinChild {
+    let job = winp_create_job()
+    assert job != 0
+    let child = winp_child_empty()
+    child.h_process = h_process
+    child.h_job = job
+    child.grouped = true
+    child
+}
+
+/// Spawns a real `waitfor.exe` child, abandons it via `winp_batch_abandon`, and checks its exit
+/// code via a caller-owned duplicate handle with bounded cleanup on failure. Never touches
+/// `orig_hp`/`orig_hj` after `winp_batch_abandon` takes ownership.
+priv fn DrainRaceTest.assert_abandon_real_child(
+    iocp: u64,
+    entries: u64,
+    slot: u64,
+    sysroot: str,
+    signal: str,
+    group: WinGroupMode,
+) fails { std.sys.IoError } {
+    let cmd = std.sys.command("$sysroot\\System32\\waitfor.exe")
+    std.sys.arg(mut cmd, "/t")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, signal)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let key = slot * 4
+    let child = winp_spawn_child(
+        cmd, iocp, key, key + 1, key + 2,
+        WinStdinMode.Null, group, WinConsoleMode.DetachedNoWindow,
+    )?
+    let orig_hp = child.h_process
+    let orig_hj = child.h_job
+    let dup_h = if orig_hp != 0 {
+        DrainRaceTest.dup_handle(orig_hp, WINP_DUPLICATE_SAME_ACCESS)
+    } else {
+        0
+    }
+    if orig_hp == 0 || dup_h == 0 {
+        if orig_hp != 0 {
+            let _ = winp_terminate_process(orig_hp, 1)
+            let _ = winp_wait_single(orig_hp, 5000)
+            winp_close_handle(orig_hp)
+        }
+        winp_close_handle(orig_hj)
+        assert orig_hp != 0
+        assert dup_h != 0
+        return
+    }
+    let active: Vec<WinBatchSlot> = [DrainRaceTest.make_slot(slot, child)]
+    winp_batch_abandon(iocp, entries, mut active)
+    let exited = winp_wait_single(dup_h, 5000) == WINP_WAIT_OBJECT_0
+    let got_code = false
+    let code: u32 = 0
+    if exited {
+        got_code = winp_get_exit_code_process(dup_h, mut code) != 0
+    } else {
+        let _ = winp_terminate_process(dup_h, 1)
+        let _ = winp_wait_single(dup_h, 5000)
+    }
+    winp_close_handle(dup_h)
+    if group is .KillTree { assert orig_hj != 0 }
+    assert active.is_empty()
+    assert exited
+    assert got_code
+    assert code == WINP_KILL_EXIT_CODE
+}
+
 test "Windows job exit packets mark process_exited only after h_process signals" {
     if !(std.os.target() is .Windows) { return }
     let unsignaled = DrainRaceTest.create_event(0)
@@ -154,7 +226,7 @@ test "Windows job exit packets mark process_exited only after h_process signals"
     assert !empty_child.process_exited
 
     // Handle lacking SYNCHRONIZE reports Failed (not Pending) and never marks exited.
-    let no_sync = DrainRaceTest.dup_without_sync(unsignaled)
+    let no_sync = DrainRaceTest.dup_handle(unsignaled, 0)
     assert no_sync != 0
     defer winp_close_handle(no_sync)
     let bad_child = winp_child_empty()
@@ -393,8 +465,9 @@ test "Windows single-child Discard dequeue error does not mask a spent budget" {
     // Timed-out single-child drain uses Discard, so the same dequeue error does not mask spent.
     let (tp, tc, tblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
     defer winp_close_handle(tc)
-    let spent_child = winp_child_empty()
-    spent_child.h_process = unsignaled
+    let spent_child = DrainRaceTest.make_grouped_stub(unsignaled)
+    let spent_job = spent_child.h_job
+    defer winp_close_handle(spent_job)
     spent_child.budget = std.sys.RunBudget { started: 0, limit_ns: 1 }
     spent_child.out_pipe = WinReadPipe {
         handle: tp, block: tblk, in_flight: true, closed_eof: false,
@@ -538,7 +611,7 @@ test "Windows batch cancel drain captures multi-chunk tails and isolates per-str
     assert exp_child.out_pipe.block == 0
 }
 
-test "Windows batch cancel drains bound stuck pipes, enforce sibling budgets, and bound abandon" {
+test "win batch cancel-drain stuck pipe" {
     if !(std.os.target() is .Windows) { return }
     let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
     assert iocp != 0
@@ -556,25 +629,33 @@ test "Windows batch cancel drains bound stuck pipes, enforce sibling budgets, an
     let sib_ev = DrainRaceTest.create_event(0)
     assert sib_ev != 0
     defer winp_close_handle(sib_ev)
-    let sib = winp_child_empty()
-    sib.h_process = sib_ev
+    let sib = DrainRaceTest.make_grouped_stub(sib_ev)
+    let sib_job = sib.h_job
+    defer winp_close_handle(sib_job)
     sib.budget = std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 50_000_000 }
     let active: Vec<WinBatchSlot> = Vec.new()
     active.push(DrainRaceTest.make_slot(0, child1))
     active.push(DrainRaceTest.make_slot(1, sib))
+    let want_incomplete = std.sys.win_error_to_io(WINP_ERROR_IO_INCOMPLETE, "drain-test")
     let t0 = std.rt.monotonic_ns()
-    assert winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0) is .None
+    let got_err = winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0)
+    assert got_err is .Some(e) && e.kind == want_incomplete.kind && e.path == "drain-test"
     let dt1_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
     assert dt1_ms < 10_000
     assert active[0].child.out_pipe.handle == 0
+    assert !DrainRaceTest.write_sync(c1, "x")
     assert active[0].child.out_pipe.closed_eof
     assert active[0].child.out_pipe.in_flight
     assert active[0].child.out_pipe.block == blk1
     assert active[1].child.spent
     assert !active[1].child.process_exited
 
-    // Remove the synthetic sibling before testing zero-wait abandon of finalized slot 0.
+    // Remove the synthetic sibling before checking a spent slot and zero-wait abandon of slot 0.
     let _ = active.swap_remove(1)?
+    // Timed-out (spent) slots report per-slot `timed_out: true` instead of aborting the batch.
+    active[0].child.spent = true
+    assert winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0) is .None
+    assert active[0].child.out_pipe.block == blk1
     let t1 = std.rt.monotonic_ns()
     winp_batch_abandon(iocp, entries, mut active)
     let dt2_ms = (std.rt.monotonic_ns() - t1) / 1_000_000
@@ -594,20 +675,95 @@ test "Windows batch cancel drains bound stuck pipes, enforce sibling budgets, an
     let dt3_ms = (std.rt.monotonic_ns() - t2) / 1_000_000
     assert dt3_ms < 10_000
     assert active.is_empty()
+    // Confirm `p2` was closed via its still-open write peer rather than probing a closed handle.
+    assert !DrainRaceTest.write_sync(c2, "x")
     std.rt.cell_free(blk2)
 
-    // 3. Abandon also bounds reaping an unsignaled h_process with no pending pipe reads
-    // (winp_reap_child_handles_bounded closes `stuck_ev`).
-    let stuck_ev = DrainRaceTest.create_event(0)
-    assert stuck_ev != 0
-    let stuck_proc = winp_child_empty()
-    stuck_proc.h_process = stuck_ev
-    active.push(DrainRaceTest.make_slot(2, stuck_proc))
+    // 3. Direct checks on winp_reap_child_handles_bounded (timeout + handle close via write peer).
+    let direct = winp_child_empty()
+    direct.h_process = DrainRaceTest.create_event(0)
+    assert direct.h_process != 0
+    assert winp_reap_child_handles_bounded(mut direct, 0) is .None
+    assert direct.h_process == 0 && direct.reaped
+
+    let (p0, c0) = winp_make_pipe_pair(.ParentRead, iocp, 6, "drain-test")?
+    defer winp_close_handle(c0)
+    let direct_pipe = winp_child_empty()
+    direct_pipe.h_process = p0
+    let _ = winp_reap_child_handles_bounded(mut direct_pipe, 0)
+    assert direct_pipe.h_process == 0 && direct_pipe.reaped
+    assert !DrainRaceTest.write_sync(c0, "x")
+
+    // 4. Abandon closes h_process and h_job for single slots and across multiple slots sharing one
+    // reap budget. Synthetic non-process handles use a real Job Object (grouped = true) so
+    // TerminateProcess only ever receives real process handles; h_job peer closure uses
+    // grouped = false with h_process = 0 to skip both Terminate* calls.
+    let (p3a, c3a) = winp_make_pipe_pair(.ParentRead, iocp, 7, "drain-test")?
+    defer winp_close_handle(c3a)
+    active.push(DrainRaceTest.make_slot(2, DrainRaceTest.make_grouped_stub(p3a)))
+    winp_batch_abandon(iocp, entries, mut active)
+    assert active.is_empty()
+    assert !DrainRaceTest.write_sync(c3a, "x")
+
+    let (pj, cj) = winp_make_pipe_pair(.ParentRead, iocp, 8, "drain-test")?
+    defer winp_close_handle(cj)
+    let job_only = winp_child_empty()
+    job_only.h_job = pj
+    active.push(DrainRaceTest.make_slot(3, job_only))
+    winp_batch_abandon(iocp, entries, mut active)
+    assert active.is_empty()
+    assert !DrainRaceTest.write_sync(cj, "x")
+
+    let (p3b, c3b) = winp_make_pipe_pair(.ParentRead, iocp, 9, "drain-test")?
+    defer winp_close_handle(c3b)
+    for i in 0u64..6u64 {
+        let stuck_ev = DrainRaceTest.create_event(0)
+        assert stuck_ev != 0
+        active.push(DrainRaceTest.make_slot(4 + i, DrainRaceTest.make_grouped_stub(stuck_ev)))
+    }
+    active.push(DrainRaceTest.make_slot(10, DrainRaceTest.make_grouped_stub(p3b)))
+    assert active.len() == 7
+    assert active[6].child.h_process == p3b
+    assert !active[6].child.reaped
     let t3 = std.rt.monotonic_ns()
     winp_batch_abandon(iocp, entries, mut active)
     let dt4_ms = (std.rt.monotonic_ns() - t3) / 1_000_000
+    assert dt4_ms >= 1_000
     assert dt4_ms < 10_000
     assert active.is_empty()
+    assert !DrainRaceTest.write_sync(c3b, "x")
+
+    // 5. Real child processes cover both winp_kill_child_tree branches (TerminateProcess for
+    // Ungrouped, TerminateJobObject for KillTree). After 2 warmup rounds, 12 rounds per mode
+    // exceed the +8 tolerance and catch a 1-handle leak without probing closed handles.
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sysroot = win_sysroot()
+        let pid = std.sys.Process.pid()
+        let stamp = std.rt.monotonic_ns()
+        let modes: Vec<(str, WinGroupMode, u64)> = [
+            ("U", WinGroupMode.Ungrouped, 30u64),
+            ("K", WinGroupMode.KillTree, 60u64),
+        ]
+        for (tag, group, base_slot) in modes {
+            for w in 0u64..2u64 {
+                DrainRaceTest.assert_abandon_real_child(
+                    iocp, entries, base_slot + w, sysroot,
+                    "BloodAbandon${pid}${tag}W${w}T$stamp", group,
+                )?
+            }
+            let before = std.rt.win_process_handle_count()
+            assert before > 0
+            for i in 0u64..12u64 {
+                DrainRaceTest.assert_abandon_real_child(
+                    iocp, entries, base_slot + 2 + i, sysroot,
+                    "BloodAbandon${pid}${tag}${i}T$stamp", group,
+                )?
+            }
+            let after = std.rt.win_process_handle_count()
+            assert after > 0
+            assert after <= before + 8
+        }
+    }
 }
 
 test "Windows run_batch preserves trailing stdout, stderr, 1-byte output, and exit code 259" {

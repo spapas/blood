@@ -1303,3 +1303,62 @@ test "client fetch separates pre-wire connect errors from post-connect Transport
         }
     }
 }
+
+priv layer ClErrLookup(code: i32): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        fail FetchError.Network { err: std.sys.io_of(code, "lookup") }
+    }
+}
+
+priv fn cl_is_retryable_connect(err: ClientError) -> bool {
+    (err is .Request { kind: .Connect { .. }, .. }) && err.is_retryable()
+}
+
+priv fn cl_is_timeout_retry(err: ClientError, want: TimeoutPhase, retry: bool) -> bool {
+    match err {
+        .Request { kind: .Timeout { phase }, .. } => phase == want && err.is_retryable() == retry,
+        _ => false,
+    }
+}
+
+@timeout(ms: 2000)
+test "client transports keep initial HostLookup network errors pre-wire with active timeout phase" {
+    let url = "http://api.example.test:8009/x"
+    let rcfg = ClientReactorConfig.default().with_allow_http(true)
+    provide { std.sys.Clock.Test, ClStepCtlMem, ClStepNet, ClStepPoll, ClErrLookup(std.os.ENETUNREACH), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.TlsNone, http.ClientTls.Native, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+            assert (try { let _ = Client.execute(ClientRequest.post(url))?; false } catch { err => cl_is_retryable_connect(err) })
+        }
+        assert (try { let s = HttpStream.open(ClientRequest.post(url), StreamConfig { allow_http: true })?; HttpStream.close(move s); false } catch { err => cl_is_retryable_connect(err) })
+        assert (try { let p = rcfg.resolve_request(ClientRequest.post(url), .None)?; p.zeroize(); false } catch { err => cl_is_retryable_connect(err) })
+        let hub = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            assert (try { let p = reactor_prepare_attempt(hub, rcfg, ClientRequest.post(url), .None, .None, tok, false)?; p.zeroize(); false } catch { err => cl_is_retryable_connect(err) })
+            // Stale-pooled-socket retry (force_fresh = true) stays fail-closed PostConnect.
+            assert (try { let p = reactor_prepare_attempt(hub, rcfg, ClientRequest.post(url), .None, .None, tok, true)?; p.zeroize(); false } catch { err => (err is .Request { kind: .Transport { .. }, .. }) && !err.is_retryable() })
+        }
+    }
+    provide { std.sys.Clock.Test, ClStepCtlMem, ClStepNet, ClStepPoll, ClErrLookup(std.os.ETIMEDOUT), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.TlsNone, http.ClientTls.Native, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let hub = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            for (to, want, retry) in [
+                (ClientTimeout.default(), TimeoutPhase.Connect, true),
+                (ClientTimeout { total_ms: 5_000 }, TimeoutPhase.Total, false),
+            ] {
+                provide { ClientFetch(ClientFetchConfig.default().with_allow_http(true)) } {
+                    assert (try { let _ = Client.execute(ClientRequest.post(url).with_timeout(to))?; false } catch { err => cl_is_timeout_retry(err, want, retry) })
+                }
+                assert (try { let s = HttpStream.open(ClientRequest.post(url).with_timeout(to), StreamConfig { allow_http: true })?; HttpStream.close(move s); false } catch { err => cl_is_timeout_retry(err, want, retry) })
+                assert (try { let p = rcfg.resolve_request(ClientRequest.post(url).with_timeout(to), .None)?; p.zeroize(); false } catch { err => cl_is_timeout_retry(err, want, retry) })
+                let now = std.sys.Clock.now()
+                let cdl = reactor_deadline_ms(now, to.connect_ms)
+                let tdl = reactor_deadline_ms(now, to.total_ms)
+                assert (try { let p = reactor_prepare_attempt(hub, rcfg, ClientRequest.post(url).with_timeout(to), cdl, tdl, tok, false)?; p.zeroize(); false } catch { err => cl_is_timeout_retry(err, want, retry) })
+            }
+        }
+    }
+}

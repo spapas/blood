@@ -16,7 +16,7 @@ priv struct CutProbe {
 priv enum CutProbe.Mode { Pass, FailBeforeHead, FailAfterHead, BlockPack, BlockAcceptedMark }
 
 @derive(Copy, Eq)
-priv enum CutProbe.Kind { Check, Resident, Accept }
+priv enum CutProbe.Kind { Check, Accept }
 
 /// Intercepts `k2/HEAD` advances (skipping initial generation-0 creation) and `Accepted`-slot
 /// publishes. Returns `true` when the caller should fail after renaming.
@@ -100,17 +100,6 @@ priv fn CutProbe.run(
         match kind {
             .Check => qv2_run(inv, root, mut lib, id, mut prof)?.code
             .Accept => if qv2_accept(inv, root, mut lib, id) is .Ok { 0 } else { 1 }
-            .Resident => {
-                let daemon: Option<DaemonState> = .Some(DaemonState {})
-                defer {
-                    if std.mem.replace(mut daemon, .None) is .Some(d) {
-                        let live = move d
-                        daemon_state_close(mut live)
-                    }
-                }
-                let opts = Qv2RunOpts { emit_retention: .Keep }
-                qv2_run_in_resident(mut daemon, inv, root, mut lib, id, mut prof, opts)?.code
-            }
         }
     }
     let (renames, saw) = std.sync.Shared.with_mutex(probe) { st =>
@@ -223,8 +212,8 @@ test "interrupted cold check and body edit keep path-targeted tests working" {
         assert accepted_catalog(cache, pin1) is .Some
         assert !(std.sys.Fs.exists(staged_catalog_path(cache)) ?? true)
 
-        // A body edit keeps `checkout.pack`'s inode and reuses it through `staged-catalog`.
-        let pack_inode = std.sys.Fs.stat(checkout_file(cache).path)?.inode
+        // A body edit keeps `checkout.pack`'s file identity and reuses it via `staged-catalog`.
+        let .Some(pack_id) = std.sys.Fs.stat(checkout_file(cache).path)?.file_id() else { assert false; return }
         let src2 = "namespace app\npub fn h() -> u64 { 2 }\ntest \"one\" { let _ = h() }\n"
         CutProbe.write("$root/main.blood", src2)?
         let (code2, renames2, saw2) = CutProbe.run(db, root, id, .FailAfterHead)?
@@ -235,7 +224,7 @@ test "interrupted cold check and body edit keep path-targeted tests working" {
         assert pin2 != pin1
         assert accepted_catalog(cache, pin2) is .None
         if !blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") {
-            assert std.sys.Fs.stat(checkout_file(cache).path)?.inode == pack_inode
+            assert std.sys.Fs.stat(checkout_file(cache).path)?.file_id() == .Some(pack_id)
             assert !(std.sys.Fs.exists(checkout_file_in(cache, .Staged).path) ?? true)
         }
         assert CutProbe.listed_main(db, root, id)? == .Some(1)
@@ -333,15 +322,15 @@ test "staged-only promotion keeps marker and pending catalog on pack or accepted
     }
 }
 
-test "resident write-ahead, fail-closed preserve, lock guards, and rollback guards" {
+test "check write-ahead, fail-closed preserve, lock guards, and rollback guards" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.os.temp_dir(sse_tmp(), "admit-cut-resident")?
+        let dir = std.os.temp_dir(sse_tmp(), "admit-cut-guards")?
         defer { std.os.remove_all(dir) ?? () }
         let src = "namespace app\npub fn one() -> u64 { 1 }\ntest \"r\" { let _ = one() }\n"
         let (root, db, cache) = CutProbe.init_app(dir, "app", src)?
         let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
 
-        let (code, renames, saw) = CutProbe.run(db, root, id, .FailAfterHead, .Resident)?
+        let (code, renames, saw) = CutProbe.run(db, root, id, .FailAfterHead, .Check)?
         assert code != 0
         assert renames == 1
         assert saw
@@ -437,5 +426,100 @@ test "resident write-ahead, fail-closed preserve, lock guards, and rollback guar
         assert save_staged_catalog(cache, sup).miss is .None
         admit_drop_uncommitted_catalog(ccap, db, cache, .Some(pin2), .None)
         assert !(std.sys.Fs.exists(staged_catalog_path(cache)) ?? true)
+    }
+}
+
+test "admit_check_existing_branch checks HEAD scope and fails closed on unreadable HEAD" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-admit-branch")?
+        defer { std.os.remove_all(dir) ?? () }
+        let store = "$dir/k2"
+        assert admit_check_existing_branch(store, blood.query.K2_WRITER, "main") is .None
+        assert !(std.sys.Fs.exists(store) ?? true)
+
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, blood.query.K2_WRITER, "main", mut cuts)?
+        assert admit_check_existing_branch(store, blood.query.K2_WRITER, "main") is .None
+        assert admit_check_existing_branch(store, blood.query.K2_WRITER, "other") is .Some(.WrongBranch)
+        assert admit_check_existing_branch(store, blood.query.IMAGE_WRITER, "main") is .Some(.WrongBranch)
+
+        CutProbe.write("$store/HEAD", "corrupt")?
+        assert admit_check_existing_branch(store, blood.query.K2_WRITER, "main") is .Some(.OpenFailed)
+
+        if !(std.os.target() is .Windows) {
+            CutProbe.write("$dir/file-k2", "not-a-dir")?
+            assert admit_check_existing_branch("$dir/file-k2", blood.query.K2_WRITER, "main") is .Some(.OpenFailed)
+            std.sys.Fs.make_dir_all("$dir/sym-k2")?
+            std.os.symlink("$dir/missing-head", "$dir/sym-k2/HEAD")?
+            assert admit_check_existing_branch("$dir/sym-k2", blood.query.K2_WRITER, "main") is .Some(.OpenFailed)
+        }
+    }
+}
+
+test "admit_reset_stale_backing marks readiness Verified only after probing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        let dir = std.os.temp_dir(sse_tmp(), "blood-admit-ready")?
+        defer { std.os.remove_all(dir) ?? () }
+        let store = "$dir/k2"
+        let writer = blood.query.K2_WRITER
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, writer, "main", mut cuts)?
+        let owner = blood.store_v2.recover_tip(store)?
+        let inc = blood.drive.admit.AdmitPolicy.stage(.Incremental)
+        let .Some(scap) = inc.store_cap() else { fail NotFound {} }
+        let sync = blood.query.SyncPolicy.LocalDev
+
+        // Generation 0 is unconditionally ready.
+        let g0 = admit_reset_stale_backing(
+            scap, inc, mut owner, .None, writer, "main", "check", sync,
+        )
+        assert g0.reset is .Unchanged && g0.readiness is .Verified
+
+        // Advance to generation 1 with one minimal asset so preconditions and pin probes run.
+        let path = blood_core.WorkspacePath.parse("a.txt") ?? fail NotFound {}
+        let spec = blood_core.AssetSpec {
+            path, kind: .Binary, mode: .Regular, stability: .Sealed,
+        }
+        let op = blood_core.EditOp.PutAsset { spec, bytes: Vec.filled(2, 0x61u8) }
+        let .Ok(_) = owner.prepare(owner.current(), [op])? else { fail NotFound {} }
+        owner.publish(mut cuts)?
+
+        let ok = admit_reset_stale_backing(
+            scap, inc, mut owner, .None, writer, "main", "check", sync,
+        )
+        assert ok.reset is .Unchanged && ok.readiness is .Verified
+
+        // Wrong branch triggers Session.BackingReset.Skipped without probing the pin.
+        let wrong = admit_reset_stale_backing(
+            scap, inc, mut owner, .None, writer, "other", "check", sync,
+        )
+        assert wrong.reset is .Unchanged && wrong.readiness is .NeedsCheck
+
+        // Cold policy and env override skip reset without probing the pin.
+        let cold = blood.drive.admit.AdmitPolicy.stage(.Cold)
+        let .Some(ccap) = cold.store_cap() else { fail NotFound {} }
+        let c_res = admit_reset_stale_backing(
+            ccap, cold, mut owner, .None, writer, "main", "check", sync,
+        )
+        assert c_res.reset is .Unchanged && c_res.readiness is .NeedsCheck
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+        let e_res = admit_reset_stale_backing(
+            scap, inc, mut owner, .None, writer, "main", "check", sync,
+        )
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        assert e_res.reset is .Unchanged && e_res.readiness is .NeedsCheck
+
+        // Corrupt backing.seal must stay NeedsCheck so admit_require_backing_ready reports it.
+        CutProbe.write("$store/backing.seal", "corrupt")?
+        let bad = admit_reset_stale_backing(
+            scap, inc, mut owner, .None, writer, "main", "check", sync,
+        )
+        assert bad.reset is .Unchanged && bad.readiness is .NeedsCheck
+        assert admit_require_backing_ready(owner) is .Err(.OpenFailed { .. })
     }
 }

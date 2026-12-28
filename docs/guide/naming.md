@@ -1,7 +1,6 @@
 # Naming (The Blood Lexicon)
 
-Use the same word for the same thing as the standard library does, so that a name
-tells people what a call does.
+Reuse the standard library's words so each name tells callers what a call does.
 
 With `["Ada", "Bo", "Cam", "Dee"]` and `i = 1`, `remove` keeps order:
 
@@ -20,10 +19,9 @@ name up one place, and `swap_remove` fills the gap with the last name. The longe
 
 ## What goes in a name
 
-Someone who uses your package writes `csv.parse_row`. The `csv.` already says what it's
-about, so call the function `parse_row`, not `parse_csv_row`. The verb says whether a
-call reads, copies, changes or takes the value before the dot, as the next sections
-explain. Don't add `_exn`, `io_` or `_async` for errors and effects, because `fails` and
+Callers write `csv.parse_row`, so name it `parse_row`, not `parse_csv_row`. The verb says
+whether a call reads, copies, changes or takes the value before the dot. Don't add
+`_exn`, `io_` or `_async` for errors and effects, because `fails` and
 `needs` already show them.
 
 Use snake_case for files, functions, and fields, UpperCamel for types and
@@ -86,6 +84,8 @@ Name a layer after its service: `std.sys.Net.Live` for production,
 Put representation before encoding. `std.bytes.load_u32_le` is `load` (verb),
 `u32` (representation), and `_le` (little-endian encoding). `into_*` consumes
 the receiver and reuses storage; `_into` writes into a destination you pass.
+
+To check non-test paths outside `std/` and `pkg/`, set `{"lexicon": true}` in `blood-lint.json` (see `blood lint --help`).
 
 See: `blood guide style`, `blood guide language`, `blood guide ownership`,
 `blood map --sig std.Map.get_view`

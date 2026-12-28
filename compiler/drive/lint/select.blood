@@ -184,7 +184,7 @@ priv fn lint_k2_helper_step(
     }
     let .Fn { func } = draft.def.kind else { return LintHelperStep {} }
     if func.intrinsic is .Some { return LintHelperStep {} }
-    let want_all = !(mode is .ChecksOnly)
+    let want_all = mode is (.AllChecked | .AllUnchecked)
     let slot_names = lint_k2_slot_names(targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
     // In `ChecksOnly` mode, scan the draft first so direct-`assert` helpers skip loading `TypedCore`.
     let early_draft: Option<(blood.lint.HelperFacts, Vec<u16>)> = if !want_all {
@@ -205,7 +205,7 @@ priv fn lint_k2_helper_step(
                     draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllChecked,
                 ).0
             } else {
-                blood.lint.HelperFacts {}
+                blood.lint.HelperFacts { always_skips: early_draft is .Some((e, _)) && e.always_skips }
             }
             if facts.is_saturated(mode) { return LintHelperStep { facts } }
             let has_contracts = func.pre.len() != 0 || func.post.len() != 0
@@ -252,7 +252,13 @@ priv fn lint_k2_helper_step(
         }
     }
     let (facts, draft_slots) = match move early_draft {
-        .Some(pair) => pair
+        .Some(pair) => if draft.open.len() == 0 {
+            pair
+        } else {
+            blood.lint.fn_body_facts_scan(
+                draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .ChecksUnchecked,
+            )
+        }
         .None => blood.lint.fn_body_facts_scan(
             draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllUnchecked,
         )
@@ -273,8 +279,8 @@ priv fn lint_k2_helper_step(
 /// Exact transitive same-file helper facts (`checks`, plus `hashes`/`sorts` when `mode` is not
 /// `.ChecksOnly`) for `start`. Expands the uncached same-file subgraph once, solves exact
 /// reverse-BFS reachability (keeping `checks` over body + contract edges and `hashes`/`sorts` over
-/// body edges only), and caches every visited node so cycles and shared SCCs are exact and each
-/// helper decodes once.
+/// body edges only, and `always_skips` per node without propagating across edges), and caches
+/// every visited node so cycles and shared SCCs are exact and each helper decodes once.
 priv fn lint_k2_helper_facts(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -290,11 +296,12 @@ priv fn lint_k2_helper_facts(
     mut cache: Map<blood_core.DefId, blood.lint.HelperFacts>,
 ) -> blood.lint.HelperFacts needs { std.sys.Fs } fails { blood.query.QueryFault } {
     if cache.get_cloned(start) is .Some(cached) { return cached }
-    let want_all = !(mode is .ChecksOnly)
+    let want_all = mode is (.AllChecked | .AllUnchecked)
     let nodes: Vec<blood_core.DefId> = [start]
     let node_index = Map.new<blood_core.DefId, u64>()
     node_index.insert(start, 0)
     let init_checks: Vec<bool> = []
+    let init_skips: Vec<bool> = []
     let init_hashes: Vec<bool> = []
     let init_sorts: Vec<bool> = []
     let check_edges: Vec<Vec<u64>> = []
@@ -334,6 +341,7 @@ priv fn lint_k2_helper_facts(
             }
         }
         init_checks.push(seed.checks)
+        init_skips.push(step.facts.always_skips)
         check_edges.push(if seed.checks { [] } else { check_outs })
         if want_all {
             init_hashes.push(seed.hashes)
@@ -355,12 +363,14 @@ priv fn lint_k2_helper_facts(
     for index in 0..nodes.len() {
         cache.insert(nodes[index], blood.lint.HelperFacts {
             checks: resolved_checks[index],
+            always_skips: init_skips[index],
             hashes: want_all && resolved_hashes[index],
             sorts: want_all && resolved_sorts[index],
         })
     }
     blood.lint.HelperFacts {
         checks: resolved_checks[0],
+        always_skips: init_skips[0],
         hashes: want_all && resolved_hashes[0],
         sorts: want_all && resolved_sorts[0],
     }
@@ -398,7 +408,7 @@ priv fn lint_k2_test_check_callees(
         let facts = lint_k2_helper_facts(
             mut cs, sites, entries, decls, mounted_std, file, callee_id, mode, entry_at, decl_at, mut names, mut cache,
         )?
-        if facts.checks {
+        if facts.checks || facts.always_skips {
             out.push(blood.lint.def_check_callee_summary(slot, callee_name, file.path))
         }
     }
@@ -604,6 +614,7 @@ priv struct LintWave2Input {
     priv full: str
     priv path: str
     priv vis: blood.lint.Visibility
+    priv trust: blood.PackageTrust
     priv def: blood.Def
     priv open: Vec<blood.Open>
     priv checked: Option<blood.Checked>
@@ -773,6 +784,7 @@ priv fn lint_k2_batch_wave1(
             blood.query.Visibility.Public => blood.lint.Visibility.Public
             blood.query.Visibility.Private => blood.lint.Visibility.Private
         },
+        trust: input.trust,
         def: draft.def,
         open: draft.open,
         checked,
@@ -821,6 +833,64 @@ priv fn lint_env_trusted_ascii_pred_rows(
     rows
 }
 
+/// Decoded package provenance for `lint_env_priv_read_rows`, matching `Check`'s `qt_pkg_id`,
+/// `qt_pkg_trust`, and `qt_logical_path` inputs.
+priv struct LintPkgInfo {
+    priv id: blood.PackageId
+    priv trust: blood.PackageTrust
+    priv meta: Option<blood.PkgMeta>
+}
+
+/// Resolve `pkg`'s pinned `PkgMeta` via `QuerySession.pkg_meta`. Absent metadata maps to
+/// `PackageId.of_root(pkg)` and `User`; undecodable metadata returns `None` to fail closed.
+priv fn lint_k2_pkg_info(cs: blood.query.QuerySession, pkg: str) -> Option<LintPkgInfo> {
+    let .Ok(meta) = (try cs.pkg_meta(pkg)) else { return .None }
+    let id = blood.query.pkg_id(meta, pkg)
+    let trust = blood.query.pkg_trust(meta)
+    .Some(LintPkgInfo { id, trust, meta })
+}
+
+/// Strictly ascending `SigNode.Struct` row indices in `env` whose `priv` fields `own_name` may
+/// read, evaluated with the checker's shared `blood.resolve.privacy_field_readable` predicate and
+/// `blood.query.logical_path` (unnamed rows and undecodable `PkgMeta` entries stay sealed).
+priv fn lint_env_priv_read_rows(
+    env: blood.Sigs,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    pkg_infos: Map<str, Option<LintPkgInfo>>,
+    own_name: blood_core.DefName,
+    own_full: str,
+    own_trust: blood.PackageTrust,
+    source: str,
+    expr_spans: Vec<blood.ingest.ExprSpan>,
+    cfg: blood.lint.LintConfig,
+) -> Vec<u64> {
+    if env.lineages.is_empty() || expr_spans.is_empty() || !source.contains("$") { return [] }
+    if blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess) { return [] }
+    let .Some(own_opt) = pkg_infos.get_view(own_name.pkg) else { return [] }
+    let .Some(own_info) = own_opt else { return [] }
+    let own_path = blood.query.logical_path(own_info.meta, own_name)
+    let sig_count = env.sig_count()
+    let rows: Vec<u64> = []
+    for r in 0..env.lineages.len() {
+        if r >= sig_count || !(env.sig_view(r).node is .Struct) { continue }
+        if r >= env.names.len() { continue }
+        let target: view str = env.names[r]
+        if target == "" { continue }
+        let .Some(l) = blood.query.inst_lineage(env.lineages[r]) else { continue }
+        let .Some(ei) = entry_at.get_cloned(blood.query.as_id(l)) else { continue }
+        let .Some(t_opt) = pkg_infos.get_view(entries[ei].name.pkg) else { continue }
+        let .Some(t_info) = t_opt else { continue }
+        if blood.resolve.privacy_field_readable(
+            own_info.id, .Some(own_trust), own_info.meta, own_path, own_full,
+            .Some(t_info.id), .Some(t_info.trust), target,
+        ) {
+            rows.push(r)
+        }
+    }
+    rows
+}
+
 /// Lint one decoded slot on a worker: cache-backed env assembly, presentation, and
 /// `lint_intrinsic_with_domains`, writing a finished done record without touching report state.
 priv fn lint_k2_batch_wave2(
@@ -831,6 +901,7 @@ priv fn lint_k2_batch_wave2(
     entry_at: Map<blood_core.DefId, u64>,
     wiring: Map<blood_core.DefId, blood.lint.Wiring>,
     trusted_ascii_preds: Set<blood_core.DefId>,
+    pkg_infos: Map<str, Option<LintPkgInfo>>,
     cfg: blood.lint.LintConfig,
     mut names: Map<blood_core.DefId, str>,
 ) {
@@ -843,7 +914,7 @@ priv fn lint_k2_batch_wave2(
     job.shashes = []
     let callees = move job.callees
     job.callees = []
-    let LintWave2Input { id, name, key, full, path, vis, def, open, checked, targets, def_hash } = move w2
+    let LintWave2Input { id, name, key, full, path, vis, trust, def, open, checked, targets, def_hash } = move w2
     let sig: Option<blood.Sig> = Option.None
     if contracts.get_view(id) is Option.Some(opt) {
         if opt is Option.Some(r) {
@@ -877,6 +948,9 @@ priv fn lint_k2_batch_wave2(
     } else { [] }
     let wired = wiring.get_cloned(id) ?? blood.lint.Wiring.Live
     let env_trusted_ascii_preds = lint_env_trusted_ascii_pred_rows(env, trusted_ascii_preds)
+    let env_priv_read_rows = lint_env_priv_read_rows(
+        env, entries, entry_at, pkg_infos, name, full, trust, source, expr_spans, cfg,
+    )
     let subject = blood.lint.LintSubject {
         def_name: key.clone(), path: path.clone(), visibility: vis,
         def, sig, checked,
@@ -884,6 +958,7 @@ priv fn lint_k2_batch_wave2(
         wiring: wired, env, open, source, expr_spans, source_prefix,
         callees,
         env_trusted_ascii_preds,
+        env_priv_read_rows,
     }
     let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
     let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
@@ -1028,6 +1103,23 @@ priv fn lint_k2_stream_one(
         _ => Option.None
     }
     let env_trusted_ascii_preds = lint_env_trusted_ascii_pred_rows(m.env, trusted_ascii_preds)
+    let env_priv_read_rows = if !m.env.lineages.is_empty() && !expr_spans.is_empty()
+        && m.source.contains("$") && !blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
+    {
+        let pkg_infos = Map.new<str, Option<LintPkgInfo>>()
+        pkg_infos.insert(dname.pkg.clone(), lint_k2_pkg_info(cs, dname.pkg))
+        for subject in m.env.lineages {
+            let .Some(l) = blood.query.inst_lineage(subject) else { continue }
+            let .Some(ei) = entry_at.get_cloned(blood.query.as_id(l)) else { continue }
+            let pkg: view str = entries[ei].name.pkg
+            if !pkg_infos.contains(pkg) {
+                pkg_infos.insert(entries[ei].name.pkg.clone(), lint_k2_pkg_info(cs, pkg))
+            }
+        }
+        lint_env_priv_read_rows(
+            m.env, entries, entry_at, pkg_infos, dname, full, m.trust, m.source, expr_spans, cfg,
+        )
+    } else { [] }
     let subject = blood.lint.LintSubject {
         def_name: key.clone(), path: m.path, visibility: vis,
         def: m.def, sig: m.sig, checked: m.checked,
@@ -1035,6 +1127,7 @@ priv fn lint_k2_stream_one(
         wiring: wired, env: m.env, open: m.open, source: m.source, expr_spans, source_prefix,
         callees,
         env_trusted_ascii_preds,
+        env_priv_read_rows,
     }
     if subject.path != "" {
         if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
@@ -1155,6 +1248,14 @@ priv fn lint_k2_stream_report_with(
     }
     let contracts = Map.with_capacity<blood_core.DefId, Option<blood.query.FrontSigRow>>(std.num.min(cands.len(), 131_072u64))
     let env_closed = Set.new<blood_core.DefId>()
+    let pkg_infos = Map.new<str, Option<LintPkgInfo>>()
+    if !blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess) {
+        for e in entries {
+            if !pkg_infos.contains(e.name.pkg) {
+                pkg_infos.insert(e.name.pkg.clone(), lint_k2_pkg_info(cs, e.name.pkg))
+            }
+        }
+    }
     let lo = 0u64
     while lo < cands.len() {
         let hi = if cands.len() - lo < LINT_BATCH_SIZE { cands.len() } else { lo + LINT_BATCH_SIZE }
@@ -1320,7 +1421,7 @@ priv fn lint_k2_stream_report_with(
                     for job in mut part {
                         lint_k2_batch_wave2(
                             mut job, contracts, sites, entries, entry_at, wiring,
-                            trusted_ascii_preds, cfg, mut local_names,
+                            trusted_ascii_preds, pkg_infos, cfg, mut local_names,
                         )
                     }
                 })
@@ -1330,7 +1431,7 @@ priv fn lint_k2_stream_report_with(
             for job in mut w2_jobs {
                 lint_k2_batch_wave2(
                     mut job, contracts, sites, entries, entry_at, wiring,
-                    trusted_ascii_preds, cfg, mut local_names,
+                    trusted_ascii_preds, pkg_infos, cfg, mut local_names,
                 )
             }
         }
@@ -1373,8 +1474,15 @@ priv fn lint_k2_pick(m: LintMember, mut seen: Set<str>) {
     let _ = seen.insert(m.key.clone())
 }
 
+/// Whether `text` ends with the ASCII separator byte `sep` immediately followed by `suffix`,
+/// without formatting a temporary needle string.
+priv fn ends_with_sep(text: str, sep: u8, suffix: str) -> bool {
+    let n = suffix.len()
+    text.len() > n && text.byte(text.len() - n - 1) == sep && text.ends_with(suffix)
+}
+
 priv fn lint_k2_path_suffix(stored: str, want: str) -> bool {
-    stored != "" && want != "" && (stored == want || stored.ends_with("/$want"))
+    stored != "" && want != "" && (stored == want || ends_with_sep(stored, '/', want))
 }
 
 /// Match a pre-split `<file>:<name>` selector against `members`, ranking exact workspace-relative
@@ -1396,7 +1504,7 @@ priv fn lint_k2_scoped_match(members: [LintMember], ws_path: str, rel_path: str,
         let suffix_path = !exact_path && ((rel_path != "" && lint_k2_path_suffix(m_path, rel_path)) || (ws_path != "" && lint_k2_path_suffix(m_path, ws_path)))
         if !exact_path && !suffix_path { continue }
         let exact_name = m.full == want
-        let suffix_name = !exact_name && (m.full.ends_with(".$want") || m.name.label == want)
+        let suffix_name = !exact_name && (m.name.label == want || ends_with_sep(m.full, '.', want))
         if exact_ws && exact_name { a_ws.push(i) }
         else if exact_rel && exact_name { a_rel.push(i) }
         else if exact_path && suffix_name { b.push(i) }
@@ -1407,16 +1515,28 @@ priv fn lint_k2_scoped_match(members: [LintMember], ws_path: str, rel_path: str,
 }
 
 priv fn lint_k2_symbol_match(members: [LintMember], query: str) -> Vec<u64> {
-    let pub_exact: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Public && members[i].full == query]
-    let priv_exact: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Private && members[i].full == query]
-    let pub_suffix: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Public && (members[i].full.ends_with(".$query") || members[i].name.label == query)]
-    let priv_suffix: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Private && (members[i].full.ends_with(".$query") || members[i].name.label == query)]
+    let pub_exact: Vec<u64> = []
+    let priv_exact: Vec<u64> = []
+    let pub_suffix: Vec<u64> = []
+    let priv_suffix: Vec<u64> = []
+    let dot_query = ".$query"
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.derived { continue }
+        if m.full == query {
+            match m.vis { .Public => pub_exact.push(i), .Private => priv_exact.push(i) }
+        } else if pub_exact.len() == 0 && priv_exact.len() == 0
+            && (m.name.label == query || m.full.ends_with(dot_query)) {
+            match m.vis { .Public => pub_suffix.push(i), .Private => priv_suffix.push(i) }
+        }
+    }
     if pub_exact.len() != 0 { pub_exact } else if priv_exact.len() != 0 { priv_exact } else if pub_suffix.len() != 0 { pub_suffix } else { priv_suffix }
 }
 
 /// Match one symbol target to candidate member indices: exact workspace-relative `<file>:<name>`
-/// before root/cwd-relative paths and suffixes; without `:`, exact public name before exact
-/// private, then suffixes (a unique `Public` match wins over a `priv` helper in another package).
+/// before root/cwd-relative paths and suffixes; when no `<file>:<name>` matches (including names
+/// containing `:`) or without `:`, exact public name before exact private, then suffixes (a unique
+/// `Public` match wins over a `priv` helper in another package).
 priv fn lint_k2_symbol_rows(members: [LintMember], root: str, raw: str) -> Vec<u64> {
     if blood.ingest.vis_is_private(raw) {
         return [i for i in 0..members.len() if !members[i].derived && members[i].key == raw]
@@ -1431,7 +1551,10 @@ priv fn lint_k2_symbol_rows(members: [LintMember], root: str, raw: str) -> Vec<u
         let hit = lint_k2_scoped_match(members, ws_path, rel_path, raw_want)
         if hit.len() != 0 { return hit }
         let want = normalize_raw_ident_path(raw_want)
-        return if want != raw_want { lint_k2_scoped_match(members, ws_path, rel_path, want) } else { [] }
+        if want != raw_want {
+            let norm_hit = lint_k2_scoped_match(members, ws_path, rel_path, want)
+            if norm_hit.len() != 0 { return norm_hit }
+        }
     }
     lint_k2_symbol_match(members, raw)
 }
@@ -1469,30 +1592,31 @@ priv fn lint_k2_symbol_finish_norm(members: [LintMember], raw: str, fmt: blood.d
 priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, observed: Map<str, blood_core.ContentDigest>, program: blood.drive_core.PkgProgram, fmt: blood.diag.RenderFormat) -> Result<LintSel, blood.diag.Rendered> {
     let seen = Set.new<str>()
     let wire_paths: Vec<str> = []
-    let any_symbol = false
     if targets.len() == 0 {
         for m in members {
             if !blood.drive_core.pkg_external_dir(m.path) { lint_k2_pick(m, mut seen) }
         }
+        return .Ok(LintSel { names: seen, wire_paths, any_symbol: false })
     }
+    let any_symbol = false
+    let wanted_files = Set.new<str>()
+    let seen_dirs = Set.new<str>()
     for raw in targets {
         match lint_k2_classify_target(raw, root, observed, program, fmt) {
             LintTargetClass.Manifest => ()
             LintTargetClass.File(file) => {
-                for m in members { if m.path == file { lint_k2_pick(m, mut seen) } }
+                let _ = wanted_files.insert(file.clone())
                 wire_paths.push(file)
             }
             LintTargetClass.Dir(dir) => {
-                for m in members { if lint_in_target_dir(m.path, dir) { lint_k2_pick(m, mut seen) } }
+                let _ = seen_dirs.insert(dir.clone())
                 wire_paths.push(dir)
             }
             LintTargetClass.Package(files) => {
-                let wanted = Set.new<str>()
                 for f in files {
-                    let _ = wanted.insert(f.clone())
+                    let _ = wanted_files.insert(f.clone())
                     wire_paths.push(f.clone())
                 }
-                for m in members { if wanted.contains(m.path) { lint_k2_pick(m, mut seen) } }
             }
             LintTargetClass.Symbol { is_win_drive } => {
                 let verbatim = lint_k2_symbol_rows(members, root, raw)
@@ -1509,12 +1633,10 @@ priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, obse
                         if files.len() == 0 {
                             return .Err(blood.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
                         }
-                        let wanted = Set.new<str>()
                         for f in files {
-                            let _ = wanted.insert(f.clone())
+                            let _ = wanted_files.insert(f.clone())
                             wire_paths.push(f.clone())
                         }
-                        for m in members { if wanted.contains(m.path) { lint_k2_pick(m, mut seen) } }
                         continue
                     }
                 }
@@ -1524,6 +1646,28 @@ priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, obse
                 }
             }
             LintTargetClass.Missing(err) => return Result<LintSel, blood.diag.Rendered>.Err(err)
+        }
+    }
+    // Resolve directory targets once per distinct member path via `lint_in_target_dir` so
+    // eligibility rules and its `lint_in_dir`-first short-circuit stay in one place.
+    let has_dirs = !seen_dirs.is_empty()
+    if !wanted_files.is_empty() || has_dirs {
+        let rejected_paths = Set.new<str>()
+        for m in members {
+            if m.derived { continue }
+            if wanted_files.contains(m.path) {
+                lint_k2_pick(m, mut seen)
+            } else if has_dirs && !rejected_paths.contains(m.path) {
+                for dir in seen_dirs.items_view() {
+                    if lint_in_target_dir(m.path, dir) {
+                        let _ = wanted_files.insert(m.path.clone())
+                        lint_k2_pick(m, mut seen)
+                        break
+                    }
+                } else {
+                    let _ = rejected_paths.insert(m.path.clone())
+                }
+            }
         }
     }
     Result<LintSel, blood.diag.Rendered>.Ok(LintSel { names: seen, wire_paths, any_symbol })

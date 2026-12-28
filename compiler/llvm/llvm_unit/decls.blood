@@ -289,7 +289,7 @@ pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
 /// base declaration order.
 priv fn op_may_add_c_decl(op: BirOp, target: LlvmTarget) -> bool {
     match op {
-        BirOp.Binary { op: bin, .. } => bin is BirBinOp.IntAddChecked || bin is BirBinOp.IntSubChecked || bin is BirBinOp.IntMulChecked || bin is BirBinOp.RotateLeft || bin is BirBinOp.RotateRight || bin is BirBinOp.Clmul
+        BirOp.Binary { op: bin, .. } => bin is BirBinOp.IntAddChecked || bin is BirBinOp.IntSubChecked || bin is BirBinOp.IntMulChecked || bin is BirBinOp.RotateLeft || bin is BirBinOp.RotateRight || bin is BirBinOp.Clmul || bin is .CompressBits || bin is .ExpandBits || bin is .Crc32cRawU64
         BirOp.Unary { op: un, .. } => un is BirUnaryOp.TrailingZeros || un is BirUnaryOp.LeadingZeros || un is BirUnaryOp.PopCount || un is BirUnaryOp.SwapBytes || un is BirUnaryOp.IntNegChecked
         BirOp.LaneBinary { .. } | BirOp.LaneOp { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.Crc32Ieee { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.RtMemcmp { .. } | BirOp.RtStrFromParts { .. } | BirOp.VolatileZero { .. } | BirOp.LoadLe { .. } | BirOp.StoreLe { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. } | BirOp.CCall { .. } | BirOp.TestCheck { .. } => true
         BirOp.MakeStruct { .. } | BirOp.StorePlace { .. } => true
@@ -355,17 +355,19 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
     }
 }
 
-/// Keeps `one` (a tag's whole glue) unless the unit already wrote that tag, in which case the two
-/// must be the same definitions: one tag naming two layouts is an incomplete helper identity.
+/// Keeps each definition in `one` unless the unit already wrote its symbol, in which case the two
+/// must match: overlapping per-op subsets for `tag` merge, while conflicting bodies fail closed.
 pub fn push_unique_glue(mut out: GlueOut, mut seen: Map<str, str>, tag: str, one: GlueOut, kind: str) fails { BodyGap } {
-    let text: str = ""
-    for d in one.defs { push_ir_glue_def(mut text, d) }
-    if (try seen.get(tag)).ok() is Option.Some(prev) {
-        if prev != text { fail BodyGap { reason: "glue tag $tag is shared by $kind - the helper identity is incomplete" } }
-        return
+    for d in one.defs {
+        let text: str = ""
+        push_ir_glue_def(mut text, d)
+        if seen.get_view(d.sym) is Option.Some(prev) {
+            if prev != text { fail BodyGap { reason: "glue tag $tag is shared by $kind - the helper identity is incomplete" } }
+            continue
+        }
+        seen.insert(d.sym.clone(), text)
+        out.defs.push(d.clone())
     }
-    seen.insert(tag.clone(), text)
-    for d in one.defs { out.defs.push(d.clone()) }
 }
 
 /// The Blood types a type's glue spells: the type itself, and a buffer's or cell's element, whose
@@ -377,25 +379,67 @@ priv fn type_glue_types(m: BirModule, ty: u32) -> Vec<u32> {
     }
 }
 
+/// Glue operations that `write_type_glue_in` can produce for `ty` (`ty` already bounds-checked).
+priv fn applicable_glue_ops(m: BirModule, mut abi: AbiMemo, ty: u32) -> std.Flags8<TypeGlueOp> {
+    let rd = std.Flags8.of(TypeGlueOp.Retain).with(.Drop)
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf => rd.with(.BufCow)
+        BirTypeNode.Str => rd.with(.Rehome)
+        BirTypeNode.RuntimeCell => rd
+        BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct | BirTypeNode.Enum => {
+            if holds_inline_str(m, ty, mut abi) { rd.with(.Rehome) } else { rd }
+        }
+        _ => std.Flags8.empty<TypeGlueOp>()
+    }
+}
+
+priv fn collect_missing_glue_op(want: std.Flags8<TypeGlueOp>, op: TypeGlueOp, tag: str, shard_glue: Set<str>, mut need: std.Flags8<TypeGlueOp>, mut keys: Vec<str>) {
+    if !want.contains(op) { return }
+    let key = glue_op_shard_key(op, tag)
+    if !shard_glue.contains(key) {
+        need = need.with(op)
+        keys.push(move key)
+    }
+}
+
+/// Validates a type-glue root when all requested operations hit `shard_glue` (or none apply).
+priv fn validate_type_glue_root(m: BirModule, mut memo: EmitMemo, root: u32) fails { BodyGap } {
+    match m.types[root.to_u64()] {
+        BirTypeNode.Buf { elem } => { let _ = layout_or_gap(m, mut memo.abi, elem, "buf element")? }
+        BirTypeNode.RuntimeCell { kind, elem } => if !(kind is RuntimeCellKind.SlabArena) { let _ = layout_or_gap(m, mut memo.abi, elem, "runtime cell element")? }
+        BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct => { let _ = layout_or_gap(m, mut memo.abi, root, "type glue")? }
+        BirTypeNode.Enum { def } => {
+            let _ = layout_or_gap(m, mut memo.abi, root, "type glue")?
+            let e = m.enums[body_enum_row(memo.abi, def)?]
+            check_enum_cell_layouts(m, mut memo, def, e)?
+        }
+        .Str => ()
+        _ => fail BodyGap { reason: "non-owning type glue" }
+    }
+}
+
 /// Deduplicated per-LayoutHash `linkonce_odr hidden` (ELF `comdat`) glue for types, slices, and
-/// closures, as typed definitions. `shard_glue` holds the glue (`ty:`/`sl:` tag, closure thunk,
-/// and its `cs|` canonical thunk-IR digest keys) a shard's earlier units already wrote: the shard
-/// keeps their copy, so this unit skips those bodies and adds its own keys.
+/// closures, as typed definitions. `shard_glue` holds the glue (`tr:`/`td:`/`tc:`/`th:` per-op
+/// type tags, `sl:` slice tags, closure thunks, and `cs|` canonical thunk-IR digest keys) a shard's
+/// earlier units already wrote: the shard keeps their copy, so this unit skips those bodies and
+/// adds its own keys. Emits every applicable op for each entry in `glue`.
 pub fn emit_layout_glue_group(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, slices: Vec<u32>, closures: Vec<(u32, ClosureGlue)>, target: LlvmTarget, mut shard_glue: Set<str>) -> Vec<IrGlueDef> fails { BodyGap } {
     let fresh: Vec<str> = Vec.new()
-    let defs = layout_glue_group_fresh(m, mut memo, glue, tags, slices, closures, target, shard_glue, mut fresh)?
+    let glue_ops = Vec.filled(glue.len(), std.Flags8.all<TypeGlueOp>())
+    let defs = layout_glue_group_fresh(m, mut memo, glue, glue_ops, tags, slices, closures, target, shard_glue, mut fresh)?
     for key in move fresh { shard_glue.insert(move key); () }
     defs
 }
 
-/// `emit_layout_glue_group` that leaves `shard_glue` as it is and pushes the keys of the glue it
-/// wrote to `fresh`, for a unit that publishes them only once it emits whole.
-priv fn layout_glue_group_fresh(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, slices: Vec<u32>, closures: Vec<(u32, ClosureGlue)>, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>) -> Vec<IrGlueDef> fails { BodyGap } {
+/// `emit_layout_glue_group` restricted to the per-type `glue_ops` masks; leaves `shard_glue` as it
+/// is and pushes the keys of the glue it wrote to `fresh` for a unit to publish once emitted whole.
+priv fn layout_glue_group_fresh(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, glue_ops: Vec<std.Flags8<TypeGlueOp>>, tags: Vec<str>, slices: Vec<u32>, closures: Vec<(u32, ClosureGlue)>, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>) -> Vec<IrGlueDef> fails { BodyGap } {
     let out = glue_out(target)
     // `glue` is a read-only borrow for the whole call. Share one lazy index once
-    // `glue.len() > GLUE_INDEX_SPILL`; smaller groups can never allocate the index and stay on the
-    // direct unindexed public helpers (also keeping those helpers wired in production).
+    // `glue.len() > GLUE_INDEX_SPILL`; smaller full-op groups can never allocate the index and stay
+    // on the direct unindexed public helpers (also keeping those helpers wired in production).
     if glue.len() != tags.len() { fail BodyGap { reason: "glue id count ${glue.len()} does not match tag count ${tags.len()}" } }
+    if glue.len() != glue_ops.len() { fail BodyGap { reason: "glue id count ${glue.len()} does not match op mask count ${glue_ops.len()}" } }
     let use_index = glue.len() > GLUE_INDEX_SPILL
     let index = GlueIndex {}
     let checked_ids: Vec<u32> = Vec.new()
@@ -406,34 +450,35 @@ priv fn layout_glue_group_fresh(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>
         check_type_ids_with_seen(m, mut memo.abi, root, "type glue", mut checked_ids, mut checked_spill)?
         let glue_tys = type_glue_types(m, root)
         for ti in 1..glue_tys.len() { check_type_ids_with_seen(m, mut memo.abi, glue_tys[ti], "type glue", mut checked_ids, mut checked_spill)? }
-        let tkey = "ty:${tags[id]}"
-        if shard_glue.contains(tkey) {
-            match m.types[root.to_u64()] {
-                BirTypeNode.Buf { elem } => { let _ = layout_or_gap(m, mut memo.abi, elem, "buf element")? }
-                BirTypeNode.RuntimeCell { kind, elem } => if !(kind is RuntimeCellKind.SlabArena) { let _ = layout_or_gap(m, mut memo.abi, elem, "runtime cell element")? }
-                BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct => { let _ = layout_or_gap(m, mut memo.abi, root, "type glue")? }
-                BirTypeNode.Enum { def } => {
-                    let _ = layout_or_gap(m, mut memo.abi, root, "type glue")?
-                    let e = m.enums[body_enum_row(memo.abi, def)?]
-                    check_enum_cell_layouts(m, mut memo, def, e)?
-                }
-                .Str => ()
-                _ => fail BodyGap { reason: "non-owning type glue" }
-            }
+        let avail = applicable_glue_ops(m, mut memo.abi, root)
+        let want = glue_ops[id].intersection(avail)
+        let need = std.Flags8.empty<TypeGlueOp>()
+        let new_keys: Vec<str> = Vec.new()
+        collect_missing_glue_op(want, .Retain, tags[id], shard_glue, mut need, mut new_keys)
+        collect_missing_glue_op(want, .Drop, tags[id], shard_glue, mut need, mut new_keys)
+        collect_missing_glue_op(want, .BufCow, tags[id], shard_glue, mut need, mut new_keys)
+        collect_missing_glue_op(want, .Rehome, tags[id], shard_glue, mut need, mut new_keys)
+        if need.is_empty() {
+            validate_type_glue_root(m, mut memo, root)?
             continue
         }
         let one = glue_out(target)
         one.types = glue_types_of(m, mut memo, glue_tys)
-        if use_index {
-            write_type_glue_in(mut one, m, mut memo, glue, mut index, id, mut checked_ids, mut checked_spill)?
-            write_cell_disposers_in(mut one, m, mut memo, glue, mut index, id, mut checked_ids, mut checked_spill)?
-        } else {
+        if !use_index && need == avail {
             write_type_glue(mut one, m, mut memo, glue, id)?
             write_cell_disposers(mut one, m, mut memo, glue, id)?
+        } else {
+            write_type_glue_in(mut one, m, mut memo, glue, mut index, id, need, mut checked_ids, mut checked_spill)?
+            if need.contains(.Drop) {
+                write_cell_disposers_in(mut one, m, mut memo, glue, mut index, id, mut checked_ids, mut checked_spill)?
+            } else if m.types[root.to_u64()] is BirTypeNode.Enum { def } {
+                let e = m.enums[body_enum_row(memo.abi, def)?]
+                check_enum_cell_layouts(m, mut memo, def, e)?
+            }
         }
         glue_close(mut one, mut memo)
         push_unique_glue(mut out, mut seen_types, tags[id], one, "structurally different types")?
-        fresh.push(move tkey)
+        for key in move new_keys { fresh.push(move key) }
     }
     let seen_slices: Map<str, str> = Map.new()
     for slice_ty in slices {
@@ -500,8 +545,8 @@ priv fn layout_glue_group_fresh(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>
 
 /// The unit's shared glue (returned, typed) and its private helpers' records (pushed to `rows`).
 /// The keys of the glue it writes go to `fresh`, for the shard to take once the unit emits whole.
-pub fn push_unit_glue_and_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, refs: UnitRefs, ops: Vec<BirOp>, flags: HeadFlags, mut traps: TrapSiteTable, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>, rt_mode: RtMode, apple_objc: bool) -> Vec<IrGlueDef> fails { BodyGap } {
-    let defs = layout_glue_group_fresh(m, mut memo, glue, tags, refs.slices, refs.closures, target, shard_glue, mut fresh)?
+priv fn push_unit_glue_and_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, glue_ops: Vec<std.Flags8<TypeGlueOp>>, tags: Vec<str>, refs: UnitRefs, ops: Vec<BirOp>, flags: HeadFlags, mut traps: TrapSiteTable, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>, rt_mode: RtMode, apple_objc: bool) -> Vec<IrGlueDef> fails { BodyGap } {
+    let defs = layout_glue_group_fresh(m, mut memo, glue, glue_ops, tags, refs.slices, refs.closures, target, shard_glue, mut fresh)?
     let helpers: Vec<EmitRow> = Vec.new()
     for enc in refs.cb_encs { let (t, c): (u32, CCallback) = enc; helpers.push(cstr_row(memo_cbenc_symbol(m, memo, t)?, objc_type_encoding(m, mut memo, target, c)?)) }
     for cb in refs.cb_list { let (t, c): (u32, CCallback) = cb; trampoline_for(mut helpers, m, mut memo, mut traps, target, flags, t, c, rt_mode, apple_objc)? }
@@ -631,16 +676,16 @@ priv fn move_rows_into(mut dst: Vec<EmitRow>, move src: Vec<EmitRow>) {
     for value in move src { dst.push(move value) }
 }
 
-priv fn collect_unit_glue_types(m: BirModule, mut memo: AbiMemo, mut glue: Vec<u32>, mut refs: UnitRefs) {
+priv fn collect_unit_glue_types(m: BirModule, mut memo: AbiMemo, mut glue: Vec<u32>, mut glue_ops: Vec<std.Flags8<TypeGlueOp>>, mut refs: UnitRefs) {
     let glue_idx = GlueInternIndex {}
-    for s in refs.slices { let _ = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo, s) }
+    for s in refs.slices { let _ = intern_glue_indexed(mut glue, mut glue_ops, mut glue_idx, m, mut memo, s, std.Flags8.of(TypeGlueOp.Drop)) }
     for ob in refs.objc_blocks {
         let (target, kind, cb): (u32, ObjcBlockKind, CCallback) = ob
         if !(kind is ObjcBlockKind.View) && fn_row(memo.functions, target) is Option.Some(row) {
             let bf = m.functions[row].function
             for k in 0..cb.captures {
                 let pj = cb.params.len() + k
-                if pj < bf.params.len() && owns_buf(m, bf.params[pj].ty, mut memo) { let _ = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo, bf.params[pj].ty) }
+                if pj < bf.params.len() && owns_buf(m, bf.params[pj].ty, mut memo) { let _ = intern_glue_indexed(mut glue, mut glue_ops, mut glue_idx, m, mut memo, bf.params[pj].ty, std.Flags8.of(TypeGlueOp.Drop)) }
             }
         }
     }
@@ -675,12 +720,13 @@ pub fn dev_type_glue(input: UnitInput, m: BirModule, mut tags_by_ty: Map<u32, st
     let prefix = if target is .Aarch64MacOs { "_" } else { "" }
     let memo = unit_emit_memo_for(m, target, empty_emit_syms(""))
     let ids: Vec<u32> = []
+    let glue_ops: Vec<std.Flags8<TypeGlueOp>> = []
     let glue_idx = GlueInternIndex {}
     for ty in input.function.reg_types {
-        if owns_buf(m, ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_idx, m, mut memo.abi, ty) }
+        if owns_buf(m, ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_ops, mut glue_idx, m, mut memo.abi, ty, std.Flags8.all<TypeGlueOp>()) }
     }
     for s in input.function.slots {
-        if owns_buf(m, s.ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_idx, m, mut memo.abi, s.ty) }
+        if owns_buf(m, s.ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_ops, mut glue_idx, m, mut memo.abi, s.ty, std.Flags8.all<TypeGlueOp>()) }
     }
     let ops: Vec<BirOp> = []
     for b in input.function.blocks {

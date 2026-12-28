@@ -11,15 +11,14 @@ jobs, and scripts spawn non-interactive subprocesses (`sh -c`, `execve`) that re
 through `PATH`.
 
 `blood-tools shim` writes tiny POSIX `/bin/sh` wrappers into `~/.blood/shims`. Once that directory
-sits first on `PATH`, every agent tool call (`rg`, `fd`, `du`, and optionally `jq` and `awk`) uses
+sits first on `PATH`, every agent tool call (`rg`, `fd`, and optionally `du`, `jq`, and `awk`) uses
 the Blood drop-in automatically with zero system-prompt instructions.
 
 ## Quick start
 
 Install the suite with Homebrew (`brew install anomalyco/tap/blood-tools`, which pulls in every
 tool), the AUR (`yay -S blood-tools-bin` plus the tools' `-bin` packages), or an archive from
-[Anomaly Releases](https://anoma.ly/release/blood-tools/cli/stable.json), then activate the default drop-in shims (`rg`, `fd`,
-`du`):
+[Anomaly Releases](https://anoma.ly/release/blood-tools/cli/stable.json), then activate the default drop-in shims (`rg`, `fd`):
 
 ```sh
 blood-tools shim
@@ -30,7 +29,7 @@ blood-tools status
 Add the `export PATH="$HOME/.blood/shims:$PATH"` line to your shell profile (`~/.zshrc`,
 `~/.bashrc`, or `~/.profile`) so every terminal and coding agent inherits it.
 
-To include preview tools (`jq` and `awk`) as well:
+To include preview tools (`du`, `jq`, and `awk`) as well:
 
 ```sh
 blood-tools shim --all
@@ -42,7 +41,7 @@ blood-tools shim --all
 |---|---|---|---|
 | `rg` | `bgrep` | `ready` | yes |
 | `fd` | `bfd` | `ready` | yes |
-| `du` | `bdu` | `ready` | yes |
+| `du` | `bdu` | `preview` | `--all` or explicit name |
 | `jq` | `bjq` | `preview` | `--all` or explicit name |
 | `awk` | `bawk` | `preview` | `--all` or explicit name |
 
@@ -53,7 +52,7 @@ blood-tools shim --all
 Writes executable POSIX `/bin/sh` shims into `DIR` (default: `$BLOOD_SHIM_DIR`, else
 `$HOME/.blood/shims`).
 
-- With no tool arguments and no `--all`, installs the `ready` set (`rg`, `fd`, `du`).
+- With no tool arguments and no `--all`, installs the `ready` set (`rg`, `fd`).
 - Pass tool names (either standard names like `rg jq` or Blood names like `bgrep bjq`) to install a
   specific subset, or `--all` for all five tools.
 - Refuses to overwrite any existing file or symlink that is not a `blood-tools` shim. Shim checks
@@ -111,7 +110,7 @@ Reports which Blood binaries are installed on `PATH`, which shims are active in 
 times each shim has fallen back according to `FILE`. Pass `--json` for machine-readable RFC 8259
 JSON output.
 
-### `blood-tools init <zsh|bash|fish> [--only rg,fd,du] [--all]`
+### `blood-tools init <zsh|bash|fish> [--only rg,fd] [--all]`
 
 Prints an interactive-only shell snippet that aliases installed Blood tools without modifying disk:
 

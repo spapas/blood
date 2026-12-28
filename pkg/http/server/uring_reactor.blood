@@ -364,38 +364,9 @@ pub fn http.uring.take_bytes(mut b: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-priv fn ur_put_rx(mut pool: Vec<std.bytes.Bytes>, move b: std.bytes.Bytes) {
-    let buf: std.bytes.Bytes = b
-    let cap: u64 = buf.cap()
-    if cap > IDLE_CAP && cap <= SERVE_READ && pool.len() < RX_POOL_CAP {
-        buf.clear()
-        pool.push(move buf)
-    }
-}
-
-priv fn ur_pop_rx(mut pool: Vec<std.bytes.Bytes>, mut dst: std.bytes.Bytes) {
-    if dst.cap() == 0u64 && pool.len() > 0u64 {
-        if (try pool.pop()).ok() is .Some(pooled) {
-            dst = move pooled
-        }
-    }
-}
-
 priv fn ur_recycle_rx_if_drained(mut pool: Vec<std.bytes.Bytes>, mut slot: UrSlot) {
-    if wants_wipe_rx(slot.conn) && !slot.conn.owed() {
-        conn_zeroize_rx(mut slot.conn)
-        slot.conn.at = 0u64
-        if slot.kind is .Http {
-            clear_wipe_rx(mut slot.conn)
-        }
-    }
-    if slot.conn.at == 0u64 && slot.conn.rx.len() == 0u64 {
-        let cap: u64 = slot.conn.rx.cap()
-        if cap > IDLE_CAP {
-            let old: std.bytes.Bytes = http.uring.take_bytes(mut slot.conn.rx)
-            ur_put_rx(mut pool, move old)
-        }
-    }
+    let mode: WipeMode = if slot.kind is .Http { .IfMarkedClear } else { .IfMarkedKeep }
+    rx_pool_recycle_drained(mut pool, mut slot.conn, mode)
 }
 
 priv fn ur_put_tx(mut pool: Vec<std.bytes.Bytes>, move b: std.bytes.Bytes) {
@@ -665,7 +636,7 @@ priv fn ur_queue_drain(mut slot: UrSlot, mut list: Vec<u64>, idx: u64) {
 priv fn uring_slot_wants_rx(slot: UrSlot) -> bool {
     match slot.kind {
         .Http => !slot.tx_inflight && interest(slot.conn) == .Read
-        .Stream(s) => !(sse_keeps_reads(s) && slot.conn.owed())
+        .Stream(s) => stream_wants_read(s, slot.conn)
         .ResumeHttp | .Detach => false
     }
 }
@@ -692,11 +663,7 @@ priv fn retire_uring_slot(mut st: UringState, idx: u64) -> i32 {
     if idx < std.sys.TIMER_SLOTS {
         st.timers.set(idx, .None)
     }
-    if wants_wipe_rx(st.slots[idx].conn) {
-        conn_zeroize_rx(mut st.slots[idx].conn)
-    }
-    let old_rx = http.uring.take_bytes(mut st.slots[idx].conn.rx)
-    ur_put_rx(mut st.rx_pool, move old_rx)
+    rx_pool_recycle_on_close(mut st.rx_pool, mut st.slots[idx].conn)
     let old_tx = http.uring.take_bytes(mut st.slots[idx].conn.tx)
     ur_put_tx(mut st.tx_pool, move old_tx)
     if st.slots[idx].tx_staged.take() is .Some(staged) {
@@ -736,7 +703,7 @@ priv fn begin_uring_close(
             let id = uring_conn_id(st, idx)
             st.closed_streams.push(ClosedStream { id, reason })
             if ss.pause_reads { mark_wipe_rx(mut st.slots[idx].conn) }
-            if reason is .Closed && !(ss.finish is .Open) && !st.slots[idx].tx_inflight {
+            if stream_closes_cleanly(ss, reason) && !st.slots[idx].tx_inflight && !st.slots[idx].tx_aborted && uring_slot_pending(st.slots[idx]) == 0 {
                 ur_shutdown_write(st.slots[idx].fd)
             }
         }
@@ -825,6 +792,7 @@ priv fn ur_after_phase_change(mut ring: std.sys.Uring, mut st: UringState, idx: 
         ur_begin_close(mut ring, mut st, idx)
         return
     }
+    ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
     if p is Phase.Closing { .. } && !(before is Phase.Closing { .. }) {
         ur_shutdown_write(st.slots[idx].fd)
     }
@@ -894,11 +862,13 @@ priv fn ur_drain_slot(mut ring: std.sys.Uring, mut st: UringState, router: Route
     let hit_cap: bool = false
     let closed_io: bool = false
     while budget > 0u64 && st.slots[idx].kind is .Http && interest(st.slots[idx].conn) == .Read && !st.slots[idx].tx_inflight {
-        ur_pop_rx(mut st.rx_pool, mut st.slots[idx].conn.rx)
+        rx_pool_pop(mut st.rx_pool, mut st.slots[idx].conn.rx)
         let want: u64 = if has_body_len_hint(st.slots[idx].conn) {
             prepare_rx_for_body(mut st.slots[idx].conn, st.cfg)
         } else {
-            SERVE_READ
+            // Keep follow-up partial-header (and 0-body-byte) reads inside a pooled SERVE_READ buffer.
+            let rx_len: u64 = st.slots[idx].conn.rx.len()
+            if rx_len < SERVE_READ { SERVE_READ - rx_len } else { SERVE_READ }
         }
         let step: u64 = if want == 0u64 { SERVE_READ } else { want }
         let spare: u64 = std.num.min<u64>(step, budget)
@@ -937,6 +907,7 @@ priv fn ur_drain_slot(mut ring: std.sys.Uring, mut st: UringState, router: Route
         ur_begin_close(mut ring, mut st, idx)
         return
     }
+    ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
     if hit_cap && st.slots[idx].kind is .Http && interest(st.slots[idx].conn) == .Read && !st.slots[idx].tx_inflight {
         ur_queue_drain(mut st.slots[idx], mut st.pending_drain, idx)
     }

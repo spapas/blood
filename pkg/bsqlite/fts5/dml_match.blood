@@ -166,6 +166,27 @@ priv fn fts_insert_row(
     (id, bytes)
 }
 
+/// Lazily open shadow specs, config, and averages for the active pending batch.
+priv fn fts_ensure_batch(
+    mut p: Pager, cat: Catalog, fi: u64, ft: FtsTable, kind: FtsBatchKind,
+    mut pending: FtsPending, mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    if pending.prior.setup is .Some {
+        if pending.prior.slot != fi || pending.prior.terms.delete != (kind is .Delete) {
+            fail .Corrupt
+        }
+        return
+    }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
+    pending.prior.slot = fi
+    pending.prior.avg = move avg
+    pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
+    pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
+    pending.prior.terms.delete = kind is .Delete
+}
+
 /// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
 /// FTS5 virtual table. Returns the rowid for counter updates (`0` for commands).
 priv fn fts_apply_insert(
@@ -181,15 +202,8 @@ priv fn fts_apply_insert(
     let ft = cat.schema.fts[fi]
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
-    if pending.batch && cmd is .Null {
-        if pending.prior.setup is .None {
-            let sh = fts_open_shadows_cat(cat, ft)?
-            let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
-            pending.prior.slot = fi
-            pending.prior.avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
-            pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
-        }
+    if pending.batch is .Active && cmd is .Null {
+        fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
         let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
         let ctx = ctx_box.view()
         let before = p.mutation
@@ -264,12 +278,33 @@ priv fn fts_apply_insert(
 priv fn fts_apply_delete(
     mut p: Pager,
     cat: Catalog,
-    ft: FtsTable,
+    fi: u64,
+    mut pending: FtsPending,
     id: i64,
     mut facts: Evidence,
     mut tmp: TreeWork,
 ) -> bool needs { std.sys.Fs } fails { Error } {
+    let ft = cat.schema.fts[fi]
     if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    if pending.batch is .Active && ft.content is .Normal {
+        fts_ensure_batch(mut p, cat, fi, ft, .Delete, mut pending, mut tmp)?
+        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
+        let ctx = ctx_box.view()
+        let .Some(cs) = ctx.sh.content else { fail .Corrupt }
+        let before = p.mutation
+        let .Some(bytes) = fts_delete_normal(
+            mut p, ft, ctx.sh, cs, id, mut pending.prior.avg, mut pending.prior.terms, mut tmp,
+        )? else {
+            if pending.prior.bytes == 0 { pending.prior = FtsBatch {} }
+            return false
+        }
+        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+        pending.prior.bytes += bytes
+        if pending.prior.bytes >= FTS_BATCH_BYTES {
+            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        }
+        return true
+    }
     let sh = fts_open_shadows_cat(cat, ft)?
     let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     let ncols = ft.cols.len()
@@ -303,8 +338,9 @@ priv fn fts_apply_delete(
         }
         .Normal => {
             let .Some(cs) = sh.content else { fail Error.Corrupt }
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
             let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, id, mut terms, mut tmp)? else {
+            if fts_delete_normal(mut p, ft, sh, cs, id, mut avg, mut terms, mut tmp)? is .None {
                 return false
             }
             fts_write_avg(mut p, sh, avg, mut tmp)?
@@ -317,19 +353,18 @@ priv fn fts_apply_delete(
 }
 
 /// Remove one `.Normal` FTS5 row from `docsize` and `content`, recording its
-/// delete postings in `terms` and returning the decremented `FtsAvg`, or `.None`
-/// when `id` is absent.
+/// delete postings in `terms` and decrementing `avg`. Returns the estimated
+/// batch byte count, or `.None` when `id` is absent.
 priv fn fts_delete_normal(
     mut p: Pager, ft: FtsTable, sh: FtsShadows, cs: TreeSpec, id: i64,
-    mut terms: FtsTerms, mut tmp: TreeWork,
-) -> Option<FtsAvg> needs { std.sys.Fs } fails { Error } {
+    mut avg: FtsAvg, mut terms: FtsTerms, mut tmp: TreeWork,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     let ncols = ft.cols.len()
     let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
         return .None
     }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
-    let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+    let bytes = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
     if avg.n_row < 1 { fail Error.Corrupt }
     for ci in 0..ncols {
         if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
@@ -338,7 +373,7 @@ priv fn fts_delete_normal(
     avg.n_row -= 1
     fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
     fts_del_rowid(mut p, cs, id, mut tmp)?
-    .Some(move avg)
+    .Some(bytes)
 }
 
 /// Reject `UPDATE` on non-content-bearing FTS5 tables (`content='...'`,
@@ -371,8 +406,9 @@ priv fn fts_apply_update(
         }
     }
     let before_rev = p.mutation
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
     let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-    let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, old_id, mut del_terms, mut tmp)? else {
+    if fts_delete_normal(mut p, ft, sh, cs, old_id, mut avg, mut del_terms, mut tmp)? is .None {
         return false
     }
     let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
@@ -1046,13 +1082,9 @@ priv struct FtsSrcCols {
     priv is_main: bool,
 }
 
-priv fn fts_is_magic_rowid(name: str) -> bool {
-    name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")
-}
-
 priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<FtsSrcCols> needs { std.sys.Fs } {
     if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) {
-        if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+        if is_schema_table(src.name) {
             let names: Vec<str> = []
             for c in schema_columns() {
                 if c.visibility is .Visible { names.push(c.name.clone()) }
@@ -1165,7 +1197,7 @@ priv fn fts_inner_has_col(q: Query, src_cols: [Option<FtsSrcCols>], name: str, q
         .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
         .None => .None,
     }
-    let magic = allow_rowid && fts_is_magic_rowid(name)
+    let magic = allow_rowid && is_rowid_alias(name)
     let is_rank = name_eq(name, "rank")
     let si: u64 = 0
     while si < q.sources.len() && si < src_cols.len {
@@ -1201,7 +1233,9 @@ priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId
                 used_outer = true
                 if !m.from_trigger && m.depth < min_non_trig { min_non_trig = m.depth }
                 if m.depth < min_outer_depth { min_outer_depth = m.depth }
-                if m.parent_col != std.u32.MAX { outer_refs.push((m.depth, m.parent_col)) }
+                if m.parent_col != std.u32.MAX || q.lexical_probe {
+                    outer_refs.push((m.depth, m.parent_col))
+                }
                 if q.sites.len() > 0 && m.track_table is .Some(ti) {
                     outer_track.push(OuterTrackSite { expr: e.raw, table: ti, col: m.track_col, aliased: m.track_aliased })
                 }

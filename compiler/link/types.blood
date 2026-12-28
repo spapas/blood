@@ -30,7 +30,7 @@ pub struct PlanTyState {
     refs: Vec<blood.UnitRef> = []
     mod_refs: Vec<compiler.BirRef> = []
     /// Ref ids by plan_ref_key, so interning a ref compares only inside its own bucket.
-    ref_index: Map<Vec<u32>, Vec<u32>> = Map.new<Vec<u32>, Vec<u32>>()
+    ref_index: Map<u64, Vec<u32>> = Map.new<u64, Vec<u32>>()
     pending: Vec<PlanNomUse> = []
     laid: Set<u32> = Set.new<u32>()
     has_linear: bool = false
@@ -45,6 +45,8 @@ pub struct PlanTyState {
     foreign_impure: bool = false
     priv foreign_height: u32 = 0
     priv foreign_alias_height: u32 = 0
+    priv foreign_call_depth: u32 = 0
+    priv foreign_call_height: u32 = 0
     /// Deduplicated planning `BirEnumDef` rows materialized for `UnitRef.CallbackResult`.
     cb_enums: Vec<compiler.BirEnumDef> = []
     cb_enum_defs: Set<u32> = Set.new<u32>()
@@ -52,10 +54,9 @@ pub struct PlanTyState {
     /// instantiations with non-empty type args, `BadIndex` for concrete rows and `PlanCore`).
     priv depth_stop: LinkStop = .BadIndex
     priv refined_visiting: Set<u64> = Set.new<u64>()
-    /// Completed pure 0-arg refined-alias translations `(bir_ty, height, alias_height)` keyed by
-    /// alias row so small-pool refined-alias DAGs stay linear and preserve order-independent depth
-    /// and active-alias bounds in `plan_lay_out`.
-    priv refined_memo: Map<u64, (u32, u32, u32)> = Map.new<u64, (u32, u32, u32)>()
+    /// Completed pure 0-arg refined-alias translations keyed by alias row so refined-alias DAGs
+    /// stay linear and preserve order-independent depth, active-alias, and call-depth bounds.
+    priv refined_memo: Map<u64, RefinedMemo> = Map.new<u64, RefinedMemo>()
     priv layout_budget: ExpandBudget = ExpandBudget {}
     priv cyclic_frontier_defs: Set<u32> = Set.new<u32>()
     priv scan_queued: u64 = 0
@@ -72,19 +73,26 @@ pub struct TypeSubst {
     priv param_heights: Vec<u32> = []
 }
 
+/// Cached pure 0-arg refined-alias translation for `TypeMode.PlanForeign`.
+@derive(Copy)
+priv struct RefinedMemo {
+    priv ty: u32, priv height: u32, priv alias_height: u32, priv call_height: u32,
+}
+
 /// Per-node memo entry for `TypeMode.PlanForeign` DAG lowering and cycle detection.
 @derive(Copy, Eq)
 priv enum PlanForeignMemo {
     Empty
     Visiting
-    Done { ty: u32, height: u32, alias_height: u32 }
+    Done { ty: u32, height: u32, alias_height: u32, call_height: u32 }
 }
 
-/// Per-`(row, idx)` memo entry for `TypeMode.Compact` DAG lowering.
+/// Per-`(row, idx)` completed memo entry for `TypeMode.Compact` DAG lowering; active
+/// ancestors are tracked in [[CallbackCache]]'s `active_nodes` stack.
 @derive(Copy)
-priv enum CompactMemo {
-    Visiting
-    Done { ty: u32, height: u32 }
+priv struct CompactMemo {
+    ty: u32
+    height: u32
 }
 
 /// Cached canonical `CallbackResult` identity and return-type subtree height for one forwarding
@@ -99,9 +107,10 @@ priv enum CallbackCache.Entry {
 priv struct CallbackCache {
     priv entries: Map<(u64, u64), CallbackCache.Entry> = Map.new<(u64, u64), CallbackCache.Entry>()
     priv layouts: Vec<NominalLayout> = []
-    /// Active `(row, idx)` nodes on the current traversal stack, shared across callback scratch
-    /// contexts so cycles through forwarding closures report `BadIndex` even at exact depth 64.
-    priv active_nodes: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    /// Active `(row, idx)` nodes on the current LIFO traversal stack (bounded by
+    /// `MAX_TYPE_DEPTH`), shared across callback scratch contexts so cycles through forwarding
+    /// closures report `BadIndex` even at exact depth 64.
+    priv active_nodes: Vec<(u64, u64)> = []
 }
 
 /// Single `TyNode -> BirTypeNode` translator context shared by `types`, `prepare`, `nominal`, and `plan_unit`.
@@ -298,15 +307,18 @@ priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<bloo
             // nominal describe its own independent key, not nested storage of the enclosing row:
             // start each used arg at depth 0 and restore the enclosing height so `List<T>` with a
             // 63-deep `T` agrees with compact lowering. Any generic instantiation (`args.len() > 0`)
-            // uses `NominalDepth` for depth/size stops even when referenced from a concrete holder.
+            // uses `NominalDepth` even from a concrete holder; `foreign_call_depth` stays
+            // cumulative across `Named` args and `Refined` hops (`CLOSE_TYPE_MAX_DEPTH`).
             let saved_fh = cx.plan.foreign_height
             let saved_ah = cx.plan.foreign_alias_height
+            let saved_ch = cx.plan.foreign_call_height
             let saved_ds = cx.plan.depth_stop
             let saved_impure = cx.plan.foreign_impure
             let target_is_refined = match target_row_opt {
                 .Some(tr) if tr.to_u64() < ctx.env.sig_count() => ctx.env.sig_view(tr.to_u64()).node is .Refined
                 _ => false
             }
+            if target_is_refined && args.len() != 0 { fail link_stop(.GenericInConcrete) }
             if args.len() > 0 { cx.plan.depth_stop = .NominalDepth }
             let trees: Vec<blood.TyTree> = Vec.with_capacity(args.len())
             for x in args {
@@ -322,34 +334,47 @@ priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<bloo
             }
             let ids: Vec<u32> = Vec.with_capacity(args.len())
             let max_ah = saved_ah
+            let max_ch = saved_ch
             for ai in 0..args.len() {
                 let param_used = match target_row_opt {
                     .Some(tr) if tr.to_u64() < ctx.env.sig_count() =>
                         nominal_row_uses_param(ctx.env, tr, ai.to_u32(), mut cx.plan.layout_budget.param_used_cache)
                     _ => true
                 }
-                if param_used {
-                    cx.plan.foreign_height = 0
-                    cx.plan.foreign_alias_height = 0
-                    let arg_ty = try {
-                        cx_translate_inner(ctx.mode, ctx.env, ctx.src, args[ai], ctx.subst, mut cx, 0, false, ctx.named_ids)?
-                    } catch {
-                        err => {
-                            cx.plan.foreign_height = saved_fh
-                            cx.plan.foreign_alias_height = saved_ah
-                            cx.plan.depth_stop = saved_ds
-                            cx.plan.foreign_impure = saved_impure
-                            fail err
+                let arg_ty = try {
+                    if param_used {
+                        cx.plan.foreign_height = 0
+                        cx.plan.foreign_alias_height = 0
+                        cx.plan.foreign_call_height = 0
+                        let ty = cx_translate_inner(ctx.mode, ctx.env, ctx.src, args[ai],
+                            ctx.subst, mut cx, 0, false, ctx.named_ids)?
+                        max_ah = std.num.max(max_ah, cx.plan.foreign_alias_height)
+                        max_ch = std.num.max(max_ch, cx.plan.foreign_call_height)
+                        ty
+                    } else {
+                        for pnode in trees[ai].types.nodes {
+                            if pnode is .Named { slot: pslot, .. } | .Variant { slot: pslot, .. } {
+                                let pr = blood.row_at(ctx.env, pslot) ?? fail NotFound {}
+                                if pr.to_u64() >= ctx.env.sig_count() { fail link_stop(.BadIndex) }
+                            }
                         }
+                        cx_intern(ctx.mode, .Unit, mut cx)
                     }
-                    if cx.plan.foreign_alias_height > max_ah { max_ah = cx.plan.foreign_alias_height }
-                    ids.push(arg_ty)
-                } else {
-                    ids.push(cx_intern(ctx.mode, .Unit, mut cx))
+                } catch {
+                    err => {
+                        cx.plan.foreign_height = saved_fh
+                        cx.plan.foreign_alias_height = saved_ah
+                        cx.plan.foreign_call_height = saved_ch
+                        cx.plan.depth_stop = saved_ds
+                        cx.plan.foreign_impure = saved_impure
+                        fail err
+                    }
                 }
+                ids.push(arg_ty)
             }
             cx.plan.foreign_height = saved_fh
             cx.plan.foreign_alias_height = max_ah
+            cx.plan.foreign_call_height = max_ch
             cx.plan.depth_stop = saved_ds
             // A non-refined nominal interns a pure Struct/Enum BIR reference; argument impurity
             // does not make the enclosing nominal reference impure.
@@ -408,30 +433,24 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         if cacheable {
             if cx.cb_cache.active_nodes.contains(memo_key) { fail link_stop(.BadIndex) }
-            match cx.compact_memo.lookup(memo_key) {
-                .Some(.Visiting) => fail link_stop(.BadIndex)
-                .Some(.Done { ty, height }) => {
-                    if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
-                    if height + 1 > cx.compact_height { cx.compact_height = height + 1 }
-                    return ty
-                }
-                .None => ()
+            if cx.compact_memo.len() != 0 && cx.compact_memo.lookup(memo_key) is .Some(hit) {
+                if depth >= MAX_TYPE_DEPTH || depth + hit.height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+                if hit.height + 1 > cx.compact_height { cx.compact_height = hit.height + 1 }
+                return hit.ty
             }
         }
         if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
         let outer_h = cx.compact_height
         cx.compact_height = 0
         if cacheable {
-            cx.compact_memo.insert(memo_key, .Visiting)
-            let _ = cx.cb_cache.active_nodes.insert(memo_key)
+            cx.cb_cache.active_nodes.push(memo_key)
         }
         let ty = try {
             cx_translate_node(mode, env, src, idx, subst, mut cx, depth, collect_cb, named_ids)?
         } catch {
             err => {
                 if cacheable {
-                    let _ = cx.compact_memo.remove(memo_key)
-                    let _ = cx.cb_cache.active_nodes.remove(memo_key)
+                    cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
                 }
                 cx.compact_height = outer_h
                 fail err
@@ -439,8 +458,9 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         let my_h = cx.compact_height
         if cacheable {
-            let _ = cx.cb_cache.active_nodes.remove(memo_key)
-            cx.compact_memo.insert(memo_key, .Done { ty, height: my_h })
+            cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
+            // The next depth-0 Compact call clears compact_memo, so a root entry is never read.
+            if depth > 0 { cx.compact_memo.insert(memo_key, CompactMemo { ty, height: my_h }) }
         }
         cx.compact_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
         return ty
@@ -452,54 +472,68 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
     // A foreign layout memoizes each subtree `(ty, height)` by node of the sig pool being laid out,
     // catching pool cycles via `Visiting`, preserving exact `MAX_TYPE_DEPTH` on revisits, and
     // excluding subtrees that reach `View`, `Fn` or `Closure` (which intern fresh entries per use).
+    let cd = cx.plan.foreign_call_depth
     let track_memo = idx < cx.plan.foreign_memo.len()
     if track_memo {
         match cx.plan.foreign_memo[idx] {
             .Visiting => fail link_stop(.BadIndex)
-            .Done { ty: value, height, alias_height } => {
+            .Done { ty: value, height, alias_height, call_height } => {
                 if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
                 if cx.plan.refined_visiting.len() + alias_height.to_u64() > MAX_TYPE_DEPTH.to_u64() {
                     fail link_stop(cx.plan.depth_stop)
                 }
-                if height + 1 > cx.plan.foreign_height { cx.plan.foreign_height = height + 1 }
-                if alias_height > cx.plan.foreign_alias_height { cx.plan.foreign_alias_height = alias_height }
-                return value
+                let over_call = cd >= CLOSE_TYPE_MAX_DEPTH
+                    || call_height >= CLOSE_TYPE_MAX_DEPTH - cd
+                if over_call {
+                    if cx.plan.depth_stop is .NominalDepth || cd >= CLOSE_TYPE_MAX_DEPTH {
+                        fail link_stop(cx.plan.depth_stop)
+                    }
+                } else {
+                    cx.plan.foreign_height = std.num.max(cx.plan.foreign_height, height + 1)
+                    let ah = std.num.max(cx.plan.foreign_alias_height, alias_height)
+                    cx.plan.foreign_alias_height = ah
+                    let ch = std.num.max(cx.plan.foreign_call_height, call_height + 1)
+                    cx.plan.foreign_call_height = ch
+                    return value
+                }
             }
             .Empty => ()
         }
     }
-    if depth >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
+    if depth >= MAX_TYPE_DEPTH || cd >= CLOSE_TYPE_MAX_DEPTH { fail link_stop(cx.plan.depth_stop) }
     let outer = cx.plan.foreign_impure
     let outer_h = cx.plan.foreign_height
     let outer_ah = cx.plan.foreign_alias_height
+    let outer_ch = cx.plan.foreign_call_height
     cx.plan.foreign_impure = false
     cx.plan.foreign_height = 0
     cx.plan.foreign_alias_height = 0
+    cx.plan.foreign_call_depth = cd + 1
+    cx.plan.foreign_call_height = 0
     if track_memo { cx.plan.foreign_memo[idx] = .Visiting }
     let ty = try { cx_translate_node(mode, env, src, idx, subst, mut cx, depth, false, named_ids)? } catch {
-        NotFound {} => {
+        err => {
             if track_memo { cx.plan.foreign_memo[idx] = .Empty }
             cx.plan.foreign_impure = outer
             cx.plan.foreign_height = outer_h
             cx.plan.foreign_alias_height = outer_ah
-            fail NotFound {}
-        }
-        blood.Unsupported { feature, site, rule } => {
-            if track_memo { cx.plan.foreign_memo[idx] = .Empty }
-            cx.plan.foreign_impure = outer
-            cx.plan.foreign_height = outer_h
-            cx.plan.foreign_alias_height = outer_ah
-            fail blood.Unsupported { feature, site, rule }
+            cx.plan.foreign_call_depth = cd
+            cx.plan.foreign_call_height = outer_ch
+            fail err
         }
     }
     let my_h = cx.plan.foreign_height
     let my_ah = cx.plan.foreign_alias_height
+    let my_ch = cx.plan.foreign_call_height
     let impure = cx.plan.foreign_impure || src.nodes[idx] is .View | .Fn | .Closure
     cx.plan.foreign_impure = outer || impure
     cx.plan.foreign_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
     cx.plan.foreign_alias_height = if my_ah > outer_ah { my_ah } else { outer_ah }
+    cx.plan.foreign_call_depth = cd
+    cx.plan.foreign_call_height = if my_ch + 1 > outer_ch { my_ch + 1 } else { outer_ch }
     if track_memo {
-        cx.plan.foreign_memo[idx] = if impure { .Empty } else { .Done { ty, height: my_h, alias_height: my_ah } }
+        cx.plan.foreign_memo[idx] = if impure { .Empty }
+            else { .Done { ty, height: my_h, alias_height: my_ah, call_height: my_ch } }
     }
     if cx.types.len() > NOMINAL_EXPAND_LIMIT { fail link_stop(.NominalDepth) }
     ty

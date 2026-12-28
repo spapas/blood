@@ -5,7 +5,7 @@ Zero-C, zero-FFI shared UI tokens, key vocabulary, cell-lane layout constants, w
 ## Key files
 
 - `package.blood` — package manifest
-- `keys.blood` — shared `Key` vocabulary and `KEY_*` / `MOD_*` tables
+- `keys.blood` - shared `KEY_*` and `MOD_*` tables
 - `cell_bits.blood`, `area.blood` — packed 16-byte terminal cell-lane constants, SGR/color bits, and whole-cell `Area`
 - `kitty.blood` - shared Kitty Unicode placeholder (`KITTY_PLACEHOLDER`), `KITTY_DIACRITIC_COUNT`, and 297-entry diacritic lookup (`kitty_diacritic_index`)
 - `pt64.blood` — signed fixed-point `1/64` pt `Pt64` coordinates and dimensions

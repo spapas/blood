@@ -182,6 +182,7 @@ priv const REQ_BODY_CHUNKED: u8 = 2;
 priv const REQ_BODY_COMPLETE: u8 = 4;
 priv const REQ_METHOD_HEAD: u8 = 8;
 priv const REQ_BODY_LEN: u8 = 16;
+priv const REQ_SKIPPED_CRLF: u8 = 32
 
 /// Small bounded slack added when sizing `rx` to a validated framed `Content-Length` body so a
 /// short trailing pipelined request does not trigger an extra full-buffer doubling.
@@ -428,8 +429,9 @@ priv enum DriveResult {
     /// `rejected_head` is true when a `HEAD` request asked for SSE: headers only go out, the
     /// connection closes, and the caller still gets a `Closed` notification for the stream id.
     /// `pause_reads` is true when `rx[at..]` holds what the client pipelined behind a request a
-    /// worker still runs, so those bytes must be kept until its reply.
-    StartSse { config: SseConfig, rejected_head: bool, pause_reads: bool = false },
+    /// worker still runs, so those bytes must be kept until its reply. `peer_read` lets a deferred
+    /// worker slot stay open across a clean peer write-side EOF until its response finishes.
+    StartSse { config: SseConfig, rejected_head: bool, pause_reads: bool = false, peer_read: PeerRead = .Open },
     UpgradeDetach,
 }
 
@@ -456,12 +458,35 @@ priv fn handler_ops_handle(req: WireRequest, rx: std.bytes.Bytes, at: u64, date:
     ConnHandlerOps.handle(req, rx.view_range(at, rx.len()), date, close, mut tx)
 }
 
+/// Ignores at most one leading empty CRLF line before a request line (RFC 9112 section 2.2)
+/// when no head scan or body is in progress. If skipping empties `rx[at..]` while reading,
+/// restores the full idle-deadline cap from `aux` so a split or buffered CRLF does not leave
+/// an idle keep-alive stuck on the short `read_progress_ms` step deadline.
+priv fn skip_leading_crlf(mut c: Conn) {
+    if c.req_state.chunk_meta != 0 || c.scan != 0
+        || (c.req_state.flags & (REQ_HEAD_CHECKED | REQ_SKIPPED_CRLF)) != 0
+    {
+        return
+    }
+    if c.owed() && c.rx.len() - c.at >= 2
+        && c.rx.byte(c.at) == '\r' && c.rx.byte(c.at + 1) == '\n'
+    {
+        c.at += 2
+        c.req_state.flags |= REQ_SKIPPED_CRLF
+        if !c.owed() && c.state.mode == PHASE_READING {
+            c.state.until_ms = sat_add_u64(c.state.until_ms, c.state.aux.to_u64())
+            c.state.aux = 0
+        }
+    }
+}
+
 priv fn drive_with_action(mut c: Conn, trust: AnswerTrust,
                           act: |Ask, std.bytes.Bytes, u64, [u8], mut std.bytes.Bytes| -> DriveReply,
                           cfg: Config, now: Now, force_close: bool) -> DriveResult needs { ConnHandlerOps } {
     if c.state.mode != PHASE_READING { recv_non_reading(mut c, cfg); return DriveResult.None }
     let outcome: DriveResult = DriveResult.None
     let close: bool = loop {
+        skip_leading_crlf(mut c)
         if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); break false }
         let active = c.req_state.chunk_meta
         if active == 0 && c.head_checked() && has_body_len_hint(c) {

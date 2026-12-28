@@ -210,6 +210,16 @@ priv fn win_ld_flags_has_entry(ld_flags: Vec<str>) -> bool {
     win_ld_flags_any(ld_flags, { tok => win_token_is_entry_flag(tok) })
 }
 
+priv fn win_token_is_delayload_flag(tok: str) -> bool {
+    ascii_starts_with_ignore_case(tok, "/delayload:") || ascii_starts_with_ignore_case(tok, "-delayload:")
+}
+
+/// Whether `ld_flags` supplies `/DELAYLOAD:` or `-DELAYLOAD:` (directly, via `-Xlinker`, or
+/// inside `-Wl,...`), requiring MSVC's `delayimp.lib` helper archive at link time.
+pub fn win_ld_flags_has_delayload(ld_flags: Vec<str>) -> bool {
+    win_ld_flags_any(ld_flags, { tok => win_token_is_delayload_flag(tok) })
+}
+
 /// Who owns the `<stem>.pdb` beside a COFF image for profile `p`: Blood on Windows unless
 /// `ld_flags` names one ([[win_ld_flags_has_pdb]]). Blood manages no PDB for other COFF targets,
 /// so it neither publishes nor retires the file.
@@ -284,11 +294,17 @@ priv struct WinLldEnv {
     ucrt_sdk: str,
     ucrt_ver: str,
     priv no_default_config: str = ""
+    priv compiler_path: DriverEnvPresence = .Unset
+    priv gcc_exec_prefix: DriverEnvPresence = .Unset
 }
 
-/// Deterministic BLAKE3 digest of Windows PATH/MSVC/SDK environment variables that influence
-/// `clang.exe -###` library search path discovery.
-priv fn win_lld_env_digest(env: WinLldEnv) -> str {
+/// Deterministic BLAKE3 digest of Windows PATH/MSVC/SDK and driver-search environment variables
+/// that influence `clang.exe -###` linker and library search path discovery. Returns `.None` when
+/// `COMPILER_PATH` or `GCC_EXEC_PREFIX` is non-empty so caching is bypassed (matching
+/// [[darwin_cache_key_for]], since this cache has no live candidate-shadowing revalidation).
+priv fn win_lld_env_digest(env: WinLldEnv) -> Option<str> {
+    let cp_tag = driver_env_cache_tag(env.compiler_path) ?? return .None
+    let gp_tag = driver_env_cache_tag(env.gcc_exec_prefix) ?? return .None
     let m = std.bytes.Bytes.new()
     link_cache_field(mut m, env.path_env)
     link_cache_field(mut m, env.lib)
@@ -300,11 +316,13 @@ priv fn win_lld_env_digest(env: WinLldEnv) -> str {
     link_cache_field(mut m, env.ucrt_sdk)
     link_cache_field(mut m, env.ucrt_ver)
     link_cache_field(mut m, env.no_default_config)
-    blood.digest("blood.win.lld-env.v4", m.view_of()).hex()
+    link_cache_field(mut m, cp_tag)
+    link_cache_field(mut m, gp_tag)
+    .Some(blood.digest("blood.win.lld-env.v5", m.view_of()).hex())
 }
 
 priv fn win_lld_cache_key(target: Target, clang_stamp: str, env_digest: str) -> str {
-    "win-lld-link.v4|${target.triple()}|$clang_stamp|$env_digest"
+    "win-lld-link.v6|${target.triple()}|$clang_stamp|$env_digest"
 }
 
 priv fn win_token_is_lld_link(prog: str) -> bool {
@@ -443,10 +461,7 @@ priv fn win_lld_cache_read(cache_path: str, key: str) -> Option<WinLldProbe> nee
     let .Some(entry) = toolchain_cache_read<WinLldCacheEntry>(cache_path) else { return .None }
     if entry.key != key { return .None }
     let .Some(g) = entry.config_guard.clone() else { return .None }
-    let cur = match g.revalidate() {
-        .Some(cur) => cur,
-        .None => return .None,
-    }
+    let .Ok(.Some(cur)) = (try g.revalidate()) else { return .None }
     if !(cur is .Absent) { return .None }
     match entry.probe {
         WinLldProbe.Available { tc } => {
@@ -557,11 +572,18 @@ pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: T
         Option.Some { value } => return Option.Some(value),
         Option.None => ()
     }
+    discover_win_lld_toolchain_cached_for(cache_dir, cc_prog, target, host_path_style())
+}
+
+priv fn discover_win_lld_toolchain_cached_for(
+    cache_dir: str, cc_prog: str, target: Target, style: PathStyle,
+) -> Option<WinLldToolchain> needs { std.os.Libc } {
     let path_env = env_text("PATH")
     let win_sdk_dir = env_text("WindowsSdkDir")
-    let style = host_path_style()
-    let extra = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
-    let resolved = link_resolve_cc_path_in(cc_prog, path_env, extra, style)
+    let resolved: Option<str> = match clang_config_resolve_cc(cc_prog, style) {
+        .Some((found, _)) => .Some(found),
+        .None => .None,
+    }
     let before: Option<str> = if resolved is .Some(p) { link_file_stamp(p) } else { .None }
     let cross_arch = std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu())
     let env = WinLldEnv {
@@ -575,22 +597,25 @@ pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: T
         ucrt_sdk: env_text("UniversalCRTSdkDir"),
         ucrt_ver: env_text("UCRTVersion"),
         no_default_config: if clang_default_config_disabled() { "1" } else { "0" },
+        compiler_path: driver_env_presence("COMPILER_PATH"),
+        gcc_exec_prefix: driver_env_presence("GCC_EXEC_PREFIX"),
     }
     let env_dig = win_lld_env_digest(env)
     let cache_path = win_lld_cache_path(cache_dir, target)
-    if before is .Some(stamp) {
-        let key = win_lld_cache_key(target, stamp, env_dig)
+    if before is .Some(stamp) && env_dig is .Some(dig) {
+        let key = win_lld_cache_key(target, stamp, dig)
         match win_lld_cache_read(cache_path, key) {
             .Some(WinLldProbe.Available { tc }) => return .Some(tc)
             .Some(WinLldProbe.Unavailable { .. }) => return .None
             .None => ()
         }
     }
-    match probe_win_lld_toolchain(cc_prog, target) {
+    let probe_cc = if resolved is .Some(p) { p.clone() } else { cc_prog.clone() }
+    match probe_win_lld_toolchain(probe_cc, target) {
         WinLldProbeAttempt.Found { tc: probed, config_guard } => {
             let cacheable = config_guard is .Some(_)
-            if cacheable && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
-                let key = win_lld_cache_key(target, b, env_dig)
+            if cacheable && env_dig is .Some(dig) && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
+                let key = win_lld_cache_key(target, b, dig)
                 let _ = win_lld_cache_write(
                     cache_path, key, WinLldProbe.Available { tc: probed.clone() }, config_guard,
                 )
@@ -599,9 +624,9 @@ pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: T
         }
         WinLldProbeAttempt.Missing { lld_found, config_guard } => {
             let cacheable = config_guard is .Some(_)
-            if cacheable && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
+            if cacheable && env_dig is .Some(dig) && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
                 if win_lld_unavailable_probe(p, env.win_sdk, lld_found) is .Some(probe) {
-                    let key = win_lld_cache_key(target, b, env_dig)
+                    let key = win_lld_cache_key(target, b, dig)
                     let _ = win_lld_cache_write(cache_path, key, probe, config_guard)
                 }
             }
@@ -733,7 +758,7 @@ priv fn translate_win_clang_argv_to_lld(clang_argv: Vec<str>, own_rsp: str, targ
         if a == "-l" {
             if i + 1u64 >= clang_argv.len() { return .None }
             let lib = clang_argv[i + 1u64]
-            if lib == "" { return .None }
+            if lib == "" || link_is_reserved_l_flag("-l$lib") { return .None }
             let arg = win_lld_lib_arg(lib)
             if win_lld_is_flag_or_rsp(arg) { return .None }
             out.push(arg)
@@ -741,6 +766,7 @@ priv fn translate_win_clang_argv_to_lld(clang_argv: Vec<str>, own_rsp: str, targ
             continue
         }
         if a.starts_with("-l") && a.len() > 2 {
+            if link_is_reserved_l_flag(a) { return .None }
             let lib = a[2u64..a.len()].clone()
             let arg = win_lld_lib_arg(lib)
             if win_lld_is_flag_or_rsp(arg) { return .None }
@@ -782,7 +808,7 @@ priv fn translate_win_clang_argv_to_lld(clang_argv: Vec<str>, own_rsp: str, targ
 /// package `ld_flags` entry requires the `clang.exe` driver.
 pub fn link_win_lld_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lib_paths: Vec<str>) -> Option<Vec<str>> {
     // link_argv wraps a leading @ in tmp to ./@ via safe_arg_path for Clang, so check raw tmp here.
-    if !plan.target.is_windows() || lib_paths.len() == 0 || tmp == "" || tmp.starts_with("@") { return .None }
+    if !plan.target.is_windows() || lib_paths.len() == 0 || tmp == "" || tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return .None }
     let clang_argv = link_argv(plan, inputs, rsp, tmp, LinkLld.Absent)
     let Option.Some(argv) = translate_win_clang_argv_to_lld(clang_argv, "@${rsp}", plan.target, lib_paths) else { return Option.None }
     let out = argv.clone()

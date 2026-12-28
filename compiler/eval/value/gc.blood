@@ -12,10 +12,9 @@ priv const GC_BILL_LOG_DRAIN: u64 = 4_096
 ///
 /// `Heap.rt_next_handle` and `Heap.rt_live` persist across `heap_gc_leave` so freed `rt_alloc`
 /// addresses (`hi = handle + 1 != 0`) keep reporting use-after-free and double-free and never
-/// ABA-collide with later `rt_alloc` blocks, while live `rt_headers` and their slots stay pinned so
-/// `rt_live` indices never move. `AtomicAddr` uses `hi == 0, lo = id + 1` (pinned in `exposed`),
-/// and slid `Val.Cell` entries are never flagged in `rt_headers`, so the three address spaces cannot
-/// alias.
+/// ABA-collide with later `rt_alloc` blocks, while live `rt_live` headers and their slots stay
+/// pinned so `rt_live` indices never move. `AtomicAddr` uses `hi == 0, lo = id + 1` (pinned in
+/// `exposed`), and slid `Val.Cell` entries are never recorded in `rt_live`, so the three address spaces cannot alias.
 /// `pruned_banks` and `pruned_byte_locked` preserve snapshot and lock facts removed from
 /// `h.olders`, `h.byte_olders`, and `h.cells` during compaction so `heap_floor_peek` /
 /// `heap_floor`, `heap_bank_has_snapshot`, `heap_has_locked_older`, and guest-visible buffer-copy
@@ -29,6 +28,7 @@ priv struct HeapGc {
     priv entry_cells: u64 = 0,
     priv entry_banks: u64 = 0,
     priv entry_bytes: u64 = 0,
+    priv entry_str_lits: u64 = 0,
     priv transient_billed: u64 = 0,
     priv skip_step_trace: bool = false,
     priv cell_billed: Vec<u64> = [],
@@ -515,7 +515,7 @@ priv fn heap_gc_enter(mut h: Heap, clk: EvalClock, entry_hmk: HeapMark) -> HeapG
         }
         .Paused => .Inactive,
         .Off => {
-            if !clk.rt.program || clk.const_stack.len() > 0 || clk.bytes_max == 0 || clk.bytes_max == NO_LIMIT || heap_has_pending_undo(h) {
+            if !eval_in_program(clk) || clk.bytes_max == 0 || clk.bytes_max == NO_LIMIT || heap_has_pending_undo(h) {
                 return .Inactive
             }
             h.gc.cell_billed = Vec.filled(h.cells.len(), 0)
@@ -537,6 +537,7 @@ priv fn heap_gc_enter(mut h: Heap, clk: EvalClock, entry_hmk: HeapMark) -> HeapG
             h.gc.entry_cells = entry_hmk.cells
             h.gc.entry_banks = entry_hmk.banks
             h.gc.entry_bytes = entry_hmk.bytes
+            h.gc.entry_str_lits = entry_hmk.str_lits
             h.gc.transient_billed = 0
             h.gc.skip_step_trace = false
             h.gc.last_bytes = 0
@@ -567,6 +568,7 @@ priv fn heap_gc_leave(mut h: Heap, guard: HeapGc.Guard) {
             h.gc.entry_cells = 0
             h.gc.entry_banks = 0
             h.gc.entry_bytes = 0
+            h.gc.entry_str_lits = 0
             h.gc.transient_billed = 0
             h.gc.skip_step_trace = false
             h.gc.cell_billed = []
@@ -672,7 +674,10 @@ priv fn heap_gc_mark_cell(raw: u32, mut marked: Vec<bool>, mut work: Vec<u32>) {
 
 @inline
 priv fn heap_gc_mark_val(v: Val, mut marked: Vec<bool>, mut work: Vec<u32>) {
-    if v is .Cell(id) { heap_gc_mark_cell(id.raw, mut marked, mut work) }
+    match v {
+        .Cell(id) | .StrRef { id, .. } => heap_gc_mark_cell(id.raw, mut marked, mut work),
+        _ => (),
+    }
 }
 
 priv fn heap_gc_mark_frame(f: EvalFrame, mut marked: Vec<bool>, mut work: Vec<u32>) {
@@ -775,19 +780,32 @@ priv fn heap_gc_remap_item_olders(h: Heap, b: u64, list: Vec<CellId>, marked: Ve
 }
 
 priv fn heap_gc_rewrite_val(move v: Val, cell_map: Vec<u32>) -> Val {
-    if v is .Cell(id) { .Cell(heap_gc_remap_id(id, cell_map)) } else { v }
+    match v {
+        .Cell(id) => .Cell(heap_gc_remap_id(id, cell_map)),
+        .StrRef { id, meta, start, len, cap } => .StrRef { id: heap_gc_remap_id(id, cell_map), meta, start, len, cap },
+        other => other,
+    }
+}
+
+@inline
+priv fn heap_gc_rewrite_val_in(mut v: Val, cell_map: Vec<u32>) {
+    match v {
+        .Cell(id) => { v = .Cell(heap_gc_remap_id(id, cell_map)) }
+        .StrRef { id, meta, start, len, cap } => { v = .StrRef { id: heap_gc_remap_id(id, cell_map), meta, start, len, cap } }
+        _ => (),
+    }
 }
 
 priv fn heap_gc_rewrite_vals(mut vs: Vec<Val>, cell_map: Vec<u32>) {
-    for i in 0..vs.len() {
-        if vs[i] is .Cell(id) { vs[i] = .Cell(heap_gc_remap_id(id, cell_map)) }
+    for elem in mut vs {
+        heap_gc_rewrite_val_in(mut elem, cell_map)
     }
 }
 
 priv fn heap_gc_rewrite_bank(mut items: Vec<Val>, live_len: u64, cell_map: Vec<u32>) {
     let limit = if live_len < items.len() { live_len } else { items.len() }
     for i in 0..limit {
-        if items[i] is .Cell(id) { items[i] = .Cell(heap_gc_remap_id(id, cell_map)) }
+        heap_gc_rewrite_val_in(mut items[i], cell_map)
     }
     for i in limit..items.len() { items[i] = .Unit }
 }
@@ -827,8 +845,8 @@ priv fn heap_gc_rewrite_frame(mut f: EvalFrame, cell_map: Vec<u32>) {
     heap_gc_rewrite_vals(mut f.slots, cell_map)
     let n = if f.kinds.len() < f.boxed.len() { f.kinds.len() } else { f.boxed.len() }
     for i in 0..n {
-        if f.kinds[i] is .Boxed && f.boxed[i] is .Cell(id) {
-            f.boxed[i] = .Cell(heap_gc_remap_id(id, cell_map))
+        if f.kinds[i] is .Boxed {
+            heap_gc_rewrite_val_in(mut f.boxed[i], cell_map)
         }
     }
 }
@@ -1006,21 +1024,22 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
             heap_gc_mark_cell(k.to_u32(), mut marked, mut work)
         }
     }
-    let rt_end = if h.rt_headers.len() < n_cells { h.rt_headers.len() } else { n_cells }
-    for base in 0..rt_end {
-        if !h.rt_headers[base] { continue }
-        pinned[base] = true
-        heap_gc_mark_cell(base.to_u32(), mut marked, mut work)
-        if h.cells[base] is .Plain(.Record(fields)) && fields.len() == 2 && fields[0] is .Bits(slots) {
-            let rem = n_cells - 1 - base
-            let count = if slots < rem { slots } else { rem }
-            for off in 1..(count + 1) {
-                let idx = base + off
-                pinned[idx] = true
-                heap_gc_mark_cell(idx.to_u32(), mut marked, mut work)
+    h.rt_live.for_each({ _k, hdr =>
+        let base = hdr.to_u64()
+        if base < n_cells {
+            pinned[base] = true
+            heap_gc_mark_cell(hdr, mut marked, mut work)
+            if h.cells[base] is .Plain(.Record(fields)) && fields.len() == 2 && fields[0] is .Bits(slots) {
+                let rem = n_cells - 1 - base
+                let count = if slots < rem { slots } else { rem }
+                for off in 1..(count + 1) {
+                    let idx = base + off
+                    pinned[idx] = true
+                    heap_gc_mark_cell(idx.to_u32(), mut marked, mut work)
+                }
             }
         }
-    }
+    })
 
     heap_gc_mark_frame(f, mut marked, mut work)
     heap_gc_mark_frame(extra_f, mut marked, mut work)
@@ -1236,7 +1255,6 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
     h.gc.cell_billed.truncate(new_cells)
     if h.sealed.len() > new_cells { h.sealed.truncate(new_cells) }
     if h.exposed.len() > new_cells { h.exposed.truncate(new_cells) }
-    if h.rt_headers.len() > new_cells { h.rt_headers.truncate(new_cells) }
 
     for b in 0..n_banks {
         if b < entry_banks {
@@ -1250,6 +1268,7 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
         if !bank_live[b] {
             refund = seq_cap_add(refund, h.gc.bank_billed[b])
             h.gc.bank_billed[b] = 0
+            if b < h.aliased_banks.len() { h.aliased_banks[b] = false }
             continue
         }
         let to = bank_map[b].to_u64()
@@ -1280,6 +1299,9 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
             h.olders[to] = move moved_olders
             let moved_pb = std.mem.replace(mut h.gc.pruned_banks[b], HeapGc.PrunedBank {})
             h.gc.pruned_banks[to] = move moved_pb
+            let was_aliased = b < h.aliased_banks.len() && h.aliased_banks[b]
+            if b < h.aliased_banks.len() { h.aliased_banks[b] = false }
+            if to < h.aliased_banks.len() { h.aliased_banks[to] = was_aliased }
         }
     }
     h.banks.truncate(new_banks)
@@ -1287,11 +1309,13 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
     h.olders.truncate(new_banks)
     h.gc.bank_billed.truncate(new_banks)
     h.gc.pruned_banks.truncate(new_banks)
+    if h.aliased_banks.len() > new_banks { h.aliased_banks.truncate(new_banks) }
 
     for y in entry_bytes..n_bytes {
         if !byte_live[y] {
             refund = seq_cap_add(refund, h.gc.byte_billed[y])
             h.gc.byte_billed[y] = 0
+            if y < h.str_banks.len() { h.str_banks[y] = false }
             continue
         }
         let to = byte_map[y].to_u64()
@@ -1306,6 +1330,9 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
             h.gc.byte_billed[y] = 0
             h.gc.pruned_byte_locked[to] = h.gc.pruned_byte_locked[y]
             h.gc.pruned_byte_locked[y] = .None
+            let was_str = y < h.str_banks.len() && h.str_banks[y]
+            if y < h.str_banks.len() { h.str_banks[y] = false }
+            if to < h.str_banks.len() { h.str_banks[to] = was_str }
         }
     }
     h.bytes.truncate(new_bytes)
@@ -1314,6 +1341,7 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
     h.byte_olders.truncate(new_bytes)
     h.gc.byte_billed.truncate(new_bytes)
     h.gc.pruned_byte_locked.truncate(new_bytes)
+    if h.str_banks.len() > new_bytes { h.str_banks.truncate(new_bytes) }
 
     // Top up under-billed stranded interior tombstones and moved-from holes out of `refund` so
     // retained empty slots (e.g. below `arena_floor` or a pinned `exposed`/`rt_alloc` cell) stay
@@ -1336,8 +1364,8 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
 
     heap_gc_rewrite_frame(mut f, cell_map)
     heap_gc_rewrite_frame(mut extra_f, cell_map)
-    if extra_a is .Cell(id) { extra_a = .Cell(heap_gc_remap_id(id, cell_map)) }
-    if extra_b is .Cell(id) { extra_b = .Cell(heap_gc_remap_id(id, cell_map)) }
+    heap_gc_rewrite_val_in(mut extra_a, cell_map)
+    heap_gc_rewrite_val_in(mut extra_b, cell_map)
     for r in mut stack { heap_gc_rewrite_frame(mut r.caller, cell_map) }
     for i in 0..fib.all.len() {
         if i == fib.cur.to_u64() || fib.all[i].state is .Done { continue }
@@ -1348,20 +1376,27 @@ priv fn heap_gc_collect_roots(mut h: Heap, mut clk: EvalClock, mut f: EvalFrame,
         }
     }
     for i in 0..clk.const_memo.len() {
-        if clk.const_memo[i] is .Some(.Cell(id)) {
-            clk.const_memo[i] = .Some(.Cell(heap_gc_remap_id(id, cell_map)))
+        match clk.const_memo[i] {
+            .Some(.Cell(id)) => { clk.const_memo[i] = .Some(.Cell(heap_gc_remap_id(id, cell_map))) }
+            .Some(.StrRef { id, meta, start, len, cap }) => {
+                clk.const_memo[i] = .Some(.StrRef { id: heap_gc_remap_id(id, cell_map), meta, start, len, cap })
+            }
+            _ => (),
         }
     }
     if fib.harness_tape is .Some(id) { fib.harness_tape = .Some(heap_gc_remap_id(id, cell_map)) }
     if fib.harness_rng is .Some(id) { fib.harness_rng = .Some(heap_gc_remap_id(id, cell_map)) }
+    fib.draws_sync = .None
     if clk.harness_tape is .Some(id) { clk.harness_tape = .Some(heap_gc_remap_id(id, cell_map)) }
     if clk.harness_rng is .Some(id) { clk.harness_rng = .Some(heap_gc_remap_id(id, cell_map)) }
 
+    heap_gc_remap_str_lits(mut h, marked, cell_map)
     h.undo.clear()
     h.gc.bill_log.clear()
     h.bank_locked_hint = []
     heap_refresh_locked_hint(mut h)
     h.frozen_banks_at = h.frozen
+    h.layout_epoch = seq_cap_add(h.layout_epoch, 1)
 
     clk.bytes = std.u64.saturating_sub(clk.bytes, refund)
     let live = heap_used_bytes(clk, active_lent)

@@ -825,6 +825,181 @@ test "warm incremental check retires stale const Bake across kind and validity e
     }
 }
 
+test "scoped read-only edit over exact Roots seal skips untouched const signature blobs and catches stale consts" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            cct_init_store("/cct-store-10")?
+            std.sys.Fs.make_dir_all("/cct-c10/ws")?
+            std.sys.Fs.make_dir_all("/cct-c10/sel")?
+            std.sys.Fs.make_dir_all("/cct-c10/narrow")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("w", cct_pkg("w", true, .User, "w.main"))]
+            let extra_src = "namespace w\npub fn extra_a() -> u32 { 1 }\npub fn extra_b() -> u32 { 2 }\n"
+            let main_src = "namespace w\npub const TTL_MS: u32 = 60 * 24 * 60 * 60 * scale()\npub fn main() -> u32 { TTL_MS + unrelated() + extra_a() + extra_b() }\n"
+            let v1: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 10 }\n"),
+                ("w/extra.blood", "w", extra_src.clone()),
+                ("w/main.blood", "w", main_src.clone()),
+            ]
+            let (o1, ids) = cct_prepare("/cct-store-10", pkgs, v1)?
+            let scale_id = ids.get_cloned("w:w.scale") ?? fail NotFound {}
+            let unrel_id = ids.get_cloned("w:w.unrelated") ?? fail NotFound {}
+            let extra_a_id = ids.get_cloned("w:w.extra_a") ?? fail NotFound {}
+            let extra_b_id = ids.get_cloned("w:w.extra_b") ?? fail NotFound {}
+            let ttl_id = ids.get_cloned("w:w.TTL_MS") ?? fail NotFound {}
+            let main_id = ids.get_cloned("w:w.main") ?? fail NotFound {}
+            let ttl_bake = member_product(ttl_id, .Bake)
+
+            let ws_q = cct_req(.Workspace([]), pkgs, "/cct-c10/ws", .Incremental, 1)
+            let c1 = QuerySession.check(move o1, ws_q)?
+            assert c1.is_clean()
+            c1.close()
+
+            let all_roots: Vec<blood_core.Product> = [
+                member_product(scale_id, .Access),
+                member_product(unrel_id, .Access),
+                member_product(extra_a_id, .Access),
+                member_product(extra_b_id, .Access),
+                member_product(ttl_id, .Access),
+                member_product(main_id, .Access),
+            ]
+            let sel_q = cct_req(.Roots(all_roots), pkgs, "/cct-c10/sel", .Incremental, 1)
+            let s1 = QuerySession.check(blood.store_v2.recover_tip("/cct-store-10")?, sel_q)?
+            assert s1.is_clean()
+            s1.close()
+
+            let narrow_roots: Vec<blood_core.Product> = [member_product(unrel_id, .Access), member_product(ttl_id, .Access)]
+            let narrow_q = cct_req(.Roots(narrow_roots), pkgs, "/cct-c10/narrow", .Incremental, 1)
+            let n1 = QuerySession.check(blood.store_v2.recover_tip("/cct-store-10")?, narrow_q)?
+            assert n1.is_clean()
+            n1.close()
+
+            // Body-only edit of an unrelated leaf skips signature and baked-value blob reads.
+            let v2: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 42 }\n"),
+                ("w/extra.blood", "w", extra_src.clone()),
+                ("w/main.blood", "w", main_src.clone()),
+            ]
+            let (o2, _) = cct_prepare("/cct-store-10", pkgs, v2)?
+            let c2 = QuerySession.check(move o2, sel_q)?
+            assert c2.is_clean()
+            assert c2.reader.wave.sealed_bakes is .ExplicitRoots
+            assert c2.reader.wave.trusted_root_count == 5
+            assert !c2.reader.wave.produced.contains(ttl_bake)
+            assert !c2.reader.wave.computed.contains(ttl_bake)
+            assert c2.result.stats.work.blobs_read == 0
+            c2.close()
+
+            // Editing `scale()` to overflow still re-bakes `TTL_MS`, both with `scale` in the
+            // requested roots and with `scale` outside them.
+            let v3: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1000 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 10 }\n"),
+                ("w/extra.blood", "w", extra_src),
+                ("w/main.blood", "w", main_src),
+            ]
+            let (o3, _) = cct_prepare("/cct-store-10", pkgs, v3)?
+            let c3 = QuerySession.check(move o3, sel_q)?
+            assert c3.reader.wave.sealed_bakes is .ExplicitRoots && !c3.is_clean()
+            let f3 = cct_unpack_faults(c3)?
+            assert f3.len() == 1 && cct_diag_word(f3[0].why).contains("integer_overflow")
+            c3.close()
+
+            let (o3n, _) = cct_prepare("/cct-store-10", pkgs, v3)?
+            let c3n = QuerySession.check(move o3n, narrow_q)?
+            assert c3n.reader.wave.sealed_bakes is .ExplicitRoots && !c3n.is_clean()
+            let f3n = cct_unpack_faults(c3n)?
+            assert f3n.len() == 1 && cct_diag_word(f3n[0].why).contains("integer_overflow")
+            c3n.close()
+
+            // An unverified `.Roots` seal disables `sealed_bakes` and falls back to signature reads.
+            let sel_seal = read_seal("/cct-c10/sel")?
+            let unverified = QueryIndex { unverified_roots: true, ..sel_seal }
+            std.sys.Fs.write_atomic(seal_path("/cct-c10/sel", .BranchGreen), seal_bytes(unverified, .BranchGreen, .None).view_of())?
+            let (o4, _) = cct_prepare("/cct-store-10", pkgs, v2)?
+            let c4 = QuerySession.check(move o4, sel_q)?
+            assert c4.is_clean() && c4.reader.wave.sealed_bakes is .Absent
+            assert c4.result.stats.work.blobs_read > 0
+            c4.close()
+        }
+    }
+}
+
+test "seed_parent marks unverified_roots when a const bake is not clean at parent" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            cct_init_store("/cct-store-11")?
+            std.sys.Fs.make_dir_all("/cct-c11/deps")?
+            std.sys.Fs.make_dir_all("/cct-c11/base")?
+            std.sys.Fs.make_dir_all("/cct-c11/seeded")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("w", cct_pkg("w", true, .User, "w.main"))]
+            let clean_src = "namespace w\npub fn keep_clean() -> u32 { 7 }\n"
+            let main_src = "namespace w\npub const TTL_MS: u32 = 60 * 24 * 60 * 60 * scale()\npub fn main() -> u32 { TTL_MS + unrelated() + keep_clean() }\n"
+            let bad_base: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1000 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 1 }\n"),
+                ("w/clean.blood", "w", clean_src.clone()),
+                ("w/main.blood", "w", main_src.clone()),
+            ]
+            let (o1, ids) = cct_prepare("/cct-store-11", pkgs, bad_base)?
+            let unrel_id = ids.get_cloned("w:w.unrelated") ?? fail NotFound {}
+            let clean_id = ids.get_cloned("w:w.keep_clean") ?? fail NotFound {}
+            let ttl_id = ids.get_cloned("w:w.TTL_MS") ?? fail NotFound {}
+
+            // Commit the base snapshot without baking `TTL_MS`, then seal a foreign `.Roots` cache
+            // covering only `unrelated` so the next scoped check enters `seed_parent`.
+            let deps_q = QueryRequest {
+                collect_dependencies: true,
+                ..cct_req(.Workspace([]), pkgs, "/cct-c11/deps", .Incremental, 1)
+            }
+            let d1 = QuerySession.check(move o1, deps_q)?
+            assert d1.is_clean()
+            d1.close()
+
+            let base_q = cct_req(.Roots([member_product(unrel_id, .Access)]), pkgs, "/cct-c11/base", .Incremental, 1)
+            let b1 = QuerySession.check(blood.store_v2.recover_tip("/cct-store-11")?, base_q)?
+            assert b1.is_clean()
+            b1.close()
+
+            let fixed_edit: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 1 }\n"),
+                ("w/clean.blood", "w", clean_src.clone()),
+                ("w/main.blood", "w", main_src.clone()),
+            ]
+            let roots: Vec<blood_core.Product> = [
+                member_product(unrel_id, .Access),
+                member_product(clean_id, .Access),
+                member_product(ttl_id, .Access),
+            ]
+            let direct_q = cct_req(.Roots(roots), pkgs, "/cct-c11/seeded", .Incremental, 1)
+            let seeded_q = QueryRequest { borrow_dir: .Some("/cct-c11/base"), ..direct_q.clone() }
+            let (o2, _) = cct_prepare("/cct-store-11", pkgs, fixed_edit)?
+            let c2 = QuerySession.check(move o2, seeded_q)?
+            assert c2.is_clean() && c2.reader.cache.seed_parent
+            assert c2.reader.wave.clean_at_parent.contains(member_product(clean_id, .Access))
+            assert !c2.reader.wave.clean_at_parent.contains(member_product(ttl_id, .Bake))
+            c2.close()
+            assert read_seal("/cct-c11/seeded")?.unverified_roots
+
+            // A later unrelated edit at the unfixed base must still bake and refuse `TTL_MS`.
+            let bad_edit: Vec<(str, str, str)> = [
+                ("w/helper.blood", "w", "namespace w\npub fn scale() -> u32 { 1000 }\n"),
+                ("w/other.blood", "w", "namespace w\npub fn unrelated() -> u32 { 2 }\n"),
+                ("w/clean.blood", "w", clean_src),
+                ("w/main.blood", "w", main_src),
+            ]
+            let (o3, _) = cct_prepare("/cct-store-11", pkgs, bad_edit)?
+            let c3 = QuerySession.check(move o3, direct_q)?
+            assert c3.reader.wave.sealed_bakes is .Absent && !c3.is_clean()
+            let f3 = cct_unpack_faults(c3)?
+            assert f3.len() == 1 && cct_diag_word(f3[0].why).contains("integer_overflow")
+            c3.close()
+        }
+    }
+}
+
 priv fn cached_signature_blob(
     mut cache: Cache, domain: blood_core.DomainDigest, id: blood_core.DefId,
 ) -> BlobRef needs { std.sys.Fs } fails { CacheFault, NotFound } {

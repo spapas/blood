@@ -3,9 +3,11 @@
 ///
 /// Lock order (never inverted, O(1) open descriptors across arbitrary workspace counts):
 /// 1. `<cache-root>/.prune.lock` (held by the caller).
-/// 2. `v1/locks/<key>.lock` (non-blocking exclusive file lock; kept on disk after eviction).
-/// 3. `v1/ws/<key>/f<N>/.prune.lock` (non-blocking exclusive file lock; active commands, daemons,
-///    and LSP servers hold a shared lease).
+/// 2. `v1/locks/<key>.lock` (non-blocking exclusive file lock; orphaned empty files with no matching
+///    `v1/ws/<key>` slot are removed on apply while locked, since `acquire_lock_file` and
+///    `acquire_dir_lock` both re-verify `FileId` after locking).
+/// 3. `v1/ws/<key>/f<N>/.prune.lock` (non-blocking exclusive file lock; active commands and
+///    LSP servers hold a shared lease).
 ///
 /// Dry-run passes never create directories or lock files and never acquire locks.
 namespace blood.drive
@@ -90,8 +92,17 @@ priv struct WsPruneInput {
     priv unmanaged: WsUnmanagedMode = .Skip
     priv excluded_roots: Vec<str> = []
     /// Managed host-root identities dropped before scanning (for example, aliases of a busy
-    /// project store) so `ws_measure_unmanaged` still treats them as managed.
+    /// project store) so `ws_measure_unmanaged` still treats them as managed and
+    /// `ws_collect_scan_opts` keeps them and their subtrees protected.
     priv extra_tracked_ids: Vec<std.sys.FileId> = []
+    /// Ancestor identities of dropped host roots, merged into `ws_collect_scan_opts`'s
+    /// `protected_ids` only (never `subtree_ids` or `ws_measure_unmanaged`'s tracked set) so a
+    /// dropped root nested inside a `v1/ws/<key>/f<N>` slot keeps `f<N>` protected without
+    /// marking enclosing directories as managed or blocking sibling slots.
+    priv extra_protected_ids: Vec<std.sys.FileId> = []
+    /// Set when a dropped host root could not prove its identity or ancestor chain (for example,
+    /// `.Incomplete` while `project_busy`), so `ws_collect_scan_opts` protects every `v1/ws` slot.
+    priv protect_all: bool = false
 }
 
 priv struct WsChildRoot {
@@ -234,13 +245,10 @@ priv fn ws_input_open(
         ws.ws_raw = hc_open_project_child(ws.v1_raw, ws_leaf, ws_path)?
     }
     if ws.ws_raw >= 0 && (cfg.scope is .Auto) {
-        let excl = excluded_hex64_roots(ctx.env, cfg.scope)
-        for excl_p in move excl {
-            ws.excluded_roots.push(move excl_p)
-        }
         let aliases = hc_ctx_aliases(ctx)
-        if excluded_obj_override_root(ctx.env, cfg.scope, aliases) is .Some(obj_p) {
-            ws.excluded_roots.push(obj_p)
+        let excl = excluded_auto_roots(ctx.env, cfg.scope, aliases)
+        for (excl_p, _) in move excl {
+            ws.excluded_roots.push(move excl_p)
         }
     }
     ws
@@ -257,18 +265,10 @@ priv fn ws_borrowed_base_raw(
     if hc_path_eq_for(env, lock_dir, cfg.base) { lock_raw } else { HC_FD_NONE }
 }
 
-priv fn ws_ensure_v1_child(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } {
+priv fn ws_open_v1_child_existing(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } {
     if v1_raw < 0 { return HC_FD_NONE }
     let v1 = std.os.DirFd.from_raw(v1_raw)
     defer { let _: i32 = std.os.DirFd.into_raw(move v1) }
-    let raw_leaf = std.bytes.of_str(leaf)
-    let mk_ok = try {
-        v1.mkdir_at_bytes(raw_leaf.view_of(), WS_DIR_MODE)?
-        true
-    } catch {
-        std.os.Errno { code } => code == std.os.EEXIST
-    }
-    if !mk_ok { return HC_FD_NONE }
     let opened = try hc_open_child_dir_nofollow(v1, leaf)
     let dir = match move opened {
         .Ok(d) => d
@@ -284,6 +284,38 @@ priv fn ws_ensure_v1_child(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } 
         return HC_FD_NONE
     }
     std.os.DirFd.into_raw(move dir)
+}
+
+priv fn ws_ensure_v1_child(v1_raw: i32, leaf: str) -> i32 needs { std.os.Libc } {
+    if v1_raw < 0 { return HC_FD_NONE }
+    let v1 = std.os.DirFd.from_raw(v1_raw)
+    let raw_leaf = std.bytes.of_str(leaf)
+    let mk_ok = try {
+        v1.mkdir_at_bytes(raw_leaf.view_of(), WS_DIR_MODE)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EEXIST
+    }
+    let _: i32 = std.os.DirFd.into_raw(move v1)
+    if !mk_ok { return HC_FD_NONE }
+    ws_open_v1_child_existing(v1_raw, leaf)
+}
+
+/// Whether `ws` may sweep orphaned `v1/locks/<32hex>.lock` files on an apply pass. When `v1/ws` is
+/// absent, only `.Explicit` passes sweep because `ws_input_open` populates `excluded_roots` for
+/// `.Auto` only when `v1/ws` exists.
+priv fn ws_can_sweep_locks(ws: WsPruneInput) -> bool {
+    ws.v1_raw >= 0 && (ws.ws_raw >= 0 || ws.scope is .Explicit)
+}
+
+/// Opens an existing `v1/locks` directory without creating it when `ws` is eligible to sweep
+/// orphaned slot locks. Returns `true` when `ws.locks_raw` is open.
+priv fn ws_prepare_orphan_locks(mut ws: WsPruneInput) -> bool needs { std.os.Libc } {
+    if !ws_can_sweep_locks(ws) { return false }
+    if ws.locks_raw < 0 {
+        ws.locks_raw = ws_open_v1_child_existing(ws.v1_raw, blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1])
+    }
+    ws.locks_raw >= 0
 }
 
 priv fn ws_ensure_locks_raw(mut ws: WsPruneInput) -> i32 needs { std.os.Libc } {
@@ -303,6 +335,14 @@ priv fn ws_ensure_tmp_raw(mut ws: WsPruneInput) -> i32 needs { std.os.Libc } {
 priv fn is_ws_slot_key(name: str) -> bool {
     let klen = blood.drive_core.WORKSPACE_KEY_HEX_LEN
     name.len() == klen && hc_is_lower_hex(name, 0, klen)
+}
+
+/// Parses a canonical workspace slot lock leaf (`<32-lower-hex>.lock`), returning its slot key.
+priv fn parse_ws_lock_key(name: str) -> Option<str> {
+    let klen = blood.drive_core.WORKSPACE_KEY_HEX_LEN
+    if name.len() != klen + 5 || !name.ends_with(".lock") { return .None }
+    if !hc_is_lower_hex(name, 0, klen) { return .None }
+    .Some(name[0..klen].clone())
 }
 
 /// Parses a canonical workspace format directory leaf (`f0`, `f36`, ...), rejecting leading zeros.
@@ -453,25 +493,32 @@ priv fn ws_collect_scan_opts(
     open_fds: view Vec<i32>,
     ldir_raw: i32,
     excluded_hex64_ids: view Vec<std.sys.FileId>,
-    excluded_roots: view Vec<str>,
+    ws: WsPruneInput,
     ancestor_guard: view HcAncestorGuard,
     grace_ns: i64,
     cutoff: i64,
-    scope: HostCacheRootScope,
 ) -> WsScanOpts needs { std.os.Libc } {
     let ids: Vec<std.sys.FileId> = []
     let subtree_ids: Vec<std.sys.FileId> = []
-    let protect_all = false
+    let protect_all = ws.protect_all
     ws_merge_protected_root(ancestor_guard, mut ids, mut subtree_ids, mut protect_all)
     for i in 0u64..excluded_hex64_ids.len() {
         let pid = excluded_hex64_ids[i]
         ws_push_unique_id(mut ids, pid)
         ws_push_unique_id(mut subtree_ids, pid)
     }
-    // Under `.Auto`, follow symlinks on excluded 64-hex and object-override roots (even when
-    // `k2-std` is absent) and protect both their ancestor chains and enclosed subtrees.
-    for i in 0u64..excluded_roots.len() {
-        let ep = excluded_roots[i]
+    for i in 0u64..ws.extra_tracked_ids.len() {
+        let tid = ws.extra_tracked_ids[i]
+        ws_push_unique_id(mut ids, tid)
+        ws_push_unique_id(mut subtree_ids, tid)
+    }
+    for i in 0u64..ws.extra_protected_ids.len() {
+        ws_push_unique_id(mut ids, ws.extra_protected_ids[i])
+    }
+    // Under `.Auto`, follow symlinks on all excluded `.Auto` roots (even when `k2-std` is absent)
+    // and protect both their ancestor chains and enclosed subtrees.
+    for i in 0u64..ws.excluded_roots.len() {
+        let ep = ws.excluded_roots[i]
         if ep == "" || hc_has_nul(ep) { continue }
         let opened = try std.os.DirFd.open_dir(ep)
         match move opened {
@@ -506,7 +553,7 @@ priv fn ws_collect_scan_opts(
         let g = hc_collect_db_ancestor_ids(raw)
         ws_merge_protected_root(g, mut ids, mut subtree_ids, mut protect_all)
     }
-    WsScanOpts { grace_ns, cutoff, scope, protected_ids: ids, subtree_ids, protect_all }
+    WsScanOpts { grace_ns, cutoff, scope: ws.scope, protected_ids: ids, subtree_ids, protect_all }
 }
 
 priv fn ws_rel_parts(prefix: str, full: str) -> Vec<str> {
@@ -722,7 +769,7 @@ priv fn ws_scan_all(
     scan
 }
 
-priv fn ws_lock_slot_raw(mut ws: WsPruneInput, key: str) -> i32 needs { std.os.Libc } {
+priv fn ws_lock_slot_raw(mut ws: WsPruneInput, key: str) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let locks_raw = ws_ensure_locks_raw(mut ws)
     if locks_raw < 0 { return HC_FD_NONE }
     let locks_fd = std.os.DirFd.from_raw(locks_raw)
@@ -733,7 +780,7 @@ priv fn ws_lock_slot_raw(mut ws: WsPruneInput, key: str) -> i32 needs { std.os.L
     }
 }
 
-priv fn ws_lock_lease_raw(fmt_raw: i32) -> i32 needs { std.os.Libc } {
+priv fn ws_lock_lease_raw(fmt_raw: i32) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let fmt_fd = std.os.DirFd.from_raw(fmt_raw)
     defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
     match hc_acquire_sibling_lock_nb(fmt_fd, blood.drive_core.PRUNE_LOCK_LEAF) {
@@ -764,7 +811,7 @@ priv fn ws_hold_fmt(
     scan: view WsScan,
     fmt_idx: u64,
     mut held: WsHeldFmt,
-) -> WsLockOutcome needs { std.os.Libc } {
+) -> WsLockOutcome needs { std.os.Libc, std.sys.Fs } {
     if held.lease_raw >= 0 && held.fmt_idx == fmt_idx { return .Locked }
     ws_held_close(mut held)
     let fmt = scan.fmts[fmt_idx]
@@ -815,7 +862,7 @@ priv fn ws_record_freed(mut scan: WsScan, fmt_idx: u64, bytes: u64, mut report: 
 }
 
 /// Removes orphan `.prune-trash-*` directories inside unlocked slots and format stores.
-priv fn ws_sweep_trash(mut ws: WsPruneInput, scan: view WsScan) needs { std.os.Libc } {
+priv fn ws_sweep_trash(mut ws: WsPruneInput, scan: view WsScan) needs { std.os.Libc, std.sys.Fs } {
     if ws.ws_raw < 0 { return }
     for slot in scan.slots.view_of() {
         if slot.trash.len() == 0 { continue }
@@ -941,7 +988,7 @@ priv fn ws_evict_whole_fmt(
     origin_check: WsOriginCheck,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     if !(scan.fmts[fmt_idx].state is .Active) { return }
     let bytes = scan.fmts[fmt_idx].remaining_bytes
     if mode is .DryRun {
@@ -1032,13 +1079,21 @@ priv fn ws_evict_tier1_deleted(
     mut ws: WsPruneInput,
     mut scan: WsScan,
     now_ns: i64,
+    deleted_grace_ns: i64,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc } {
-    let cutoff = hc_sub_ns_sat(now_ns, WS_DELETED_GRACE_NS)
+) needs { std.os.Libc, std.sys.Fs } {
+    let eff_grace = if deleted_grace_ns < 0 { 0i64 } else { deleted_grace_ns }
+    let cutoff = hc_sub_ns_sat(now_ns, eff_grace)
+    let skip_under_cap = eff_grace < WS_DELETED_GRACE_NS
+    let under_cutoff = hc_sub_ns_sat(now_ns, WS_DELETED_GRACE_NS)
     for si in 0u64..scan.slots.len() {
         if !(scan.slots[si].origin is .Deleted) { continue }
-        if !ws_is_eligible(scan.slots[si].last_ns, WS_DELETED_GRACE_NS, cutoff) { continue }
+        let last_ns = scan.slots[si].last_ns
+        if !ws_is_eligible(last_ns, eff_grace, cutoff) { continue }
+        // Tier 1b runs after Tier 1a; skip slots already eligible under the 1 h grace so removed
+        // empty slots are not re-locked and slots whose origin changed are not re-probed.
+        if skip_under_cap && ws_is_eligible(last_ns, WS_DELETED_GRACE_NS, under_cutoff) { continue }
         let had_fmt = false
         for fi in 0u64..scan.fmts.len() {
             if scan.fmts[fi].slot_idx != si { continue }
@@ -1072,7 +1127,7 @@ priv fn ws_evict_tier1_old_formats(
     phase: WsOldFormatPhase,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     let ttl = match phase {
         .UnderCap => WS_OLD_FORMAT_TTL_NS
         .OverCap => WS_OLD_FORMAT_OVER_CAP_TTL_NS
@@ -1118,7 +1173,7 @@ priv fn ws_evict_tier2_item(
     item: WsTier2Item,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     if !(scan.fmts[item.fmt_idx].state is .Active) { return }
     let removed = match mode {
         .DryRun => true
@@ -1178,7 +1233,7 @@ priv fn ws_evict_tier3(
     cutoff: i64,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, std.sys.Fs } {
     let cur_fmt = blood_core.CACHE_FORMAT.to_u64()
     let order: Vec<WsTier3Key> = []
     for fi in 0u64..scan.fmts.len() {
@@ -1197,6 +1252,101 @@ priv fn ws_evict_tier3(
     for entry in order.view_of() {
         if report.remaining_bytes <= target_bytes { break }
         ws_evict_whole_fmt(mut ws, mut scan, entry.fmt_idx, .Skip, mode, mut report)
+    }
+}
+
+priv fn ws_entry_is_enoent(dir_raw: i32, leaf: str) -> bool needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(dir_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move dir) }
+    match (try dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Err(std.os.Errno { code }) => code == std.os.ENOENT
+        .Ok(_) => false
+    }
+}
+
+priv fn ws_child_matches_id(parent_raw: i32, leaf: str, expected: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(parent_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move parent) }
+    match (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => hc_dir_id_from_stat(st) is .Some(cur) && hc_win_file_id_eq(cur, expected)
+        .Err(_) => false
+    }
+}
+
+priv fn ws_slot_absent(ws: WsPruneInput, ws_id_opt: Option<std.sys.FileId>, key: str) -> bool needs { std.os.Libc } {
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    match ws_id_opt {
+        .None => ws.ws_raw < 0 && ws_entry_is_enoent(ws.v1_raw, ws_leaf)
+        .Some(ws_id) => ws_child_matches_id(ws.v1_raw, ws_leaf, ws_id) && ws_entry_is_enoent(ws.ws_raw, key)
+    }
+}
+
+/// Removes empty, unlocked `v1/locks/<32hex>.lock` files whose matching `v1/ws/<32hex>` slot does
+/// not exist, plus any leftover empty `.prune-trash-*` lock files. Never creates `v1/locks` or
+/// missing lock files; callers invoke this only on `.Apply` while holding `<cache>/.prune.lock`.
+/// `acquire_lock_file` re-verifies `FileId` after locking and retries on removal or replacement,
+/// and `acquire_dir_lock` re-verifies `FileId` and returns `.Unavailable` on mismatch, so
+/// unlinking under an exclusive lock stays race-free with concurrent openers.
+priv fn ws_sweep_orphan_locks(mut ws: WsPruneInput, opts: view WsScanOpts) needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Wasm || opts.protect_all { return }
+    if !ws_prepare_orphan_locks(mut ws) { return }
+    let locks_raw = ws.locks_raw
+    let .Some(locks_id) = hc_dir_id_from_raw(locks_raw) else { return }
+    let locks_leaf = blood.drive_core.WORKSPACE_LOCKS_SUBDIRS[1]
+    if !ws_child_matches_id(ws.v1_raw, locks_leaf, locks_id) { return }
+    if ws_id_list_contains(opts.protected_ids, locks_id) || ws_any_ancestor_in(locks_raw, opts.subtree_ids) {
+        return
+    }
+    let ws_leaf = blood.drive_core.WORKSPACE_WS_SUBDIRS[1]
+    let ws_id_opt: Option<std.sys.FileId> = if ws.ws_raw >= 0 {
+        let .Some(id) = hc_dir_id_from_raw(ws.ws_raw) else { return }
+        if !ws_child_matches_id(ws.v1_raw, ws_leaf, id) { return }
+        .Some(id)
+    } else {
+        if !ws_entry_is_enoent(ws.v1_raw, ws_leaf) { return }
+        .None
+    }
+    let .Ok(entries) = ws_list_dir_res(locks_raw) else { return }
+    let locks_fd = std.os.DirFd.from_raw(locks_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move locks_fd) }
+    for e in entries {
+        if hc_is_prune_trash_name(e.name) {
+            if (try locks_fd.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tst)
+                && dir_lock_stat_ok(tst, .OwnerPrivate)
+                && std.sys.stat_meta(tst).len == 0
+            {
+                locks_fd.unlink_at(e.name, 0) ?? ()
+            }
+            continue
+        }
+        let .Some(key) = parse_ws_lock_key(e.name) else { continue }
+        if ws.ws_raw >= 0 && !ws_entry_is_enoent(ws.ws_raw, key) { continue }
+        let lock_fd = match acquire_dir_lock(locks_fd, e.name, .ReadWriteExisting, .OwnerPrivate, .ExclusiveNonBlocking) {
+            .Acquired(fd) => fd
+            .Busy | .Missing | .Unavailable => continue
+        }
+        let is_empty = match (try lock_fd.borrow().fstat()) {
+            .Ok(st) => std.sys.stat_meta(st).len == 0
+            .Err(_) => false
+        }
+        let trash_opt: Option<str> = if is_empty && ws_slot_absent(ws, ws_id_opt, key) {
+            if std.os.target() is .Windows {
+                // Rename aside before closing and unlinking so a concurrent first-attempt opener in
+                // `acquire_lock_file_in_mode` (which retries `Denied` only after observing a
+                // delete-pending entry) never sees a delete-pending `<key>.lock` if `win_unlink_at`
+                // falls back to legacy `FileDispositionInfo`.
+                hc_retire_dir_in(locks_fd, e.name)
+            } else {
+                locks_fd.unlink_at(e.name, 0) ?? ()
+                .None
+            }
+        } else {
+            .None
+        }
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        if trash_opt is .Some(trash) {
+            locks_fd.unlink_at(trash, 0) ?? ()
+        }
     }
 }
 

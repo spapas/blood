@@ -1,9 +1,8 @@
 /// Package trees and cached dependencies: the cache, staging and provenance-receipt half of package
 /// loading, plus pure GitHub coordinate parsing/normalization shared by manifest parsing and
-/// package fetch, defined in the `drive-workspace` batch under `namespace blood.drive` so `drive_core`
-/// and `drive` share one canonical definition without depending on `compiler/drive/`. Nothing here
-/// may name a definition from a batch above `drive-workspace` (the embedded stage-record reader it
-/// calls lives in `compiler/drive_core/identity/stage_record.blood`, in the `drive-identity` batch).
+/// package fetch, defined in the `drive-workspace` batch under `namespace blood.drive` so
+/// `drive_core` and `drive` share one canonical definition without depending on `compiler/drive/`
+/// or `compiler/emit/`. Nothing here may name a definition from a batch above `drive-workspace`.
 namespace blood.drive;
 
 pub struct PkgFault { why: str }
@@ -28,25 +27,25 @@ priv fn pkg_cache_root_for_op(root: str, access: blood.host.CacheAccess) -> str 
     pkg_cache_root_for(root, access)?
 }
 
-priv fn pkg_locked_symbols_cache_for(flavor: std.path.PathFlavor, root: str, stage: blood.Hash, verify: bool) -> Option<(str, blood.Hash)> {
+priv fn pkg_locked_symbols_cache_for(flavor: std.path.PathFlavor, root: str, image: blood.Hash, verify: bool) -> Option<(str, blood.Hash)> {
     let is_abs = match flavor {
         std.path.PathFlavor.Posix => std.path.is_abs_in(std.path.PathFlavor.Posix, root)
         std.path.PathFlavor.Windows => std.path.is_fully_qualified_win(root)
     }
     if !is_abs { return Option<(str, blood.Hash)>.None }
-    blood.drive_core.pkg_symbols_cache(root, stage, verify)
+    blood.drive_core.pkg_symbols_cache(root, image, verify)
 }
 
 /// The FFI summary cache a locked load's gate reads: `<pkg cache>/ffi-symbols`, beside the trees
-/// and provenance receipts only the local fetcher writes, keyed by the running compiler's emit
-/// stage. Returns `None` for an empty, non-absolute, or non-writable cache root, a binary with no
-/// embedded stage record (a test, a `--dev` build), or a verify run, so callers parse every source
-/// instead.
-pub fn pkg_locked_symbols_cache(cache: str) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
-    if cache == "" || !blood.drive_core.is_cache_dir_usable(cache, [], .ReadWrite) { return .None }
-    let .Some(sc) = blood.emit.embedded_stage_code_hashes() else { return .None }
-    let stages = try { blood.emit.StageCodeHashes.to_stage_ids(sc)? } catch { blood.drive_core.StageUnknown {} => return .None }
-    pkg_locked_symbols_cache_for(std.path.host_flavor(), cache, blood.drive_core.StageId.digest(stages.emit), blood.drive_core.VerifyMode.from_env() is .Verify)
+/// and provenance receipts only the local fetcher writes, keyed by the caller's startup-resolved
+/// executable image digest (`BinaryIdentity.image`). Returns `None` for an empty, non-absolute, or
+/// non-writable cache root, a zero `image`, or when `VerifyMode` is not `Remember`, so callers
+/// parse every source instead.
+pub fn pkg_locked_symbols_cache(cache: str, image: blood.Hash) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
+    let verify = !(blood.drive_core.VerifyMode.from_env() is .Remember)
+    let resolved = pkg_locked_symbols_cache_for(std.path.host_flavor(), cache, image, verify) ?? return .None
+    if !blood.drive_core.is_cache_dir_usable(cache, [], .ReadWrite) { return .None }
+    .Some(resolved)
 }
 
 /// A revision or URL argument: no leading `-`, and no byte a shell, a C string or an argv word
@@ -138,7 +137,7 @@ priv fn pkg_parse_github_spec(spec: str) -> GitHubSpec fails { PkgFault } {
 
 /// Normalize a `github:owner/repo[@ref]` URL into canonical `https://github.com/<owner>/<repo>.git`
 /// and `(rev, tag, branch)`, delegating parsing to `pkg_parse_github_spec` and matching
-/// `pkg_normalize_add_spec` (40-hex `@ref` -> `rev`, otherwise `tag`).
+/// `pkg_normalize_add_spec` (40- or 64-hex `@ref` -> `rev`, otherwise `tag`).
 pub fn pkg_normalize_github_git_source(url: str, rev: str, tag: str, branch: str) -> (str, str, str, str) fails { PkgFault } {
     let gh = pkg_parse_github_spec(url)?
     let (out_rev, out_tag, out_branch): (str, str, str) = match gh.git_ref {
@@ -588,9 +587,16 @@ priv fn pkg_tree_scan_into_dirfd(root: str, stage: Option<str>) -> (blood.Hash, 
 
 /// [[pkg_tree_scan_into_dirfd]] with explicit entry and depth caps.
 priv fn pkg_tree_scan_into_dirfd_with_caps(root: str, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    let root_fd = try { pkg_tree_open_root(root)? } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.os.Errno { code } => fail PkgFault { why: if stage is .Some { "cannot stage package tree: errno $code" } else { "cannot read safe package tree $root" } }
+    }
+    pkg_tree_scan_open_dirfd(root, move root_fd, stage, max_entries, max_depth, allow_nested)?
+}
+
+priv fn pkg_tree_scan_open_dirfd(root: str, move root_fd: std.os.DirFd, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    defer std.os.DirFd.close_quiet(move root_fd)
     try {
-        let root_fd = pkg_tree_open_root(root)?
-        defer std.os.DirFd.close_quiet(move root_fd)
         let top = std.sys.stat_meta(root_fd.borrow().fstat()?)
         if !(top.kind is std.sys.FileKind.Dir) { fail PkgFault { why: "package cache is not a directory" } }
         let unsealed: bool = !pkg_sealed_mode(top)
@@ -678,8 +684,16 @@ priv fn pkg_tree_path_visit_entry(
 /// directory through a `DirCursor` into one reusable 8 KiB buffer, checking the entry caps as
 /// entries arrive; only `.Wasm`, whose `DirCursor` is `ENOSYS`, falls back to `Fs.list`.
 priv fn pkg_tree_scan_into_path_with_caps(root: str, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool = true) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
+    let top = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.stat(root)? } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "package tree $path: $kind" }
+        }
+    }
+    pkg_tree_scan_statted_path(root, top, stage, max_entries, max_depth, allow_nested)?
+}
+
+priv fn pkg_tree_scan_statted_path(root: str, top: std.sys.Stat, stage: Option<str>, max_entries: u64, max_depth: u64, allow_nested: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { PkgFault } {
     provide { std.sys.SystemFs } { try {
-        let top = std.sys.Fs.stat(root)?
         if !(top.kind is std.sys.FileKind.Dir) { fail PkgFault { why: "package cache is not a directory" } }
         let clean_root = std.path.trim_dir_in(std.path.host_flavor(), root)
         let unsealed: bool = !pkg_sealed_mode(top)
@@ -770,10 +784,39 @@ priv fn pkg_sealed_mode(st: std.sys.Stat) -> bool {
     if st.kind is std.sys.FileKind.Dir { pkg_sealed_dir_mode(st.mode) } else { pkg_sealed_file_mode(st.mode) }
 }
 
-pub fn pkg_cached(cache: str, hash: str) -> str needs { std.os.Libc } fails { PkgFault } {
-    if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
-    let path = "$cache/${hash[7..hash.len()]}"
-    let got = try { pkg_tree_at(path, false)? } catch {
+/// Opens (POSIX) or stats (Windows/Wasm) `path` once and hashes that tree, returning `.Err(why)`
+/// solely when the initial root lookup reports strict absence (`ENOENT` / `NotFound`).
+priv fn pkg_cached_scan_path(path: str) -> Result<blood.Hash, str> needs { std.os.Libc } fails { PkgFault } {
+    if std.os.target() is .Windows | .Wasm {
+        let top = match (provide { std.sys.SystemFs } { try std.sys.Fs.stat(path) }) {
+            .Ok(st) => st
+            .Err(std.sys.IoError { kind, path: err_path }) => {
+                let why = "package tree $err_path: $kind"
+                if kind is std.sys.IoKind.NotFound { return .Err(why) }
+                fail PkgFault { why }
+            }
+        }
+        let (h, _) = pkg_tree_scan_statted_path(path, top, Option<str>.None, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH, false)?
+        return .Ok(h)
+    }
+    let opened: Result<std.os.DirFd, str> = try { .Ok(pkg_tree_open_root(path)?) } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.os.Errno { code } => {
+            let why = "cannot read safe package tree $path"
+            if code == std.os.ENOENT { .Err(why) } else { fail PkgFault { why } }
+        }
+    }
+    match opened {
+        .Err(why) => .Err(why)
+        .Ok(root_fd) => {
+            let (h, _) = pkg_tree_scan_open_dirfd(path, move root_fd, Option<str>.None, PKG_TREE_MAX_ENTRIES, PKG_SEAL_MAX_DEPTH, false)?
+            .Ok(h)
+        }
+    }
+}
+
+priv fn pkg_cached_status_at(path: str, hash: str) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    let scanned = try { pkg_cached_scan_path(path)? } catch {
         PkgFault { why } => {
             if why.starts_with("nested package directory in staged package: ") {
                 fail PkgFault { why: "$why; remove legacy cache entry $path and run blood pkg fetch to restage it" }
@@ -781,8 +824,37 @@ pub fn pkg_cached(cache: str, hash: str) -> str needs { std.os.Libc } fails { Pk
             fail PkgFault { why }
         }
     }
+    let got = match scanned {
+        .Ok(h) => h
+        .Err(why) => return .Missing { why }
+    }
     if "blake3:${got.hex()}" != hash { fail PkgFault { why: "package hash mismatch: $path" } }
-    path
+    .Ready { path: path.clone() }
+}
+
+pub fn pkg_cached(cache: str, hash: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
+    match pkg_cached_status_at("$cache/${hash[7..hash.len()]}", hash)? {
+        .Ready { path } => path
+        .Missing { why } => fail PkgFault { why }
+    }
+}
+
+/// Outcome of inspecting a cached package tree or provenance receipt when strict absence
+/// (`ENOENT`) must stay distinct from invalid, unreadable, or mismatched entries.
+@derive(std.Eq, std.Show)
+pub enum PkgCacheEntry {
+    Ready { path: str },
+    Missing { why: str },
+}
+
+/// Like [[pkg_cached]], returning `.Missing` only when the cached tree path is strictly absent
+/// (`ENOENT`). Invalid hashes, symlinks, non-directories, unreadable entries, and hash mismatches
+/// still fail with `PkgFault`.
+pub fn pkg_cached_status(cache: str, hash: str) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    if cache == "" { fail PkgFault { why: "empty package cache path" } }
+    if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
+    pkg_cached_status_at("$cache/${hash[7..hash.len()]}", hash)?
 }
 
 priv const PKG_SEAL_MAX_DEPTH: u64 = 64u64
@@ -997,7 +1069,7 @@ priv fn pkg_copy_tree(src: str, dst: str) needs { std.os.Libc } fails { PkgFault
 fn pkg_git_receipt(cache: str, d: blood.drive_core.LockedDep) -> (str, str) {
     let parts: Vec<str> = [d.url.clone(), d.rev.clone(), d.path.clone(), d.hash.clone()]
     let raw = blood.codec.pack(parts)
-    let id = blood.digest("blood.pkg.git.v2", raw.view_of()).hex()
+    let id = blood.digest("blood.pkg.git.v3", raw.view_of()).hex()
     ("$cache/.git-$id", id)
 }
 
@@ -1019,22 +1091,37 @@ pub fn pkg_fetch_git_commit_receipt(cache: str, d: blood.drive_core.LockedDep, c
     pkg_git_commit_receipt(cache, blood.drive_core.LockedDep { url: pkg_fetch_url(d.url), ..d.clone() }, commit)
 }
 
-fn pkg_receipt_matches(path: str, receipt: str) -> bool needs { std.os.Libc } {
+@derive(Copy, Eq)
+priv enum PkgReceiptCheck { Valid, Missing, Invalid }
+
+priv fn pkg_receipt_check(path: str, receipt: str) -> PkgReceiptCheck needs { std.os.Libc } {
     let disk = blood.drive_core.system_disk()
-    let recorded = blood.drive_core.pkg_file_text(mut disk, path) ?? ""
-    recorded == receipt
+    let recorded = try { blood.drive_core.pkg_file_text(mut disk, path)? } catch {
+        blood.drive_core.WorkspaceFault.Missing { .. } => return .Missing
+        blood.drive_core.WorkspaceFault.Unreadable { .. }
+        | blood.drive_core.WorkspaceFault.Malformed { .. } => return .Invalid
+    }
+    if recorded == receipt { .Valid } else { .Invalid }
+}
+
+fn pkg_receipt_matches(path: str, receipt: str) -> bool needs { std.os.Libc } {
+    pkg_receipt_check(path, receipt) is .Valid
+}
+
+priv fn pkg_commit_receipt_check(cache: str, d: blood.drive_core.LockedDep, commit: str) -> PkgReceiptCheck needs { std.os.Libc } {
+    if commit == "" { return .Valid }
+    if !blood.drive_core.pkg_commit_sha_ok(commit) { return .Invalid }
+    let Option.Some((cpath, creceipt)) = pkg_fetch_git_commit_receipt(cache, d, commit) else { return .Valid }
+    pkg_receipt_check(cpath, creceipt)
 }
 
 /// Whether `commit` has a matching commit-keyed provenance receipt beside `d`'s cached tree.
 /// Empty commits and commits equal to `d.rev` are already covered by the primary receipt.
 fn pkg_commit_receipt_matches(cache: str, d: blood.drive_core.LockedDep, commit: str) -> bool needs { std.os.Libc } {
-    if commit == "" { return true }
-    if !blood.drive_core.pkg_commit_sha_ok(commit) { return false }
-    let Option.Some((cpath, creceipt)) = pkg_fetch_git_commit_receipt(cache, d, commit) else { return true }
-    pkg_receipt_matches(cpath, creceipt)
+    pkg_commit_receipt_check(cache, d, commit) is .Valid
 }
 
-/// Whether `d` is locked to a `refs/tags/*` ref with a 40-char `rev`.
+/// Whether `d` is locked to a `refs/tags/*` ref with a full commit SHA `rev`.
 pub fn pkg_official_tag_needs_check(d: blood.drive_core.LockedDep) -> bool {
     d.ref.starts_with("refs/tags/") && blood.drive_core.pkg_commit_sha_ok(d.rev)
 }
@@ -1051,10 +1138,14 @@ pub fn pkg_official_tag_receipt(cache: str, url: str, tag_ref: str, commit: str)
 /// Whether `d` carries a matching `.tag-*` provenance receipt (returns `true` when `d` is not a
 /// `refs/tags/*` pinned-commit entry).
 pub fn pkg_official_tag_receipt_matches(cache: str, d: blood.drive_core.LockedDep) -> bool needs { std.os.Libc } {
-    if !pkg_official_tag_needs_check(d) { return true }
-    if cache == "" || d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) { return false }
+    pkg_official_tag_receipt_check(cache, d) is .Valid
+}
+
+priv fn pkg_official_tag_receipt_check(cache: str, d: blood.drive_core.LockedDep) -> PkgReceiptCheck needs { std.os.Libc } {
+    if !pkg_official_tag_needs_check(d) { return .Valid }
+    if cache == "" || d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) { return .Invalid }
     let (tpath, tid) = pkg_official_tag_receipt(cache, d.url, d.ref, d.rev)
-    pkg_receipt_matches(tpath, tid)
+    pkg_receipt_check(tpath, tid)
 }
 
 /// Atomically persist the `.tag-*` provenance receipt for a verified tag-to-commit binding.
@@ -1066,7 +1157,7 @@ pub fn pkg_official_tag_receipt_write(cache: str, url: str, tag_ref: str, commit
     std.sys.Fs.write_atomic(tpath, std.bytes.of_str(tid))?
 }
 
-/// Check an entry's optional 40-char `commit` pin against its shape and any 40-char `rev`.
+/// Check an entry's optional full `commit` pin against its shape and any full-SHA `rev`.
 pub fn pkg_commit_pin_check(d: blood.drive_core.LockedDep) fails { PkgFault } {
     if d.commit == "" { return }
     if !blood.drive_core.pkg_commit_sha_ok(d.commit) {
@@ -1126,22 +1217,31 @@ fn pkg_checkout_allow_file(d: blood.drive_core.LockedDep, is_direct: bool, paren
     allow_local && pkg_local_target(fetch_url)
 }
 
-/// Offline cache reads require the current root's source policy and a Git receipt for this exact
-/// lock entry, in that order. Answers the cache tree's path with its bytes not yet checked;
-/// callers verify the cached tree bytes via `pkg_cached` before reading files.
-pub fn pkg_verify_receipt(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> str needs { std.os.Libc } fails { PkgFault } {
+/// Offline cache reads require the current root's source policy, valid pins, and Git receipts for
+/// this exact lock entry, in that order. Checks primary, commit, and release-tag receipts together
+/// so any invalid, symlinked, or unreadable receipt fails with `PkgFault` even when another receipt
+/// is absent. Returns `.Missing` only when policy and pins pass and every non-matching receipt is
+/// strictly absent (`ENOENT`); callers verify cached tree bytes via `pkg_cached` before reading.
+pub fn pkg_verify_receipt_status(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
     let is_direct = pkg_direct(root, d)
     pkg_source_check(d)?
     let _ = pkg_checkout_allow_file(d, is_direct, "")?
-    if d.hash == "" { fail PkgFault { why: "invalid package hash" } }
+    if !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
     pkg_commit_pin_check(d)?
+    if d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev) {
+        fail PkgFault {
+            why: "unresolved Git ref for ${d.name}: ${d.ref} requires a 40- or 64-char commit rev",
+        }
+    }
     let (git_receipt_path, git_receipt) = pkg_fetch_git_receipt(cache, d)
-    let primary_ok = pkg_receipt_matches(git_receipt_path, git_receipt)
-    if !primary_ok || !pkg_commit_receipt_matches(cache, d, d.commit) {
-        fail PkgFault { why: "missing or invalid package provenance receipt for ${d.name}" }
-    }
-    if !pkg_official_tag_receipt_matches(cache, d) {
-        fail PkgFault { why: "missing or invalid release tag receipt for ${d.name}; run blood pkg fetch" }
-    }
-    "$cache/${d.hash[7..d.hash.len()]}"
+    let primary = pkg_receipt_check(git_receipt_path, git_receipt)
+    let commit = pkg_commit_receipt_check(cache, d, d.commit)
+    let tag = pkg_official_tag_receipt_check(cache, d)
+    let prov_why = "missing or invalid package provenance receipt for ${d.name}"
+    let tag_why = "missing or invalid release tag receipt for ${d.name}; run blood pkg fetch"
+    if primary is .Invalid || commit is .Invalid { fail PkgFault { why: prov_why } }
+    if tag is .Invalid { fail PkgFault { why: tag_why } }
+    if primary is .Missing || commit is .Missing { return .Missing { why: prov_why } }
+    if tag is .Missing { return .Missing { why: tag_why } }
+    .Ready { path: "$cache/${d.hash[7..d.hash.len()]}" }
 }

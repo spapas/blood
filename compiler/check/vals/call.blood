@@ -80,7 +80,8 @@ pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, err
                 return v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: logical, op })
             }
         }
-        s.b.fallible(env.sigs, errors, types)?
+        let share = if s.b.defers.len() != 0 { sync_unwind_share(env, mut s, callee, op) } else { RouteShare.Inline }
+        emit_fallible(mut s.b, env.sigs, errors, types, share)?
     }
     let shape = if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; VShape.Dead } else { VShape.Temp { temp: dst } }
     v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: errors.clone(), op })
@@ -250,13 +251,20 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
             s.b.end(blood.cfg.Term.Goto { to: cont })?
             s.b.at = saved
         }
-        return v_new(mut s, VShape.Get { buffer: args[0].value, at: args[1].value }, ty, origin)
+        let at_v = if args[1].access is .View
+            && v_closed_view_ty(mut s, args[1].value)? is .Some(got)
+            && v_intrinsic_view_plan(env, mut s, row, .Index, got, site(v_origin(s, args[1].value)), ty)? is .Peel { depth, dst }
+        {
+            peel_index_view_layers(env, mut s, args[1].value, depth, dst, v_origin(s, args[1].value))?
+        } else { args[1].value }
+        return v_new(mut s, VShape.Get { buffer: args[0].value, at: at_v }, ty, origin)
     }
     if row is blood.intrinsics.IntrinsicId.AtomicAddr {
         let Option.Some(pending) = v_intrinsic_operands(env, mut s, row, args)? else { return v_dead(mut s, ty, origin) }
         if args.len() == 1 && pending.len() == 1 { v_check_atomic_addr(mut s, args[0].value, pending[0])? }
         return v_intrinsic_emit(mut s, row, pending, type_args, ty, origin)?
     }
+    v_check_intrinsic_view(env, mut s, row, args, ty)?
     v_intrinsic_args(env, mut s, row, args, type_args, ty, origin)?
 }
 
@@ -324,8 +332,193 @@ priv fn v_site_here(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 
     n
 }
 
+@derive(Copy)
+priv enum IntrinsicView {
+    Keep
+    Peel { depth: u64, dst: blood.TyId }
+    Reject { want: blood.TyId, got: blood.TyId }
+}
+
+/// Closed `view` type of live operand `k`, or `.None` when `k` is dead, open, or not a `view`.
+priv fn v_closed_view_ty(mut s: State, k: u32) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if k.to_u64() >= s.vals.len() || v_is_dead(s, k) { return .None }
+    let got = node_ty(mut s, k)?
+    if ty_open(mut s, got) { return .None }
+    let gi = blood.Ordinal.index(got)
+    if gi >= s.b.g.types.nodes.len() || !(s.b.g.types.nodes[gi] is .View) { return .None }
+    .Some(got)
+}
+
+/// Action for a closed `view` operand `got` in a `Binder.View` intrinsic slot.
+/// Peels plain values, slice descriptors (not `view str`), and `SimdSplat`/`RegionSliceNew`
+/// elements whenever `view_unview_allowed` holds (which includes `str` and `[T]`). Rejects
+/// `RtStrParts` on `view str` (never copies into a temp), `Want.Cell` atomic receivers on any
+/// `view`, and `RegionSliceNew` on elements that cannot be unviewed; leaves other text, buffer,
+/// borrow, and `Lend` slots untouched.
+priv fn v_intrinsic_view_plan(
+    env: Env,
+    mut s: State,
+    row: blood.intrinsics.IntrinsicId,
+    want: blood.intrinsics.Want,
+    got: blood.TyId,
+    at: blood.Site,
+    ret_ty: blood.TyId,
+) -> IntrinsicView fails { blood.Unsupported } {
+    let target: Option<(u64, blood.TyId)> = match want {
+        .Unit | .Bool | .Index | .Word | .IWord | .Float | .Num | .Int | .Uint
+        | .Lanes | .Scalar | .Sized | .Array | .Simd | .SimdMask | .SimdAny | .MaskBits
+        | .Parts | .Atom | .AtomFlag | .Order | .TargetOsEnum | .Nanos => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            if depth == 0 { .None } else { .Some((depth, inner)) }
+        }
+        .ByteText | .ByteSlice | .SliceText | .Slice | .PlainSlice | .PlacedSlice => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            let ii = blood.Ordinal.index(inner)
+            if depth != 0 && ii < s.b.g.types.nodes.len() && s.b.g.types.nodes[ii] is .Slice {
+                .Some((depth, inner))
+            } else { .None }
+        }
+        .Text => {
+            if !(row is .RtStrParts) { return .Keep }
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            let ii = blood.Ordinal.index(inner)
+            if depth != 0 && ii < s.b.g.types.nodes.len() && s.b.g.types.nodes[ii] is .Str {
+                return .Reject { want: inner, got }
+            }
+            return .Keep
+        }
+        .Elem => {
+            let out = if ty_open(mut s, ret_ty) { elab_try_zonk(mut s, ret_ty)? ?? return .Keep } else { ret_ty }
+            let oi = blood.Ordinal.index(out)
+            if oi >= s.b.g.types.nodes.len() { return .Keep }
+            let elem: blood.TyId = match (row, s.b.g.types.nodes[oi]) {
+                (.SimdSplat, .Simd { lane, .. }) => lane
+                (.RegionSliceNew, .Slice { elem }) => elem
+                _ => return .Keep
+            }
+            match emit_peel_views_to(s.b.g.types, env.sigs, got, elem) {
+                .Some(depth) => .Some((depth, elem))
+                .None => .None
+            }
+        }
+        .Cell => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            if depth != 0 { return .Reject { want: inner, got } }
+            return .Keep
+        }
+        .Bytes | .ByteBuf | .Buf | .SlicePair | .Lent
+        | .Wrapper | .WrapperOrText | .Inner | .Placed | .CellValue
+        | .Coordinator | .ResultUnitT => .None
+    }
+    let .Some((depth, dst)) = target else { return .Keep }
+    if !view_unview_allowed(env, mut s, dst, at)? {
+        return if row is .RegionSliceNew && want is .Elem { .Reject { want: dst, got } } else { .Keep }
+    }
+    .Peel { depth, dst }
+}
+
+/// Rejects `view` operands that `RegionSliceNew`, `RtStrParts`, or `Want.Cell` atomic intrinsics
+/// cannot peel or lower directly.
+priv fn v_check_intrinsic_view(
+    env: Env,
+    mut s: State,
+    row: blood.intrinsics.IntrinsicId,
+    args: Vec<CArg>,
+    ret_ty: blood.TyId,
+) fails { blood.Rejected, blood.Unsupported } {
+    let idx: u64 = if row is .RegionSliceNew { 1 } else { 0 }
+    if idx >= args.len() { return }
+    for j in 0..idx {
+        if args[j].value.to_u64() < s.vals.len() && v_is_dead(s, args[j].value) { return }
+    }
+    let a = args[idx]
+    if !(a.access is .View) { return }
+    let .Some(got) = v_closed_view_ty(mut s, a.value)? else { return }
+    let (want, msg): (blood.intrinsics.Want, str) = match row {
+        .RegionSliceNew => (.Elem, "slice initializer takes the base type, not a `view` of a non-`Copy` type; pass `.to_owned()` or make the element type a `view`")
+        .RtStrParts => (.Text, "`rt_str_parts` requires an owned `str`, not a `view str`")
+        _ => {
+            // Read `row_at` only once `args[0]` is a closed `view` so non-view calls skip it while
+            // `Want.Cell` stays owned by `blood.intrinsics`.
+            let types = blood.intrinsics.row_at(row).types
+            if types.len() == 0 || !(types[0] is .Cell) { return }
+            (.Cell, "atomic cell operations take the cell place directly, not a `view`: pass the underlying place, or re-borrow through a helper taking the base type")
+        }
+    }
+    let at = site(v_origin(s, a.value))
+    if v_intrinsic_view_plan(env, mut s, row, want, got, at, ret_ty)? is .Reject { want: expected, got: found } {
+        fail reject(at, .TypeMismatch, [
+            .Word { text: msg },
+            .Ty { ty: blood.detach_ty(s.b.g.types, expected) },
+            .Ty { ty: blood.detach_ty(s.b.g.types, found) },
+        ])
+    }
+}
+
 priv fn v_intrinsic_args(env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
-    let Option.Some(pending) = v_intrinsic_operands(env, mut s, row, args)? else { return v_dead(mut s, ty, origin) }
+    let info: Option<blood.intrinsics.Row> = .None
+    let n = args.len()
+    let peeled_args: Vec<CArg> = []
+    let post: Vec<(u64, u64, blood.TyId, u32)> = []
+    for i in 0..n {
+        let a = args[i]
+        if a.value.to_u64() < s.vals.len() && v_is_dead(s, a.value) { break }
+        if !(a.access is .View) { continue }
+        let .Some(got) = v_closed_view_ty(mut s, a.value)? else { continue }
+        if !(v_held_by(row, i) is .Move) { continue }
+        if info is .None { info = .Some(blood.intrinsics.row_at(row)) }
+        let want: blood.intrinsics.Want = match info {
+            .Some(meta) => {
+                let si = blood.intrinsics.operand_at(meta, n, i)
+                if si >= meta.types.len() || si >= meta.args.len() { continue }
+                if !(blood.intrinsics.slot_binder(meta.args[si]) is .View) { continue }
+                meta.types[si]
+            }
+            .None => continue
+        }
+        let arg_origin = v_origin(s, a.value)
+        let .Peel { depth, dst } = v_intrinsic_view_plan(env, mut s, row, want, got, site(arg_origin), ty)? else { continue }
+        match a.gap {
+            .Some((entry, cont)) => {
+                // Materialize and deref inside the operand's own gap so later operands cannot
+                // overwrite or observe the view before it is read, and so zero-path retags keep
+                // every `Step.Deref`.
+                let saved = s.b.at
+                let span = s.b.span
+                s.b.at = .Some(entry)
+                let next_v = peel_index_view_layers(env, mut s, a.value, depth, dst, arg_origin)?
+                let next_gap: Option<(blood.cfg.BlockId, blood.cfg.BlockId)> = match s.b.at {
+                    .Some(cur) => .Some((cur, cont))
+                    .None => .None
+                }
+                s.b.at = saved
+                s.b.span = span
+                if peeled_args.is_empty() { peeled_args = args.clone() }
+                peeled_args[i] = CArg { value: next_v, gap: next_gap, ..a }
+                if v_is_dead(s, next_v) { break }
+            }
+            .None => {
+                elab_settle_place_ty(mut s, a.value)?
+                post.push((i, depth, dst, arg_origin.id.to_u32()))
+            }
+        }
+    }
+    let Option.Some(pending) = (if peeled_args.is_empty() {
+        v_intrinsic_operands(env, mut s, row, args)?
+    } else {
+        v_intrinsic_operands(env, mut s, row, peeled_args)?
+    }) else { return v_dead(mut s, ty, origin) }
+    if !post.is_empty() && !s.b.is_dead() {
+        let span = s.b.span
+        for (i, depth, dst, oid) in post {
+            if pending[i] is VArg.Temp { temp } {
+                v_at(mut s, oid)
+                let cur = emit_peel_view_temp(mut s.b, temp, depth, dst)?
+                pending[i] = VArg.Temp { temp: cur }
+            }
+        }
+        s.b.span = span
+    }
     v_intrinsic_emit(mut s, row, pending, type_args, ty, origin)?
 }
 
@@ -393,7 +586,15 @@ pub fn v_local_use(mut s: State, local: u32, move path: Vec<VStep>, ty: blood.Ty
 /// Closes operand gaps in order. Form buffer element lends and reads a later operand may
 /// invalidate in their own gaps. Other places stay lazy until they are consumed.
 pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsupported } {
+    v_settle_args_skip(env, mut s, args, [])?
+}
+
+/// Like `v_settle_args`, excluding contiguous out-of-order deferred-field fill spans (sorted by
+/// ascending `pos`) with `sp.pos <= i` when settling operand `i`.
+priv fn v_settle_args_skip(env: Env, mut s: State, args: Vec<CArg>, skips: [CMarkSpan]) fails { blood.Unsupported } {
+    let si = 0u64
     for i in 0..args.len() {
+        while si < skips.len() && skips[si].pos <= i { si += 1 }
         let Option.Some((entry, cont)) = args[i].gap else { continue }
         // A gap already closed (an earlier settle of the same operands) stays as it is.
         if !(s.b.blocks[blood.Ordinal.index(entry)].term is blood.cfg.Term.Open) { continue }
@@ -405,7 +606,18 @@ pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsu
         // Form it here so a later call or early exit cannot run ahead of that check.
         let value = args[i].value
         let indexed_lend = i + 1 < args.len() && v_is_lend(env, s, value) && !v_local_root(s, value)
-        if indexed_lend || v_lazy_hit(s, value, since) { let _ = v_value(env, mut s, value)? }
+        let hit = if indexed_lend {
+            true
+        } else if si == 0 {
+            v_lazy_hit(s, value, since)
+        } else {
+            let skip_from = skips[0].from
+            let skip_to = skips[si - 1].to
+            for root in v_lazy_roots(s, value) {
+                if v_code_mutates_skip(s, since, skip_from, skip_to, root) { break true }
+            } else { false }
+        }
+        if hit { let _ = v_value(env, mut s, value)? }
         if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
         s.b.at = saved
         s.b.span = span

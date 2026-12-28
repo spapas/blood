@@ -117,7 +117,8 @@ test "fast UPDATE and DELETE plan only plain rowid shapes" {
                     "UPDATE p SET b = X'0102' WHERE id = ?1", "UPDATE ix SET a = ?1 WHERE id = ?2", "UPDATE ai SET a = ?1 WHERE id = ?2"] {
             assert fd_kind(mut db, sql)? == 2
         }
-        for sql in ["DELETE FROM p WHERE id = ?1", "DELETE FROM p WHERE rowid = 7", "DELETE FROM ai WHERE id = ?1"] {
+        for sql in ["DELETE FROM p WHERE id = ?1", "DELETE FROM p WHERE rowid = 7",
+                    "DELETE FROM ai WHERE id = ?1", "DELETE FROM ck WHERE id = ?1"] {
             assert fd_kind(mut db, sql)? == 3
         }
         // Any other WHERE a local filter decides, and none, is a scan.
@@ -1416,9 +1417,10 @@ priv fn fd_p_run_both(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Erro
     defer Database.close(move a)
     let b = Database.open_writer("/b", "")?
     defer Database.close(move b)
-    // w takes fast UPDATE only (its index sends INSERT and DELETE to
-    // ordinary DML); d takes every fast plan.
-    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 0 || fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
+    // w takes fast INSERT and UPDATE (its index sends DELETE to ordinary DML);
+    // d takes every fast plan.
+    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 1 ||
+        fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
         t.show<str>("phase", "w-kind")
         return false
     }
@@ -2204,7 +2206,11 @@ test "fast WrInsert and Upsert plan selection and direct execution" {
         let _ = db.exec("CREATE TABLE tr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE lg(x INT); CREATE TRIGGER tr_i AFTER INSERT ON tr BEGIN INSERT INTO lg VALUES(new.v); END")?
         assert fd_kind(mut db, "INSERT INTO wr(k, v, pad) VALUES(?1, ?2, ?3)")? == 5
         assert fd_kind(mut db, "INSERT OR IGNORE INTO wr VALUES(?1, ?2, ?3)")? == 5
+        let _ = db.exec(
+            "CREATE TABLE ckd(k TEXT PRIMARY KEY, v TEXT CHECK(date(v) IS NOT NULL)) WITHOUT ROWID"
+        )?
         assert fd_kind(mut db, "INSERT INTO wr2 VALUES(?1, ?2, ?3, ?4)")? == 5
+        assert fd_kind(mut db, "INSERT INTO ck VALUES(?1, ?2)")? == 5
         assert fd_kind(mut db, "INSERT INTO ipk VALUES(?1, ?2, ?3) ON CONFLICT(id) DO NOTHING")? == 6
         assert fd_kind(mut db, "INSERT INTO ipk VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET v = v + excluded.v, tag = excluded.tag")? == 6
         assert fd_kind(mut db, "INSERT INTO uq VALUES(?1, ?2, ?3) ON CONFLICT(id) DO NOTHING")? == 6
@@ -2217,7 +2223,7 @@ test "fast WrInsert and Upsert plan selection and direct execution" {
             "INSERT INTO wr VALUES(?1, ?2, ?3) RETURNING k",
             "INSERT INTO wr VALUES(?1, ?2, ?3), ('b', 1, 'x')",
             "INSERT INTO wr VALUES(?1, ?2 + 1, ?3)",
-            "INSERT INTO ck VALUES(?1, ?2)",
+            "INSERT INTO ckd VALUES(?1, ?2)",
             "INSERT INTO gen(k, v) VALUES(?1, ?2)",
             "INSERT INTO ai VALUES(?1, ?2) ON CONFLICT(id) DO NOTHING",
             "INSERT INTO puq VALUES(?1, ?2) ON CONFLICT(id) WHERE id > 0 DO NOTHING",
@@ -3377,7 +3383,7 @@ priv fn fd_set_row_raw(mut db: Database, table: str, rowid: i64, raw: [u8]) need
     commit_session(mut db.session)?
 }
 
-test "fast UpdateChecked preserves REAL affinity coercions, negative sqlite_sequence, and REAL CHECK bailout" {
+test "fast UpdateChecked preserves REAL affinity, negative sqlite_sequence, and clock CHECK gate" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/uc_r2_sem", "")?
         defer Database.close(move db)
@@ -3533,9 +3539,38 @@ test "fast UpdateChecked preserves REAL affinity coercions, negative sqlite_sequ
         assert fd_is(fd_text(mut db, "SELECT id || ':' || v FROM aud3")?, b"1:20")
         assert fd_is(fd_text(mut db, "SELECT seq || '' FROM sqlite_sequence WHERE name = 'aud3'")?, b"1")
 
-        // 4. REAL-affinity column in CHECK bails out of FastUpdateChecked.
+        // 4. REAL-affinity CHECK uses canonical predicate; clock CHECK bails out.
         let _ = db.exec("CREATE TABLE src4(id INTEGER PRIMARY KEY, r REAL CHECK(r >= 0), v INT);")?
-        assert fd_kind(mut db, "UPDATE src4 SET v = ?1 WHERE id = ?2")? == 0
+        let _ = db.exec(
+            "CREATE TABLE src5(id INTEGER PRIMARY KEY, d TEXT CHECK(date(d) IS NOT NULL));"
+        )?
+        let u4_v = "UPDATE src4 SET v = ?1 WHERE id = ?2"
+        let u4_r = "UPDATE src4 SET r = ?1 WHERE id = ?2"
+        for sql in [u4_v.clone(), u4_r.clone()] {
+            let st4 = db.prepare(sql)?
+            let is_gen = match st4.plan.fast {
+                .Some(.UpdateChecked(u)) => u.view().general_checks,
+                _ => false,
+            }
+            checked_finish(move st4, mut db)?
+            assert is_gen
+        }
+        assert fd_kind(mut db, "UPDATE src5 SET d = ?1 WHERE id = ?2")? == 0
+        let _ = db.exec("INSERT INTO src4 VALUES (1, 0.0, 10), (2, 1.5, 20), (3, NULL, 30); BEGIN IMMEDIATE;")?
+        assert fd_try_one(mut db, u4_v, [.Int(21), .Int(2)])?
+        for ok_r in [OwnedVal.Real(2.5), .Int(3), .Text(fd_bytes("2.5")), .Null, .Real(0.0 / 0.0)] {
+            assert fd_try_one(mut db, u4_r, [ok_r.clone(), .Int(1)])?
+        }
+        assert fd_try_one(mut db, u4_r, [.Real(2.5), .Int(3)])?
+        for bad_r in [OwnedVal.Real(-0.5), .Int(-1), .Text(fd_bytes("-0.5"))] {
+            let m4 = db.session.pager.mutation
+            assert !fd_try_one(mut db, u4_r, [bad_r.clone(), .Int(2)])?
+            assert db.session.pager.mutation == m4
+            assert (try db.exec_params(u4_r, [bad_r.clone(), .Int(2)])) is .Err(.Constraint)
+        }
+        let _ = db.exec("COMMIT;")?
+        let s4_dump = "SELECT group_concat(id||':'||quote(r)||':'||v) FROM (SELECT id, r, v FROM src4 ORDER BY id)"
+        assert fd_is(fd_text(mut db, s4_dump)?, b"1:NULL:10,2:1.5:21,3:2.5:30")
         assert fd_ok(mut db)?
     }
 }
@@ -4105,7 +4140,7 @@ priv fn w10_make_table_branch(page_size: u64, right_child: u32, pairs: [(u32, i6
 priv fn w10_assert_seek_eq(page: [u8], id: PageId, g: Geometry, expect_fast: bool) fails { Error } {
     let tmp = layout_new()
     let fast = verify_seek_table_fast(page, id, g)
-    let slow = verify_seek_page_slow(page, id, g, mut tmp)?
+    let slow = verify_seek_page_slow_local(page, id, g, mut tmp)?.0
     if expect_fast {
         let .Some(fl) = fast else { assert false; return }
         assert fl.low == slow.low
@@ -4230,7 +4265,7 @@ test "verify_seek_table_fast matches slow path across widths, branches, frag, an
     br_zero[11] = 0u8
     assert verify_seek_table_fast(br_zero.view_of(), pg(2), g5) is .None
 
-    // 8. Overlapping / non-monotone / gap leaves bail and verify_seek_page rejects.
+    // 8. Overlapping / non-monotone / gap leaves bail and verify_seek_page_local rejects.
     let p_two = ne_table(2, 512, 0, [(100i64, 16u64), (200i64, 16u64)])?
     let p_dup = p_two.view_of().to_vec()
     let c0 = std.bytes.load_u16_be(p_dup.view_of(), 8u64)
@@ -4238,7 +4273,7 @@ test "verify_seek_table_fast matches slow path across widths, branches, frag, an
     p_dup[11] = (c0.to_u64() & 0xffu64).to_u8()
     assert verify_seek_table_fast(p_dup.view_of(), pg(2), g5) is .None
     let tmp = layout_new()
-    assert try { let _ = verify_seek_page(p_dup.view_of(), pg(2), g5, mut tmp)?; false } catch { e => e is .Corrupt }
+    assert try { let _ = verify_seek_page_local(p_dup.view_of(), pg(2), g5, mut tmp)?; false } catch { e => e is .Corrupt }
 
     // 9. Direct-call boundary guards on verify_seek_leaf_fast / verify_seek_leaf_wide / verify_seek_table_fast.
     let empty: [u8; 0] = []
@@ -6618,7 +6653,7 @@ test "open_memory inline 12-byte page-1 header patch matches encode_head, guards
         let _ = db.exec("BEGIN; UPDATE t SET v = 999 WHERE id = 1")?
         let .Some(batch1) = seal(mut db.session.pager)? else { fail Error.Corrupt }
         let is_hop1 = batch1.header_only_page1
-        let chg1 = sealed_changed(batch1)
+        let chg1 = batch1.changed
         // Page 1 bytes are NOT mutated before publish.
         let same_before = match resident(db.session.pager.pool, tag1) {
             .Some(t1_sealed) => slot_bytes(db.session.pager.pool, t1_sealed.slot).eq(p1_before.view_of()),
@@ -6651,7 +6686,7 @@ test "open_memory inline 12-byte page-1 header patch matches encode_head, guards
             let _ = db.exec("INSERT INTO t VALUES($i, $i, 'header-patch-grow-0123456789abcdef')")?
         }
         let .Some(batch_grow) = seal(mut db.session.pager)? else { fail Error.Corrupt }
-        assert batch_grow.header_only_page1 && extent_pages(sealed_to(batch_grow)) > ext_before
+        assert batch_grow.header_only_page1 && extent_pages(batch_grow.to) > ext_before
         publish(mut db.session.pager, move batch_grow, db.session.settings)?
         db.session.catalog = .None
         let .Some(t1_grow) = resident(db.session.pager.pool, tag1) else { fail Error.Corrupt }
@@ -6669,7 +6704,7 @@ test "open_memory inline 12-byte page-1 header patch matches encode_head, guards
         let _ = db.exec("BEGIN; DELETE FROM t WHERE id > 10")?
         let .Some(batch_del) = seal(mut db.session.pager)? else { fail Error.Corrupt }
         let is_hop_del = batch_del.header_only_page1
-        let fl_del = sealed_to(batch_del).header.freelist_pages
+        let fl_del = batch_del.to.header.freelist_pages
         publish(mut db.session.pager, move batch_del, db.session.settings)?
         assert !is_hop_del && fl_del > 0
         db.session.catalog = .None
@@ -7954,5 +7989,447 @@ test "fast_append_ints encodes 8-column rows across all integer widths and rejec
         assert call_child(select_stmt, .Step) == ABI_DONE
         assert call_child(select_stmt, .Finish) == ABI_OK
         assert close_handle(db) == ABI_OK
+    }
+}
+
+test "fast DML keeps CHECK, AUTOINCREMENT update, and non-unique index update on fast path" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/fd_chk_a", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/fd_chk_b", "")?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let ddl = """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, a INT CHECK(a >= 0), b INT CHECK(b IN (0,1,2)));
+            CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, a INT CHECK(a >= 0));
+            CREATE TABLE ix(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, v INT CHECK(v >= 0));
+            CREATE INDEX ix_k ON ix(k);
+            CREATE TABLE uq(k1 INT, k2 INT, a INT CHECK(a >= 0), UNIQUE(k1, k2));
+            CREATE TABLE uqr(k INT UNIQUE, a INT, CHECK(rowid > 0));
+            CREATE TABLE wr(k INT PRIMARY KEY, a REAL CHECK(a >= 0)) WITHOUT ROWID;
+            CREATE TABLE ckd(id INTEGER PRIMARY KEY, d TEXT CHECK(date(d) IS NOT NULL));
+            INSERT INTO ai(a) VALUES(5);
+            INSERT INTO ix VALUES(1, 'alpha', 1), (2, 'beta', 2);
+            INSERT INTO uq VALUES(1, 1, 10);
+            INSERT INTO ckd VALUES(1, '2026-01-01');
+            BEGIN IMMEDIATE;
+        """
+        let _ = a.exec(ddl)?
+        let _ = b.exec(ddl)?
+        // Plan gates: DELETE ignores even clock CHECK; UNIQUE upsert rejects rowid-reading CHECK.
+        assert fd_kind(mut a, "DELETE FROM ckd WHERE id = ?1")? == 3
+        assert fd_kind(mut a, "INSERT INTO uqr VALUES(?1, ?2) ON CONFLICT(k) DO NOTHING")? == 0
+        // INSERT (general + all-int fast path), NULL passes, negative fails without mutation.
+        let ins = "INSERT INTO t VALUES(?1, ?2, ?3)"
+        assert fd_try_one(mut a, ins, [.Int(1), .Int(0), .Int(1)])?
+        assert fd_try_one(mut a, ins, [.Int(2), .Int(3), .Int(2)])?
+        assert fd_try_one(mut a, ins, [.Int(3), .Null, .Null])?
+        let _ = b.exec("INSERT INTO t VALUES(1, 0, 1), (2, 3, 2), (3, NULL, NULL)")?
+        let m0 = a.session.pager.mutation
+        assert !fd_try_one(mut a, ins, [.Int(4), .Int(-1), .Int(0)])?
+        assert a.session.pager.mutation == m0
+        fd_pair_one(mut a, mut b, ins, [.Int(4), .Int(-1), .Int(0)])?
+        fd_pair_one(mut a, mut b, "INSERT OR IGNORE INTO t VALUES(?1, ?2, ?3)",
+                    [.Int(4), .Int(-1), .Int(0)])?
+        // UPDATE with IN-list CHECK (same-width 3->5/-5 + spliced), violation, and AUTOINCREMENT.
+        let upd_a = "UPDATE t SET a = ?1 WHERE id = ?2"
+        assert fd_try_one(mut a, upd_a, [.Int(5), .Int(2)])?
+        let m1 = a.session.pager.mutation
+        assert !fd_try_one(mut a, upd_a, [.Int(-5), .Int(2)])?
+        assert a.session.pager.mutation == m1
+        let _ = b.exec("UPDATE t SET a = 5 WHERE id = 2")?
+        fd_pair_one(mut a, mut b, upd_a, [.Int(-5), .Int(2)])?
+        assert fd_try_one(mut a, upd_a, [.Int(9), .Int(1)])?
+        assert fd_try_one(mut a, upd_a, [.Int(100000), .Int(2)])?
+        assert !fd_try_one(mut a, "UPDATE t SET b = ?1 WHERE id = ?2", [.Int(9), .Int(1)])?
+        let _ = b.exec("UPDATE t SET a = 9 WHERE id = 1; UPDATE t SET a = 100000 WHERE id = 2")?
+        fd_pair_one(mut a, mut b, "UPDATE t SET b = ?1 WHERE id = ?2", [.Int(9), .Int(1)])?
+        assert fd_try_one(mut a, "UPDATE ai SET a = ?1 WHERE id = ?2", [.Int(7), .Int(1)])?
+        let _ = b.exec("UPDATE ai SET a = 7 WHERE id = 1")?
+        // UPDATE on non-unique secondary index; NOCASE-equal change delegates cleanly.
+        assert fd_try_one(mut a, "UPDATE ix SET k = ?1 WHERE id = ?2",
+                          [.Text(fd_bytes("gamma")), .Int(1)])?
+        assert !fd_try_one(mut a, "UPDATE ix SET k = ?1 WHERE id = ?2",
+                           [.Text(fd_bytes("GAMMA")), .Int(1)])?
+        let _ = b.exec("UPDATE ix SET k = 'gamma' WHERE id = 1")?
+        fd_pair_one(mut a, mut b, "UPDATE ix SET k = ?1 WHERE id = ?2",
+                    [.Text(fd_bytes("GAMMA")), .Int(1)])?
+        // UPSERT (UNIQUE + IPK + WITHOUT ROWID): proposed and DO UPDATE CHECKs both enforced.
+        a.session.pager.fast_paths = false
+        let _ = a.exec("INSERT INTO uq VALUES(1, 1, 10) ON CONFLICT(k1, k2) DO NOTHING")?
+        a.session.pager.fast_paths = true
+        let ups = "INSERT INTO uq VALUES(?1, ?2, ?3) ON CONFLICT(k1, k2) DO UPDATE SET a = a - ?4"
+        assert fd_try_one(mut a, ups, [.Int(1), .Int(1), .Int(0), .Int(4)])?
+        assert !fd_try_one(mut a, ups, [.Int(1), .Int(1), .Int(0), .Int(99)])?
+        assert !fd_try_one(mut a, "INSERT INTO uq VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                           [.Int(1), .Int(1), .Int(-1)])?
+        let _ = b.exec("UPDATE uq SET a = 6 WHERE k1 = 1 AND k2 = 1")?
+        fd_pair_one(mut a, mut b, ups, [.Int(1), .Int(1), .Int(0), .Int(99)])?
+        fd_pair_one(mut a, mut b, "INSERT INTO uq VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    [.Int(1), .Int(1), .Int(-1)])?
+        let ipk_u = "INSERT INTO t VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET a = ?4"
+        assert !fd_try_one(mut a, ipk_u, [.Int(1), .Int(0), .Int(0), .Int(-1)])?
+        assert !fd_try_one(mut a, ipk_u, [.Int(1), .Int(-1), .Int(0), .Int(5)])?
+        assert fd_try_one(mut a, ipk_u, [.Int(1), .Int(0), .Int(0), .Int(12)])?
+        assert fd_try_one(mut a, ipk_u, [.Int(10), .Int(4), .Int(1), .Int(0)])?
+        assert fd_try_one(mut a, "INSERT INTO wr VALUES(?1, ?2)", [.Int(1), .Real(0.5)])?
+        assert !fd_try_one(mut a, "INSERT INTO wr VALUES(?1, ?2)", [.Int(2), .Real(-0.5)])?
+        let wr_u = "INSERT INTO wr VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET a = ?3"
+        let m_wr = a.session.pager.mutation
+        assert !fd_try_one(mut a, wr_u, [.Int(1), .Real(-0.5), .Real(2.5)])?
+        assert a.session.pager.mutation == m_wr
+        assert !fd_try_one(mut a, wr_u, [.Int(1), .Real(1.0), .Real(-0.5)])?
+        assert a.session.pager.mutation == m_wr
+        assert fd_try_one(mut a, wr_u, [.Int(1), .Real(1.0), .Real(2.5)])?
+        assert fd_try_one(mut a, wr_u, [.Int(3), .Real(1.5), .Real(0.0)])?
+        assert connection_int(mut a, "SELECT count(*) FROM t WHERE id = 3")? == 1
+        assert fd_try_one(mut a, "DELETE FROM t WHERE id = ?1", [.Int(3)])?
+        assert connection_int(mut a, "SELECT count(*) FROM t WHERE id = 3")? == 0
+        assert fd_try_one(mut a, "DELETE FROM ckd WHERE id = ?1", [.Int(1)])?
+        let _ = b.exec("UPDATE t SET a = 12 WHERE id = 1; INSERT INTO t VALUES(10, 4, 1)")?
+        let _ = b.exec("INSERT INTO wr VALUES(1, 0.5); UPDATE wr SET a = 2.5 WHERE k = 1")?
+        let _ = b.exec("INSERT INTO wr VALUES(3, 1.5); DELETE FROM t WHERE id = 3")?
+        let _ = b.exec("DELETE FROM ckd WHERE id = 1")?
+        fd_pair_one(mut a, mut b, "INSERT INTO wr VALUES(?1, ?2)", [.Int(2), .Real(-0.5)])?
+        fd_pair_one(mut a, mut b, wr_u, [.Int(1), .Real(-0.5), .Real(2.5)])?
+        let _ = a.exec("COMMIT")?
+        let _ = b.exec("COMMIT")?
+        let dump = "SELECT count(*)||'|'||coalesce(group_concat(id||':'||quote(a)||':'||quote(b)), '') FROM (SELECT id, a, b FROM t ORDER BY id)"
+        assert fd_same(mut a, mut b, dump)?
+        assert fd_same(mut a, mut b, "SELECT count(*)||'|'||coalesce(group_concat(id||':'||quote(k)||':'||quote(v)), '') FROM (SELECT id, k, v FROM ix ORDER BY id)")?
+        assert fd_same(mut a, mut b, "SELECT count(*)||'|'||coalesce(group_concat(quote(k1)||':'||quote(k2)||':'||quote(a)), '') FROM (SELECT k1, k2, a FROM uq ORDER BY k1, k2)")?
+        assert fd_same(mut a, mut b, "SELECT count(*)||'|'||coalesce(group_concat(k||':'||quote(a)), '') FROM (SELECT k, a FROM wr ORDER BY k)")?
+        assert fd_same(mut a, mut b, "SELECT count(*)||'|'||coalesce(group_concat(id||':'||quote(a)), '') FROM (SELECT id, a FROM ai ORDER BY id)")?
+        assert fd_same(mut a, mut b, "SELECT count(*)||'|'||coalesce(group_concat(id||':'||quote(d)), '') FROM (SELECT id, d FROM ckd ORDER BY id)")?
+        assert connection_int(mut a, "SELECT count(*) FROM ckd")? == 0
+        assert fd_same(mut a, mut b, "SELECT seq || '' FROM sqlite_sequence WHERE name = 'ai'")?
+        assert fd_ok(mut a)?
+        // Multi-leaf non-unique index (page_size=512): cross-leaf moves, duplicates, missing entry.
+        let ma = Database.open_writer("/fd_ml_a", "")?
+        defer Database.close(move ma)
+        let mb = Database.open_writer("/fd_ml_b", "")?
+        defer Database.close(move mb)
+        mb.session.pager.fast_paths = false
+        let mddl = "PRAGMA page_size=512; CREATE TABLE m(id INTEGER PRIMARY KEY, k TEXT);"
+        let _ = ma.exec(mddl)?
+        let _ = mb.exec(mddl)?
+        let _ = ma.exec("CREATE INDEX im ON m(k); BEGIN IMMEDIATE;")?
+        let _ = mb.exec("CREATE INDEX im ON m(k); BEGIN IMMEDIATE;")?
+        for i in 1..61i64 {
+            let tag = if i % 5 == 0 { "dup_key_padding_000" } else { "key_${100 + i}_padding_00" }
+            let _ = ma.exec("INSERT INTO m VALUES($i, '$tag')")?
+            let _ = mb.exec("INSERT INTO m VALUES($i, '$tag')")?
+        }
+        let u_m = "UPDATE m SET k = ?1 WHERE id = ?2"
+        for (id, nk) in [(1i64, "zzz_end_padding_000"), (60i64, "aaa_top_padding_000"),
+                         (5i64, "zzz_end_padding_000"), (10i64, "dup_key_padding_000")] {
+            assert fd_try_one(mut ma, u_m, [.Text(fd_bytes(nk)), .Int(id)])?
+            let _ = mb.exec("UPDATE m SET k = '$nk' WHERE id = $id")?
+        }
+        // Missing old index entry must bail out before mutating the primary page.
+        let _ = ma.exec("SAVEPOINT sp")?
+        fresh_catalog(mut ma.session)?
+        {
+            let .Some(cat) = ma.session.catalog else { fail Error.Corrupt }
+            let ti = fd_w9_find_table(ma, "m")?
+            let sec = cat.trees[cat.tables[ti].secondaries[0].raw]
+            let raw_old = std.bytes.Bytes.new()
+            let old_vals: [OwnedVal; 2] = [.Int(2), .Text(fd_bytes("key_102_padding_00"))]
+            put_record(old_vals, 2, sec.slots.view_of(), mut raw_old)?
+            remove_certified(mut ma.session.pager, cat.schema.tables[ti], sec, raw_old.view_of(),
+                             mut ma.session.tree)?
+        }
+        let mm = ma.session.pager.mutation
+        assert !fd_try_one(mut ma, u_m, [.Text(fd_bytes("moved_padding_00000")), .Int(2)])?
+        assert ma.session.pager.mutation == mm
+        let _ = ma.exec("ROLLBACK TO sp; RELEASE sp; COMMIT")?
+        let _ = mb.exec("COMMIT")?
+        let idx_q = "SELECT group_concat(k||':'||id) FROM m INDEXED BY im ORDER BY k, id"
+        assert fd_same(mut ma, mut mb, idx_q)?
+        assert fd_ok(mut ma)?
+    }
+}
+
+test "fast UpdateChecked non-unique index midpoint shift >64 MiB does not poison transaction" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/fd_mid_a", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/fd_mid_b", "")?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let ddl = """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+            CREATE INDEX ix ON t(v, v);
+            CREATE TABLE probe(x INT);
+            INSERT INTO t VALUES(1, 10), (2, 20), (3, 40), (5, X'01'), (4, zeroblob(33554432));
+            BEGIN IMMEDIATE;
+        """
+        let _ = a.exec(ddl)?
+        let _ = b.exec(ddl)?
+        let upd = "UPDATE t SET v = ?1 WHERE id = ?2"
+        assert fd_kind(mut a, upd)? == 7
+        fd_expect_reslimit(mut a, mut b, upd, [.Int(30), .Int(1)])?
+        assert a.query("SELECT v FROM t WHERE id = 1")?.rows[0].vals[0] is .Int(10)
+        assert b.query("SELECT v FROM t WHERE id = 1")?.rows[0].vals[0] is .Int(10)
+        let _ = a.exec("INSERT INTO probe VALUES(10); COMMIT")?
+        let _ = b.exec("INSERT INTO probe VALUES(10); COMMIT")?
+        assert a.query("SELECT x FROM probe")?.rows[0].vals[0] is .Int(10)
+        // Inverse shift: [10, 20, 40, 50, oversized] probes slot 4 before
+        // removal, but ordinary DML removes 10 first and succeeds on 10 -> 45.
+        let _ = a.exec("UPDATE t SET v = 50 WHERE id = 5; BEGIN IMMEDIATE;")?
+        let _ = b.exec("UPDATE t SET v = 50 WHERE id = 5; BEGIN IMMEDIATE;")?
+        fd_pair_one(mut a, mut b, upd, [.Int(45), .Int(1)])?
+        assert a.query("SELECT v FROM t WHERE id = 1")?.rows[0].vals[0] is .Int(45)
+        assert b.query("SELECT v FROM t WHERE id = 1")?.rows[0].vals[0] is .Int(45)
+        let _ = a.exec("COMMIT")?
+        let _ = b.exec("COMMIT")?
+        // Certified non-unique index must still run the stepped preflight:
+        // [10, 20, oversized] -> remove 10 -> [20, oversized] probes slot 1.
+        let reset_sql = "DELETE FROM t WHERE id IN (3, 5); UPDATE t SET v = 10 WHERE id = 1;"
+        let _ = a.exec(reset_sql)?
+        let _ = b.exec(reset_sql)?
+        let _ = a.exec("BEGIN IMMEDIATE;")?
+        let _ = b.exec("BEGIN IMMEDIATE;")?
+        fresh_catalog(mut a.session)?
+        {
+            let .Some(cat) = a.session.catalog else { fail Error.Corrupt }
+            let ti = fd_w9_find_table(a, "t")?
+            let ix = cat.trees[cat.tables[ti].secondaries[0].raw]
+            mu_certify_index(mut a.session.pager, cat, TableId { raw: ti.to_u32() }, ix,
+                             mut a.session.facts, mut a.session.tree)?
+            assert mu_coverage_exact(cat, a.session.pager, a.session.facts, ix)
+        }
+        fd_expect_reslimit(mut a, mut b, upd, [.Int(15), .Int(1)])?
+        assert a.query("SELECT v FROM t WHERE id = 1")?.rows[0].vals[0] is .Int(10)
+        let _ = a.exec("COMMIT")?
+        let _ = b.exec("COMMIT")?
+    }
+}
+
+test "fast DML handles >32-column and multi-index inserts, upserts, and updates" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/fd_wide_a", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/fd_wide_b", "")?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let ddl_b = std.bytes.Bytes.new()
+        ddl_b.push_str("CREATE TABLE w(id INTEGER PRIMARY KEY")
+        for i in 1..40u64 { ddl_b.push_str(", c$i INT") }
+        ddl_b.push_str(");")
+        for k in 1..7u64 { ddl_b.push_str(" CREATE INDEX iw$k ON w(c$k);") }
+        ddl_b.push_str(" CREATE TABLE wu(id INTEGER PRIMARY KEY, u INT UNIQUE, v INT);")
+        ddl_b.push_str(" CREATE INDEX iwu ON wu(v);")
+        ddl_b.push_str(" CREATE TABLE wp(id INTEGER PRIMARY KEY, v INT);")
+        ddl_b.push_str(" CREATE INDEX iwp ON wp(v) WHERE v > 0;")
+        ddl_b.push_str(" CREATE TABLE wr(k INT PRIMARY KEY, a INT, b INT) WITHOUT ROWID;")
+        ddl_b.push_str(" CREATE INDEX iwr ON wr(a);")
+        ddl_b.push_str(" CREATE TABLE rpk(k TEXT PRIMARY KEY, a INT, b INT);")
+        ddl_b.push_str(" CREATE INDEX irpk ON rpk(a);")
+        ddl_b.push_str(" INSERT INTO wu VALUES(1, 10, 100);")
+        ddl_b.push_str(" INSERT INTO rpk VALUES('k1', 1, 10);")
+        ddl_b.push_str(" BEGIN IMMEDIATE;")
+        let ddl = std.bytes.Bytes.into_str_lossy(move ddl_b)
+        let _ = a.exec(ddl)?
+        let _ = b.exec(ddl)?
+        // Partial index stays on ordinary DML; 40-col 6-index, WR, and 2-sec upserts hit.
+        assert fd_kind(mut a, "INSERT INTO wp VALUES(?1, ?2)")? == 0
+        let wins = "INSERT INTO w(id, c1, c2, c39) VALUES(?1, ?2, ?3, ?4)"
+        assert fd_try_one(mut a, wins, [.Int(10), .Int(1), .Null, .Int(39)])?
+        assert fd_try_one(mut a, wins, [.Int(5), .Int(2), .Int(3), .Null])?
+        assert fd_try_one(mut a, "UPDATE w SET c1 = ?1 WHERE id = ?2", [.Int(99), .Int(10)])?
+        let _ = b.exec("INSERT INTO w(id, c1, c2, c39) VALUES(10, 1, NULL, 39), (5, 2, 3, NULL)")?
+        let _ = b.exec("UPDATE w SET c1 = 99 WHERE id = 10")?
+        // UNIQUE + non-unique rowid INSERT: certify once, then fast hit, conflict, NULL, rollback.
+        let wui = "INSERT INTO wu VALUES(?1, ?2, ?3)"
+        fd_pair_one(mut a, mut b, wui, [.Int(2), .Int(20), .Int(2)])?
+        assert fd_try_one(mut a, wui, [.Int(3), .Int(30), .Null])?
+        let _ = b.exec("INSERT INTO wu VALUES(3, 30, NULL)")?
+        let m0 = a.session.pager.mutation
+        assert !fd_try_one(mut a, wui, [.Int(4), .Int(20), .Int(4)])?
+        assert a.session.pager.mutation == m0
+        fd_pair_one(mut a, mut b, wui, [.Int(4), .Int(20), .Int(4)])?
+        fd_pair_one(mut a, mut b, wui, [.Int(4), .Null, .Int(4)])?
+        // OR IGNORE primary hit stays fast; UNIQUE secondary hit bails before mutation.
+        let wu_ign = "INSERT OR IGNORE INTO wu VALUES(?1, ?2, ?3)"
+        assert fd_try_one(mut a, wu_ign, [.Int(1), .Int(99), .Int(99)])?
+        assert a.changes() == 0
+        let m1 = a.session.pager.mutation
+        assert !fd_try_one(mut a, wu_ign, [.Int(5), .Int(20), .Int(5)])?
+        assert a.session.pager.mutation == m1
+        fd_pair_one(mut a, mut b, wu_ign, [.Int(5), .Int(20), .Int(5)])?
+        // WITHOUT ROWID upsert with secondary index (miss + DO NOTHING + DO UPDATE).
+        let wru = "INSERT INTO wr VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING"
+        let wrd = "INSERT INTO wr VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET b = excluded.b"
+        assert fd_kind(mut a,
+            "INSERT INTO wr VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET a = excluded.a")? == 0
+        assert fd_try_one(mut a, wru, [.Int(1), .Int(7), .Int(8)])?
+        assert fd_try_one(mut a, wru, [.Int(1), .Int(9), .Int(9)])?
+        assert fd_try_one(mut a, wrd, [.Int(1), .Int(9), .Int(88)])?
+        let _ = b.exec("INSERT INTO wr VALUES(1, 7, 8); UPDATE wr SET b = 88 WHERE k = 1")?
+        // Rowid TEXT PK upsert with 2 secondary indexes (certify, miss, DO NOTHING, DO UPDATE).
+        let rpku = "INSERT INTO rpk VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING"
+        let rpkd = "INSERT INTO rpk VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET b = excluded.b"
+        fd_pair_one(mut a, mut b, rpku, [.Text(fd_bytes("k1")), .Int(9), .Int(9)])?
+        assert fd_try_one(mut a, rpku, [.Text(fd_bytes("k2")), .Int(2), .Int(20)])?
+        assert fd_try_one(mut a, rpku, [.Text(fd_bytes("k2")), .Int(9), .Int(90)])?
+        assert fd_try_one(mut a, rpkd, [.Text(fd_bytes("k2")), .Int(9), .Int(22)])?
+        let _ = b.exec("INSERT INTO rpk VALUES('k2', 2, 22)")?
+        // 40-col WITHOUT ROWID (5 secondaries) + 40-col IPK and UNIQUE upserts (heap buffers).
+        let wb = std.bytes.Bytes.new()
+        wb.push_str("CREATE TABLE wwr(k INT PRIMARY KEY")
+        for i in 1..40u64 { wb.push_str(", c$i INT") }
+        wb.push_str(") WITHOUT ROWID;")
+        for k in 1..6u64 { wb.push_str(" CREATE INDEX iwwr$k ON wwr(c$k);") }
+        wb.push_str(" CREATE TABLE wipk(id INTEGER PRIMARY KEY")
+        for i in 1..40u64 { wb.push_str(", c$i INT") }
+        wb.push_str("); CREATE TABLE wuq(k INT PRIMARY KEY")
+        for i in 1..40u64 { wb.push_str(", c$i INT") }
+        wb.push_str("); CREATE INDEX iwuq ON wuq(c1); INSERT INTO wuq(k, c1) VALUES(1, 1);")
+        let _ = a.exec(std.bytes.Bytes.into_str_lossy(move wb))?
+        assert fd_try_one(mut a, "INSERT INTO wwr(k, c1, c39) VALUES(?1, ?2, ?3)",
+                          [.Int(1), .Int(2), .Int(3)])?
+        let wwru = "INSERT INTO wwr(k, c1, c39) VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING"
+        assert fd_try_one(mut a, wwru, [.Int(2), .Int(4), .Int(5)])?
+        let wipku = "INSERT INTO wipk(id, c39) VALUES(?1, ?2) ON CONFLICT(id) DO NOTHING"
+        assert fd_try_one(mut a, wipku, [.Int(1), .Int(39)])?
+        let wuqu = "INSERT INTO wuq(k, c1, c39) VALUES(?1, ?2, ?3) ON CONFLICT(k) DO NOTHING"
+        a.session.pager.fast_paths = false
+        let _ = a.exec("INSERT INTO wuq(k, c1) VALUES(1, 1) ON CONFLICT(k) DO NOTHING")?
+        a.session.pager.fast_paths = true
+        assert fd_try_one(mut a, wuqu, [.Int(2), .Int(2), .Int(39)])?
+        // Savepoint rollback leaves every index consistent.
+        let _ = a.exec("SAVEPOINT sp")?
+        assert fd_try_one(mut a, wins, [.Int(20), .Int(8), .Int(8), .Int(8)])?
+        let _ = a.exec("ROLLBACK TO sp; RELEASE sp; COMMIT")?
+        let _ = b.exec("COMMIT")?
+        let q = "SELECT coalesce(group_concat(id||':'||c1||':'||coalesce(c39,-1)),'') FROM w"
+        assert fd_same(mut a, mut b, q)?
+        assert fd_same(mut a, mut b, "SELECT group_concat(k||':'||a||':'||b) FROM rpk ORDER BY k")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(k||':'||a||':'||b) FROM wr ORDER BY k")?
+        let wuq = "SELECT group_concat(id||':'||coalesce(u,-1)||':'||coalesce(v,-1)) FROM wu"
+        assert fd_same(mut a, mut b, wuq)?
+        assert fd_ok(mut a)?
+        // Small-page split loop forcing Rebalanced (non-local) secondary and primary inserts.
+        let sa = Database.open_writer("/fd_sp_a", "")?
+        defer Database.close(move sa)
+        let sb = Database.open_writer("/fd_sp_b", "")?
+        defer Database.close(move sb)
+        sb.session.pager.fast_paths = false
+        let sddl = """
+            PRAGMA page_size=512;
+            CREATE TABLE rs(id INTEGER PRIMARY KEY, k TEXT, v TEXT);
+            CREATE INDEX irs1 ON rs(k); CREATE INDEX irs2 ON rs(v);
+            CREATE TABLE ws(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+            CREATE INDEX iws ON ws(v);
+            BEGIN IMMEDIATE;
+        """
+        let _ = sa.exec(sddl)?
+        let _ = sb.exec(sddl)?
+        let rsi = "INSERT INTO rs VALUES(?1, ?2, ?3)"
+        let wsi = "INSERT INTO ws VALUES(?1, ?2) ON CONFLICT(k) DO NOTHING"
+        for i in 1..45i64 {
+            let id = if i <= 25 { i * 10 } else { 5 + (i - 25) * 10 }
+            let k = "k_${100 + i}_pad_0123456789"
+            let v = "v_${200 - i}_pad_0123456789"
+            assert fd_try_one(mut sa, rsi, [.Int(id), .Text(fd_bytes(k)), .Text(fd_bytes(v))])?
+            assert fd_try_one(mut sa, wsi, [.Text(fd_bytes(k)), .Text(fd_bytes(v))])?
+            let _ = sb.exec("INSERT INTO rs VALUES($id, '$k', '$v')")?
+            let _ = sb.exec("INSERT INTO ws VALUES('$k', '$v')")?
+        }
+        let _ = sa.exec("COMMIT")?
+        let _ = sb.exec("COMMIT")?
+        assert fd_same(mut sa, mut sb, "SELECT group_concat(id||':'||k) FROM rs")?
+        assert fd_same(mut sa, mut sb, "SELECT group_concat(k||':'||v) FROM ws")?
+        assert fd_ok(mut sa)?
+    }
+}
+
+test "fast multi-index upsert enforces 64 MiB secondary budget on alias and victim hits" {
+    // Proposed-row budget on an extra index referencing the IPK alias must
+    // account for an 8-byte next rowid, not a 0-byte placeholder constant.
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/mba", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/mbb", "")?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let ddl = """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, k INT UNIQUE, b BLOB);
+            CREATE INDEX ix ON t(b, b, id);
+            BEGIN IMMEDIATE;
+            INSERT INTO t VALUES(1000000000000000, 1, X'00');
+            INSERT INTO t(k, b) VALUES(1, X'00') ON CONFLICT(k) DO NOTHING;
+        """
+        let _ = a.exec(ddl)?
+        let _ = b.exec(ddl)?
+        let up = "INSERT INTO t(k, b) VALUES(?1, ?2) ON CONFLICT(k) DO NOTHING"
+        assert fd_kind(mut a, up)? == 6
+        let big = Vec.filled(33_554_422, 0u8)
+        fd_expect_reslimit(mut a, mut b, up, [.Int(1), .Blob(move big)])?
+        let _ = a.exec("ROLLBACK")?
+        let _ = b.exec("ROLLBACK")?
+    }
+    // DO UPDATE hit on a local victim whose unchanged repeated-column extra
+    // secondary exceeds 64 MiB must delegate and fail with ResourceLimit.
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/mbc", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/mbd", "")?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let cols = std.bytes.Bytes.new()
+        cols.push_str("CREATE INDEX ix ON t(b")
+        for _ in 1..1700 { cols.push_str(", b") }
+        cols.push_str(");")
+        let ix_ddl = std.bytes.Bytes.into_str_lossy(move cols)
+        let head = "PRAGMA page_size=65536; CREATE TABLE t(k INT UNIQUE, b BLOB, v INT);"
+        let seed = "BEGIN IMMEDIATE; INSERT INTO t VALUES(1, zeroblob(40000), 0);"
+        let _ = a.exec(head)?
+        let _ = a.exec(ix_ddl)?
+        let _ = a.exec(seed)?
+        let _ = b.exec(head)?
+        let _ = b.exec(ix_ddl)?
+        let _ = b.exec(seed)?
+        let up = """
+            INSERT INTO t(k, b, v) VALUES(?1, ?2, ?3)
+            ON CONFLICT(k) DO UPDATE SET v = excluded.v
+        """
+        assert fd_kind(mut a, up)? == 6
+        fd_expect_reslimit(mut a, mut b, up, [.Int(1), .Blob([1]), .Int(9)])?
+        assert a.query("SELECT v FROM t")?.rows[0].vals[0] is .Int(0)
+        assert b.query("SELECT v FROM t")?.rows[0].vals[0] is .Int(0)
+        let _ = a.exec("ROLLBACK")?
+        let _ = b.exec("ROLLBACK")?
+    }
+}
+
+test "fast insert with ADMIT_INDEX_MIN secondaries rejects duplicate leaf before editing" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fd_dup_sec", "")?
+        defer Database.close(move db)
+        let ddl = std.bytes.Bytes.new()
+        ddl.push_str("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);")
+        for i in 0..ADMIT_INDEX_MIN { ddl.push_str(" CREATE INDEX ix$i ON t(v);") }
+        ddl.push_str(" BEGIN IMMEDIATE;")
+        let _ = db.exec(std.bytes.Bytes.into_str_lossy(move ddl))?
+        let ins = "INSERT INTO t VALUES(?1, ?2)"
+        assert fd_try_one(mut db, ins, [.Int(1), .Int(10)])?
+        let ti = fd_w9_find_table(db, "t")?
+        let .Some(cat) = std.mem.replace(mut db.session.catalog, .None) else { fail Error.Corrupt }
+        let s0 = cat.tables[ti].secondaries[0]
+        let sl = cat.tables[ti].secondaries[ADMIT_INDEX_MIN - 1]
+        let saved = cat.trees[sl.raw].root
+        cat.trees[sl.raw].root = cat.trees[s0.raw].root
+        db.session.catalog = .Some(move cat)
+        let m0 = db.session.pager.mutation
+        assert (try fd_try_one(mut db, ins, [.Int(2), .Int(20)])) is .Err(Error.Corrupt)
+        assert db.session.pager.mutation == m0
+        assert !(db.session.pager.phase is .Poisoned)
+        let .Some(cat2) = std.mem.replace(mut db.session.catalog, .None) else { fail Error.Corrupt }
+        cat2.trees[sl.raw].root = saved
+        db.session.catalog = .Some(move cat2)
+        assert db.query("SELECT count(*) FROM t")?.rows[0].vals[0] is .Int(1)
+        assert fd_ok(mut db)?
     }
 }

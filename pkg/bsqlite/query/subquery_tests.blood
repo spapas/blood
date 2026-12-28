@@ -180,7 +180,7 @@ priv fn inner_plan_with_outer(
     let q = statement_with_key(sql, [], db.session.hash_key)?
     let col = result_column("k", aff, .Binary, 0)
     q.outer = .Some(OuterScope {
-        name: "o",
+        name: .Some("o"),
         cols: [move col],
         vals: [move val],
         rowid: 1,
@@ -218,7 +218,7 @@ priv fn run_direct_with_outer(
     let .Some(cat) = db.session.catalog else { fail .Corrupt }
     let q = statement_with_key(sql, [], db.session.hash_key)?
     let outer = OuterScope {
-        name: "o",
+        name: .Some("o"),
         cols: [result_column("k", .Integer, .Binary, 0)],
         vals: [.Int(1)],
         rowid: 1,
@@ -820,5 +820,317 @@ test "find_sub_by_target finds sorted targets and misses gaps and bounds" {
     for i in 0..targets.len() {
         assert find_sub_by_target(q, targets[i]) == .Some(i)
         assert find_sub_by_target(q, gaps[i]) is .None
+    }
+}
+
+test "memoized expr_eval_class preserves EP_HasFunc and alias depth bounds" {
+    let q = empty_query()
+    let one = push_node(mut q, .Lit(.Int(1)))
+    let zero = push_node(mut q, .Lit(.Int(0)))
+    q.syntax_ints.push(zero.raw)
+    let fn_call = push_node(mut q, .Call(Call { func: .Core(.Random), first: 0, count: 0 }))
+    let ca = q.args.len().to_u32()
+    for id in [one, one, fn_call, one] { q.args.push(id) }
+    let bitnot = push_node(mut q, .Call(Call { func: .BitNot, first: ca, count: 1 }))
+    let alias_fn = push_node(mut q, .Alias(fn_call))
+    let coll_fn = push_node(mut q, .Not(fn_call))
+    q.exprs[coll_fn.raw].collate = .Some(.Binary)
+    let agg_n = push_node(mut q, .Agg(0))
+    let arrow_n = push_node(mut q, .Bin(ExprBin { op: OP_ARROW, lhs: one, rhs: one }))
+    let row_in = push_row_test(mut q, one, ca, 2, .RowListIn(false, 1))
+    let row_cmp = push_row_test(mut q, one, ca, 2, .RowListCmp(CMP_EQ))
+    let sub_mem = push_subquery(mut q, "SELECT 1", .None, .Membership(fn_call, false), [], false)
+    let sum94 = one
+    for _ in 0..93 { sum94 = push_node(mut q, .Bin(ExprBin { op: OP_ADD, lhs: sum94, rhs: one })) }
+    let deep_mem = push_subquery(mut q, "SELECT 1", .None, .Membership(sum94, false), [], false)
+    q.exprs[deep_mem.raw].kind = .Lit(.Int(0))
+    // Literal EP_HasFunc expectations plus deep-to-shallow AtLeast -> Exact parity.
+    for node in [one, bitnot, alias_fn, coll_fn, row_in, deep_mem] { assert !expr_has_ep_func(q, node, 0) }
+    for node in [fn_call, agg_n, arrow_n, row_cmp, sub_mem] { assert expr_has_ep_func(q, node, 0) }
+    assert !expr_has_ep_func(q, deep_mem, 1)
+    assert expr_has_ep_func(q, deep_mem, 2)
+    let epm = std.BTreeMap.new<EvalKey, EpMemo>()
+    for d in [MAX_EXPR_DEPTH, MAX_EXPR_DEPTH - 1, MAX_EXPR_DEPTH - 2, 2u32, 1u32, 0u32] {
+        for node in [one, fn_call, bitnot, alias_fn, coll_fn, agg_n, arrow_n, row_in, row_cmp, sub_mem, deep_mem] {
+            assert ep_has_func_in(q, node, d, .On, mut epm) == expr_has_ep_func(q, node, d)
+        }
+    }
+    let deep_not = push_node(mut q, .Not(push_node(mut q, .And(zero, deep_mem))))
+    assert expr_eval_class(q, deep_not, false, false, 0) is .Pure
+    // Alias memo respects MAX_EXPR_DEPTH headroom without evicting the exact entry.
+    let al_deep = push_node(mut q, .Alias(sum94))
+    let am = eval_memo_new()
+    assert expr_eval_class_in(q, al_deep, false, false, 1, mut am) is .Pure
+    assert expr_eval_class_in(q, al_deep, false, false, 2, mut am) is .HasSub
+    assert am.alias.get_cloned(.Expr(sum94.raw)) == .Some(AliasMemo { cls: .Pure, rel_depth: 93 })
+    assert am.alias_cap.get_cloned(EvalCapKey { key: .Expr(sum94.raw), depth: 3 }) == .Some(.HasSub)
+    assert expr_eval_class_in(q, al_deep, false, false, 1, mut am) is .Pure
+    assert expr_eval_class(q, push_node(mut q, .And(alias_fn, zero)), false, false, 0) is .LitZero
+    assert expr_eval_class(q, push_node(mut q, .And(row_in, zero)), false, false, 0) is .LitZero
+    assert expr_eval_class(q, push_node(mut q, .And(fn_call, zero)), false, false, 0) is .ConstFalse
+    // coll_drops_sub skips dead child and empty RowListIn walks while keeping invalid SetTest .HasSub.
+    let coll_sub = push_node(mut q, .Not(sub_mem))
+    q.exprs[coll_sub.raw].collate = .Some(.Binary)
+    assert expr_eval_class(q, coll_sub, false, true, 0) is .Pure
+    assert expr_eval_class(q, coll_sub, false, false, 0) is .HasSub
+    let row_in0 = push_row_test(mut q, one, ca, 2, .RowListIn(false, 0))
+    q.exprs[row_in0.raw].collate = .Some(.Binary)
+    let rm = eval_memo_new()
+    assert expr_eval_class_in(q, row_in0, false, true, 0, mut rm) is .Pure
+    assert rm.ep_calls == 0
+    assert expr_eval_class(q, row_in0, true, true, 0) is .LitZero
+    let bad_st = push_node(mut q, .SetTest(SetTest { probe: one, id: 999, kind: .RowListCmp(CMP_EQ) }))
+    q.exprs[bad_st.raw].collate = .Some(.Binary)
+    assert expr_eval_class(q, bad_st, false, true, 0) is .HasSub
+
+    // Nested NOT (... AND 0) and repeated .Alias DAGs (incl. COLLATE and empty IN ()).
+    let bq = empty_query()
+    let b1 = push_node(mut bq, .Lit(.Int(1)))
+    let b0 = push_node(mut bq, .Lit(.Int(0)))
+    bq.syntax_ints.push(b0.raw)
+    let af = bq.args.len().to_u32()
+    for _ in 0..8000 { bq.args.push(push_node(mut bq, .Lit(.Int(1)))) }
+    let big_in = push_node(mut bq, .InList(InList { operand: b1, first: af, count: 8000, negated: false }))
+    let cur = big_in
+    for _ in 0..45 { cur = push_node(mut bq, .Not(push_node(mut bq, .And(cur, b0)))) }
+    let s_big = push_subquery(mut bq, "SELECT 1", .None, .Membership(big_in, false), [], false)
+    let and1 = push_node(mut bq, .And(s_big, b1))
+    bq.exprs[and1.raw].collate = .Some(.Binary)
+    let al_c = push_node(mut bq, .Alias(push_node(mut bq, .And(and1, b0))))
+    let al_e = push_node(mut bq, .Alias(push_node(mut bq, .And(s_big, b0))))
+    let rfc = bq.args.len().to_u32()
+    for _ in 0..4000 { bq.args.push(al_c) }
+    for _ in 0..4000 { bq.args.push(al_e) }
+    let rep_c = push_node(mut bq, .InList(InList { operand: b1, first: rfc, count: 4000, negated: false }))
+    let rep_e = push_node(mut bq, .InList(InList { operand: b1, first: rfc + 4000, count: 4000, negated: false }))
+    let rep_e0 = push_node(mut bq, .InList(InList { operand: rep_e, first: 0, count: 0, negated: false }))
+    assert expr_eval_class(bq, cur, false, false, 0) is .Pure
+    assert expr_eval_class(bq, rep_c, false, false, 0) is .Pure
+    assert expr_eval_class(bq, rep_e, false, false, 0) is .Pure
+    assert expr_eval_class(bq, rep_e0, false, false, 0) is .LitZero
+
+    // Shallow-cloned BETWEEN and RowListBetween alias spines from mark_between_cond share subtrees/args.
+    let bet = push_node(mut bq, .Between(BetweenArg { operand: b1, lo: b0, hi: b1, negated: false }))
+    let bet_and = push_node(mut bq, .And(bet, big_in))
+    let rbf = bq.args.len().to_u32()
+    for _ in 0..1500 { bq.args.push(b1) }
+    let rbet = push_row_test(mut bq, b1, rbf, 500, .RowListBetween(false))
+    let rbet_and = push_node(mut bq, .And(rbet, b0))
+    let cf = bq.args.len().to_u32()
+    for _ in 0..4000 { bq.args.push(push_node(mut bq, .Alias(bet_and))); bq.args.push(b1) }
+    let rcf = bq.args.len().to_u32()
+    for _ in 0..1000 { bq.args.push(push_node(mut bq, .Alias(rbet_and))); bq.args.push(b1) }
+    let case_bet = push_node(mut bq, .Call(Call { func: .SearchedCase, first: cf, count: 8000 }))
+    let case_rbet = push_node(mut bq, .Call(Call { func: .SearchedCase, first: rcf, count: 2000 }))
+    mark_between_cond(mut bq)
+    let .Alias(t0) = bq.exprs[bq.args[cf].raw].kind else { fail Error.Corrupt }
+    let .Alias(t1) = bq.exprs[bq.args[cf + 2].raw].kind else { fail Error.Corrupt }
+    assert t0.raw != t1.raw
+    let cm = eval_memo_new()
+    assert expr_eval_class_in(bq, case_bet, false, false, 0, mut cm) is .Pure
+    assert cm.alias.get_cloned(.Expr(big_in.raw)) == .Some(AliasMemo { cls: .Pure, rel_depth: 1 })
+    assert cm.alias.get_cloned(.Expr(b1.raw)) is .None
+    assert expr_eval_class_in(bq, case_rbet, false, false, 0, mut cm) is .Pure
+    let rkey = EvalKey.RowArgs(b1.raw, rbf, 1500)
+    assert cm.alias.get_cloned(rkey) == .Some(AliasMemo { cls: .Pure, rel_depth: 1 })
+    assert cm.ep.get_cloned(rkey) == .Some(.Exact(1))
+    // Collated RowListBetween with coll_drops_sub must not poison an uncollated clone sharing args.
+    let cbf = bq.args.len().to_u32()
+    for id in [s_big, b1, b1, b1, b1, b1] { bq.args.push(id) }
+    let rb_c = push_row_test(mut bq, s_big, cbf, 2, .RowListBetween(false))
+    bq.exprs[rb_c.raw].collate = .Some(.Binary)
+    let rb_u = push_row_test(mut bq, s_big, cbf, 2, .RowListBetween(false))
+    let dm = eval_memo_new()
+    assert expr_eval_class_in(bq, push_node(mut bq, .Alias(rb_c)), false, true, 0, mut dm) is .Pure
+    assert expr_eval_class_in(bq, push_node(mut bq, .Alias(rb_u)), false, true, 0, mut dm) is .HasSub
+}
+
+test "nested subquery referencing outermost table in WHERE reports Unsupported" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sq_nested_outer", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, day INT, n INT);")?
+        let _ = db.exec("CREATE TABLE b(day INT);")?
+        let _ = db.exec("CREATE TABLE c(v INT);")?
+        let _ = db.exec("CREATE TABLE wa(k INT PRIMARY KEY, x INT) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE wb(y INT PRIMARY KEY) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO a VALUES (1,5,0),(2,1,0);")?
+        let _ = db.exec("INSERT INTO b VALUES (1),(2),(9);")?
+        let _ = db.exec("INSERT INTO c VALUES (1),(3);")?
+        let _ = db.exec("INSERT INTO wa VALUES (1,5),(2,1);")?
+        let _ = db.exec("INSERT INTO wb VALUES (1),(2);")?
+        let _ = db.exec("CREATE TABLE docs(id INT);")?
+        let _ = db.exec("INSERT INTO docs VALUES (1);")?
+        let _ = db.exec("CREATE INDEX ix_b ON b(day) WHERE day = 1;")?
+        let vw_ex = "EXISTS (SELECT 1 FROM b m WHERE m.day = t.day)"
+        let vw_ix = "1 = (SELECT 1 FROM b INDEXED BY ix_b WHERE day = 1)"
+        let _ = db.exec("CREATE VIEW vw AS SELECT 1 AS z FROM b t WHERE ${vw_ex} AND ${vw_ix};")?
+
+        // Persisted view with its own correlated subquery and partial index stays isolated.
+        let view_sub = "(SELECT 1 FROM wb WHERE 1 = (SELECT z FROM vw WHERE z = wa.k))"
+        assert tp_rows(mut db, "SELECT ${view_sub} FROM wa WHERE wa.k = 1") == "1"
+        assert tp_prep_err(mut db, "SELECT ${view_sub} FROM wa WHERE wa.k = 1") == "OK"
+
+        let head = "(SELECT count(*) FROM b t WHERE t.day <= "
+        let inner = "(SELECT min(m.day) FROM b m WHERE "
+        let sub_a = "${inner}m.day < a.day)"
+        let deep_a = "(SELECT min(c.v) FROM c WHERE c.v < a.day)"
+        let deep_at = "(SELECT min(c.v) FROM c WHERE c.v < a.day AND c.v < t.day)"
+        let whead = "(SELECT count(*) FROM wb t WHERE t.y <= "
+        let winner = "(SELECT min(m.y) FROM wb m WHERE m.y < wa.x))"
+        let eq = "(SELECT count(*) FROM b t WHERE t.day = a.day AND t.day <= "
+        let ex = "EXISTS (SELECT 1 FROM b t WHERE EXISTS (SELECT 1 FROM b m WHERE "
+        let wa_at = "${head}${inner}m.day < a.day AND m.day < t.day AND m.day < wa.x))"
+        let wa_rid = "${head}${inner}m.day < a.rowid AND m.day < wa.x))"
+        let wa_a = "${head}${inner}m.day < a.day AND m.day < wa.x))"
+        let c_rid = "${head}${inner}m.day < c.rowid AND m.day < wa.x))"
+        let sel_a = "SELECT id FROM a WHERE"
+        let hav = "SELECT id FROM a GROUP BY id HAVING 1 ="
+        let max_a = "SELECT max(a.day) AS z FROM b m"
+        let pidx = "SELECT 1 FROM b INDEXED BY ix_b WHERE day = 1 AND day < a.day"
+        let drv = "(SELECT day AS x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.day < a.day)) d"
+        let ovf = "1 = (SELECT abs(-9223372036854775808))"
+        let tvf_ex = "${sel_a} EXISTS (SELECT 1 FROM b t CROSS JOIN json_each"
+        let use_w = "WHERE 1 = (SELECT 1 WHERE (SELECT a.day + 0) = 1)"
+        let cte_u = "1 = (SELECT z FROM u)"
+        let cte_r = "SELECT (SELECT z FROM u) FROM b t"
+        let cte_x = "(SELECT a.day+0) + (SELECT (SELECT z FROM u) FROM a x)"
+        let cte_m = "SELECT ${cte_x} + (SELECT z FROM u) + max((SELECT z FROM u)) FROM b t"
+        let cte_d = "SELECT (SELECT (SELECT t.day) + (SELECT z FROM u)) + max((SELECT z FROM u))"
+        let dm = "WITH c0 AS (SELECT 1 AS z)"
+        let tdm = "WITH c0 AS (SELECT 1 AS z)"
+        let jdm = "WITH c0 AS (SELECT 1 AS z)"
+        for k in 0..3 {
+            let qk = "(SELECT z FROM c${k})"
+            let s4 = "${qk}+${qk}+${qk}+${qk}"
+            let jk = "(SELECT (SELECT 1) FROM json_each(${qk}))"
+            dm = "${dm}, c${k + 1} AS (SELECT max(b.day+${s4}) AS z FROM b)"
+            tdm = "${tdm}, c${k + 1} AS (SELECT 1 AS z FROM json_each(${s4}))"
+            jdm = "${jdm}, c${k + 1} AS (SELECT ${jk}+${jk}+${jk}+${jk} AS z)"
+        }
+        let e63 = "(SELECT 1)"
+        for _ in 1..63 { e63.push("+(SELECT 1)") }
+        let dm_w = "SELECT 1 WHERE 1 = (SELECT a.day+0) AND 0 < (SELECT z FROM c3)"
+        let u63_w = "SELECT 1 FROM b WHERE 1 = (SELECT a.day+0) AND 0 < (SELECT z FROM u)"
+        let agg_c = "SELECT max(m.day) COLLATE BINARY"
+        let agg_w = "FROM b m WHERE m.day < a.day"
+        let unsupported: [str] = [
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.day))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.rowid))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day > n))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.day AND m.day < t.day))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day = t.day AND m.day < a.day))",
+            "SELECT id FROM a WHERE ${ex}m.day = t.day AND m.day < a.day))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day <= ${deep_a}))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day <= ${deep_at}))",
+            "SELECT id FROM a WHERE 1 = (SELECT a.n FROM b t WHERE t.day <= ${sub_a})",
+            "SELECT id FROM a WHERE 1 = (SELECT n FROM b t WHERE t.day <= ${sub_a})",
+            "SELECT id FROM a GROUP BY id HAVING 1 = ${head}(SELECT max(a.day) FROM b m))",
+            "SELECT id FROM a WHERE id IN (SELECT t.day FROM b t WHERE t.day <= ${sub_a})",
+            "SELECT id FROM a WHERE (1, 1) = (SELECT 1, count(*) FROM b t WHERE t.day <= ${sub_a})",
+            "SELECT id FROM a ORDER BY ${head}${inner}m.day < a.day))",
+            "SELECT a.id FROM a JOIN c ON 1 = ${head}${inner}m.day < a.day))",
+            "SELECT k FROM wa WHERE 1 = ${whead}${winner}",
+            "SELECT id FROM a WHERE 1 = (SELECT z FROM (SELECT a.id AS z))",
+            "SELECT id FROM a WHERE 1 = ${eq}${inner}m.day < a.day))",
+            "SELECT id FROM a GROUP BY id HAVING 1 = ${head}${inner}m.day < a.day))",
+            "SELECT (SELECT id FROM a WHERE 1 = ${wa_a}) FROM wa",
+            "SELECT (SELECT id FROM a WHERE 1 = ${wa_at}) FROM wa",
+            "SELECT (SELECT id FROM a WHERE 1 = ${wa_rid}) FROM wa",
+            "SELECT (SELECT v FROM c WHERE 1 = ${c_rid}) FROM wa",
+            "${sel_a} 1 = (SELECT 1 FROM b t WHERE 1 = (${pidx}))",
+            "${hav} (SELECT z FROM (${max_a}))",
+            "${hav} (SELECT max(a.day) FROM b m UNION SELECT 0)",
+            "${hav} (WITH u AS (${max_a}) SELECT z FROM u)",
+            "${hav} ${head}(SELECT 1 FROM b m ORDER BY max(a.day)))",
+            "${hav} (SELECT 1 FROM b m ORDER BY max((SELECT a.day + 0)))",
+            "SELECT k FROM wa INDEXED BY sqlite_autoindex_wa_1 WHERE 1 = ${whead}${winner}",
+            "SELECT d.x FROM ${drv} WHERE 1 = ${head}${inner}m.day < d.x))",
+            "${sel_a} (1, (SELECT 1 FROM b t WHERE ${ovf} AND t.day <= ${sub_a})) = (2, 0)",
+            "${tvf_ex}((SELECT t.day + a.day)) j)",
+            "SELECT a.id FROM a JOIN b USING(day, day) ${use_w}",
+            "${sel_a} 1 = (WITH u AS (SELECT day AS z) SELECT 1 WHERE 1 = (${cte_r}) AND ${cte_u})",
+            "${sel_a} 0 < (WITH u AS (SELECT t.day+n AS z) ${cte_m} HAVING 1)",
+            "${sel_a} 0 < (WITH u AS (SELECT t.day+n AS z) ${cte_d} FROM b t HAVING 1)",
+            "${sel_a} 1 = (${dm} ${dm_w})",
+            "${sel_a} 1 = (${tdm} ${dm_w})",
+            "${sel_a} 1 = (${jdm} ${dm_w})",
+            "${sel_a} 1 = (WITH u AS (SELECT ${e63} AS z) ${u63_w})",
+            "${sel_a} 1 = (SELECT 1 WHERE 2 IN (${agg_c} ${agg_w}))",
+            "${sel_a} 1 = (SELECT 1 WHERE (2, 1) IN (${agg_c}, 1 ${agg_w}))",
+            "${sel_a} 1 = (SELECT 1 WHERE (SELECT 2, 1) IN (${agg_c}, 1 ${agg_w}))",
+        ]
+        for sql in unsupported {
+            assert "$sql => ${tp_rows(mut db, sql)}" == "$sql => ERR:Unsupported"
+            assert "prep $sql => ${tp_prep_err(mut db, sql)}" == "prep $sql => ERR:Unsupported"
+        }
+
+        // Genuine missing tables, columns, indexes, and self/later TVF refs remain NotFound.
+        let outer_wa = "${head}${inner}m.day < wa.x) AND t.bogus = 1)"
+        let bad_ix = "SELECT 1 FROM b INDEXED BY no_such_ix WHERE day = 1 AND day < a.day"
+        let alias_ix = "SELECT (SELECT a.day + 1) AS zz FROM a INDEXED BY no_such_ix"
+        let alias_use = "SELECT (SELECT a.day + 1) AS zz FROM a JOIN b USING(id)"
+        let cte_ix = "WITH v(day) AS (SELECT 1) SELECT day FROM v INDEXED BY no_such_ix"
+        let tvf_in = "AND (x.key IN (SELECT 1)) IS NULL THEN '[1]' ELSE '[]' END) AS x"
+        let tvf_d = "${sel_a} 1 = (SELECT 1 FROM docs AS d, json_each(CASE WHEN"
+        let cte_a = "1 = (SELECT a.day + 0)"
+        let cte_t = "1 = (SELECT 1 FROM b t WHERE ${cte_u})"
+        let cte_nf = "SELECT 1 WHERE ${cte_a} AND ${cte_t} AND ${cte_u}"
+        let cte_tvf = "SELECT (SELECT z FROM u) FROM b t CROSS JOIN json_each((SELECT z FROM u)) j"
+        let not_found: [str] = [
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.bogus))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < no_such.day))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.day AND m.bogus = 1))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < a.day) AND t.bogus = 1)",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day = t.day AND m.bogus = 1))",
+            "SELECT id FROM a WHERE 1 = ${head}${inner}m.day < t.day AND m.day < no_such.day))",
+            "SELECT id FROM no_such WHERE 1 = ${head}${inner}m.day < no_such.day))",
+            "SELECT (SELECT id FROM a WHERE 1 = ${outer_wa}) FROM wa",
+            "${sel_a} 1 = (SELECT 1 FROM b t WHERE ${vw_ex} AND ${vw_ix} AND t.bogus = 1)",
+            "${sel_a} 1 = (SELECT 1 FROM b t WHERE 1 = (${bad_ix}))",
+            "SELECT id FROM a INDEXED BY no_such_ix WHERE 1 = ${head}${sub_a})",
+            "SELECT k FROM wa INDEXED BY no_such_ix WHERE 1 = ${whead}${winner}",
+            "${alias_ix} WHERE EXISTS (SELECT 1 FROM b zz)",
+            "${alias_use} WHERE EXISTS (SELECT 1 FROM b zz)",
+            "${cte_ix} WHERE 1 = (SELECT 1 WHERE (SELECT v.day + 0) = 1)",
+            "SELECT z FROM vw INDEXED BY no_such_ix WHERE 1 = (SELECT 1 WHERE (SELECT vw.z) = 1)",
+            "SELECT a.id FROM a JOIN b USING(id) ${use_w}",
+            "SELECT a.id FROM b JOIN a USING(id) ${use_w}",
+            "${hav} ${head}(SELECT max(a.day) FROM b m) AND t.bogus = 1)",
+            "${hav} ${head}(SELECT max(a.day) FROM no_such))",
+            "${tvf_d} d.id = 1 ${tvf_in})",
+            "${tvf_d} d.id = (SELECT a.id) ${tvf_in})",
+            "${tvf_ex}((SELECT j.key + a.day)) j)",
+            "${tvf_ex}((SELECT c.v + a.day)) j CROSS JOIN c)",
+            "${sel_a} 1 = (WITH u AS (SELECT t.day AS z) ${cte_nf})",
+            "WITH u AS (SELECT t.day AS z) ${sel_a} 1 = (${cte_nf})",
+            "${sel_a} 1 = (WITH u AS (SELECT j.key AS z) ${cte_tvf} WHERE ${cte_a})",
+            "${sel_a} 1 = (SELECT 1 FROM b t WHERE t.bogus IN (${agg_c} ${agg_w}))",
+            "${sel_a} 1 = (SELECT 1 WHERE 2 IN (${agg_c} ${agg_w} AND m.bogus = 1))",
+            "${sel_a} 1 = (SELECT 1 FROM b t WHERE 2 IN (${agg_c} ${agg_w}) AND t.bogus = 1)",
+        ]
+        for sql in not_found {
+            assert "$sql => ${tp_rows(mut db, sql)}" == "$sql => ERR:NotFound"
+            assert "prep $sql => ${tp_prep_err(mut db, sql)}" == "prep $sql => ERR:NotFound"
+        }
+    }
+}
+
+test "prepare_nested_lexical enforces 128-statement cap before probing subqueries" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sq_lexical_cap", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INT);")?
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let pad = ", (SELECT 1)".repeat(128)
+        let q = parse_select("SELECT (SELECT a.bogus)${pad} FROM a")?
+        assert q.subqueries.len() == 129
+        let env = Scope {
+            tables: [], retained: 0, statements: 0, params: [],
+            hash_key: db.session.hash_key, describe_only: true, lexical_probe: .Active,
+        }
+        let res = try prepare_nested_lexical(mut db.session.pager, mut q, cat.schema, mut env, 1)
+        assert res is .Err(.ResourceLimit)
     }
 }

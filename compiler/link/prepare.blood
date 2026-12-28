@@ -25,7 +25,7 @@ pub fn quote_def_ref(h: blood.Hash) -> Option<DefRef> {
 }
 
 @derive(Eq, bind.Pack, Copy)
-pub enum UnitStepBudget { None, Limit { max_steps: u64 }, Excluded }
+pub enum UnitStepBudget { None, Limit { max_steps: u64 }, Excluded, UncountedBody }
 
 @derive(Eq, bind.Pack, Copy)
 pub enum IndirectCallUse { None, CallsClosures }
@@ -42,7 +42,8 @@ pub struct UnitRtBinding { name: str, id: UnitId }
 @derive(bind.Pack)
 pub struct CalleeAbi {
     id: UnitId, params: Vec<compiler.BirFnParam>, return_type: u32,
-    caller_site: bool, types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
+    caller_site: bool, pub fork_role: compiler.ForkRole,
+    types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
     /// `compiler.body_nocapture` of the callee's own body: it lets no pointer it was handed outlive
     /// the call, so a `ByPlace` borrow ends with it and the caller may hold the slot's storage.
     /// False where the body was not at hand, which captures every borrow.
@@ -84,6 +85,13 @@ pub struct UnitEdges {
     indirect_calls: IndirectCallUse, make_fn_targets: Vec<UnitId>,
 }
 
+/// Marks `edges` as `UncountedBody` when its budget is still `None`, preserving
+/// `Excluded > Limit > UncountedBody > None`. Shared by query staging and emit scan.
+@inline
+pub fn UnitEdges.mark_uncounted_body(mut edges: UnitEdges) {
+    if edges.step_budget is .None { edges.step_budget = .UncountedBody }
+}
+
 @derive(bind.Pack)
 pub struct UnitConstSlice {
     id: UnitId, ty: u32, types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
@@ -98,6 +106,9 @@ pub struct DirectEmitEnv {
     nominal_by_id: Map<LayoutId, NominalLayout> = Map.new(), const_by_id: Map<UnitId, UnitConstSlice> = Map.new(),
     rt_by_name: Map<str, UnitId> = Map.new(), rt_index: Map<str, u64> = Map.new(),
     rt_type_deps: Vec<Vec<u64>> = [], label_by_id: Map<UnitId, str> = Map.new(),
+    /// Shared blame-symbol hashes ([[compiler.symbol_blame_hash]]) where they differ from a unit's
+    /// own link hash; absent units keep their own `SymbolHash`.
+    pub blame_by_id: Map<UnitId, compiler.SymbolHash> = Map.new(),
     nominal_label_by_id: Map<LayoutId, str> = Map.new(),
     /// Optional closed structural hashes derived from `nominal_by_id` once it is finalized
     /// ([[direct_env_build_nominal_hashes]]). Missing entries fall back per unit.
@@ -185,7 +196,15 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
                     }
                 }
                 compiler.BirOp.CallFn => { indirect_calls = IndirectCallUse.CallsClosures }
-                compiler.BirOp.MakeFn { code } | compiler.BirOp.MakeStackFn { code } => if bit128_insert(mut mlo, mut mhi, code) { push_unique_unit(mut make_fns, ref_unit_id(refs, code)?) }
+                compiler.BirOp.MakeFn { code } | compiler.BirOp.MakeStackFn { code }
+                | .Fork { step: .Open { cleanup: .Some(code), .. } } =>
+                    if bit128_insert(mut mlo, mut mhi, code) {
+                        push_unique_unit(mut make_fns, ref_unit_id(refs, code)?)
+                    }
+                .Fork { step: .Publish { cleanup: .Some(code), .. } } =>
+                    if bit128_insert(mut clo, mut chi, code) {
+                        push_unique_unit(mut callees, ref_unit_id(refs, code)?)
+                    }
                 _ => ()
             }
         }
@@ -193,27 +212,40 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
     UnitEdges { id, step_budget, callees, indirect_calls, make_fn_targets: make_fns }
 }
 
-pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
+/// Returns `(counted, visited)` for every `@budget(max_steps)` cone in `edges`. `Excluded` units
+/// stop traversal; `UncountedBody` units stay out of `counted` while entering `visited` so their
+/// direct callees and indirect `CallFn -> MakeFn` targets remain counted.
+pub fn step_cone_with_reach(edges: Map<UnitId, UnitEdges>) -> (Set<UnitId>, Set<UnitId>) {
     let vals = edges.values_view()
     let todo: Vec<UnitId> = []
     for i in 0..vals.len {
-        if vals[i].step_budget is UnitStepBudget.Limit { todo.push(vals[i].id) }
+        if vals[i].step_budget is .Limit { todo.push(vals[i].id) }
     }
-    if todo.len() == 0 { return Set.new<UnitId>() }
-    let seen = Set.with_capacity<UnitId>(todo.len() * 2); let indirect_expanded = false
+    if todo.len() == 0 { return (Set.new<UnitId>(), Set.new<UnitId>()) }
+    let visited = Set.with_capacity<UnitId>(todo.len() * 2)
+    let counted = Set.with_capacity<UnitId>(todo.len() * 2)
+    let indirect_expanded = false
     loop {
         let cur = todo.pop() ?? break
-        if edges.get_view(cur) is Option.Some(e) && e.step_budget is UnitStepBudget.Excluded { continue }
-        if seen.insert(cur) && edges.get_view(cur) is Option.Some(e) {
+        if edges.get_view(cur) is .Some(e) && e.step_budget is .Excluded { continue }
+        if !visited.insert(cur) { continue }
+        if edges.get_view(cur) is .Some(e) {
+            if !(e.step_budget is .UncountedBody) { let _ = counted.insert(cur) }
             for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is IndirectCallUse.CallsClosures {
+            if !indirect_expanded && e.indirect_calls is .CallsClosures {
                 indirect_expanded = true
                 for i in 0..vals.len { for t in vals[i].make_fn_targets { todo.push(t) } }
             }
+        } else {
+            let _ = counted.insert(cur)
         }
         continue
     }
-    seen
+    (counted, visited)
+}
+
+pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
+    step_cone_with_reach(edges).0
 }
 
 priv const CONE_FRAME_TAG_MASK: u8 =
@@ -418,7 +450,8 @@ pub fn unit_local_cones(
                 | compiler.BirOp.RtStateGet { .. } | compiler.BirOp.RtStateSet { .. }
                 | compiler.BirOp.CallFn { .. } | compiler.BirOp.CCall { .. }
                 | compiler.BirOp.HostIo { .. } | compiler.BirOp.MakeFn { .. }
-                | compiler.BirOp.MakeStackFn { .. } => { arena = true; frame = true }
+                | compiler.BirOp.MakeStackFn { .. }
+                | compiler.BirOp.Fork { .. } => { arena = true; frame = true }
                 .DropSlot { slot } => {
                     if !frame && !cone_drop_slot_is_plain(f, inst, slot) { frame = true }
                 }
@@ -585,7 +618,10 @@ pub fn callee_abi_from_sig(id: UnitId, row: u64, env: blood.Sigs) -> CalleeAbi f
         let rdef = cx_intern_layout(mut cx, layout_id_content(result_hash(env.defs[row]))); cx_intern_compact(mut cx, compiler.BirTypeNode.Enum { def: rdef })
     }
     let abi_params: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: cx_sig_type(sig.types, p.ty, row, env, mut cx)?, convention: blood.binder_convention(p.binder) } for p in params]
-    CalleeAbi { id, params: abi_params, return_type, caller_site: has_requires, types: cx.types, defs: cx.layout_defs }
+    CalleeAbi {
+        id, params: abi_params, return_type, caller_site: has_requires, fork_role: .Unknown,
+        types: cx.types, defs: cx.layout_defs,
+    }
 }
 
 /// The row a failure's error lays out as: a refined alias (`type E = Err`) is stored as its
@@ -635,8 +671,16 @@ pub fn callee_abi_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
     let memo: Vec<DbTyMemo> = []
     let return_type = db_ty_with(mut b, empty, types, drefs, f.return_type, TyWalk.Compact, 0u32, false, mut memo)?
     let params: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: db_ty_with(mut b, empty, types, drefs, p.ty, TyWalk.Compact, 0u32, false, mut memo)?, convention: p.convention } for p in f.params]
+    let fork_role = if f.fork_role.payload_ty() is .Some(p) {
+        let pt = db_ty_with(mut b, empty, types, drefs, p, .Compact, 0u32, false, mut memo)?
+        f.fork_role.with_payload(pt)
+    } else { f.fork_role }
     let effect = compiler.body_effect_summary(f, types)
-    CalleeAbi { id, params, return_type, caller_site: compiler.checks_requires(f), types: b.layout.types, defs: db_compact_layouts(b)?, cold: f.cold, memory: effect.memory, willreturn: effect.willreturn }
+    CalleeAbi {
+        id, params, return_type, caller_site: compiler.checks_requires(f), fork_role,
+        types: b.layout.types, defs: db_compact_layouts(b)?, cold: f.cold,
+        memory: effect.memory, willreturn: effect.willreturn,
+    }
 }
 
 /// The name each error tag of a fallible definition carries, in tag order; names never enter the ABI or a key.
@@ -645,6 +689,72 @@ pub fn failure_error_names(row: u64, env: blood.Sigs) -> Vec<str> fails { blood.
     let sig = env.sig_view(row)
     let blood.SigNode.Fn { fails, .. } = sig.node else { return [] }
     [if at < env.names.len() { env.names[at].clone() } else { "" } for at in failure_err_rows(row, fails, env)?]
+}
+
+priv fn layout_ref_name(
+    refs: Vec<Option<blood.Hash>>,
+    lh: LayoutId,
+    sigs: blood.Sigs,
+    def_rows: Map<blood.Hash, u32>,
+) -> str {
+    for r in refs {
+        if r is .Some(h) && layout_id_content(h) == lh {
+            let .Some(row) = def_rows.lookup(h) else { return "" }
+            let at = row.to_u64()
+            return if at < sigs.names.len() { sigs.names[at].clone() } else { "" }
+        }
+    }
+    ""
+}
+
+/// The name each error tag of a test or fallible `main` carries, in tag order: the signature row's
+/// spelling when the unit has one, else the result enum's error type (a `test` signature carries
+/// no `fails` rows). `""` marks an unnamed tag, which callers render as `"unknown"`.
+pub fn resolve_error_names(
+    sig_row: Option<u64>,
+    refs: Vec<Option<blood.Hash>>,
+    fs: Option<FailureSet>,
+    sigs: blood.Sigs,
+    def_rows: Map<blood.Hash, u32>,
+) -> Vec<str> fails { blood.Unsupported } {
+    let spelled: Vec<str> = match sig_row {
+        .Some(row) => failure_error_names(row, sigs)?
+        .None => []
+    }
+    let named: Vec<str> = []
+    if fs is .Some(value) {
+        for ty in value.error_types {
+            let layout: Option<LayoutId> = if ty.to_u64() < value.types.len() {
+                match value.types[ty.to_u64()] {
+                    .Enum { def } | .Struct { def } =>
+                        if def.to_u64() < value.defs.len() {
+                            .Some(value.defs[def.to_u64()])
+                        } else {
+                            .None
+                        }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            named.push(match layout {
+                .Some(lh) => layout_ref_name(refs, lh, sigs, def_rows)
+                .None => ""
+            })
+        }
+    }
+    let count = if named.len() > spelled.len() { named.len() } else { spelled.len() }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i < spelled.len() && spelled[i].len() != 0 {
+            out.push(spelled[i].clone())
+        } else if i < named.len() {
+            out.push(named[i].clone())
+        } else {
+            out.push("")
+        }
+    }
+    out
 }
 
 pub fn failure_set_of(f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>) -> Option<FailureSet> fails { compiler.BodyGap } {

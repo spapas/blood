@@ -24,6 +24,140 @@ priv fn isolate_linker_extra_env(extra: [str]) -> Vec<(str, Option<str>)> needs 
     saved
 }
 
+/// Verify that when `k2_verdict_context_with` returns `None` (e.g. unpinned ELF linker on direct
+/// x64), `k2_verdicts_for` still opens a `context: None` store where pure VM tests with empty
+/// native link inputs record, hit, and revoke cleanly while native, non-pure, cutover, and
+/// non-empty-FFI verdicts fail closed with no native proof capture or spurious skip notes.
+priv fn assert_pure_vm_only_verdicts(
+    base_dir: str,
+    id: blood.emit.BinaryIdentity,
+    lib_hash: blood.Hash,
+    target: str,
+    policy: blood.runner.TestPolicy,
+) needs { std.os.Libc, std.sys.Fs } fails { blood.emit.EmitFault, std.sys.IoError } {
+    let req = TestRequest {}
+    let h = kp_host()?
+    h.verdicts = k2_verdicts_for(kv_inv(base_dir, req, false), req, id, lib_hash, target, policy, true)
+    assert h.verdicts is .On(s) && s.access is .ReadWrite && s.context is .None
+    let sys = blood.drive_core.system_disk()
+    assert !k2_verdicts_can_capture_native(sys, h)
+    assert native_proof_mode_for_host(h) is .ReadOnly
+
+    let mem = blood.drive_core.mem_files()
+    let nm = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+    let pid = blood_core.DefId { hi: 9, lo: 1 }
+    let pure_vm = kv_selected(pid, "app.p", target, .Pure, .Vm)
+    let p1 = k2_verdict_probe(mut mem, mut h, mut nm, pid, pure_vm, "src/p_tests.blood")
+    assert p1.pure_vm && p1.key is .Some(_) && p1.native_key is .None && p1.hit is .None
+    let pass_vm = K2Choice {
+        name: "app.p", id: "9:1", depth: 0, reason: .Direct,
+        tier: .Some(.Pure), engine: .Some(.Vm), cases: 1, recallable: true,
+        observation: .Some(blood.runner.TestObservation { engine: .Vm, stop: .Complete, ran: 1 }),
+    }
+    verdict_finish_choice(mut h, p1, mut pass_vm)
+    assert pass_vm.recallable && k2_choice_is_recallable(pass_vm)
+
+    // Fresh read-only store hits the recorded pure-VM verdict.
+    let h_ro = kp_host()?
+    h_ro.frozen = true
+    h_ro.verdicts = k2_verdicts_for(kv_inv(base_dir, req, true), req, id, lib_hash, target, policy, true)
+    assert h_ro.verdicts is .On(sr) && sr.access is .ReadOnly && sr.context is .None
+    let nm_ro = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+    let p2 = k2_verdict_probe(mut mem, mut h_ro, mut nm_ro, pid, pure_vm, "src/p_tests.blood")
+    assert p2.hit is .Some(obs) && obs.engine is .Vm && obs.ran == 1
+
+    // A VM-to-native cutover pass is never stored without a native context (and drops any stale
+    // pure-VM sibling, e.g. under `WriteOnly`).
+    let cid = blood_core.DefId { hi: 9, lo: 2 }
+    let cut_vm = kv_selected(cid, "app.cut", target, .Pure, .Vm)
+    let pc0 = k2_verdict_probe(mut mem, mut h, mut nm, cid, cut_vm, "src/p_tests.blood")
+    let cut_prior = K2Choice {
+        name: "app.cut", id: "9:2", depth: 0, reason: .Direct,
+        tier: .Some(.Pure), engine: .Some(.Vm), cases: 1,
+        observation: .Some(blood.runner.TestObservation { engine: .Vm, stop: .Complete, ran: 1 }),
+    }
+    k2_verdict_settle(mut h, pc0, cut_prior)
+    let pc1 = k2_verdict_probe(mut mem, mut h, mut nm, cid, cut_vm, "src/p_tests.blood", .Skip)
+    let cut_pass = K2Choice {
+        name: "app.cut", id: "9:2", depth: 0, reason: .Direct,
+        tier: .Some(.Pure), engine: .Some(.Vm), cases: 1, recallable: true,
+        observation: .Some(blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1, cutover: .Some("step-budget") }),
+    }
+    verdict_finish_choice(mut h, pc1, mut cut_pass)
+    assert !cut_pass.recallable && !k2_choice_is_recallable(cut_pass)
+    let pc2 = k2_verdict_probe(mut mem, mut h, mut nm, cid, cut_vm, "src/p_tests.blood")
+    assert pc2.hit is .None
+    // Read-only stores also clear `recallable` on an unkeyed cutover without touching disk.
+    let cut_ro = K2Choice { recallable: true, ..cut_pass.clone() }
+    verdict_finish_choice(mut h_ro, pc2, mut cut_ro)
+    assert !cut_ro.recallable
+
+    // A failing pure-VM test removes its pure-VM row and queues a name-based revoke for any
+    // prior native-cutover sibling.
+    let pf = k2_verdict_probe(mut mem, mut h, mut nm, pid, pure_vm, "src/p_tests.blood", .Skip)
+    let fail_vm = K2Choice {
+        name: "app.p", id: "9:1", depth: 0, reason: .Direct,
+        tier: .Some(.Pure), engine: .Some(.Vm), cases: 1,
+        observation: .Some(blood.runner.TestObservation { engine: .Vm, stop: .Failed, ran: 1 }),
+    }
+    k2_verdict_settle(mut h, pf, fail_vm)
+    assert h.extra_revoke_choices.len() == 1 && h.extra_revoke_choices[0].1 == "app.p"
+    assert k2_verdict_probe(mut mem, mut h, mut nm, pid, pure_vm, "src/p_tests.blood").hit is .None
+
+    // Native, TargetPure, and Sandboxed tests fail closed.
+    let nid = blood_core.DefId { hi: 9, lo: 3 }
+    for (tier, eng) in [
+        (blood.query.TestTier.Pure, blood.runner.TestEngine.Native),
+        (blood.query.TestTier.TargetPure, blood.runner.TestEngine.Vm),
+        (blood.query.TestTier.Sandboxed, blood.runner.TestEngine.Vm),
+    ] {
+        let st = kv_selected(nid, "app.np", target, tier, eng)
+        let pn = k2_verdict_probe(mut mem, mut h, mut nm, nid, st, "src/p_tests.blood")
+        assert pn.key is .None && pn.hit is .None
+    }
+
+    // A pure VM test inside a package with non-empty native link inputs also fails closed without
+    // hashing declared files or recording a spurious per-package skip note.
+    let ffi_root = "$base_dir/ffi_pkg"
+    std.sys.Fs.make_dir_all("$ffi_root/src")?
+    std.sys.Fs.write("$ffi_root/package.blood", std.bytes.of_str("Package {\n  name: \"ffi_pkg\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"ext_fn\"]\n    common: Link { c_sources: [\"src/missing.c\"] }\n  } }\n}\n"))?
+    std.sys.Fs.write("$ffi_root/src/t_tests.blood", std.bytes.of_str("namespace ffi_pkg\n"))?
+    let h_ffi = kp_host()?
+    h_ffi.root = ffi_root
+    h_ffi.db = "$base_dir/db"
+    h_ffi.verdicts = k2_verdicts_for(kv_inv(base_dir, req, false), req, id, lib_hash, target, policy, true)
+    let nm_ffi = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+    let p_ffi = k2_verdict_probe(mut sys, mut h_ffi, mut nm_ffi, pid, pure_vm, "src/t_tests.blood")
+    assert p_ffi.key is .None && p_ffi.hit is .None
+    assert h_ffi.verdicts is .On(sf) && sf.native_skips.len() == 0
+    // Also check an existing C source so a missing-file skip cannot mask `native-memo` writes.
+    let ffi_ok = "$base_dir/ffi_ok"
+    std.sys.Fs.make_dir_all("$ffi_ok/src")?
+    std.sys.Fs.write("$ffi_ok/package.blood", std.bytes.of_str("Package {\n  name: \"ffi_ok\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"ext_fn\"]\n    common: Link { c_sources: [\"src/ok.c\"] }\n  } }\n}\n"))?
+    std.sys.Fs.write("$ffi_ok/src/ok.c", std.bytes.of_str("int ext_fn(void) { return 1; }\n"))?
+    std.sys.Fs.write("$ffi_ok/src/t_tests.blood", std.bytes.of_str("namespace ffi_ok\n"))?
+    assert provide { std.sys.Clock.Live } { kv_wait_settled("$ffi_ok/src/ok.c") }
+    let h_ok = kp_host()?
+    h_ok.root = ffi_ok.clone()
+    h_ok.db = "$base_dir/db"
+    h_ok.verdicts = k2_verdicts_for(kv_inv(base_dir, req, false), req, id, lib_hash, target, policy, true)
+    let nm_ok = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+    let p_ok = k2_verdict_probe(mut sys, mut h_ok, mut nm_ok, pid, pure_vm, "src/t_tests.blood")
+    assert p_ok.key is .None && p_ok.hit is .None
+    assert h_ok.verdicts is .On(so) && so.native_routes.len() == 0 && so.native_skips.len() == 0
+    assert !(std.sys.Fs.exists("$base_dir/db/$K2_VERDICT_LEAF/native-memo") ?? true)
+    // Positive control: the same settled fixture writes `native-memo` with a native context.
+    let pos_db = "$base_dir/db_pos"
+    let pos_dir = "$pos_db/$K2_VERDICT_LEAF"
+    let h_pos = kp_host()?
+    h_pos.root = ffi_ok
+    h_pos.db = pos_db
+    h_pos.verdicts = k2_verdicts_open(pos_dir.clone(), "", .ReadWrite, lib_hash, lib_hash)
+    let nm_pos = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+    let _ = k2_verdict_probe(mut sys, mut h_pos, mut nm_pos, pid, pure_vm, "src/t_tests.blood")
+    assert std.sys.Fs.exists("$pos_dir/native-memo") ?? false
+}
+
 test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and fail-closed gates" {
     if !std.os.linux() { return }
     provide { std.os.Libc, std.sys.SystemFs } {
@@ -47,8 +181,8 @@ test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and f
         // Fake Clang answering `-print-prog-name=<name>` from `COMPILER_PATH` first, then `bin`.
         let fake_clang = "$bin/clang"
         let fake_lld = "$bin/ld.lld"
-        let q_bin = mtb_sh_quote(bin)
-        let q_fake_lld = mtb_sh_quote(fake_lld)
+        let q_bin = std.os.shell_quote(bin)
+        let q_fake_lld = std.os.shell_quote(fake_lld)
         let clang_script = "#!/bin/sh\nname=ld.lld\nfor a in \"$$@\"; do\n  case \"$$a\" in -print-prog-name=*) name=\"$${a#-print-prog-name=}\" ;; esac\ndone\nif [ -n \"$${COMPILER_PATH:-}\" ] && [ -x \"$$COMPILER_PATH/$$name\" ]; then\n  printf '%s\\n' \"$$COMPILER_PATH/$$name\"\n  exit 0\nfi\nif [ -x $q_bin/\"$$name\" ]; then\n  printf '%s\\n' $q_bin/\"$$name\"\n  exit 0\nfi\nprintf '%s\\n' $q_fake_lld\n"
         write_exec_file(fake_clang, clang_script)?
         let lld_v1 = "#!/bin/sh\n# lld-v1\n"
@@ -117,8 +251,11 @@ test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and f
         // direct `x64` `musl` still fails closed because `x64_lld_choice_with` hardcodes
         // `LINUX_X64` (checked after clearing `COMPILER_PATH` below).
         assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .None
+        let obs_lld = observe_elf_linker(blood.drive_core.LINUX_X64, fake_clang, .ReadOnly) ?? fail NotFound {}
+        assert obs_lld.choice is .Lld
         blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
         assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .None
+        assert_pure_vm_only_verdicts("$dir/pure_lld", id, lib_hash, "x86_64-unknown-linux-gnu", policy)?
         bp_unsetenv("BLOOD_DEV_BACKEND")
 
         // Wrapper disagreeing with `COMPILER_PATH/ld.lld` or reporting an active default config
@@ -128,7 +265,7 @@ test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and f
         blood.drive_core.host_setenv("BLOOD_CC", disagree_cc)
         assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
         let cfg_cc = "$bin/cfg-clang"
-        let q_cp_lld = mtb_sh_quote(cp_lld)
+        let q_cp_lld = std.os.shell_quote(cp_lld)
         write_exec_file(cfg_cc, "#!/bin/sh\nprintf 'Configuration file: /etc/clang.cfg\\n' >&2\nprintf '%s\\n' $q_cp_lld\n")?
         blood.drive_core.host_setenv("BLOOD_CC", cfg_cc)
         assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
@@ -144,6 +281,12 @@ test "verdict context: ELF ld.lld bytes, COMPILER_PATH shadowing, symlink, and f
         blood.drive_core.host_setenv("COMPILER_PATH", cp)
         std.os.unlink(cp_lld)?
         assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) == .Some(h_cp_empty)
+        let obs_ver = observe_elf_linker(blood.drive_core.LINUX_X64, fake_clang, .ReadOnly) ?? fail NotFound {}
+        assert obs_ver.choice is .Versioned { ver: 23 }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .None
+        assert_pure_vm_only_verdicts("$dir/pure_ver", id, lib_hash, "x86_64-unknown-linux-gnu", policy)?
+        bp_unsetenv("BLOOD_DEV_BACKEND")
         bp_unsetenv("COMPILER_PATH")
         assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .Some
         blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
@@ -205,7 +348,7 @@ test "verdict cache: dropping or editing COMPILER_PATH/ld.lld invalidates k2-run
             assert std.sys.Fs.exists(memo_dir)?
         }
         // Keep the selected `ld.lld*` spelling (not `resolved`, which may be multicall `lld`).
-        let q_real_lld = mtb_sh_quote(base_ld.program)
+        let q_real_lld = std.os.shell_quote(base_ld.program)
 
         kf_seed_std(dir)?
         std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
@@ -401,8 +544,8 @@ test "verdict context: default ELF linker on LinkLld.Absent, fail-closed gates, 
         write_exec_file("$bin/ld.lld-18", "#!/bin/sh\nexit 0\n")?
         kf_make_symlink("ld.lld-18", "$bin/ld.lld")?
         let fake_clang = "$bin/clang-99"
-        let q_ld = mtb_sh_quote(ld_link)
-        let q_race = mtb_sh_quote("$bin/ld.lld-99")
+        let q_ld = std.os.shell_quote(ld_link)
+        let q_race = std.os.shell_quote("$bin/ld.lld-99")
         let script = "#!/bin/sh\nif [ \"$${VLT_ABSENT_CFG:-0}\" = 1 ]; then printf 'Configuration file: /etc/clang.cfg\\n' >&2; fi\nif [ \"$${VLT_ABSENT_RACE_LLD:-0}\" = 1 ]; then printf '#!/bin/sh\\nexit 0\\n' > $q_race && PATH=/usr/bin:/bin chmod +x $q_race; fi\nld=$q_ld\nif [ \"$${VLT_ABSENT_IGNORE_CP:-0}\" != 1 ] && [ -n \"$${COMPILER_PATH:-}\" ] && [ -x \"$$COMPILER_PATH/ld\" ]; then ld=\"$$COMPILER_PATH/ld\"; fi\nprintf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"/dev/null\"\\n' \"$$ld\" >&2\nexit 0\n"
         write_exec_file(fake_clang, script)?
 
@@ -462,8 +605,11 @@ test "verdict context: default ELF linker on LinkLld.Absent, fail-closed gates, 
         assert k2_verdict_context_with(id, lib_hash, target, policy, false, false) is .None
         bp_unsetenv("VLT_ABSENT_CFG")
         assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-musl", policy, false, false) is .None
+        let obs_abs = observe_elf_linker(blood.drive_core.LINUX_X64, fake_clang, .ReadOnly) ?? fail NotFound {}
+        assert obs_abs.choice is .Default
         blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
         assert k2_verdict_context_with(id, lib_hash, "x86_64-unknown-linux-gnu", policy, true, false) is .None
+        assert_pure_vm_only_verdicts("$dir/pure_absent", id, lib_hash, "x86_64-unknown-linux-gnu", policy)?
         bp_unsetenv("BLOOD_DEV_BACKEND")
 
         // `.Default` never uses direct-ld `mold`, so unused `mold` edits are ignored; a concurrent

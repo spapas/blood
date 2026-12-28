@@ -87,15 +87,16 @@ values below 14.4 or unreadable ones keep the default. Builds for iOS and other 
 
 ## Budgets
 
-`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or a `const` (`test` declarations do not take `@budget`).
+`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or `const` (not
+`test`).
 
-- **At compile time,** the defaults above apply without it. You can raise them to 500 million steps and
-  10 million allocations.
-- **At run time,** going over stops the program with `step_budget_exceeded`, `heap_budget_exceeded` or
-  `buffer_copy_budget_exceeded`. Only the paths that run are checked. Memory from
-  `provide { std.mem.Arena }` doesn't count.
+- **Compile time:** defaults above apply; caps are 500M steps and 10M allocations.
+- **Run time:** going over traps with `step_budget_exceeded`, `heap_budget_exceeded` or
+  `buffer_copy_budget_exceeded` on executed paths. `provide { std.mem.Arena }` memory is uncounted.
+  Native `max_steps` skips `std` runtime, sync and task internals (not callbacks); the VM counts
+  them.
 
-A budget can block inlining; put it on a small private test wrapper `fn` instead of the hot function.
+Budgets can block inlining; wrap a small private `fn` instead of the hot function.
 
 ## What a package may do
 
@@ -141,6 +142,7 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 ## The prebuilt standard library
 
-`blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
-of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` loads none (no `std` fallback); unset it to restore.
+`blood` ships a prebuilt `std-store`. With local `std/package.blood`, commands stage `std/`, except
+POSIX writable-store non-`std` `build`/`run` on a cold or backed private cursor matching `std/`.
+`BLOOD_STD_STORE=DIR` picks another copy; `0` stays local here and loads no `std` elsewhere (where
+unreadable `DIR` fails). Unset to restore.

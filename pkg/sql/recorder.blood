@@ -10,6 +10,7 @@ pub enum RecordedCall {
     ExecScript { sql: str },
     Returning { sql: str, params: Vec<Val> },
     Begin { mode: TxMode },
+    BeginWithForeignKeys { mode: ForeignKeysMode },
     Commit { tx_id: u64 },
     Rollback { tx_id: u64 },
     TxQuery { tx_id: u64, sql: str, params: Vec<Val> },
@@ -32,10 +33,13 @@ pub service RecorderCtrl {
     fn push_script_ok()
     /// Enqueue a `Error` for the next `exec_script`.
     fn push_script_err(err: Error)
-    /// Enqueue a specific transaction ID for the next `begin`.
+    /// Enqueue a specific transaction ID for the next `begin` or `begin_with_foreign_keys`.
     fn push_begin(tx_id: u64)
-    /// Enqueue a `Error` for the next `begin`.
+    /// Enqueue a `Error` for the next `begin` or `begin_with_foreign_keys`.
     fn push_begin_err(err: Error)
+    /// Enqueue the prior `ForeignKeysMode` returned by the next succeeding SQLite
+    /// `begin_with_foreign_keys` (defaults to `ForeignKeysMode.On` when empty).
+    fn push_foreign_keys_prior(prior: ForeignKeysMode)
     /// Enqueue a successful outcome for the next `commit`.
     fn push_commit_ok()
     /// Enqueue a `Error` for the next `commit`.
@@ -66,6 +70,8 @@ priv struct RecorderState {
     priv script_at: u64 = 0u64,
     priv begin_q: Vec<Result<u64, Error>> = [],
     priv begin_at: u64 = 0u64,
+    priv fk_prior_q: Vec<ForeignKeysMode> = [],
+    priv fk_prior_at: u64 = 0,
     priv commit_q: Vec<Result<(), Error>> = [],
     priv commit_at: u64 = 0u64,
     priv rollback_q: Vec<Result<(), Error>> = [],
@@ -79,49 +85,31 @@ priv fn new_recorder_state(dialect: Dialect) -> std.sync.Mutex<RecorderState> {
 priv fn rec_make_call(tx: TxScope, kind: BatchKind, s: str, params: [Val]) -> RecordedCall {
     match tx {
         TxScope.Auto => match kind {
-            BatchKind.Query => RecordedCall.Query { sql: s.clone(), params: rec_clone_vals(params) },
-            BatchKind.Exec => RecordedCall.Exec { sql: s.clone(), params: rec_clone_vals(params) },
-            BatchKind.Returning => RecordedCall.Returning { sql: s.clone(), params: rec_clone_vals(params) },
+            BatchKind.Query => RecordedCall.Query { sql: s.clone(), params: params.to_vec() },
+            BatchKind.Exec => RecordedCall.Exec { sql: s.clone(), params: params.to_vec() },
+            BatchKind.Returning => RecordedCall.Returning { sql: s.clone(), params: params.to_vec() },
         },
         TxScope.In(tx_id) => match kind {
-            BatchKind.Query => RecordedCall.TxQuery { tx_id, sql: s.clone(), params: rec_clone_vals(params) },
-            BatchKind.Exec => RecordedCall.TxExec { tx_id, sql: s.clone(), params: rec_clone_vals(params) },
-            BatchKind.Returning => RecordedCall.TxReturning { tx_id, sql: s.clone(), params: rec_clone_vals(params) },
+            BatchKind.Query => RecordedCall.TxQuery { tx_id, sql: s.clone(), params: params.to_vec() },
+            BatchKind.Exec => RecordedCall.TxExec { tx_id, sql: s.clone(), params: params.to_vec() },
+            BatchKind.Returning => RecordedCall.TxReturning { tx_id, sql: s.clone(), params: params.to_vec() },
         },
     }
 }
 
-priv fn rec_clone_vals(xs: [Val]) -> Vec<Val> {
-    let out: Vec<Val> = Vec.with_capacity<Val>(xs.len())
-    for i in 0u64..xs.len() {
-        out.push(xs[i].clone())
-    }
-    out
-}
-
-priv fn rec_pop_rows(mut st: RecorderState) -> Result<Rows, Error> {
-    if st.rows_at < st.rows_q.len() {
-        let idx = st.rows_at
-        st.rows_at = idx + 1u64
-        st.rows_q[idx].clone()
-    } else {
-        .Ok(Rows { columns: [], items: [] })
-    }
-}
-
-priv fn rec_pop<T: Copy>(q: Vec<Result<T, Error>>, mut at: u64, fallback: T) -> Result<T, Error> {
+priv fn rec_pop<T: std.Clone>(q: Vec<T>, mut at: u64) -> Option<T> {
     if at < q.len() {
         let idx = at
         at = idx + 1u64
-        q[idx].clone()
+        .Some(q[idx].clone())
     } else {
-        .Ok(fallback)
+        .None
     }
 }
 
 priv fn rec_pop_begin(mut st: RecorderState) -> Result<u64, Error> {
-    if st.begin_at < st.begin_q.len() {
-        rec_pop(st.begin_q, mut st.begin_at, 0u64)
+    if rec_pop(st.begin_q, mut st.begin_at) is .Some(resp) {
+        resp
     } else if st.next_tx == 0u64 {
         .Err(.Transaction)
     } else {
@@ -137,7 +125,10 @@ priv fn rec_pop_begin(mut st: RecorderState) -> Result<u64, Error> {
 /// queued FIFO responses. When a queue is empty, `Query`/`Returning` `run` calls
 /// return empty `Rows`, `Exec` `run` calls return `0`, `exec_script`/`commit`/`rollback` succeed,
 /// and `begin` yields monotonic transaction IDs starting at `1` (failing `Error.Transaction` if
-/// exhausted). `run_batch` records via its default `run` delegation (batch grouping and `stmt_id` are not
+/// exhausted). `begin_with_foreign_keys` records `BeginWithForeignKeys`, fails `Error.Usage` on
+/// non-SQLite dialects, and on `Dialect.Sqlite` draws its transaction ID from the `begin` queue
+/// and its returned `prior` mode from `push_foreign_keys_prior` (defaulting to `.On`).
+/// `run_batch` records via its default `run` delegation (batch grouping and `stmt_id` are not
 /// separately recorded). Each `provide { sql.Recorder(dialect) }` owns isolated state released on scope exit.
 pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
     let state: std.sync.Mutex<RecorderState> = new_recorder_state(dialect)
@@ -154,14 +145,14 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
             BatchKind.Exec => {
                 let changes = state.with({ (mut st: RecorderState) -> Result<i64, Error> =>
                     st.calls.push(rec_make_call(tx, kind, s, params))
-                    rec_pop(st.exec_q, mut st.exec_at, 0i64)
+                    rec_pop(st.exec_q, mut st.exec_at) ?? .Ok(0i64)
                 })?
                 BatchOut.Exec { changes }
             },
             BatchKind.Query | BatchKind.Returning => {
                 let rows = state.with({ (mut st: RecorderState) -> Result<Rows, Error> =>
                     st.calls.push(rec_make_call(tx, kind, s, params))
-                    rec_pop_rows(mut st)
+                    rec_pop(st.rows_q, mut st.rows_at) ?? .Ok(Rows { columns: [], items: [] })
                 })?
                 BatchOut.Rows { rows }
             },
@@ -171,7 +162,7 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
     fn exec_script(s: str) fails { Error } {
         let resp = state.with({ (mut st: RecorderState) -> Result<(), Error> =>
             st.calls.push(RecordedCall.ExecScript { sql: s.clone() })
-            rec_pop(st.script_q, mut st.script_at, ())
+            rec_pop(st.script_q, mut st.script_at) ?? .Ok(())
         })
         resp?
     }
@@ -184,10 +175,25 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
         resp?
     }
 
+    fn begin_with_foreign_keys(mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        let resp = state.with({ (mut st: RecorderState) -> Result<(u64, ForeignKeysMode), Error> =>
+            st.calls.push(.BeginWithForeignKeys { mode })
+            if !(st.dialect is .Sqlite) {
+                .Err(.Usage)
+            } else {
+                match rec_pop_begin(mut st) {
+                    .Ok(id) => .Ok((id, rec_pop(st.fk_prior_q, mut st.fk_prior_at) ?? .On)),
+                    .Err(e) => .Err(e),
+                }
+            }
+        })
+        resp?
+    }
+
     fn commit(tx_id: u64) fails { Error } {
         let resp = state.with({ (mut st: RecorderState) -> Result<(), Error> =>
             st.calls.push(RecordedCall.Commit { tx_id })
-            rec_pop(st.commit_q, mut st.commit_at, ())
+            rec_pop(st.commit_q, mut st.commit_at) ?? .Ok(())
         })
         resp?
     }
@@ -195,7 +201,7 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
     fn rollback(tx_id: u64) fails { Error } {
         let resp = state.with({ (mut st: RecorderState) -> Result<(), Error> =>
             st.calls.push(RecordedCall.Rollback { tx_id })
-            rec_pop(st.rollback_q, mut st.rollback_at, ())
+            rec_pop(st.rollback_q, mut st.rollback_at) ?? .Ok(())
         })
         resp?
     }
@@ -232,6 +238,10 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
         state.with({ (mut st: RecorderState) -> () => st.begin_q.push(.Err(err)) })
     }
 
+    fn push_foreign_keys_prior(prior: ForeignKeysMode) {
+        state.with({ (mut st: RecorderState) -> () => st.fk_prior_q.push(prior) })
+    }
+
     fn push_commit_ok() {
         state.with({ (mut st: RecorderState) -> () => st.commit_q.push(.Ok(())) })
     }
@@ -262,20 +272,7 @@ pub layer Recorder(dialect: Dialect): Db, RecorderCtrl {
 
     fn reset() {
         state.with(|mut st: RecorderState| -> () {
-            st.next_tx = 1u64
-            st.calls.clear()
-            st.rows_q.clear()
-            st.rows_at = 0u64
-            st.exec_q.clear()
-            st.exec_at = 0u64
-            st.script_q.clear()
-            st.script_at = 0u64
-            st.begin_q.clear()
-            st.begin_at = 0u64
-            st.commit_q.clear()
-            st.commit_at = 0u64
-            st.rollback_q.clear()
-            st.rollback_at = 0u64
+            st = RecorderState { dialect: st.dialect }
         })
     }
 }

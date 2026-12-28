@@ -80,12 +80,25 @@ are derived from musl's `fmaf.c` and `fmod.c`.
 
 ## FDLIBM — LicenseRef-FDLIBM
 
-The `erf` and `erfc` piecewise rational approximation coefficients in `std/math/special.blood`
-(and the `expm1` / `log2` / `log10` constants carried through `musl` in `std/math/exp.blood`)
-derive from Sun Microsystems' FDLIBM (`s_erf.c`, `s_expm1.c`).
+Portions of the following standard-library math files derive from Sun Microsystems' FDLIBM:
 
-- Licensed under `LicenseRef-FDLIBM` (Sun Microsystems permissive notice below)
+- `std/math/special.blood`: `erf` and `erfc` piecewise rational approximation coefficients
+  (`s_erf.c`).
+- `std/math/exp.blood`: `expm1` range-reduction and kernel constants (`s_expm1.c`), plus `log2` and
+  `log10` split constants carried through `musl`.
+- `std/math/trig.blood`: `kernel_tan64` degree-27 minimax polynomial coefficients, `pi/4`
+  reflection, and reciprocal split (`k_tan.c`), plus the `2/pi` reduction-table bits matching
+  `e_rem_pio2.c` in `two_over_pi_times32` and `TWO_OVER_PI64`.
+- `std/math/atan.blood`: 4-interval reduction, `(hi, lo)` anchor splits, and polynomial
+  coefficients shared by `atan` and `atan2` (`s_atan.c`), plus the `asin_rational64` rational
+  approximation coefficients shared by `asin` and `acos` (`e_asin.c`, `e_acos.c`).
+
+License and source:
+
+- Licensed under `LicenseRef-FDLIBM` (Sun Microsystems permissive notices below)
 - Source: <https://www.netlib.org/fdlibm/>
+
+1993 notice (SunPro):
 
 ```text
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
@@ -95,12 +108,35 @@ Permission to use, copy, modify, and distribute this software
 is freely granted, provided that this notice is preserved.
 ```
 
-## Brotli RFC 7932 static dictionary — MIT License
+1993 notice (SunSoft, carried by FDLIBM 5.3 `s_atan.c`, `e_asin.c`, `e_acos.c`, `e_rem_pio2.c`):
 
-The Brotli decoder in `pkg/brotli/brotli.blood` embeds the static dictionary defined by
-RFC 7932, © the Brotli Authors.
+```text
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 
-- Copyright (c) the Brotli Authors
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+```
+
+Notice carried by `k_tan.c` (2004 revision):
+
+```text
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+```
+
+## Brotli - MIT License
+
+The RFC 7932 static dictionary in `pkg/brotli/brotli/tables.blood` and the ten raw/compressed
+test-vector pairs in `pkg/brotli/google_testdata_tests.blood` are taken from `google/brotli`.
+The vectors are `10x10y`, `64x`, `cp1251-utf16le`, `cp852-utf8`, `empty`, `monkey`, `quickfox`,
+`ukkonooa`, `x`, and `xyzzy` under `tests/testdata/`, along with their `*.compressed` files.
+
+- Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/google/brotli>
 

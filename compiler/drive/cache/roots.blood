@@ -5,7 +5,9 @@
 /// - `objs`: `blood.emit.emit_host_obj_cache_dir()` (`<cache-root>/objs`, honoring
 ///   `BLOOD_OBJ_CACHE` and `"0"`/`"off"`/`"none"`). Manages `o<64hex>.o`,
 ///   `c<64hex>.{o,d,o.d,o.rcpt}`, and per-object PGO staleness notes `o<64hex>.pgo`, plus derived
-///   sub-roots `objs/object_receipt` (`<64hex>.k2r` / `.k2g`), `objs/thinlto` (`<16hex>` /
+///   sub-roots `objs/object_receipt` (`<64hex>.k2r` / `.k2g`; the shared prune grammar also
+///   recognizes `.glueset`, which is written only under workspace-local
+///   `k2-objects/object_receipt`), `objs/thinlto` (`<16hex>` /
 ///   `<16hex>-tlsdesc` guarded by sibling `.lock` files), and (`.Explicit`-only)
 ///   `objs/dev-provider` (`<64hex>` dirs guarded by sibling `.lock` and `.jobs.lock`),
 ///   `objs/dev-provider/objects` (`<64hex>.{o,o.digest}`), and `objs/dev-x64/provider`
@@ -30,6 +32,7 @@
 ///
 /// Explicit `blood cache prune` also accounts for and prunes the active project store's
 /// rebuildable caches (`$db/k2-objects`, `$db/k2-objects/object_receipt`,
+/// `$db/k2-objects/finished`,
 /// `$db/k2-objects/thinlto` (`<16hex>` / `<16hex>-tlsdesc` partitions guarded by sibling
 /// `.lock` files, matching `link_acquire_per_db_thinlto_lock`),
 /// `$db/k2-objects/dev-provider`, `$db/k2-objects/dev-provider/objects`,
@@ -41,8 +44,10 @@
 /// external workspace stores under `<cache-root>/v1/ws/<32hex>/f<N>` (see `ws_prune.blood`) under
 /// the lock order `<cache>/.prune.lock` -> `v1/locks/<key>.lock` -> `f<N>/.prune.lock` ->
 /// `objs/.gate.lock` -> `objs/.lease.lock` (see `objs_lease.blood`; `v1/ws` probes are
-/// non-blocking, skipping leased stores and keeping `v1/locks/<key>.lock`): Tier 1 reclaims
-/// proven-deleted worktrees (idle > 1 h, same non-zero `file_id.dev`) and superseded `f<N>`
+/// non-blocking, skipping leased stores and sweeping orphaned empty `v1/locks/<key>.lock` files on
+/// apply; explicit only when `v1/ws` is absent): Tier 1 reclaims proven-deleted worktrees (same
+/// non-zero `file_id.dev`; idle > 1 h under cap, or past `min(grace_ns, 1 h)` when over cap) and
+/// superseded `f<N>`
 /// (`N < CACHE_FORMAT`, idle > 7 d, or > 24 h when over cap); Tier 2 merges disposable child roots
 /// and whole-bucket dirs (`k2-reach`, `k2-tests`, `k2-lint-cache`, `k2-verdicts`, `k2-runs`,
 /// `ffi-symbols`, `run`) into the 85% LRU pass without deleting arbitrary files inside `k2-cache`;
@@ -74,8 +79,10 @@
 /// sanitized stderr warning by best-effort auto-prune outside `--json` and `blood lsp`).
 /// Only entries matching each root's exact generated filename grammar (including
 /// actively emitted per-object PGO staleness notes `o<64hex>.pgo` (`blood.emit.blob_path(..., BlobKind.Pgo, ...)`),
-/// `objs/object_receipt/<64hex>.k2r`/`.k2g`, `objs/thinlto/<16hex>` / `<16hex>-tlsdesc`,
-/// `k2-objects/object_receipt/<64hex>.k2r`/`.k2g`, and `k2-objects/thinlto/<16hex>` /
+/// `objs/object_receipt/<64hex>.k2r`/`.k2g` (and `.glueset` via the shared grammar, though
+/// `.glueset` is written only under workspace-local `k2-objects/object_receipt`),
+/// `objs/thinlto/<16hex>` / `<16hex>-tlsdesc`,
+/// `k2-objects/object_receipt/<64hex>.k2r`/`.k2g`/`.glueset`, and `k2-objects/thinlto/<16hex>` /
 /// `<16hex>-tlsdesc`) are ever considered or removed (plus orphaned
 /// `.prune-trash-<pid>-<tag>` directories retired by this pruner under `k2-std`, `pkgs`,
 /// `pkgs/git`, or `thinlto` on non-dry-run POSIX passes, and under `pkgs`, `pkgs/git`,
@@ -143,6 +150,9 @@ pub struct HostCacheEnv {
     tmp: str = ""
     obj_cache: str = ""
     pkg_cache: str = ""
+    // Populated once by `hc_ctx_ensure_resolved_env` from clean local absolute home vars.
+    priv resolved_home: str = ""
+    priv resolved_user_profile: str = ""
 }
 
 /// Which host cache roots a prune pass manages. `.Auto` covers default rebuildable roots
@@ -167,6 +177,7 @@ priv enum HostCacheEntryKind {
     DevX64Provider
     DevStreams
     Presentations
+    Finished
     K2Std
     RunCache
     BinId
@@ -190,6 +201,7 @@ priv struct HostCacheRoot {
     priv allow_obj_receipts: bool = false
     priv allow_thinlto: bool = false
     priv allow_presentations: bool = false
+    priv allow_finished: bool = false
     priv allow_dev_provider: bool = false
     priv allow_dev_provider_objs: bool = false
     priv allow_dev_x64_provider: bool = false
@@ -215,6 +227,7 @@ priv fn hc_copy_spec(root: HostCacheRoot) -> HostCacheRoot {
         allow_obj_receipts: root.allow_obj_receipts,
         allow_thinlto: root.allow_thinlto,
         allow_presentations: root.allow_presentations,
+        allow_finished: root.allow_finished,
         allow_dev_provider: root.allow_dev_provider,
         allow_dev_provider_objs: root.allow_dev_provider_objs,
         allow_dev_x64_provider: root.allow_dev_x64_provider,
@@ -257,8 +270,8 @@ pub struct HostCachePruneReport {
     /// (`skipped_busy` stays `false`), covering `v1/ws/<32hex>/f<N>` stores, a distinct external
     /// `--db` store, and (at most once per pass) the shared `objs/` object store when
     /// `objs/.lease.lock` is busy without the turnstile engaged. When the host lock (or an aliased
-    /// or sole external project lock with no `v1/ws` directory) cannot be taken, `skipped_busy` is
-    /// `true` and this stays `0`.
+    /// or sole external project lock with no `v1/ws` directory, and no `v1/locks` directory on
+    /// `.Explicit` apply) cannot be taken, `skipped_busy` is `true` and this stays `0`.
     pub skipped_busy_stores: u64 = 0
     /// Regular-file bytes under the configured cache root outside managed host roots and
     /// `v1/ws/<32hex>/f<N>` stores, excluding `.prune.lock`, `v1/locks`, and slot `origin` files.
@@ -394,13 +407,10 @@ pub fn host_cache_cap_from(raw: str) -> HostCacheCap {
     }
 }
 
-fn hc_is_lower_hex(s: str, at: u64, len: u64) -> bool {
-    if at + len > s.len() { return false }
-    let i: u64 = 0u64
-    while i < len {
-        let b = s.byte(at + i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-        i = i + 1u64
+priv fn hc_is_lower_hex(s: str, at: u64, len: u64) -> bool {
+    if at > s.len() || len > s.len() - at { return false }
+    for i in at..at + len {
+        if !std.enc.is_lower_hex_byte(s.byte(i)) { return false }
     }
     true
 }
@@ -522,11 +532,12 @@ pub fn host_cache_k2_objs_meta_entry_ok(name: str) -> bool {
 }
 
 /// Receipt and glue files under host `objs/object_receipt` and project
-/// `k2-objects/object_receipt`: `<64 lowercase hex>.k2r` and `<64 lowercase hex>.k2g`.
+/// `k2-objects/object_receipt`: `<64 lowercase hex>.k2r`, `.k2g`, and `.glueset`. Glue-set memos
+/// (`.glueset`) are written only under workspace-local `k2-objects/object_receipt` (never host
+/// `objs/object_receipt`), while this shared prune grammar recognizes all three.
 pub fn host_cache_obj_receipt_entry_ok(name: str) -> bool {
-    if name.len() != 68u64 { return false }
-    if !name.ends_with(".k2r") && !name.ends_with(".k2g") { return false }
-    hc_is_lower_hex(name, 0u64, 64u64)
+    let suffixes: [str; 3] = [".k2r", ".k2g", ".glueset"]
+    hex64_with_suffix(name, suffixes)
 }
 
 /// Exact `<64 lowercase hex><suffix>` basename grammar for one of `suffixes`.
@@ -750,10 +761,20 @@ priv fn home_dot_blood_rest_offset(norm: str, home_raw: str, env: HostCacheEnv) 
     .Some(dot_blood.len() + 1)
 }
 
-priv fn home_dot_blood_suffix_start(norm: str, env: HostCacheEnv, home: str, user_profile: str) -> Option<u64> {
-    if home_dot_blood_rest_offset(norm, home, env) is .Some(offset) { return .Some(offset) }
+priv fn home_dot_blood_suffix_start(norm: str, env: HostCacheEnv) -> Option<u64> {
+    if home_dot_blood_rest_offset(norm, env.home, env) is .Some(offset) { return .Some(offset) }
+    if env.resolved_home != ""
+        && home_dot_blood_rest_offset(norm, env.resolved_home, env) is .Some(offset)
+    {
+        return .Some(offset)
+    }
     if env.flavor is .Windows {
-        return home_dot_blood_rest_offset(norm, user_profile, env)
+        if home_dot_blood_rest_offset(norm, env.user_profile, env) is .Some(offset) {
+            return .Some(offset)
+        }
+        if env.resolved_user_profile != "" {
+            return home_dot_blood_rest_offset(norm, env.resolved_user_profile, env)
+        }
     }
     .None
 }
@@ -823,13 +844,6 @@ priv fn hc_is_forbidden_root(flavor: std.path.PathFlavor, norm: str, env: HostCa
 /// subdirectories strictly below it (such as `~/.blood/cache`), while `<home>/.blood` itself and
 /// any further `.blood` segment stay rejected.
 pub fn host_cache_validate_root_for(raw: str, env: HostCacheEnv) -> Option<str> {
-    validate_root_with_homes(raw, env, env.home, env.user_profile)
-}
-
-/// Shared validator for [[host_cache_validate_root_for]] and physical-path checks, matching the
-/// `<home>/.blood/<subdir>` allowance against `home` / `user_profile` while still checking every
-/// forbidden root on the full `env`.
-priv fn validate_root_with_homes(raw: str, env: HostCacheEnv, home: str, user_profile: str) -> Option<str> {
     let flavor = env.flavor
     let .Some(trimmed) = blood.host.strip_cache_base(flavor, raw.trim()) else { return .None }
     if trimmed.len() == 0 || hc_has_nul(trimmed) { return .None }
@@ -838,7 +852,7 @@ priv fn validate_root_with_homes(raw: str, env: HostCacheEnv, home: str, user_pr
     let norm = std.path.normalize_in(flavor, trimmed)
     if norm.len() == 0 || std.path.is_root_in(flavor, norm) { return .None }
     let .Some(norm_start) = root_segment_start(flavor, norm) else { return .None }
-    let check_from = home_dot_blood_suffix_start(norm, env, home, user_profile) ?? norm_start
+    let check_from = home_dot_blood_suffix_start(norm, env) ?? norm_start
     if hc_has_forbidden_segment(flavor, norm, check_from) { return .None }
     if hc_is_forbidden_root(flavor, norm, env) { return .None }
     .Some(norm)
@@ -972,6 +986,7 @@ priv fn enable_root_kind(mut root: HostCacheRoot, kind: HostCacheEntryKind) {
         .DevX64Provider => { root.allow_dev_x64_provider = true }
         .DevStreams => { root.allow_dev_streams = true }
         .Presentations => { root.allow_presentations = true }
+        .Finished => { root.allow_finished = true }
         .K2Std => { root.allow_k2_std = true }
         .RunCache => { root.allow_run = true }
         .BinId => { root.allow_bin_id = true }
@@ -991,7 +1006,7 @@ priv fn root_kind_in_auto(kind: HostCacheEntryKind) -> bool {
         .Objs | .ObjReceipts | .ThinLto | .K2Std
         | .BinId | .StaleTmp | .ToolchainK2Cc | .ToolchainDerived => true
         .DevProvider | .DevProviderObjs | .DevX64Provider | .RunCache | .ToolchainPgo
-        | .Pkgs | .PkgGit | .K2ObjsMeta | .Presentations | .DevStreams => false
+        | .Pkgs | .PkgGit | .K2ObjsMeta | .Presentations | .Finished | .DevStreams => false
     }
 }
 
@@ -1116,30 +1131,61 @@ priv fn hc_excluded_pkg_root(env: HostCacheEnv, scope: HostCacheRootScope) -> Op
     hc_default_pkgs_dir_for(env)
 }
 
-/// Returns every configured 64-hex directory root omitted from the managed root list under `.Auto`:
-/// the active package cache root, any non-`.Auto` 64-hex child of the active `objs` root
-/// (`dev-provider`, for default `objs` or an enabled `BLOOD_OBJ_CACHE`), and any non-`.Auto`
-/// 64-hex root from `extra_cache_roots_under` (`v1/run`). Returns an empty list under `.Explicit`.
-priv fn excluded_hex64_roots(env: HostCacheEnv, scope: HostCacheRootScope) -> Vec<str> {
-    let out: Vec<str> = []
+/// Returns every configured root omitted from `hc_collect_roots` under `.Auto`, paired with its
+/// `HostCacheEntryKind`, so `v1/ws` scanning protects symlinked or bind-mounted excluded roots
+/// (including non-64-hex roots such as `pkgs/git`, `dev-provider/objects`, `dev-x64/provider`, and
+/// `toolchain/pgo`, plus a non-default `BLOOD_OBJ_CACHE` override and all of its derived children)
+/// and `excluded_hex64_roots` shares one traversal. Returns an empty list under `.Explicit`.
+priv fn excluded_auto_roots(
+    env: HostCacheEnv,
+    scope: HostCacheRootScope,
+    aliases: HcSystemAliases,
+) -> Vec<(str, HostCacheEntryKind)> {
+    let out: Vec<(str, HostCacheEntryKind)> = []
     if scope is .Explicit { return out }
     if hc_excluded_pkg_root(env, scope) is .Some(pkg) {
-        out.push(pkg)
+        let git_dir = std.path.join_in(env.flavor, pkg, "git")
+        out.push((pkg, .Pkgs))
+        out.push((git_dir, .PkgGit))
     }
-    if !hc_has_nul(env.obj_cache) && hc_obj_host_cache_dir_for(env) is .Some(objs) {
+    if excluded_obj_override_root(env, scope, aliases) is .Some(ov_objs) {
+        let children = objs_child_roots(env.flavor, ov_objs)
+        out.push((ov_objs, .Objs))
+        for entry in move children {
+            out.push(move entry)
+        }
+    } else if !hc_has_nul(env.obj_cache) && hc_obj_host_cache_dir_for(env) is .Some(objs) {
         let children = objs_child_roots(env.flavor, objs)
         for (child, kind) in move children {
-            if !root_kind_in_auto(kind) && root_kind_allows_hex64_dir(kind) {
-                out.push(move child)
+            if !root_kind_in_auto(kind) {
+                out.push((move child, kind))
             }
         }
     }
     if validated_cache_base(env) is .Some(base) {
         let extras = extra_cache_roots_under(env.flavor, base)
         for (dir, kind) in move extras {
-            if !root_kind_in_auto(kind) && root_kind_allows_hex64_dir(kind) {
-                out.push(move dir)
+            if !root_kind_in_auto(kind) {
+                out.push((move dir, kind))
             }
+        }
+    }
+    out
+}
+
+/// Returns every configured 64-hex directory root omitted from `hc_collect_roots` under `.Auto`,
+/// derived from `excluded_auto_roots` by `root_kind_allows_hex64_dir`. Returns an empty list under
+/// `.Explicit`.
+priv fn excluded_hex64_roots(
+    env: HostCacheEnv,
+    scope: HostCacheRootScope,
+    aliases: HcSystemAliases,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let excl = excluded_auto_roots(env, scope, aliases)
+    for (dir, kind) in move excl {
+        if root_kind_allows_hex64_dir(kind) {
+            out.push(move dir)
         }
     }
     out

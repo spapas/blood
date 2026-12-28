@@ -55,6 +55,69 @@ test "Ring evicts oldest entries on wraparound and tracks dropped count" {
     assert zero.dropped() == 2
 }
 
+@budget(max_heap_allocs: 0)
+priv fn ring_emit_no_alloc(buf: Ring.Buffer, target: str, msg: str, fields: [std.log.Field]) {
+    let _ = ring_emit(buf, 1i64, .Info, target, .None, msg, fields)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_end_no_alloc(
+    buf: Ring.Buffer,
+    meta: SpanTracker.Meta,
+    fields: [std.log.Field],
+) -> bool {
+    ring_end(buf, 2i64, 2u64, meta, .Ok, fields)
+}
+
+priv fn ring_begin_allocs(
+    buf: Ring.Buffer,
+    target: str,
+    msg: str,
+    fields: [std.log.Field],
+) -> (Option<SpanTracker.Meta>, u64) {
+    let before = std.perf.heap_allocs()
+    let meta = ring_begin(buf, 1i64, 1u64, .Info, target, .None, .None, msg, fields)
+    let after = std.perf.heap_allocs()
+    (meta, after - before)
+}
+
+test "Ring zero-capacity drops events and spans without building owned records" {
+    let zero = Ring.Buffer.new(0)
+    defer zero.close()
+    let target = "pkg.log.zero_capacity_target_exceeding_sso"
+    let msg = "zero-capacity event message exceeding inline storage"
+    let fields: [std.log.Field] = [.Str("key_exceeding_inline_storage", msg), .Uint("n", 7)]
+    ring_emit_no_alloc(zero, target, msg, fields)
+    assert zero.len() == 0 && zero.dropped() == 1
+
+    let empty_fields: [std.log.Field] = []
+    let zero_empty = Ring.Buffer.new(0)
+    defer zero_empty.close()
+    let (empty_meta, base_allocs) = ring_begin_allocs(zero_empty, target, msg, empty_fields)
+    assert empty_meta is .Some
+
+    let (meta_opt, zero_allocs) = ring_begin_allocs(zero, target, msg, fields)
+    let .Some(meta) = meta_opt else {
+        std.test.fail_msg("expected span meta from zero-capacity ring_begin")
+        return
+    }
+    assert zero_allocs == base_allocs
+    assert zero.len() == 0 && zero.dropped() == 2
+    assert !ring_end_no_alloc(zero, meta, fields)
+    assert zero.len() == 0 && zero.dropped() == 3
+
+    // Positive control: a non-zero ring allocates for `fields` inside `span_begin_record`.
+    let one_empty = Ring.Buffer.new(1)
+    defer one_empty.close()
+    let one_full = Ring.Buffer.new(1)
+    defer one_full.close()
+    let (one_empty_meta, one_empty_allocs) = ring_begin_allocs(one_empty, target, msg, empty_fields)
+    let (one_full_meta, one_full_allocs) = ring_begin_allocs(one_full, target, msg, fields)
+    assert one_empty_meta is .Some
+    assert one_full_meta is .Some
+    assert one_full_allocs > one_empty_allocs
+}
+
 priv fn failing_child() needs { std.Log } fails { NotFound } {
     let child = std.Log.span("child", [.Uint("n", 1)])
     defer child.end()
@@ -596,7 +659,7 @@ test "Ring.Buffer clamps unbounded capacity without eager allocation" {
     assert huge.len() == 2u64 && huge.dropped() == 0u64
 }
 
-test "resolve_span_meta keeps existing parent and inherits only matching-trace parent" {
+test "SpanTracker.IdGen.resolve keeps existing parent and inherits only matching-trace parent" {
     let same_trace = std.log.TraceId.from_u64s(0, 5).get()?
     let other_trace = std.log.TraceId.from_u64s(0, 9).get()?
     let existing = std.log.SpanId.from_u64(4).get()?
@@ -615,19 +678,37 @@ test "resolve_span_meta keeps existing parent and inherits only matching-trace p
         span_id: std.log.SpanId.from_u64(8).get()?,
         flags: 1,
     }
-    let kept_in = log.internal.SpanMeta { ctx: inner_ctx, parent_id: .Some(existing), start_ns: 2 }
-    let (kept, kept_ds) = log.internal.resolve_span_meta(log.internal.id_gen_monotonic(), .Some(eff_same), .Some(kept_in), 2)
+    let kept_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(existing), start_ns: 2 }
+    let (kept, kept_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(kept_in), 2)
     assert kept_ds
     assert kept.parent_id == .Some(existing)
 
-    let bare_in = log.internal.SpanMeta { ctx: inner_ctx, parent_id: .None, start_ns: 2 }
-    let (same, same_ds) = log.internal.resolve_span_meta(log.internal.id_gen_monotonic(), .Some(eff_same), .Some(bare_in), 2)
+    let bare_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .None, start_ns: 2 }
+    let (same, same_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(bare_in), 2)
     assert same_ds
     assert same.parent_id == .Some(eff_same.span_id)
 
-    let (diff, diff_ds) = log.internal.resolve_span_meta(log.internal.id_gen_monotonic(), .Some(eff_other), .Some(bare_in), 2)
+    let (diff, diff_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_other), .Some(bare_in), 2)
     assert diff_ds
     assert diff.parent_id is .None
+    assert !diff.parent_is_remote
+
+    let eff_remote = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: eff_same.span_id,
+        flags: 1,
+        is_remote: true,
+    }
+    let (minted_r, minted_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .None, 3)
+    assert !minted_ds && minted_r.parent_is_remote && !minted_r.ctx.is_remote
+    let matched_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(eff_remote.span_id), start_ns: 3 }
+    let (matched_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(matched_in), 3)
+    assert matched_r.parent_is_remote
+    let (inherited_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(bare_in), 3)
+    assert inherited_r.parent_is_remote
+    let (overridden_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(kept_in), 3)
+    assert !overridden_r.parent_is_remote
+    assert std.mem.size_of<SpanTracker.Meta>() <= 64u64
 }
 
 priv struct AppState {

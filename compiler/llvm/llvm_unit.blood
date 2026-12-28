@@ -106,6 +106,7 @@ priv fn self_stub_fn(f: BirFunction) -> BirFunction {
         call_caps: Vec.new(),
         signal_safe: f.signal_safe,
         target_features: f.target_features,
+        fork_role: f.fork_role,
     }
 }
 
@@ -147,7 +148,10 @@ priv fn unit_input_fill_module(mut m: BirModule, input: UnitInput, f: BirFunctio
     fill_unit_quote_refs(mut m, input.quotes)
 }
 
-pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+/// Emits one function unit into a shard, sharing metadata via `shard_md` and glue definitions via
+/// `shard_glue`. On `Malformed` or `BodyGap`, `shard_md` rolls back its offset, interned entries
+/// and DWARF-flag state to what they were on entry, matching `shard_glue`.
+pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
     verify_unit_input(input)?
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
     // Every scan of a leaf (`self_called`, `heap_clean_bodies`, `fn_may_read_never_static`) and every
@@ -155,7 +159,7 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shar
     for li in 0..input.leaves.len() {
         if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
     }
-    emit_unit_on_target(move input, target, metadata_base, mut shard_glue)?
+    emit_unit_on_target(move input, target, mut shard_md, mut shard_glue)?
 }
 
 /// What a unit reads of its own function once `emit_unit_on_target` has moved the body out: its
@@ -168,6 +172,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
         slots: Vec.new(), reg_types: Vec.new(), blocks: Vec.new(), uses_arena: f.uses_arena,
         fails: f.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
         export_name: f.export_name.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
+        fork_role: f.fork_role,
     }
 }
 
@@ -177,7 +182,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
 priv fn emit_unit_on_target(
     move input: UnitInput,
     target: LlvmTarget,
-    metadata_base: u64,
+    mut shard_md: ShardMetadata,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
     let native_checks = has_native_checks(input.function)
@@ -214,16 +219,24 @@ priv fn emit_unit_on_target(
         if cc.with_capacity_empty { callee_with_cap.push(cc.def) }
         if input.optimized && cc.switch_arm_inline && !cc.cold && !fn_sym_is_crypto_or_tls(unit_sym_text(cc.syms.fn_sym)) { callee_switch_inline.push(cc.def) }
     }
-    let e = Emit { memo, md: module_metadata_at(metadata_base + COLD_PROF_MD_COUNT), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    emit_unit_body_in(
-        input, move f, m, mut e, target, metadata_base, callee_clean,
-        move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue,
-    )?
+    let md = begin_shard_metadata(mut shard_md, unit_locate_mode(input), input.source, input.optimized)
+    let e = Emit { memo, md: move md, traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let em = try {
+        emit_unit_body_in(
+            input, move f, m, mut e, target, callee_clean,
+            move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue,
+        )?
+    } catch {
+        Malformed { at } => { finish_shard_metadata(mut shard_md, mut e.md, .Rollback); fail Malformed { at } }
+        BodyGap { reason } => { finish_shard_metadata(mut shard_md, mut e.md, .Rollback); fail BodyGap { reason } }
+    }
+    finish_shard_metadata(mut shard_md, mut e.md, .Commit)
+    em
 }
 
-/// One unit's body, export wrapper, leaves, glue and records, written on the `e.memo` its caller
-/// settled: the unit's symbols, nominal layouts, result tags and callee escape answers
-/// (`emit_unit_on_target`).
+/// One unit's body, export wrapper, leaves, glue and records, written on the `e.memo` and `e.md`
+/// its caller settled: the unit's symbols, nominal layouts, result tags, callee escape answers and
+/// shard-scoped metadata (`emit_unit_on_target`).
 /// `f` is the unit's function cut for `target` (`input.function` may hold only its `unit_fn_head`),
 /// `callee_clean` each callee's `clean_buf_params` by def, `callee_with_cap` each callee proved
 /// `with_capacity_empty` by def, and `native_checks` whether the uncut body runs a native test
@@ -234,7 +247,6 @@ priv fn emit_unit_body_in(
     m: BirModule,
     mut e: Emit,
     target: LlvmTarget,
-    metadata_base: u64,
     callee_clean: Map<u32, u64>,
     move callee_with_cap: Vec<u32>,
     move callee_switch_inline: Vec<u32>,
@@ -276,19 +288,10 @@ priv fn emit_unit_body_in(
     }
     for i in 0..strings.texts.len() { strings.syms[i] = "@.qstr_${derive_hex64("b2.llvm.qstr.v1", strings.texts[i])}" }
     let scan = scan_checks_rows(f, ops)
-    let mode = unit_locate_mode(input)
-    let md_base = metadata_base + COLD_PROF_MD_COUNT
-    let md_init = if locate_line_tables(mode) {
-        let (cu_file, cu_dir): (str, str) = match input.source { Option.Some(s) => (s.file.clone(), s.dir.clone()), Option.None => ("", "") }
-        module_metadata_lines_for(mode, cu_file, cu_dir, md_base, input.optimized)
-    } else {
-        let md = module_metadata_at(md_base)
-        md.mode = mode
-        md
-    }
+    let mode = e.md.mode
     let traps_init = trap_table()
     traps_init.strip_blame = mode is LocateMode.Strip
-    e.out = ""; e.md = md_init; e.traps = move traps_init; e.glue = Vec.new(); e.flags = flags
+    e.out = ""; e.traps = move traps_init; e.glue = Vec.new(); e.glue_ops = Vec.new(); e.flags = flags
     e.bounds = if input.unchecked_bounds { BoundsPolicy.Unchecked } else { BoundsPolicy.Checked }
     let need_ns_f = fn_may_read_never_static(f)
     let need_ns_leaves = false
@@ -408,12 +411,12 @@ priv fn emit_unit_body_in(
     )?
     if emitted_leaves.clmul_attr is .Needed { clmul_attr = .Needed }
     let leaf_defs = emitted_leaves.defs
-    collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs)
+    collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut e.glue_ops, mut refs)
     let tags = unit_glue_tags_in(m, e.memo, e.glue)?
     let helpers: Vec<EmitRow> = Vec.new()
     // A unit that fails after its glue is written leaves `shard_glue` as it was: a retry writes it again.
     let fresh_glue: Vec<str> = Vec.new()
-    let glue = push_unit_glue_and_helpers(mut helpers, m, mut e.memo, e.glue, tags, refs, all_ops, flags, mut e.traps, target, shard_glue, mut fresh_glue, input.rt_mode, input.apple_objc)?
+    let glue = push_unit_glue_and_helpers(mut helpers, m, mut e.memo, e.glue, e.glue_ops, tags, refs, all_ops, flags, mut e.traps, target, shard_glue, mut fresh_glue, input.rt_mode, input.apple_objc)?
     let render = UnitRender {
         refs, strings, bodies, glue, helpers, ops: all_ops,
         leaf_defs, own_ops_len, clmul_attr,
@@ -433,10 +436,16 @@ pub enum EntryReturn { Unit, ExitCode }
 pub enum EntryCallerSite { Off, On }
 @derive(Copy)
 pub enum EntryTestArg { Word { scalar: BirScalar }, Flag, Bytes { len: u32 }, Tape { mutable: bool } }
+/// Number of 64-bit integer lanes in a register-returned tagged enum carrier.
+@derive(Copy, Eq)
+pub enum CoercedWidth { Single, Pair, Triple }
 pub enum EntryTestResult {
     Unit
     FallibleScalar { tag: BirScalar }
-    FallibleCoerced { tag: BirScalar, enum_ty: str, ok_offset: u64 = 0u64 }
+    FallibleCoerced {
+        tag: BirScalar, enum_ty: str, ok_offset: u64 = 0u64,
+        width: CoercedWidth = CoercedWidth.Pair,
+    }
     FallibleSret { tag: BirScalar, enum_ty: str, size: u64, align: u64, ok_offset: u64 = 0u64 }
     /// A shared-niche result (`() fails { BodyGap }`) returned in `words`: its variant index is read
     /// from the niche word, and `Ok`'s field sits at byte 0.
@@ -502,12 +511,23 @@ priv fn entry_test_result(m: BirModule, mut memo: EmitMemo, f: BirFunction) -> E
                 return EntryTestResult.FallibleNiche { tag: niche_tag(l, tag, fen.variants.len())?, words: llvm_value_ty(av) }
             }
             match ret {
-                RetAbi.Scalar { .. } => EntryTestResult.FallibleScalar { tag }
-                RetAbi.Coerced => {
+                RetAbi.Coerced | RetAbi.Scalar { value: AbiValue.Words { .. } } => {
+                    let width = if ret is RetAbi.Coerced {
+                        CoercedWidth.Pair
+                    } else if is_int_words_ret(ret, 1u64) {
+                        CoercedWidth.Single
+                    } else if is_int_words_ret(ret, 3u64) {
+                        CoercedWidth.Triple
+                    } else {
+                        fail BodyGap { reason: "unexpected tagged word-lane test or entry result" }
+                    }
                     let te = require_tagged(m, mut memo, fen.def, "a test result")?
                     let ok_offset = require_variant_payload_offset(m, mut memo.abi, fen.def, 0)?
-                    EntryTestResult.FallibleCoerced { tag, enum_ty: enum_type_name(te), ok_offset }
+                    EntryTestResult.FallibleCoerced {
+                        tag, enum_ty: enum_type_name(te), ok_offset, width,
+                    }
                 }
+                RetAbi.Scalar { .. } => EntryTestResult.FallibleScalar { tag }
                 RetAbi.Sret { ty, .. } => {
                     let frame_bytes: u64 = 0u64
                     let frame_align: u64 = 16u64
@@ -602,7 +622,7 @@ pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: Uni
         Option.Some(value) => Option.Some(enum_variant_type_name(value, 0))
         Option.None => Option.None
     }
-    let pool = print_pool()
+    let pool = static_strings()
     collect_fail_exit_strings(fen, error_names, mut pool)
     let printer_rows: Vec<EmitRow> = [cstr_row(pool.syms[i], pool.texts[i]) for i in 0..pool.syms.len()]
     let printers = rows_text(printer_rows)
@@ -640,126 +660,7 @@ pub fn entry_program_fallible_labeled(m: BirModule, def: u32, fail_exit_sym: Uni
     EntryFailSupport { result, ok_return, fail_exit_sym: fail_exit_sym.clone(), ok_field_ty, typedefs, rt_callees, printers, fail_exit, glue, meta: tracked_meta(memo) }
 }
 
-priv fn unit_input_min_defs(input: UnitInput, f: BirFunction) -> u64 {
-    let max_def: u64 = 1
-    bump_max_def(mut max_def, input.function.def)
-    bump_max_def(mut max_def, f.def)
-    if f.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) }
-    for c in input.callees { bump_max_def(mut max_def, c.def); if c.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) } }
-    for r in input.runtime { bump_max_def(mut max_def, r.def) }
-    for s in input.services { bump_max_def(mut max_def, s.slot); bump_max_def(mut max_def, s.target) }
-    for cr in input.consts { bump_max_def(mut max_def, cr.def) }
-    for q in input.quotes { bump_max_def(mut max_def, q.def) }
-    for leaf in input.leaves {
-        bump_max_def(mut max_def, leaf.function.def)
-        if leaf.function.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) }
-    }
-    max_def
-}
-
-priv fn fill_unit_quote_refs(mut m: BirModule, quotes: Vec<UnitQuote>) {
-    for q in quotes { m.refs[q.def.to_u64()] = BirRef.Lineage { lin: q.lin } }
-}
-
-/// Keep pool indices local: `build_emit_syms` records which of these globals
-/// the constant shard packed, without inventing a `BirConstValue` here.
-pub fn push_unit_const_headers(mut m: BirModule, consts: Vec<UnitConstRef>) {
-    for cr in consts {
-        let init_fn = BirFunction { counted: Option.None, def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
-        m.const_order.push(cr.def)
-        m.consts.push(BirConstDef { def: cr.def, ty: cr.ty, init_fn, value: Option.None, blob: Option.None, baked: Option.None })
-    }
-}
-
-/// Whether `bits` fits in integer scalar `sc` with no stray high bits.
-pub fn int_scalar_bits_fit(sc: BirScalar, bits: u64) -> bool {
-    if is_float(sc) { return false }
-    let w = bit_width(sc)
-    w > 0u64 && w <= 64u64 && bits <= (std.u64.MAX >> (64u64 - w))
-}
-
-/// Attach unique, valid integer/bool `UnitConstRef.static_scalar` values onto `m.consts` /
-/// `m.baked` (leaving floats, strings, non-`Unknown` backings, out-of-width bits, and duplicate
-/// `def`s unbaked). Expects `m.consts` to be the headers pushed by `push_unit_const_headers` for
-/// `consts`. Shared by `blood.prove.check_direct_unit` and `blood.emit.dev_lower_program` so the
-/// verifier and native direct backend consume the exact same immediates instead of a provider global.
-pub fn populate_unit_const_scalars(mut m: BirModule, consts: Vec<UnitConstRef>) {
-    if consts.len() == 0u64 || m.consts.len() == 0u64 { return () }
-    let counts: Map<u32, u64> = Map.new()
-    for i: u64 in 0..consts.len() {
-        let d = consts[i].def
-        let prev: u64 = match counts.lookup(d) { Option.Some(n) => n, Option.None => 0u64 }
-        counts.insert(d, prev + 1u64)
-    }
-    for i: u64 in 0..consts.len() {
-        if i >= m.consts.len() { break }
-        let cr = consts[i]
-        let cnt: u64 = match counts.lookup(cr.def) { Option.Some(n) => n, Option.None => 0u64 }
-        if cnt != 1u64 {
-            if m.consts[i].def == cr.def { m.consts[i].baked = Option.None }
-            continue
-        }
-        if cr.static_text is Option.Some || !(cr.backing is ConstBacking.Unknown) { continue }
-        let Option.Some { value: bits } = cr.static_scalar else { continue }
-        if m.consts[i].def != cr.def || cr.ty.to_u64() >= m.types.len() { continue }
-        let node: Option<BirConstNode> = match m.types[cr.ty.to_u64()] {
-            BirTypeNode.Bool => if bits <= 1u64 { Option.Some { value: BirConstNode.Bool { value: bits != 0u64 } } } else { Option.None }
-            BirTypeNode.Scalar { scalar } => if int_scalar_bits_fit(scalar, bits) { Option.Some { value: BirConstNode.Scalar { scalar, bits } } } else { Option.None }
-            _ => Option.None
-        }
-        if node is Option.Some { value: cn } {
-            let at = m.baked.len().to_u32()
-            m.baked.push(cn)
-            m.consts[i].baked = Option.Some { value: BirConstValue.Value { value: at } }
-        }
-    }
-}
-
 pub fn unit_input_module(input: UnitInput, f: BirFunction) -> BirModule { unit_input_module_with_self(input, f, true) }
-
-/// Maximum combined `structs + enums` count scanned linearly; strictly above this, `unit_input_own_module` builds a `Set<u32>`
-/// of nominal defs instead of scanning `m.structs` and `m.enums` per stamped callee ref.
-priv const OWN_NOMINAL_SET_THRESHOLD: u64 = 16u64
-
-/// Stamp `m.refs[def]` as a zero-hash `Callee` placeholder when `def` is in range and not a
-/// nominal def. Uses `nominals` when populated (empty at or below `OWN_NOMINAL_SET_THRESHOLD`).
-priv fn stamp_callee_ref(mut m: BirModule, nominals: Set<u32>, def: u32) {
-    let i = def.to_u64()
-    if i >= m.refs.len() { return }
-    let nominal = if nominals.is_empty() {
-        struct_at(m, def) is Option.Some || enum_at(m, def) is Option.Some
-    } else {
-        nominals.contains(def)
-    }
-    if !nominal {
-        m.refs[i] = BirRef.Callee { sym: SymbolHash { a: 0, b: 0, c: 0, d: 0 } }
-    }
-}
-
-/// The module `verify_bir_own` reads — `types`, `structs`, `enums`, callee ref stamps, and
-/// lightweight `(def, ty)` const headers — without the callee stubs emission needs.
-pub fn unit_input_own_module(input: UnitInput, f: BirFunction) -> BirModule {
-    let m = nominal_unit_module(input.types, input.structs, input.enums, unit_input_min_defs(input, f))
-    let n_nom = input.structs.len() + input.enums.len()
-    let nominals: Set<u32> = if n_nom > OWN_NOMINAL_SET_THRESHOLD {
-        let s: Set<u32> = Set.with_capacity(n_nom)
-        for si in 0..input.structs.len() { let _ = s.insert(input.structs[si].def) }
-        for ei in 0..input.enums.len() { let _ = s.insert(input.enums[ei].def) }
-        s
-    } else {
-        Set.new<u32>()
-    }
-    stamp_callee_ref(mut m, nominals, input.function.def)
-    stamp_callee_ref(mut m, nominals, f.def)
-    for ci in 0..input.callees.len() { stamp_callee_ref(mut m, nominals, input.callees[ci].def) }
-    for ri in 0..input.runtime.len() { stamp_callee_ref(mut m, nominals, input.runtime[ri].def) }
-    for si in 0..input.services.len() { stamp_callee_ref(mut m, nominals, input.services[si].slot); stamp_callee_ref(mut m, nominals, input.services[si].target) }
-    for li in 0..input.leaves.len() { stamp_callee_ref(mut m, nominals, input.leaves[li].function.def) }
-    fill_unit_quote_refs(mut m, input.quotes)
-    push_unit_const_headers(mut m, input.consts)
-    m.entry = input.function.def; m.uses_arena = true; m.runtime = input.runtime.clone()
-    m
-}
 
 /// One unit's parts as their writers wrote them, each a record; `helpers` are the private helper
 /// definitions and their globals.

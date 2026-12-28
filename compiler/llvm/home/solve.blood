@@ -20,7 +20,7 @@ priv struct HomeState {
     priv dest: Vec<Option<u32>>, priv ret_reg: Option<u32>, priv sret: Option<(str, u64)>, priv sret_slot: Option<u32>
     priv ret_uninit: ReturnUninit, priv spans: SpanIndex, priv inline_spans: SpanIndex
     priv lend_reach: LendReach, priv group_touches: GroupTouches
-    priv h6_root_reg: buf<u32>, priv h6_first_child: buf<u32>, priv h6_next_sib: buf<u32>, priv buf_pushes: Vec<BufPushPlan>
+    priv h6_root_reg: buf<u32>, priv h6_cell_root: buf<u32>, priv h6_first_child: buf<u32>, priv h6_next_sib: buf<u32>, priv buf_pushes: Vec<BufPushPlan>
 }
 
 priv fn home_state_new(f: BirFunction, nops: u64, owned: bool) -> HomeState {
@@ -51,7 +51,7 @@ priv fn home_state_new(f: BirFunction, nops: u64, owned: bool) -> HomeState {
         dest: [], ret_reg: Option<u32>.None, sret: Option<(str, u64)>.None, sret_slot: Option<u32>.None,
         ret_uninit: empty_return_uninit(), spans: SpanIndex {}, inline_spans: SpanIndex {},
         lend_reach: empty_lend_reach(), group_touches: empty_group_touches(),
-        h6_root_reg: std.buf.new(), h6_first_child: std.buf.new(), h6_next_sib: std.buf.new(), buf_pushes: [],
+        h6_root_reg: std.buf.new(), h6_cell_root: std.buf.new(), h6_first_child: std.buf.new(), h6_next_sib: std.buf.new(), buf_pushes: [],
     }
 }
 
@@ -531,8 +531,9 @@ priv fn home_phase_h5_enum_field(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: 
             if reg_needs_zero(c, dst) || reg_needs_zero(c, src) { continue }
             if st.val_escaped.get(r) || st.move_args.get(r) || !st.inline_ok.get(r) { continue }
             if st.regs[su] is RegHome.Dead || st.regs[su] is RegHome.BorrowPlace { .. } { continue }
-            let is_tagged = false
-            if !inline_enum_field_ok(m, mut abi, c, enum_hash, variant_idx, field_idx, src, ty, mut is_tagged) { continue }
+            if !inline_enum_field_ok(m, mut abi, c, enum_hash, variant_idx, field_idx, src, ty) {
+                continue
+            }
             let inline_ready = match st.uses[r] {
                 SiteCount.None => true
                 SiteCount.One { site: k2 } => k2 > k && st.blk.get(k2) == b && pure_reads_only(m, mut abi, c, st.regs, b, j + 1, k2 - bstart)
@@ -547,7 +548,8 @@ priv fn home_phase_h5_enum_field(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: 
                     if has_index(c.ownership.blocks[b].insts[j].dead_uses, src) {
                         let at = memo_enum_row(abi, enum_hash) ?? continue
                         let ed = m.enums[at.to_u64()]
-                        if !(is_tagged && has_index(c.ownership.blocks[b].insts[j].single_use_dead, src) && !owning_variant(m, mut abi, ed, variant_idx.to_u64())) {
+                        let sud = has_index(c.ownership.blocks[b].insts[j].single_use_dead, src)
+                        if !(sud && !owning_variant(m, mut abi, ed, variant_idx.to_u64())) {
                             continue
                         }
                     }
@@ -700,6 +702,14 @@ priv fn home_phase_h6_dest_field(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops
                     h6_root_k = std.buf.filled<u64>(nr, std.u64.MAX)
                 }
                 st.regs[ru] = RegHome.DestField { parent: dst, field: fi.to_u32(), gep_slot, byte_offset }
+                if dest_field_is_zero(gep_slot, byte_offset) {
+                    if st.h6_cell_root.len() == 0 {
+                        st.h6_cell_root = std.buf.filled<u32>(nr, std.u32.MAX)
+                    }
+                    // Outer-before-inner: `dst` is already finalized; stop at non-zero projections.
+                    let p_root = st.h6_cell_root.get(du)
+                    st.h6_cell_root.set(ru, if p_root == std.u32.MAX { dst } else { p_root })
+                }
                 st.h6_root_reg.set(ru, root_reg)
                 h6_root_k.set(ru, k_root)
                 st.h6_next_sib.set(ru, st.h6_first_child.get(du))
@@ -1133,14 +1143,16 @@ pub fn home_function(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>
     if !st.returns_twice && owned && (ns > 0 || nr > 0) && nb > 0 && st.chains.head.len() == 0 {
         st.chains = linear_chains(f)
     }
-    let HomeState { regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other, has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg, windows, .. } = move st
+    let HomeState { regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other, has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg, h6_cell_root, windows, .. } = move st
     let changes: SlotChangeScan = if has_slot_changes { .Present } else { .Empty }
     home_mark_dead_slots(m, mut memo.abi, c, home_total_insts(f, start), ops.len(), writes, reads, other, changes, regs, mut slots)
-    let homes = FrameHomes { regs, slots, buf_pushes }
+    let homes = FrameHomes { regs, slots, buf_pushes, cell_roots: h6_cell_root }
     // A setjmp can resume in the middle of a block after its end marker.
     if !returns_twice && owned && (ns > 0 || nr > 0) {
         let lf = LifetimeFacts { chains, start, blk, defs, uses, escaped, val_escaped, move_args, h6_root_reg }
-        homes.lifetimes = lifetime_marks(m, mut memo.abi, c, ops, homes, lf, mut windows)
+        let (lifetimes, block_ends) = lifetime_marks(m, mut memo.abi, c, ops, homes, lf, mut windows)
+        homes.lifetimes = lifetimes
+        homes.block_lifetime_ends = block_ends
     }
     homes
 }

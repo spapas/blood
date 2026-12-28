@@ -34,6 +34,30 @@ pub const DENSE_DIFF_LIMIT: u64 = 4096
 priv const DENSE_SPFA_MIN_EDGES: u64 = 24u64
 pub const SSSP_WAYS: u64 = 16u64
 
+/// Solver strategy for a difference-constraint graph of `n` vertices and `ne` edges.
+@derive(Copy, Eq)
+priv enum DiffPlan {
+    DenseBf
+    DenseSpfa
+    Sparse
+}
+
+/// Choose a `DiffPlan` from counts alone, returning `.None` when `diff_edges_overflow_free`
+/// decides between `.DenseSpfa` and `.Sparse`.
+@inline priv fn diff_plan_by_size(n: u64, ne: u64) -> Option<DiffPlan> {
+    if n > DENSE_DIFF_LIMIT || ne >= DIFF_DENSE_MAX_EDGES { return .Some(.Sparse) }
+    if ne < DENSE_SPFA_MIN_EDGES { return .Some(.DenseBf) }
+    .None
+}
+
+/// Choose a `DiffPlan`, scanning edge weights only when dense SPFA could apply.
+@inline priv fn diff_plan(n: u64, edges: Vec<DiffEdge>) -> DiffPlan {
+    match diff_plan_by_size(n, edges.len()) {
+        .Some(plan) => plan
+        .None => if diff_edges_overflow_free(edges) { .DenseSpfa } else { .Sparse }
+    }
+}
+
 /// Single-source shortest paths `from - v <= dist[v]` via checked i64 Bellman-Ford over dense
 /// `0..n`. Returns `None` on a reachable negative cycle.
 priv fn diff_bounds_dense_core(
@@ -102,8 +126,11 @@ priv fn diff_local(mut local: Map<u32, u32>, mut back: Vec<u32>, v: u32) -> u32 
     id
 }
 
-/// Build an outgoing adjacency list for `edges` into `sc.adj_{stamp,head,next}` and return its active stamp.
+/// Build an outgoing adjacency list for `edges` into `sc.adj_{stamp,head,next}` and return its
+/// active stamp. Clears `sc`'s cached SSSP adjacency tag so `diff_bound_synced` cannot reuse an
+/// adjacency list built for a different edge slice (such as a predecessor join).
 pub fn diff_build_adj(n: u64, edges: Vec<DiffEdge>, mut sc: DiffScratch) -> u32 {
+    sc.sssp_adj_ver = 0u64
     let ne = edges.len()
     let mark = sc.adj_stamp.alloc(n, 1, DENSE_DIFF_LIMIT)
     if sc.adj_head.len() < n {
@@ -302,6 +329,7 @@ priv fn sc_sync_sssp_edges(edges: Vec<DiffEdge>, mut sc: DiffScratch) -> u64 {
     } else {
         sc.sssp_ver = sc.sssp_ver + 1u64
     }
+    sc.sssp_adj_ver = 0u64
     sc.sssp_index.clear()
     sc.sssp_edges.clear()
     let h: u64 = (std.hash.FNV_BASIS ^ ne).wrapping_mul(std.hash.FNV_PRIME)
@@ -421,8 +449,52 @@ priv fn sssp_fill_sparse(
     sc.sssp[slot].sparse.get_cloned(to)
 }
 
-/// Fill dense row `slot` via `diff_bounds_dense_into`, swapping the solved stamp/dist scratch into
-/// the row.
+/// Whether `sc`'s already-synchronized edge generation uses a dense solver at `(n, ne)`.
+@inline
+priv fn sssp_is_dense(sc: DiffScratch, n: u64, ne: u64) -> bool {
+    match diff_plan_by_size(n, ne) {
+        .Some(plan) => plan != .Sparse
+        .None => sc.sssp_overflow_free
+    }
+}
+
+/// Whether `sc`'s cached adjacency list covers generation `ver` at vertex count `n`.
+/// `diff_build_adj` filters only `e.a < adj_n` and `diff_bounds_spfa_with_adj` skips `e.b >= n`,
+/// so a larger `adj_n >= n` is reusable; when `sssp_min_n <= adj_n`, every edge endpoint is
+/// strictly below `adj_n`, so growing `n` adds only isolated vertices.
+@inline
+priv fn sssp_adj_covers(sc: DiffScratch, ver: u64, n: u64) -> bool {
+    ver > 0u64 && sc.sssp_adj_ver == ver
+        && (sc.sssp_adj_n >= n || sc.sssp_min_n <= sc.sssp_adj_n)
+}
+
+/// Whether `sc`'s cached dense-SPFA adjacency already certifies that `from` has no outgoing edge
+/// in the synchronized edge generation at vertex count `n`.
+@inline
+priv fn sssp_known_sink(sc: DiffScratch, n: u64, ne: u64, from: u32) -> bool {
+    let fu = from.to_u64()
+    ne >= DENSE_SPFA_MIN_EDGES && sssp_adj_covers(sc, sc.sssp_ver, n)
+        && (fu >= n || fu >= sc.sssp_adj_n || sc.adj_stamp.get(fu) != sc.sssp_adj_mark)
+}
+
+/// Return the active `sc.adj_{stamp,head,next}` stamp for `sc`'s already-synchronized edge
+/// generation (`sc.sssp_ver > 0`, `sc.sssp_edges == edges`) covering vertex count `n`, reusing it
+/// across dense SPFA misses (including bounded `n` growth and shrinking `n`) until `sc.sssp_ver`
+/// changes, `n` grows past an unbounded `sssp_adj_n`, or `diff_build_adj` runs.
+@inline
+priv fn sssp_ensure_adj(n: u64, edges: Vec<DiffEdge>, mut sc: DiffScratch) -> u32 {
+    if sssp_adj_covers(sc, sc.sssp_ver, n) {
+        return sc.sssp_adj_mark
+    }
+    let mark = diff_build_adj(n, edges, mut sc)
+    sc.sssp_adj_ver = sc.sssp_ver
+    sc.sssp_adj_n = n
+    sc.sssp_adj_mark = mark
+    mark
+}
+
+/// Fill dense row `slot` via cached-adjacency SPFA (when `spfa_adj` is `Some`) or dense
+/// Bellman-Ford (`diff_bounds_dense_into`), swapping the solved stamp/dist scratch into the row.
 priv fn sssp_fill_dense(
     mut sc: DiffScratch,
     slot: u64,
@@ -430,8 +502,13 @@ priv fn sssp_fill_dense(
     edges: Vec<DiffEdge>,
     from: u32,
     tu: u64,
+    spfa_adj: Option<u32>,
 ) -> Option<i64> {
-    let .Some(base) = diff_bounds_dense_into(n, edges, from, mut sc) else {
+    let solved = match spfa_adj {
+        .Some(mark) => diff_bounds_spfa_with_adj(n, edges, from, mark, mut sc)
+        .None => diff_bounds_dense_into(n, edges, from, mut sc)
+    }
+    let .Some(base) = solved else {
         sc.sssp[slot].ok = false
         return Option<i64>.None
     }
@@ -455,16 +532,31 @@ priv fn diff_bound_synced(n: u64, edges: Vec<DiffEdge>, from: u32, to: u32, mut 
     let ne = edges.len()
     let fu = from.to_u64()
     let tu = to.to_u64()
-    let dense = n <= DENSE_DIFF_LIMIT && ne < DIFF_DENSE_MAX_EDGES && (ne < DENSE_SPFA_MIN_EDGES || sc.sssp_overflow_free)
+    let dense = sssp_is_dense(sc, n, ne)
+    let spfa = dense && ne >= DENSE_SPFA_MIN_EDGES
+    let ver = sc.sssp_ver
+    if spfa && sssp_known_sink(sc, n, ne, from) {
+        return Option<i64>.None
+    }
     if sc.sssp.len() == 0 { for _i in 0..SSSP_WAYS { sc.sssp.push(SsspRow {}) } }
     sc.sssp_tick = sc.sssp_tick.wrapping_add(1u64)
-    let ver = sc.sssp_ver
     let key = sssp_key(from, dense)
     let (hit, slot) = sssp_lookup_or_victim(mut sc, key, ver, from, dense, n, ne, fu)
     if hit is .Some(i) {
         return sssp_answer_hit(mut sc, i, to, tu)
     }
-    let has_out = diff_has_out(n, edges, from)
+    let spfa_adj: Option<u32> = if spfa {
+        let mark = sssp_ensure_adj(n, edges, mut sc)
+        if fu >= n || fu >= sc.sssp_adj_n || sc.adj_stamp.get(fu) != mark {
+            // `adj_stamp` (or `fu >= sssp_adj_n >= sssp_min_n`) certifies in O(1) that nothing
+            // leaves `from`, so return without evicting a solved dense row from `sc.sssp`.
+            return Option<i64>.None
+        }
+        Option<u32>.Some(mark)
+    } else {
+        Option<u32>.None
+    }
+    let has_out = spfa || diff_has_out(n, edges, from)
     let edges_bounded = sc.sssp_min_n <= n
     sssp_install_row(mut sc, slot, key, ver, from, n, dense, has_out, edges_bounded)
     if !has_out {
@@ -477,7 +569,7 @@ priv fn diff_bound_synced(n: u64, edges: Vec<DiffEdge>, from: u32, to: u32, mut 
     if !dense {
         return sssp_fill_sparse(mut sc, slot, n, edges, from, to)
     }
-    sssp_fill_dense(mut sc, slot, n, edges, from, tu)
+    sssp_fill_dense(mut sc, slot, n, edges, from, tu, spfa_adj)
 }
 
 /// Least `c` with `from - to <= c`, memoized `SSSP_WAYS` ways in `sc` behind one shared

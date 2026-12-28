@@ -287,7 +287,7 @@ test "module lookup resolves relative search, jq/main, tilde, origin, and dot-jq
         write_module("$root/lib/ord/ord.jq", r#"def v: "same_jq";"#)?
         write_module("$root/lib/ord/jq/main.jq", r#"def v: "jq_main";"#)?
         write_module("$root/lib/ord2/ord2.jq", r#"def v: "same_jq";"#)?
-        write_module("$root/lib/ord2/jq/main.jq", r#"def v: "jq_main";"#)?
+        write_module("$root/lib/ord2/jq/main.jq", r#"module {src: "jq_main"}; def v: "jq_main";"#)?
         write_module("$root/lib/sub/nest/jq/main.jq", r#"def v: "nest_main";"#)?
         write_module("$root/lib/dpkg/jq/main.json", "42\n")?
         write_module("$root/lib/dpkg2/dpkg2.json", "1\n")?
@@ -421,10 +421,15 @@ test "module lookup resolves relative search, jq/main, tilde, origin, and dot-jq
 
             // `modulemeta` sees `jq/main.jq` and `~/mods`.
             let (m1, mo1, _) = command_cli_text(
-                ["-nc", "-L", lib.clone(), r#""ord2" | modulemeta | .defs"#],
+                ["-nc", "-L", lib.clone(), r#""ord2" | modulemeta | [.src, .defs]"#],
             )?
             assert m1 == 0
-            assert mo1 == "[\"v/0\"]\n"
+            assert mo1 == "[\"jq_main\",[\"v/0\"]]\n"
+            let (m1b, mo1b, _) = command_cli_text(
+                ["-nc", "-L", lib.clone(), r#""sub/nest" | modulemeta | .defs"#],
+            )?
+            assert m1b == 0
+            assert mo1b == "[\"v/0\"]\n"
             let (m2, mo2, _) = command_cli_text(
                 ["-nc", "-L", "~/mods", r#""a" | modulemeta | .defs"#],
             )?
@@ -722,5 +727,120 @@ test "module lookup handles double slashes, relative HOME, symlinks, and raw -L"
             }
           }
         }
+    }
+}
+
+test "streamed defs borrow projected variable chains across caller continuations" {
+    // Cloning a 2000-element array 500 times allocates > 80 MB; borrowing stays under 4 MiB.
+    let budget: u64 = 4_194_304
+    let bind = r#"{b:[range(1; 2001)]} as $a | "#
+    let sl = r#"[range(500) | f | length] | add"#
+    let s0 = r#"[range(500) | f | .[0]] | add"#
+    let q_dot = bind.concat(r#"def f: ($a | .b | .), []; [range(500) | first(f | . | length)]"#)
+        .concat(" | add")
+    let q_nest = r#"{b:{c:[range(1; 2001)]}} as $a | def f: $a | .b | .c; "#.concat(sl)
+    let q_idx = r#"[[range(1; 2001)]] as $a | def f: $a | .[0]?; "#
+        .concat(r#"[range(500) | f | . | length] | add"#)
+    let q_arg = r#"def outer($a): def f: $a | .b; "#.concat(sl)
+        .concat(r#"; outer({b:[range(1; 2001)]})"#)
+    let cases: Vec<(str, str)> = [
+        (bind.concat(r#"def f: $a | .b; "#).concat(sl), "1000000"),
+        (bind.concat(r#"def f: $a | .b; "#).concat(s0), "500"),
+        (bind.concat(r#"def f: ($a | .b) | .; "#).concat(sl), "1000000"),
+        (bind.concat(r#"def f: ($a | .b) | .; "#).concat(s0), "500"),
+        (bind.concat(r#"def f: 0 | $a | .b; "#).concat(sl), "1000000"),
+        (bind.concat(r#"def f: 0 | $a | .b; "#).concat(s0), "500"),
+        (q_dot, "1000000"),
+        (q_nest, "1000000"),
+        (q_idx, "1000000"),
+        (bind.concat(r#"def f: $a | .b?; [range(500) | f | type] | length"#), "500"),
+        (q_arg, "1000000"),
+    ]
+    for (filter, want) in cases {
+        let (got, used) = counted_filter_bytes(filter, "null")?
+        std.r#test.assert_msg(got == want, "$filter gave $got, not $want")
+        std.r#test.assert_msg(used < budget, "$filter used $used bytes")
+    }
+    let var_doc = run_filter("{b:[range(1; 2001)]}", "null", true)?
+    let var_cases: Vec<(str, str)> = [
+        (r#"def f: $a | .b; "#.concat(sl), "1000000"),
+        (r#"def f: ($a | .b) | .; "#.concat(s0), "500"),
+        (r#"def f: 0 | $a | .b; "#.concat(sl), "1000000"),
+    ]
+    for (filter, want) in var_cases {
+        let (got, used) = run_with_var(filter, "a", var_doc)?
+        std.r#test.assert_msg(got == want, "var $filter gave $got, not $want")
+        std.r#test.assert_msg(used < budget, "var $filter used $used bytes")
+    }
+    let q_suf = r#"1 as $a | def f: if . > 0 then ($a | .b?), (. - 1 | f) else 0 end; [2000 | f"#
+        .concat(std.text.repeat(" | length", 2000)).concat("] | add")
+    let q_flat = r#"{b:[1]} as $a | [1] as $one | def f: ([]"#
+        .concat(std.text.repeat(r#" | . + $one"#, 2000))
+        .concat(r#" | $a | .b), []; first(f | length)"#)
+    let q_d63 = r#"(reduce range(63) as $_ ([range(1; 2001)]; {b: .})) as $a | def f: $a"#
+        .concat(std.text.repeat(" | .b", 63)).concat("; ").concat(sl)
+    let q_d64 = r#"(reduce range(64) as $_ ([range(1; 2001)]; {b: .})) as $a | def f: $a"#
+        .concat(std.text.repeat(" | .b", 64)).concat("; f | length")
+    let scaled: Vec<(str, str, str, u64)> = [
+        ("opt_miss_suffix", q_suf, "0", budget),
+        ("depth_63", q_d63, "1000000", budget),
+        ("depth_64", q_d64, "2000", budget),
+        ("flat_prefix_add", q_flat, "1", budget * 2),
+    ]
+    for (name, filter, want, cap) in scaled {
+        let (got, used) = counted_filter_bytes(filter, "null")?
+        std.r#test.assert_msg(got == want, "$name gave $got, not $want")
+        std.r#test.assert_msg(used < cap, "$name used $used bytes")
+    }
+}
+
+test "streamed defs returning projected variable chains preserve scope and control flow" {
+    let sh = r#"{b:{outer:1}} as $a | def f($k): ($a | .b), {}; "#
+    let q_sh1 = sh.concat(r#""outer" as $k | [first(f("in") | .[$k]), first(f("in") | has($k))]"#)
+    let q_sh2 = sh.concat(r#""miss" as $k | [first(f("outer") | .[$k]), "#)
+        .concat(r#"first(f("outer") | has($k))]"#)
+    let q_loc = r#"def f: {b:[1,2,3]} as $a | ($a | .b), []; "#
+        .concat(r#"{b:[]} as $a | [first(f | length), ($a.b | length)]"#)
+    let q_err = r#"{b:[1,2]} as $a | def f: (error("boom") | $a | .b), []; "#
+        .concat(r#"try first(f | length) catch ."#)
+    let q_own = r#"{b:[1,2]} as $a | def f: ($a | .b), []; [first(f), first(f | . + [4])]"#
+    let q_rec = r#"{b:[1,2,3,4]} as $a | def f: if . == 0 then ($a | .b), [] "#
+        .concat(r#"else (. - 1 | f) end; first(5000 | f | length)"#)
+    let cases: Vec<(str, str)> = [
+        (q_sh1, "[1,true]"),
+        (q_sh2, "[null,false]"),
+        (r#"def f: {b:[.,2,3]} as $a | ($a | .b), []; 1 | first(f | length)"#, "3"),
+        (q_loc, "[3,0]"),
+        (r#"{b:[1,2]} as $a | def f: (empty | $a | .b), [9]; [f | length]"#, "[1]"),
+        (q_err, r#""boom""#),
+        (r#"1 as $a | def f: ($a | .b?), [7,8]; [f | length]"#, "[2]"),
+        (r#"1 as $a | def f: ($a | .[0]?), [7]; [f | length]"#, "[1]"),
+        (r#"{b:[10,20,30]} as $a | def f: ($a | .b), f; [limit(3; f | length)]"#, "[3,3,3]"),
+        (r#"{b:[10,20,30]} as $a | def f: ($a | .b), []; first(f | .[])"#, "10"),
+        (q_own, "[[1,2],[1,2,4]]"),
+        (r#"{b:{y:1,x:2}} as $a | def f: ($a | .b), {}; first(f | keys)"#, r#"["x","y"]"#),
+        (r#"{b:[1,2]} as $a | def f: ($a | .b) | .; [range(500) | f | has(0)] | length"#, "500"),
+        (q_rec, "4"),
+    ]
+    for (filter, want) in cases {
+        let got = run_filter(filter, "null", true)?
+        std.r#test.assert_msg(got == want, "$filter gave $got, not $want")
+    }
+    let budget: u64 = 4_194_304
+    let pad = r#"{b:{c:{outer:1}, pad:[range(1; 2001)]}} as $a | def f($k): ($a | .b), {}; "#
+    let q_hit = pad.concat(r#""outer" as $k | [range(500) | first(f("in") | .c | has($k))] "#)
+        .concat("| map(if . then 1 else 0 end) | add")
+    let q_miss = pad.concat(r#""miss" as $k | first(f("outer") | .c | has($k))"#)
+    let q_lim = r#"{b:[range(1; 2001)]} as $a | def f: ($a | .b), f; "#
+        .concat("[limit(500; f | length)] | add")
+    let bounded: Vec<(str, str, str)> = [
+        ("partial_has_hit", q_hit, "500"),
+        ("partial_has_miss", q_miss, "false"),
+        ("limit_rec", q_lim, "1000000"),
+    ]
+    for (name, filter, want) in bounded {
+        let (got, used) = counted_filter_bytes(filter, "null")?
+        std.r#test.assert_msg(got == want, "$name gave $got, not $want")
+        std.r#test.assert_msg(used < budget, "$name used $used bytes")
     }
 }

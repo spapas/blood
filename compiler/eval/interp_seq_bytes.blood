@@ -24,10 +24,43 @@ priv fn seq_store_le(f: EvalFrame, mut h: Heap, move v: Val, at: u64, bits: u64,
     heap_buf_set_bytes(mut h, v, at, bs, mode, mut clk, f)?
 }
 
-priv fn seq_utf8(f: EvalFrame, h: Heap, v: Val, start: u64, end: u64, b: compiler.Bounds, cap: u64) -> Val fails { Trap, Gap } {
+priv fn seq_utf8_bytes(
+    f: EvalFrame,
+    h: Heap,
+    v: Val,
+    start: u64,
+    end: u64,
+    b: compiler.Bounds,
+) -> Vec<u8> fails { Trap, Gap } {
     seq_bounds(f, b, start <= end && end <= heap_live_len(h, v)?)?
     let bs = heap_read_bytes(h, v, start, end)?
-    .Str { s: try { std.bytes.to_str(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }, cap }
+    try { std.bytes.validate_utf8(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }
+    bs
+}
+
+/// Validates and reads `start..end` as a transient host `Val.Str` for a lent `BufStrView`
+/// (tracked in `f.lent_bytes` and dropped on register overwrite without persisting in `Heap.bytes`).
+priv fn seq_utf8_lent(
+    f: EvalFrame,
+    h: Heap,
+    v: Val,
+    start: u64,
+    end: u64,
+    b: compiler.Bounds,
+) -> Val fails { Trap, Gap } {
+    seq_bounds(f, b, start <= end && end <= heap_live_len(h, v)?)?
+    if v is .StrRef { id, start: base, len, .. } {
+        let bk = heap_str_ref_bank(h, id, base, len)?
+        let span = end - start
+        let slice = h.bytes[bk].view_of()[(base + start)..(base + end)]
+        try { std.bytes.validate_utf8(slice)? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }
+        if span <= compiler.SSO_MAX_LEN {
+            return .Str { s: heap_str_decode(slice)? }
+        }
+        return .StrRef { id, start: base + start, len: span }
+    }
+    let bs = heap_read_bytes(h, v, start, end)?
+    .Str { s: try { std.bytes.to_str(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) } }
 }
 
 priv fn seq_place_buf_elem(m: compiler.BirModule, f: EvalFrame, p: compiler.BirPlace) -> Option<u32> {
@@ -55,6 +88,8 @@ priv fn seq_store_plan(h: Heap, p: compiler.BirPlace, f: EvalFrame, dst_id: Cell
     if p.projections.len() == 0 { return (zero, parents, indices, .None) }
     let dbank = heap_buf_bank_of(h, dst_id)
     let cur = place_slot(f, p.root)?
+    let use_set = p.projections.len() > CHAIN_CYCLE_SET_MIN
+    let seen: Set<u32> = Set.new()
     for proj in p.projections {
         let at = place_proj_index(proj, f)?
         let child = place_child(cur, proj, f, h)?
@@ -69,8 +104,12 @@ priv fn seq_store_plan(h: Heap, p: compiler.BirPlace, f: EvalFrame, dst_id: Cell
             .Bytes | .Plain(.Bytes) => fail Gap { what: "expected scalar" },
             _ => (),
         }
-        for j in 0..parents.len() {
-            if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+        if use_set {
+            if !seen.insert(pk_id.raw) { fail Gap { what: "cyclic parent in place replace chain" } }
+        } else {
+            for j in 0..parents.len() {
+                if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+            }
         }
         parents.push(cur)
         indices.push(at)
@@ -82,36 +121,16 @@ priv fn seq_store_plan(h: Heap, p: compiler.BirPlace, f: EvalFrame, dst_id: Cell
     (plan, parents, indices, compacted)
 }
 
-/// Exact spend and bank-copy count `heap_buf_copy_bytes` will charge on `h`, including
-/// non-inline string host bytes checked against `bytes_max`. `.None` when it returns `.None`
-/// (mutable-view in-place write) and therefore needs no parent replace.
-priv fn seq_buf_copy_bytes_plan(h: Heap, dst: Val, dst_id: CellId, at: u64, count: u64, mode: WriteMode) -> Option<(Spend, u64)> fails { Gap } {
-    let k = heap_check_id(h, dst_id)?.raw.to_u64()
+/// Exact plan `heap_buf_copy_bytes` executes on `h`, and its `byte_copy_leaf_cost` reports the combined
+/// spend and bank-copy count, including non-inline string host bytes checked against
+/// `bytes_max` (`.None` for a mutable-view in-place write that returns `.None` and needs no
+/// parent replace).
+priv fn seq_buf_copy_bytes_plan(h: Heap, dst: Val, at: u64, count: u64, mode: WriteMode) -> ByteCopyPlan fails { Gap } {
+    let id = heap_check_id(h, heap_id(dst)?)?
+    let k = id.raw.to_u64()
     let n = heap_buf_len(h, dst)?
     if at <= n && count <= n - at {
-        if h.cells[k] is .View { base, .. } && heap_view_mut_bank(h, dst_id, base) is .Some {
-            return .None
-        }
-        if count == 0 {
-            return .Some((Spend { host_bytes: 0, native_allocs: 0 }, 0))
-        }
-        if h.cells[k] is .Plain(.Record(fields)) {
-            return .Some((Spend { host_bytes: heap_record_fill_bytes_cost(fields, at, count)?, native_allocs: 0 }, 0))
-        }
-        heap_check_dst_tables(h, dst_id)?
-        let in_place = match h.cells[k] {
-            .Bytes => heap_bytes_can_write_in_place(h, dst, at)?
-            .Prefix { bank, kind: .Fixed(pl) } => heap_prefix_can_write_in_place(h, k, bank, pl, at)
-            _ => false,
-        }
-        let cap = heap_cap(h, dst)?
-        let alloc: u64 = if mode is .Native && !(cap is .Some(c) && c > 0) { 1 } else { 0 }
-        if in_place { return .Some((Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, count), native_allocs: alloc }, 0)) }
-        let base = seq_cap_mul(8, n)
-        let kept = if h.cells[k] is .Bytes { cap ?? 0 } else { 0 }
-        let host = if kept > base { kept } else { base }
-        let copy_str = if h.cells[k] is .Bytes | .Plain(.Bytes) { 0 } else { heap_plan_span_str_bytes(h, dst, 0, n) }
-        return .Some((Spend { host_bytes: seq_cap_add(host, copy_str), native_allocs: alloc }, 1))
+        return ByteCopyPlan { id, kind: .Fill(heap_fill_bytes_plan(h, dst, id, n, at, count, mode)?) }
     }
     if at > SEQ_MAX_BYTES || count > SEQ_MAX_BYTES - at { fail Gap { what: "byte copy materialization limit" } }
     let new_len = at + count
@@ -120,15 +139,17 @@ priv fn seq_buf_copy_bytes_plan(h: Heap, dst: Val, dst_id: CellId, at: u64, coun
         if !heap_byte_tables_ok(h, bk) { fail Gap { what: "missing byte bank" } }
         if new_len <= h.bytes[bk].len() && new_len <= h.byte_caps[bk] && heap_bytes_can_write_in_place(h, dst, at)? {
             let ov = n - at
-            return .Some((Spend { host_bytes: seq_cap_add(count, seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(ov, 1))), native_allocs: 0 }, 0))
+            return ByteCopyPlan { id, kind: .GrowInPlace { bank, len, spend: Spend { host_bytes: seq_cap_add(count, seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(ov, 1))), native_allocs: 0 } } }
         }
     }
     if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
-    let old_cap = heap_cap(h, dst)?
+    let old_cap = heap_cap(h, dst)? ?? 0
     let new_cap = std.rt.buf_cap(new_len)
-    let in_cap = old_cap is .Some(c) && c >= new_len
-    let needs_alloc = mode is .Native && !in_cap
-    .Some((Spend { host_bytes: seq_cap_add(new_cap, DIFF_CELL_BYTES), native_allocs: if needs_alloc { 1 } else { 0 } }, 0))
+    let retire_cap = old_cap >= new_len
+    let kept_cap = if retire_cap { old_cap } else { new_cap }
+    let needs_alloc = mode is .Native && !retire_cap
+    let spend = Spend { host_bytes: seq_cap_add(new_cap, DIFF_CELL_BYTES), native_allocs: if needs_alloc { 1 } else { 0 } }
+    ByteCopyPlan { id, kind: .GrowCopy { len: n, new_cap, kept_cap, retire_cap, spend } }
 }
 
 /// Exact spend `heap_grow_bytes` will charge; `.None` for its in-place
@@ -153,7 +174,8 @@ priv fn seq_grow_bytes_plan(h: Heap, buf: Val, used: u64, target: u64) -> Option
 
 /// Exact `(spend, extra_str, copies)` `heap_reserve_items` charges, billing `extra_str` only
 /// against `clk.bytes` (not `clk.heap_bytes`), returning `.None` when it keeps its in-capacity prefix.
-priv fn seq_reserve_items_plan(h: Heap, buf: Val, target: u64) -> Option<(Spend, u64, u64)> fails { Gap } {
+priv fn seq_reserve_items_plan(h: Heap, buf: Val, target: u64, f: EvalFrame) -> Option<(Spend, u64, u64)> fails { Trap, Gap } {
+    if target >= std.rt.BUF_CAP_LIMIT { fail eval_trap(f, .ArenaOutOfMemory) }
     let id = heap_check_id(h, heap_id(buf)?)?
     let k = id.raw.to_u64()
     heap_check_tip_bank(h, id)?
@@ -163,7 +185,7 @@ priv fn seq_reserve_items_plan(h: Heap, buf: Val, target: u64) -> Option<(Spend,
         if h.banks[bk].len() == len && h.caps[bk] is .Some(value) && value >= target { return .None }
     }
     let n = heap_buf_len(h, buf)?
-    let copies: u64 = if h.cells[k] is .Plain(.Record) { 0 } else { 1 }
+    let copies: u64 = if n == 0 || h.cells[k] is .Plain(.Record) { 0 } else { 1 }
     let cb = std.rt.buf_cap(target)
     let nb = seq_cap_mul(8, n)
     let host = if cb > nb { cb } else { nb }
@@ -216,7 +238,7 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
     if !byte_elem && elem_opt is .Some(elem) {
         if seq_ty_may_own_heap(m, mut bc, elem, clk.ptr_width) { fail Gap { what: "buf_copy_bytes over an element that owns memory (str, buf, Vec): the move would duplicate the owner, so the element-wise path must run" } }
     }
-    if !byte_elem && source is .Str { fail Gap { what: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
+    if !byte_elem && val_is_str(source) { fail Gap { what: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
     seq_bounds(f, b, at <= n)?
     let extent = match heap_cap(h, dst)? { .Some(cap) if cap > 0 => cap, _ => n }
     seq_check_span(f, at, count, extent, b)?
@@ -242,10 +264,9 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
             }
             return
         }
-        let dst_id = heap_check_id(h, heap_id(dst)?)?
-        match seq_buf_copy_bytes_plan(h, dst, dst_id, at, count, wm)? {
-            .Some((leaf_spend, leaf_copies)) => seq_projected_store_preflight(h, p, f, dst_id, leaf_spend, leaf_copies, clk)?,
-            .None => (),
+        let plan = seq_buf_copy_bytes_plan(h, dst, at, count, wm)?
+        if byte_copy_leaf_cost(plan) is .Some((leaf_spend, leaf_copies)) {
+            seq_projected_store_preflight(h, p, f, plan.id, leaf_spend, leaf_copies, clk)?
         }
         // Preflight validates the plan, but the leaf read can still fail after it reserves
         // host bytes or allocation pools (a cyclic Diff source, for example). Roll back both the
@@ -257,7 +278,7 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
             heap_rollback(mut h, hmk)
             eval_clock_restore(mut clk, move cmk)
         }
-        if heap_buf_copy_bytes(mut h, dst, source, at, from, count, wm, mut clk, f)? is .Some(next) {
+        if heap_buf_copy_bytes_planned(mut h, dst, plan, source, at, from, count, wm, mut clk, f)? is .Some(next) {
             eval_store(p, next, mut f, mut h, mut clk)?
         }
         heap_observe_val(mut h, source)
@@ -287,8 +308,9 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
             if chunk_str > 0 { fail Gap { what: "expected scalar" } }
         } else if chunk_str > 0 {
             heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(need_bytes, chunk_str), native_allocs: total_na })?
+            if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
         }
-        let chunk: Vec<Val> = [heap_buf_at(h, source, from + i)? for i in 0..count]
+        let chunk = heap_buf_slice_vals(h, source, from, count)?
         if dst_is_bytes {
             for i in 0..count { let _ = seq_byte(chunk[i])? }
         }
@@ -340,7 +362,7 @@ priv fn seq_grow(m: compiler.BirModule, p: compiler.BirPlace, used: u64, cap: u6
             .None => return,
         }
     } else {
-        match seq_reserve_items_plan(h, buf, target)? {
+        match seq_reserve_items_plan(h, buf, target, f)? {
             .Some((spend, extra_str, copies)) => seq_projected_store_preflight(h, p, f, buf_id, Spend { host_bytes: seq_cap_add(spend.host_bytes, extra_str), native_allocs: spend.native_allocs }, copies, clk)?,
             .None => return,
         }

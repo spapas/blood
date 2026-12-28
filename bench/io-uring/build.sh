@@ -270,7 +270,7 @@ if ! db_entries=$(ls -A -- "$db"); then
 fi
 if [ ! -e "$db/store" ] && [ -z "$db_entries" ]; then
     BLOOD_STD_STORE=0 "$blood" --db "$db" load --stage-only .
-    frozen="--frozen"
+    frozen="--read-only-store"
 else
     frozen=""
 fi

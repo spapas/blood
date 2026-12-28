@@ -30,6 +30,8 @@ pub struct Infer {
     pub self_mode: MatchSelf
     pub self_var: Option<blood.UVarId> = .None
     priv open_lits: Vec<u64> = []
+    /// Withheld `?` expected return type for a direct non-inline forwarding callback.
+    priv on_fail_want: Option<blood.TyId> = .None
 }
 
 /// The parameters fixed so far, as the one-way matcher and the importer read them: a variable
@@ -79,6 +81,10 @@ pub fn subst_self(sub: Subst) -> Option<blood.TyId> {
 }
 
 pub fn import_inst(env: Env, mut s: State, source: blood.Types, prefix: blood.SlotPath, t: blood.TyId, sub: Subst, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    import_inst_in(env, mut s.b.g.types, mut s.ty_index, source, prefix, t, sub, at)?
+}
+
+priv fn import_inst_in(env: Env, mut types: blood.Types, mut ix: TypeInterner, source: blood.Types, prefix: blood.SlotPath, t: blood.TyId, sub: Subst, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
     let (params, self_opt) = match sub {
         Subst.Rigid { self_ty } => (TyParamMap.Rigid, self_ty)
         Subst.Concrete { args, self_ty } => {
@@ -91,7 +97,7 @@ pub fn import_inst(env: Env, mut s: State, source: blood.Types, prefix: blood.Sl
         Option.None => TySelfMap.Keep
     }
     let spec = TyImportSpec { params, self_map, paths: TyPathMap.Rebase, bounds: TyImportBounds.Strict, at }
-    sig_type_import(env.sigs, prefix, source, t, spec, mut s.b.g.types, mut s.ty_index)? ?? fail gap(at, blood.Feature.Generics)
+    sig_type_import(env.sigs, prefix, source, t, spec, mut types, mut ix)? ?? fail gap(at, blood.Feature.Generics)
 }
 
 pub fn nominal_subst(env: Env, s: State, ty: blood.TyId, at: blood.Site) -> Subst fails { blood.Unsupported } {
@@ -205,9 +211,34 @@ priv fn sig_names_self_probe(types: blood.Types, i: u64, mut remaining: u64) -> 
 /// Import a callee parameter type with open generics as a `blood.TyId` for bidirectional `Mode.Check`.
 pub fn infer_param_cty(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, path: blood.SlotPath, p: blood.TyId, origin: ExpectOrigin) -> blood.TyId fails { blood.Unsupported } {
     let at = ExpectOrigin.site(origin)
-    let args_cty = infer_args_cty(env, mut s, mut inf, origin)?
-    let self_cty = infer_self_cty(mut s, mut inf, sig, p, origin)?
-    import_inst(env, mut s, sig.types, path, p, Subst.Concrete { args: args_cty, self_ty: self_cty }, at)?
+    // Mint `Bind.Var` only for parameters reachable from `p` so unrelated generics stay `Open`.
+    let binds: Vec<Option<blood.TyId>> = Vec.with_capacity(inf.binds.len())
+    for i in 0..inf.binds.len() {
+        binds.push(match inf.binds[i] {
+            .Fixed { ty } => .Some(ty)
+            .Var { var } => .Some(InferTable.ty_of(s.elab.inf, var))
+            .Open => if sig_ty_mentions_param(sig.types, p, i.to_u32()) {
+                let (var, ty) = elab_fresh(mut s, origin, .General)?
+                inf.binds[i] = .Var { var }
+                .Some(ty)
+            } else {
+                .None
+            }
+        })
+    }
+    let self_map: TySelfMap = match infer_self_cty(mut s, mut inf, sig, p, origin)? {
+        .Some(value) => .Replace { target: .Some(value) }
+        .None => .Keep
+    }
+    let spec = TyImportSpec {
+        params: .Subst { binds },
+        self_map,
+        paths: .Rebase,
+        bounds: .Strict,
+        at,
+    }
+    sig_type_import(env.sigs, path, sig.types, p, spec, mut s.b.g.types, mut s.ty_index)?
+        ?? fail gap(at, .Generics)
 }
 
 @derive(Copy)
@@ -483,10 +514,20 @@ pub fn infer_bind_node(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, p
             }
             _ => false
         }
-    let args_cty = infer_args_cty(env, mut s, mut inf, policy.origin)?
-    let self_cty = infer_self_cty(mut s, mut inf, sig, pattern, policy.origin)?
-    let pat_cty = import_inst(env, mut s, sig.types, path, pattern, Subst.Concrete { args: args_cty, self_ty: self_cty }, at)?
-    elab_unify_cty(env, mut s, pat_cty, actual, if preserve_view { Rel.Exact } else { policy.rel }, policy.origin, blood.Code.TypeMismatch)?
+    let pat_cty = infer_param_cty(env, mut s, mut inf, sig, path, pattern, policy.origin)?
+    let pat_head = elab_head(mut s, pat_cty)
+    let act_head = elab_head(mut s, actual)
+    if policy.array_slice is .Allow && !(policy.rel is .Exact)
+        && pat_node(s.b.g.types, pat_head, at)? is .Slice { elem: pe }
+        && pat_node(s.b.g.types, act_head, at)? is .Array { elem: ae, .. }
+    {
+        let pe_ty = below(pat_head, pe, at)?
+        let ae_ty = below(act_head, ae, at)?
+        elab_unify_cty(env, mut s, pe_ty, ae_ty, .Exact, policy.origin, .TypeMismatch)?
+    } else {
+        let rel = if preserve_view { Rel.Exact } else { policy.rel }
+        elab_unify_cty(env, mut s, pat_cty, actual, rel, policy.origin, .TypeMismatch)?
+    }
     infer_sync_vars(mut s, mut inf)?
 }
 
@@ -539,7 +580,9 @@ pub fn infer_finish(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath
     let closed: Infer = inf.clone()
     infer_try_solve(env, mut s, sig, path, mut closed, ret, hint, at)?
     if closed.open() { let _ = infer_default_unit_vars(mut s, mut closed)? }
-    if closed.open() { let _ = infer_default_init_vars(env, mut s, mut closed)? }
+    if closed.open() || (closed.self_mode is .Open && closed.self_ty is .None) {
+        infer_default_init_and_solve(env, mut s, sig, path, mut closed, ret, at)?
+    }
     let self_external = !closed.open() && elab_self_has_external_lit(mut s, closed)
     if !self_external && (closed.open() || (closed.self_mode is .Open && closed.self_ty is .None)) {
         infer_reject_own_open_lit(env, mut s, closed)?
@@ -548,6 +591,20 @@ pub fn infer_finish(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath
         elab_note_open_lit_self(env, mut s, at, closed.self_var)
     }
     infer_closed(closed, at)?
+}
+
+/// Default pending initializer variables in `inf`, then retry bound solving while open bindings
+/// shrink so aliases synced by `infer_commit` feed later bounds.
+priv fn infer_default_init_and_solve(
+    env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, mut inf: Infer,
+    ret: blood.TyId, at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
+    if !infer_default_init_vars(env, mut s, mut inf)? { return }
+    while inf.open() {
+        let before = open_bind_count(inf.fixed().view_of())
+        infer_try_solve(env, mut s, sig, path, mut inf, ret, .None, at)?
+        if open_bind_count(inf.fixed().view_of()) >= before { break }
+    }
 }
 
 /// Default any `Bind.Var` in `inf` whose equivalence class is queued in
@@ -629,21 +686,39 @@ priv fn next_alias_fallback(sig: blood.Sig, roots: Vec<Option<blood.UVarId>>, un
 /// later defaulted aliases when a wanted root stays unbound) are filled; unrelated sibling slots
 /// and other `PendingInit`s stay open so later statements can still constrain them.
 pub fn infer_default_init_vars(env: Env, mut s: State, mut inf: Infer) -> bool fails { blood.Rejected, blood.Unsupported } {
+    infer_default_init_vars_from(env, mut s, mut inf, 0)?
+}
+
+/// Like `infer_default_init_vars`, restricted to `s.elab.inits[from..]` so eager nominal closure
+/// only consumes defaults from initializers queued while checking that nominal literal (its fields,
+/// including field-block statements, and any open `..base`), not earlier enclosing initializers.
+priv fn infer_default_init_vars_from(
+    env: Env,
+    mut s: State,
+    mut inf: Infer,
+    from: u64,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
     let count = s.elab.inits.len()
-    if count == 0 { return false }
+    if from >= count { return false }
     let var_tys: Vec<blood.TyId> = []
     for b in inf.binds {
         if b is Bind.Var { var } && blood.Ordinal.index(var) < s.elab.inf.slots.len() {
             var_tys.push(InferTable.ty_of(s.elab.inf, var))
         }
     }
+    if inf.self_mode is .Open && inf.self_ty is .None
+        && inf.self_var is .Some(sv)
+        && blood.Ordinal.index(sv) < s.elab.inf.slots.len()
+    {
+        var_tys.push(InferTable.ty_of(s.elab.inf, sv))
+    }
     if var_tys.len() == 0 { return false }
     let any_changed = false
-    let cap = count * 4 + 4
+    let cap = (count - from) * 4 + 4
     loop (round: u64 = 0) {
         if round >= cap { break }
         let progressed = false
-        for i in 0..count {
+        for i in from..count {
             let ac = s.elab.inits[i].args_cty.len()
             let gc = s.elab.inits[i].owner.sig.generics.len()
             if ac == 0 || gc == 0 || !sig_generics_have_defaults(s.elab.inits[i].owner.sig.generics) { continue }
@@ -1146,13 +1221,25 @@ pub fn fill_nominal_start(env: Env, mut s: State, owner: Target, written: Vec<st
         }
     }
     if written.len() == 0 && hint is Option.Some(value) {
-        if blood.Ordinal.index(value) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-        if s.b.g.types.nodes[blood.Ordinal.index(value)] is blood.TyNode.Named { slot, args } && same_path(env, owner.path, slot, at)? {
+        let inner = ty_view_elem(s.b.g.types, value, at)? ?? value
+        let base = refine_unwrap(env, mut s, inner, at)?
+        if blood.Ordinal.index(base) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        if s.b.g.types.nodes[blood.Ordinal.index(base)] is blood.TyNode.Named { slot, args } && same_path(env, owner.path, slot, at)? {
             if args.len() != inf.binds.len() { fail missing(at, blood.Construct.Malformed) }
-            for i in 0..args.len() { inf.binds[i] = Bind.Fixed { ty: below(value, args[i], at)? } }
+            for i in 0..args.len() { inf.binds[i] = Bind.Fixed { ty: below(base, args[i], at)? } }
         }
     }
     inf
+}
+
+/// Peel one outer `view` (matching `coerce_view`'s single `T -> view T` lend) after resolving any
+/// bound inference variable at the head and at the viewed element.
+priv fn nominal_hint_head(mut s: State, id: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let head = elab_head(mut s, id)
+    match ty_view_elem(s.b.g.types, head, at)? {
+        .Some(elem) => elab_head(mut s, elem)
+        .None => head
+    }
 }
 
 /// Seed `inf` from an open `Named` type matching `owner`: existing `Bind.Fixed` slots stay
@@ -1160,7 +1247,7 @@ pub fn fill_nominal_start(env: Env, mut s: State, owner: Target, written: Vec<st
 /// `Bind.Var`, and existing `Bind.Var` slots softly unify and sync so conflicts stay deferred to
 /// the caller's own compatibility check.
 pub fn fill_nominal_from_open(env: Env, mut s: State, owner: Target, mut inf: Infer, exp_cty: blood.TyId, at: blood.Site) fails { blood.Unsupported } {
-    let resolved = elab_head(mut s, exp_cty)
+    let resolved = nominal_hint_head(mut s, exp_cty, at)?
     let head = refine_unwrap(env, mut s, resolved, at)?
     if blood.Ordinal.index(head) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
     let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(head)].clone() else { return }
@@ -1207,20 +1294,27 @@ priv fn fill_struct_from_open(
     }
 }
 
+/// Whether `slot_ty` is a bare open generic `Param` or unbound trait `Self` (no outer `view`).
+priv fn infer_slot_is_bare_open(sig: blood.Sig, inf: Infer, slot_ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(slot_ty)
+    if idx >= sig.types.nodes.len() { return false }
+    let open_self = inf.self_mode is .Open && inf.self_ty is .None
+    match sig.types.nodes[idx] {
+        .Param { index } => {
+            index.to_u64() < inf.binds.len() && !(inf.binds[index.to_u64()] is .Fixed)
+        }
+        .Named { slot, args } => open_self && is_self_slot(slot) && args.len() == 0
+        _ => false
+    }
+}
+
 /// Whether slot type `slot_ty` in `sig.types` (peeling outer `view` qualifiers via
 /// `infer_strip_view`) directly takes an open generic parameter (`T`, `view T`) or open trait
 /// `Self` (`Self`, `view Self`).
 priv fn infer_slot_accepts_open_lit(sig: blood.Sig, inf: Infer, slot_ty: blood.TyId) -> bool {
     let open_self = inf.self_mode is .Open && inf.self_ty is .None
     if sig.generics.len() == 0 && !open_self { return false }
-    let base = infer_strip_view(sig.types, slot_ty, .Read)
-    let idx = blood.Ordinal.index(base)
-    if idx >= sig.types.nodes.len() { return false }
-    match sig.types.nodes[idx] {
-        .Param { index } => index.to_u64() < inf.binds.len() && !(inf.binds[index.to_u64()] is .Fixed { .. })
-        .Named { slot, args } => open_self && is_self_slot(slot) && args.len() == 0
-        _ => false
-    }
+    infer_slot_is_bare_open(sig, inf, infer_strip_view(sig.types, slot_ty, .Read))
 }
 
 /// Select an open `Mode.Check` expectation for a read/move argument or nominal field whose slot
@@ -1288,20 +1382,89 @@ priv fn infer_record_open_lits(
     }
 }
 
+/// Whether `slot_ty` is a `Tuple`, `Array`, or `Slice` matching the literal shape of `e` in a
+/// generic signature, so an open `Mode.Check` can propagate concrete element hints without
+/// forcing slice-vs-array or slice-vs-`Vec` unification on non-literal expressions.
+priv fn infer_open_compound_expr(
+    env: Env,
+    sig: blood.Sig,
+    inf: Infer,
+    slot_ty: blood.TyId,
+    binder: blood.Binder,
+    e: std.meta.Expr,
+) -> bool {
+    if binder is .Mut { return false }
+    let open_self = inf.self_mode is .Open && inf.self_ty is .None
+    if (sig.generics.len() == 0 && !open_self) || e.id >= env.d.exprs.len() { return false }
+    let idx = blood.Ordinal.index(slot_ty)
+    if idx >= sig.types.nodes.len() { return false }
+    let (target, peeled) = match sig.types.nodes[idx] {
+        .View { elem } if binder is .View => (blood.Ordinal.index(elem), true)
+        _ => (idx, false)
+    }
+    if target >= sig.types.nodes.len() { return false }
+    match sig.types.nodes[target] {
+        .Tuple { items: slot_items } => match env.d.exprs[e.id] {
+            std.meta.ExprNode.Tuple { items } => items.len() == slot_items.len()
+                && (for st in slot_items {
+                    if !infer_slot_is_bare_open(sig, inf, st) { break true }
+                } else { false })
+            _ => false
+        }
+        .Array { elem, len } => match env.d.exprs[e.id] {
+            std.meta.ExprNode.List { items, clause: .None } =>
+                if items.len() == 0 { !peeled && len == 0 }
+                else { !infer_slot_is_bare_open(sig, inf, elem) }
+            _ => false
+        }
+        .Slice { elem } if !peeled => match env.d.exprs[e.id] {
+            std.meta.ExprNode.List { items, clause: .None } =>
+                if items.len() == 0 { binder is .View }
+                else { !infer_slot_is_bare_open(sig, inf, elem) }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Zonk `t` when closed; otherwise return its resolved head unless it resolves past outer `view`
+/// qualifiers and bound links to an unbound `Infer` variable (which carries no structural hint).
+priv fn elab_open_hint(
+    mut s: State, t: blood.TyId,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if elab_try_zonk(mut s, t)? is .Some(closed) { return .Some(closed) }
+    let head = elab_head(mut s, t)
+    if elab_open_head_var(mut s, head) is .Some { .None } else { .Some(head) }
+}
+
 pub fn fill_nominal_field(env: Env, mut s: State, r: Request, owner: Target, mut inf: Infer, field: blood.TyId, value: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(value)
     let hint = infer_hint(env, mut s, owner.sig, owner.path, inf, field, at)?
     let field_origin: ExpectOrigin = .Field { site: at }
+    let open_lit_check: OpenLitCheck = .Recompute
     let field_mode: Mode = match hint {
         .Some(h) => .Check { expected: h, origin: field_origin }
-        .None => (infer_open_lit_mode(
-            env, mut s, r.scope.view_of(), owner.sig, owner.path, mut inf, field, value, field_origin,
-        )?) ?? .Synth
+        .None => if infer_open_lit_mode(
+            env, mut s, r.scope.view_of(), owner.sig, owner.path, mut inf, field, value,
+            field_origin,
+        )? is .Some(mode) {
+            open_lit_check = .Known
+            mode
+        } else if infer_open_compound_expr(env, owner.sig, inf, field, .View, value) {
+            let expected = infer_param_cty(
+                env, mut s, mut inf, owner.sig, owner.path, field, field_origin,
+            )?
+            .Check { expected, origin: field_origin }
+        } else {
+            .Synth
+        }
     }
     let lit_from = s.elab.lits.len()
     let n = expr(env, mut s, child_mode(r, value, field_mode))?
-    if hint is .None && field_mode is .Check { .. } {
-        infer_record_open_lits(env, mut s, r.scope.view_of(), mut inf, lit_from, value, n, .Known)?
+    if hint is .None && field_mode is .Check {
+        infer_record_open_lits(
+            env, mut s, r.scope.view_of(), mut inf, lit_from, value, n, open_lit_check,
+        )?
     }
     let m: u32 = if hint is Option.Some(wanted) && !node_open(mut s, n)? {
         refine_read_known(env, mut s, n, wanted, blood.Binder.View, value, r.scope)?

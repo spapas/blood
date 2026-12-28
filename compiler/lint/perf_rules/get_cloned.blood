@@ -62,6 +62,49 @@ priv fn gc_taint(subject: LintSubject, g: blood.cfg.Cfg, mut tainted: Vec<bool>,
     true
 }
 
+/// Whether a `BufSlice` op at `oi` with base operand `base` may come from an implicit
+/// container-to-slice coercion (`coerce_view`) on the bound payload itself. `coerce_view` builds
+/// `[T]` only from an unviewed `Vec<T>`, `std.bytes.Bytes`, or `[T; N]`, never from `view V`.
+/// Explicit `v[lo..hi]` (`ByteSlice`) and lowered `std.Vec.view_of` / `std.buf.slice` (`Call`)
+/// stay valid on `view V`. Member or element projections (`Field`, `Index`) peel `view V` only
+/// when `base` is a `Site` rooted at a bound `Local` that projects past the payload container
+/// itself: refutable-`is` narrowing on `Option.Some.value` keeps the `.Field` span while reading
+/// the bound payload local directly (empty path, plus one `Field(0)` step appended by
+/// `coerce_named_slice` for `Buf`). Equality-lowering slice coercions (`==`/`!=` and `std.Eq.eq`
+/// on matching arrays) also carry the operand's span, so they stay conservatively quiet even
+/// though they accept `view V`. Missing or out-of-range spans fail closed; for `Field` and
+/// `Index`, out-of-range ordinals, `Temp` operands, non-`Local` or unbound roots, and other place
+/// types also fail closed.
+priv fn is_implicit_buf_slice(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    bound: Vec<bool>,
+    oi: u64,
+    base: blood.cfg.Arg,
+) -> bool {
+    let .Some(span) = perf_op_span(g, oi) else { return true }
+    let ei = span.to_u64()
+    if ei >= subject.def.exprs.len() { return true }
+    match subject.def.exprs[ei] {
+        .ByteSlice | .Call => false,
+        .Field | .Index => {
+            let .Some(pid) = gc_recv_place(g, base) else { return true }
+            let place = g.place_view(pid)
+            let .Local { local } = place.root else { return true }
+            let li = blood.Ordinal.index(local)
+            if li >= bound.len() || !bound[li] { return true }
+            let ti = blood.Ordinal.index(place.ty)
+            if ti >= g.types.nodes.len() { return true }
+            match g.types.nodes[ti] {
+                .Buf => place.steps.len() < 2,
+                .Array => place.steps.len() < 1,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
 priv fn gc_bound_read_only(subject: LintSubject, g: blood.cfg.Cfg, bound: Vec<bool>, bound_list: Vec<u64>, mut tainted: Vec<bool>, mut copy_cache: PerfCopyCache) -> bool {
     if bound_list.len() == 0u64 { return true }
     let ln = g.locals.rows.len()
@@ -111,8 +154,8 @@ priv fn gc_bound_read_only(subject: LintSubject, g: blood.cfg.Cfg, bound: Vec<bo
             if sa.place is Option.Some(pid) && !gc_mark_bad(gc_place_touch(g, bound, tn, pid), mut bad) { return false }
         }
     }
-    for op in g.ops.rows {
-        match op {
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
             blood.cfg.Op.Read { dst, site } => {
                 let ui = blood.Ordinal.index(site)
                 if ui >= g.uses.rows.len() { return false }
@@ -130,7 +173,11 @@ priv fn gc_bound_read_only(subject: LintSubject, g: blood.cfg.Cfg, bound: Vec<bo
                 let n = args.len(); let info = blood.intrinsics.row_at(row)
                 for j in 0..n {
                     let tc = gc_arg_touch(g, bound, tn, args[j])
-                    let bad_a = (args[j] is blood.cfg.Arg.Site { site } && !gc_read_only(g, site)) || !(blood.intrinsics.binder_at(row, n, j) is blood.Binder.View) || blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j))
+                    let bad_a = (args[j] is .Site { site } && !gc_read_only(g, site))
+                        || !(blood.intrinsics.binder_at(row, n, j) is .View)
+                        || blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j))
+                        || (j == 0 && row is .BufSlice && !(tc is .None)
+                            && is_implicit_buf_slice(subject, g, bound, oi, args[0]))
                     if bad_a { if !gc_mark_bad(tc, mut bad) { return false } }
                     else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
                 }
@@ -174,14 +221,14 @@ priv fn gc_recv_place(g: blood.cfg.Cfg, recv: blood.cfg.Arg) -> Option<blood.cfg
 }
 
 /// Whether two CFG places may name the same storage (symmetric, failing closed on out-of-range
-/// ordinals). Delegates to `blood.place.cfg_places_alias` so `Local`, `Temp`, and `Arena` roots are
+/// ordinals). Delegates to `blood.cfg.places_alias` so `Local`, `Temp`, and `Arena` roots are
 /// compared symmetrically (keeping `Op.Fill` to a temp join slot disjoint from a local receiver)
 /// and projection comparison stops at the first diverging step.
 priv fn gc_places_overlap(g: blood.cfg.Cfg, a: blood.cfg.PlaceId, b: blood.cfg.PlaceId) -> bool {
     let ai = blood.Ordinal.index(a)
     let bi = blood.Ordinal.index(b)
     if ai >= g.places.rows.len() || bi >= g.places.rows.len() { return true }
-    blood.place.cfg_places_alias(g.place_view(a), g.place_view(b))
+    blood.cfg.places_alias(g.place_view(a), g.place_view(b))
 }
 
 priv fn gc_record_live(b: u64, pos: u64, cb: u64, cp: u64, mut after_cp: u64, mut before_cp: u64, mut in_blk: Vec<u64>) {
@@ -395,18 +442,6 @@ priv fn gc_value_use_may_take(
     }
 }
 
-priv fn gc_ensure_borrow_walk(g: blood.cfg.Cfg, mut opt_idx: GcOptionIndex) {
-    ensure_def_op(g, mut opt_idx.copy_walk)
-    if !opt_idx.borrow_walk.ready {
-        opt_idx.borrow_walk.scope = CopyBodyScope {
-            is_closure: opt_idx.scope.is_closure,
-            params: opt_idx.scope.params.clone(),
-            captures: opt_idx.scope.captures.clone(),
-        }
-        ensure_borrow_walk(g, mut opt_idx.borrow_walk)
-    }
-}
-
 /// Whether `other` may alias `recv_place` or any local origin it borrows from. Same-root locals
 /// delegate to `gc_places_overlap` so disjoint field projections stay distinct.
 priv fn gc_place_may_alias_recv(
@@ -489,7 +524,8 @@ priv fn gc_recv_mutated_while_live(
         opt_idx.consumers = g.use_consumers()
         opt_idx.consumers_ready = true
     }
-    gc_ensure_borrow_walk(g, mut opt_idx)
+    ensure_def_op(g, mut opt_idx.copy_walk)
+    copy_ensure_borrow_walk(g, opt_idx.scope, mut opt_idx.borrow_walk)
     let recv_origins = copy_collect_origins(
         subject, g,
         mut opt_idx.copy_walk, mut opt_idx.borrow_walk,

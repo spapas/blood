@@ -4,9 +4,11 @@ namespace compiler
 
 /// Builds a `BirWire` calling `fma(splat(a), splat(b), splat(c))` twice in one block to check
 /// declaration deduplication within a single unit.
-priv fn splat_fma_double_wire(target: str, sym_id: u64) -> BirWire {
+priv fn splat_fma_double_wire(
+    scalar: BirScalar, width: u32, target: str, sym_id: u64,
+) -> BirWire {
     let m = empty_module()
-    m.types = [ty_scalar(.F32), .Simd { lane: .F32, width: 2 }, ty_scalar(.U64)]
+    m.types = [ty_scalar(scalar), .Simd { lane: scalar, width }, ty_scalar(.U64)]
     m.refs = [tcallee(sym_id)]
     let params: Vec<BirParam> = [
         BirParam { name: "a", slot: 0, ty: 0, convention: .Read },
@@ -124,7 +126,7 @@ test "LaneOp.Fma over same-block f32/f64 splats emits scalar llvm.fma and respec
     }
 
     // Deduplicate scalar declaration across repeated ops in one unit and across units in a shard.
-    let w_dbl = splat_fma_double_wire("x86_64-unknown-linux-gnu", sid)
+    let w_dbl = splat_fma_double_wire(.F32, 2, "x86_64-unknown-linux-gnu", sid)
     let f_dbl = w_dbl.module.functions[0].function
     assert f_dbl.counted is .Some(c_dbl) && counted_bounds_ok(c_dbl, f_dbl)
     let u_dbl = ir_probe_unit(w_dbl, [])?
@@ -161,13 +163,14 @@ test "LaneOp.Fma over same-block f32/f64 splats emits scalar llvm.fma and respec
     assert ir_vec.contains("call <2 x float> @llvm.fma.v2f32(")
     assert !ir_vec.contains("call float @llvm.fma.f32(")
 
-    // f16 splat FMA stays on its existing lowering (vector on x86-64, f64-widened on wasm32).
+    // f16 splat FMA is not scalarized; without hardware FP16 FMA it widens directly through f64.
     let u_h_x = ir_probe_unit(
         fma_export_probe_wire(.F16, 2, "x86_64-unknown-linux-gnu", sid, "sf_hx"), [],
     )?
     sid += 1
     let ir_h_x = emit_fn_unit(u_h_x)?
-    assert ir_h_x.contains("call <2 x half> @llvm.fma.v2f16(")
+    assert ir_h_x.contains("fpext <2 x half> ") && ir_h_x.contains("fmul <2 x double> ")
+    assert !ir_h_x.contains("@llvm.fma.v2f16(") && !ir_h_x.contains("@__extendhfsf2")
     assert !ir_h_x.contains("@llvm.fma.f16(")
 
     let u_h_w = ir_probe_unit(
@@ -230,12 +233,12 @@ test "scalarized splat FMA compiles cleanly with clang across x86-64, aarch64, a
     }
 }
 
-test "splat FMA across a continuation-split suspend call stays on vector FMA and verifies" {
+test "splat FMA across an ordinary call keeps scalarization" {
     let m = empty_wire().module
     m.types = [ty_scalar(.F32), .Simd { lane: .F32, width: 2 }, ty_scalar(.U64)]
     let d_leaf: u32 = 0
     let d_caller: u32 = 1
-    m.refs = [tcallee(0x9190), tcallee(0x9191)]
+    m.refs = [tcallee(0x9192), tcallee(0x9193)]
     let f_leaf = BirFunction {
         counted: .None, def: d_leaf, always_inline: false, budget: .None, overflow: .None,
         params: [BirParam { name: "v", slot: 0, ty: 2, convention: .Move }],
@@ -244,8 +247,6 @@ test "splat FMA across a continuation-split suspend call stays on vector FMA and
         reg_types: [], blocks: [], uses_arena: false, fails: .None,
         wired: [], needs: [], call_caps: [],
     }
-    let own = fl_t_plain_own(7, 1, [7])
-    own.blocks[0].entry = [.Init]
     let insts: Vec<BirInst> = [
         ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
         ir_probe_inst(.LaneSplat { dst: 1, ty: 1, src: 0 }),
@@ -259,8 +260,9 @@ test "splat FMA across a continuation-split suspend call stays on vector FMA and
         ir_probe_const(5, .Scalar { scalar: .U64, bits: 0 }),
         ir_probe_inst(.LaneGet { dst: 6, ty: 1, src: 4, index: 5, bounds: .Proved }),
     ]
+    let own = mp_own(7, [.Init], 7)
     let f_caller = BirFunction {
-        counted: .Some(own), def: d_caller, always_inline: false, budget: .None, overflow: .None,
+        counted: .None, def: d_caller, always_inline: false, budget: .None, overflow: .None,
         params: [BirParam { name: "a", slot: 0, ty: 0, convention: .Read }],
         return_type: 0,
         slots: [BirSlot { id: 0, name: "a", ty: 0, kind: .ParamValue }],
@@ -271,40 +273,415 @@ test "splat FMA across a continuation-split suspend call stays on vector FMA and
         }],
         uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
     }
-    assert f_caller.counted is .Some(cc_own) && counted_bounds_ok(cc_own, f_caller)
+    assert counted_bounds_ok(own, f_caller)
     m.functions = [
         BirFunctionEntry { def: d_leaf, function: f_leaf },
         BirFunctionEntry { def: d_caller, function: f_caller.clone() },
     ]
-    let memo_a = abi_memo(m)
-    let cfg = FrameLayoutConfig {}
-    cfg.clean_return_defs.insert(d_leaf)
-    let site = SuspendCallSite { fn_def: d_caller, block_id: 0, inst_idx: 3 }
-    let .Some((dem, req)) = cont_prepare_split(m, mut memo_a, f_caller, [site], cfg) else {
-        assert false
+    let target: LlvmTarget = if std.os.linux() { .X86_64Linux } else { .Aarch64MacOs }
+    let memo = emit_memo_for(m, target)
+    let abi = for_function(m, mut memo.abi, f_caller)
+    let ops = body_ops(f_caller)
+    let e = Emit {
+        memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(),
+        flags: unit_flags(), bounds: BoundsPolicy.Checked,
+    }
+    let run = FnEmit {
+        ctx: FnCtx {
+            f: move f_caller, target, abi, ownership: move own, strings: static_strings(),
+        },
+        key: tsym(0x9194), steps: StepCount.Off, ops, scan: check_scan(),
+    }
+    let def = emit_function(mut e, mut run, m)?
+    assert def.body.contains("call float @llvm.fma.f32(")
+}
+
+test "f16 SIMD FMA widens through f64 without hardware FP16 FMA and keeps intrinsic with it" {
+    let q_cases: Vec<(LlvmTarget, str, str, u64, bool)> = [
+        // x86-64: requires avx512f + avx512bw + avx512fp16 + !soft-float + (avx512vl or evex512).
+        (.X86_64Linux, "sapphirerapids", "", 4, true),
+        (.X86_64Linux, "emeraldrapids", "", 8, true),
+        (.X86_64Linux, "graniterapids", "", 16, true),
+        (.X86_64Linux, "graniterapids-d", "", 32, true),
+        (.X86_64Linux, "sapphirerapids", "", 64, true),
+        (.X86_64Linux, "sapphirerapids", "", 0, false),
+        (.X86_64Linux, "sapphirerapids", "-evex512", 16, true),
+        (.X86_64Linux, "sapphirerapids", "-evex512", 64, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512fp16", 8, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512vl", 8, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512vl", 64, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512vl,+avx512vl", 8, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512dq", 8, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512dq", 64, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512dq,+avx512dq", 8, false),
+        (.X86_64Linux, "sapphirerapids", "-avx512dq,+avx512fp16,+avx512vl", 8, true),
+        (.X86_64Linux, "sapphirerapids", "-f16c", 8, false),
+        (.X86_64Linux, "znver4", "", 8, false),
+        (.X86_64Linux, "znver5", "", 8, false),
+        (.X86_64Linux, "x86-64-v3", "", 8, false),
+        (.X86_64Linux, "x86-64-v4", "", 8, false),
+        (.X86_64Windows, "icelake-server", "", 8, false),
+        (.X86_64Linux, "", "", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl", 8, true),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,-avx512bw", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,-avx512bw,+avx512bw", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,-avx512f", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,-avx512dq", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,-avx512vl", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,-avx512vl,+avx512vl", 8, false),
+        (.X86_64Linux, "x86-64-v3", "+avx512fp16,+avx512vl,+soft-float", 8, false),
+        // AArch64: closed LLVM 18+ backend subtarget list; explicit +fullfp16 opts newer CPUs in.
+        (.Aarch64MacOs, "apple-m1", "", 8, true),
+        (.Aarch64MacOs, "apple-m3", "", 16, true),
+        (.Aarch64MacOs, "apple-m4", "", 16, false),
+        (.Aarch64MacOs, "apple-m4", "+fullfp16", 16, true),
+        (.Aarch64MacOs, "apple-m5", "+neon", 8, false),
+        (.Aarch64MacOs, "apple-m5", "+fullfp16", 8, true),
+        (.Aarch64Ios, "apple-a18", "", 8, false),
+        (.Aarch64Linux, "ampere1", "", 8, false),
+        (.Aarch64Linux, "ampere1", "+crc", 8, false),
+        (.Aarch64Linux, "ampere1", "+fullfp16", 8, true),
+        (.Aarch64Linux, "ampere1a", "", 8, false),
+        (.Aarch64Linux, "ampere1b", "", 8, true),
+        (.Aarch64Linux, "carmel", "", 8, true),
+        (.Aarch64Linux, "neoverse-v3", "", 8, false),
+        (.Aarch64IosSimulator, "apple-m1", "", 8, true),
+        (.Aarch64Ios, "generic", "", 8, false),
+        (.Aarch64Ios, "apple-a10", "", 8, false),
+        (.Aarch64Ios, "apple-a11", "", 8, true),
+        (.Aarch64Ios, "apple-a12", "", 8, true),
+        (.Aarch64Linux, "apple-s4", "", 8, true),
+        (.Aarch64Linux, "apple-s6", "", 8, true),
+        (.Aarch64Linux, "a64fx", "", 8, true),
+        (.Aarch64Linux, "cortex-a55", "", 8, true),
+        (.Aarch64Linux, "neoverse-n1", "", 8, true),
+        (.Aarch64Linux, "grace", "", 8, true),
+        (.Aarch64Linux, "cobalt-100", "", 8, true),
+        (.Aarch64Linux, "generic", "", 8, false),
+        (.Aarch64Windows, "generic", "", 8, false),
+        (.Aarch64Linux, "", "", 8, false),
+        (.Aarch64Linux, "saphira", "", 8, false),
+        (.Aarch64Linux, "oryon-1", "", 8, false),
+        (.Aarch64Linux, "exynos-m3", "", 8, false),
+        (.Aarch64Linux, "generic", "+fullfp16", 8, true),
+        (.Aarch64Linux, "generic", "+fp16fml", 8, true),
+        (.Aarch64Linux, "generic", "+sve", 8, true),
+        (.Aarch64Linux, "generic", "+sve2", 8, true),
+        (.Aarch64Linux, "generic", "+v9a", 8, false),
+        (.Aarch64Linux, "generic", "+v9.5a", 8, false),
+        (.Aarch64Linux, "generic", "+v8.4a", 8, false),
+        (.Aarch64MacOs, "apple-m1", "-fullfp16", 8, false),
+        (.Aarch64MacOs, "apple-m1", "-neon", 8, false),
+        (.Aarch64MacOs, "apple-m1", "-fp-armv8", 8, false),
+        (.Aarch64MacOs, "apple-m1", "-fp-armv8,+fp-armv8,+neon", 8, false),
+        (.Aarch64MacOs, "apple-m1+nofp16", "", 8, false),
+        (.Aarch64Linux, "generic", "+sve,-fullfp16", 8, false),
+        (.Aarch64Linux, "generic", "-fp-armv8,+fullfp16", 8, false),
+        // Wasm32 always widens through f64 (via @__extendhfsf2).
+        (.Wasm32Unknown, "", "+fullfp16", 8, false),
+        (.Wasm32Wasi, "", "+avx512fp16,+avx512vl", 8, false),
+    ]
+    for (tgt, cpu, feats, wb, want) in q_cases {
+        let attrs = TargetCpuAttrs { cpu: cpu.clone(), features: feats.clone() }
+        assert target_has_f16_fma(tgt, attrs, wb) == want
+    }
+
+    // IR shape across widths 2, 4, 8 for widened vs hardware-FP16 targets.
+    let sid: u64 = 0x9200
+    let ir_cases: Vec<(str, str, str, bool)> = [
+        ("x86_64-unknown-linux-gnu", "x86-64-v3", "", false),
+        ("x86_64-pc-windows-msvc", "x86-64-v3", "", false),
+        ("x86_64-unknown-linux-gnu", "sapphirerapids", "-avx512vl", false),
+        ("x86_64-unknown-linux-gnu", "sapphirerapids", "-avx512dq", false),
+        ("aarch64-unknown-linux-gnu", "generic", "", false),
+        ("aarch64-unknown-linux-gnu", "generic", "+v9a", false),
+        ("aarch64-unknown-linux-gnu", "ampere1", "", false),
+        ("aarch64-unknown-linux-gnu", "ampere1a", "", false),
+        ("aarch64-unknown-linux-gnu", "oryon-1", "", false),
+        ("aarch64-apple-darwin", "apple-m5", "+neon", false),
+        ("aarch64-pc-windows-msvc", "generic", "", false),
+        ("x86_64-unknown-linux-gnu", "sapphirerapids", "", true),
+        ("aarch64-apple-darwin", "apple-m1", "", true),
+        ("aarch64-unknown-linux-gnu", "generic", "+fullfp16", true),
+    ]
+    for (triple, cpu, feats, hw) in ir_cases {
+        for w in [2u32, 4u32, 8u32] {
+            let u = ir_probe_unit(fma_probe_wire(.F16, w, triple, sid), [])?
+            u.target_attrs = TargetCpuAttrs { cpu: cpu.clone(), features: feats.clone() }
+            let ir = emit_fn_unit(u)?
+            assert !ir.contains("@__extendhfsf2")
+            if hw {
+                assert ir.contains("call <$w x half> @llvm.fma.v${w}f16(")
+                assert simd_count_substr(ir, "declare <$w x half> @llvm.fma.v${w}f16(") == 1
+                assert !ir.contains("fmul <$w x double>")
+            } else {
+                assert ir.contains("fpext <$w x half> ") && ir.contains(" to <$w x double>\n")
+                assert ir.contains("fmul <$w x double> ") && ir.contains("fadd <$w x double> ")
+                assert ir.contains("fptrunc <$w x double> ") && ir.contains(" to <$w x half>\n")
+                assert !ir.contains("@llvm.fma.v${w}f16(")
+            }
+            sid += 1
+        }
+    }
+
+    // Deduplicate @llvm.fma.v4f16 declaration within one unit and across a shard.
+    let m1 = TargetCpuAttrs { cpu: "apple-m1", features: "" }
+    let u_dbl = ir_probe_unit(splat_fma_double_wire(.F16, 4, "aarch64-apple-darwin", sid), [])?
+    u_dbl.target_attrs = m1.clone()
+    sid += 1
+    let ir_dbl = emit_fn_unit(u_dbl)?
+    assert simd_count_substr(ir_dbl, "call <4 x half> @llvm.fma.v4f16(") == 2
+    assert simd_count_substr(ir_dbl, "declare <4 x half> @llvm.fma.v4f16(") == 1
+
+    let u_s0 = ir_probe_unit(fma_probe_wire(.F16, 4, "aarch64-apple-darwin", sid), [])?
+    u_s0.target_attrs = m1.clone()
+    sid += 1
+    let u_s1 = ir_probe_unit(fma_probe_wire(.F16, 4, "aarch64-apple-darwin", sid), [])?
+    u_s1.target_attrs = m1
+    sid += 1
+    let shard = emit_fn_shard([u_s0, u_s1], ShardConfig { target: "aarch64-apple-darwin" })?
+    assert simd_count_substr(shard, "declare <4 x half> @llvm.fma.v4f16(") == 1
+
+    // Real clang assembly check on widened and hardware-FP16 paths across widths 2, 4, 8 and
+    // any installed legacy LLVM 18-21 alongside the primary judge.
+    provide { std.os.Libc } {
+        let ccs = ir_judge_ccs_with_legacy()
+        assert ccs.len() > 0
+        let x64_lx = "x86_64-unknown-linux-gnu"
+        let arm_lx = "aarch64-unknown-linux-gnu"
+        let arm_mac = "aarch64-apple-darwin"
+        let v3_fl: Vec<str> = ["-O3", "-march=x86-64-v3"]
+        let spr_fl: Vec<str> = ["-O3", "-march=sapphirerapids"]
+        let m1_fl: Vec<str> = ["-O0", "-mcpu=apple-m1"]
+        let asm_cases: Vec<(str, str, str, str, Vec<str>, F16FmaAsm)> = [
+            ("x64_v3", x64_lx.clone(), "x86-64-v3", "", v3_fl.clone(), .X64Widened),
+            ("x64_win", "x86_64-pc-windows-msvc", "x86-64-v3", "", v3_fl, .X64Widened),
+            ("x64_spr", x64_lx, "sapphirerapids", "", spr_fl, .X64Hw),
+            ("arm_g_o0", arm_lx.clone(), "generic", "", ["-O0"], .ArmWidened),
+            ("arm_g_o3", arm_lx.clone(), "generic", "", ["-O3"], .ArmWidened),
+            ("arm_v9_o0", arm_lx.clone(), "generic", "+v9a", ["-O0"], .ArmWidened),
+            ("arm_fp_o0", arm_lx.clone(), "generic", "+fullfp16", ["-O0"], .ArmHwElf),
+            ("arm_fp_o3", arm_lx, "generic", "+fullfp16", ["-O3"], .ArmHwElf),
+            ("arm_m1_o0", arm_mac.clone(), "apple-m1", "", m1_fl, .ArmHwDarwin),
+        ]
+        for (tag, triple, cpu, feats, flags, kind) in asm_cases {
+            for w in [2u32, 4u32, 8u32] {
+                let u = ir_probe_unit(fma_probe_wire(.F16, w, triple, sid), [])?
+                u.target_attrs = TargetCpuAttrs { cpu: cpu.clone(), features: feats.clone() }
+                let ir = emit_fn_unit(u)?
+                for (cc, ctag) in ccs {
+                    let name = "f16_fma_${tag}_w${w}_${ctag}"
+                    let asm = simd_compile_asm(cc, name, triple, flags, ir)?
+                    assert_f16_fma_asm(asm, kind, w)
+                }
+                sid += 1
+            }
+        }
+        // Also verify the 2-unit hardware-FP16 shard compiles cleanly.
+        for (cc, ctag) in ccs {
+            let s_asm = simd_compile_asm(
+                cc, "f16_fma_shard_${ctag}", arm_mac, ["-O3", "-mcpu=apple-m1"], shard,
+            )?
+            assert s_asm.contains("fmla")
+        }
+    }
+}
+
+@derive(Copy)
+priv enum F16FmaAsm {
+    X64Widened,
+    X64Hw,
+    ArmWidened,
+    ArmHwElf,
+    ArmHwDarwin,
+}
+
+/// Verify AArch64 widened `f16` FMA computes in `f64` (`.2d`) and narrows to `f16` with single
+/// rounding: either direct `fcvt hN, dM` (LLVM 18 / 21 `-O0`) or round-to-odd `fcvtxn` (`.2d` to
+/// `.2s`) followed by `fcvtn` (`.4s` to `.4h`, LLVM 21 `-O3` / 23), never plain `fcvtn` on `.2d`.
+priv fn assert_arm_widened_f16_fma(asm: str) needs { std.test.Asserts } {
+    let has_mul_d = false
+    let has_add_d = false
+    let has_direct = false
+    let has_odd = false
+    let has_narrow_h = false
+    for line in asm.split("\n") {
+        let t = line.trim()
+        assert !t.starts_with("fmla") && !t.starts_with("fmadd")
+        if t.starts_with("fmul") {
+            assert t.contains(".2d")
+            has_mul_d = true
+        } else if t.starts_with("fadd") {
+            assert t.contains(".2d")
+            has_add_d = true
+        } else if t.starts_with("fcvtxn") {
+            assert t.contains(".2d")
+            has_odd = true
+        } else if t.starts_with("fcvtn") {
+            assert !t.contains(".2d")
+            if t.contains(".4h") || t.contains(".8h") { has_narrow_h = true }
+        } else if t.starts_with("fcvt\th") {
+            assert t.contains(", d")
+            has_direct = true
+        } else {
+            assert !t.starts_with("fcvt\ts")
+        }
+    }
+    assert has_mul_d && has_add_d && (has_direct || (has_odd && has_narrow_h))
+}
+
+priv fn assert_f16_fma_asm(asm: str, kind: F16FmaAsm, w: u32) needs { std.test.Asserts } {
+    let suf = if w == 8 { ".8h" } else { ".4h" }
+    match kind {
+        .X64Widened => {
+            assert asm.contains("vmulpd") && asm.contains("vaddpd")
+            assert asm.contains("__truncdfhf2") && !asm.contains("vfmadd")
+        }
+        .X64Hw => {
+            assert asm.contains("vfmadd") && asm.contains("ph\t") && !asm.contains("vcvt")
+        }
+        .ArmWidened => assert_arm_widened_f16_fma(asm)
+        .ArmHwElf => {
+            assert asm.contains("fmla\t") && asm.contains(suf) && !asm.contains("fcvt")
+        }
+        .ArmHwDarwin => {
+            assert asm.contains("fmla${suf}\t") && !asm.contains("fcvt")
+        }
+    }
+}
+
+priv fn f16_fma_host_harness_c() -> str {
+    let c: str = ""
+    c.push("#include <stdint.h>\n")
+    c.push("typedef void (*fma_fn)(uint16_t *, const uint16_t *, ")
+    c.push("const uint16_t *, const uint16_t *);\n")
+    c.push("extern void run_fma_2(uint16_t *, const uint16_t *, ")
+    c.push("const uint16_t *, const uint16_t *);\n")
+    c.push("extern void run_fma_4(uint16_t *, const uint16_t *, ")
+    c.push("const uint16_t *, const uint16_t *);\n")
+    c.push("extern void run_fma_8(uint16_t *, const uint16_t *, ")
+    c.push("const uint16_t *, const uint16_t *);\n")
+    // `want == 0xffff` denotes any IEEE-754 binary16 NaN.
+    c.push("typedef struct { uint16_t a, b, c, want; } Case;\n")
+    c.push("static const Case CASES[] = {\n")
+    // f32 double-rounding traps: 0x3e01 (not 0x3e02), and 240*273 - 2^-24 = 0x7bff (not +inf).
+    c.push("  {0x3c01, 0x3e00, 0x8001, 0x3e01},\n")
+    c.push("  {0x5b80, 0x5c44, 0x8001, 0x7bff},\n")
+    c.push("  {0x5b80, 0x5c44, 0x0000, 0x7c00},\n")
+    // Cancellation, subnormal ties/rounding, and subnormal-to-normal carry.
+    c.push("  {0x3c01, 0x3c01, 0xbc02, 0x0010},\n")
+    c.push("  {0x3c08, 0x3bf0, 0xbc00, 0x8400},\n")
+    c.push("  {0x0001, 0x3800, 0x0000, 0x0000},\n")
+    c.push("  {0x0003, 0x3800, 0x0000, 0x0002},\n")
+    c.push("  {0x0001, 0x3801, 0x0000, 0x0001},\n")
+    c.push("  {0x03ff, 0x3c00, 0x0001, 0x0400},\n")
+    // Cancelled intermediate overflow and true +/-inf overflow.
+    c.push("  {0x7bff, 0x4000, 0xfbff, 0x7bff},\n")
+    c.push("  {0x7bff, 0x4000, 0x0000, 0x7c00},\n")
+    c.push("  {0xfbff, 0x4000, 0x0000, 0xfc00},\n")
+    // Signed zeros and NaNs.
+    c.push("  {0xbc00, 0x0000, 0x8000, 0x8000},\n")
+    c.push("  {0xbc00, 0x0000, 0x0000, 0x0000},\n")
+    c.push("  {0x0000, 0x7c00, 0x0000, 0xffff},\n")
+    c.push("  {0x7e00, 0x3c00, 0x0000, 0xffff},\n")
+    c.push("  {0x7c00, 0x3c00, 0xfc00, 0xffff},\n")
+    c.push("};\n")
+    c.push("static int check(fma_fn fn, int w) {\n")
+    c.push("  int n = (int)(sizeof(CASES) / sizeof(CASES[0]));\n")
+    c.push("  _Alignas(16) uint16_t a[8], b[8], c[8], out[8];\n")
+    c.push("  for (int off = 0; off < n; off++) {\n")
+    c.push("    for (int i = 0; i < w; i++) {\n")
+    c.push("      Case k = CASES[(off + i) % n];\n")
+    c.push("      a[i] = k.a; b[i] = k.b; c[i] = k.c; out[i] = 0xdead;\n")
+    c.push("    }\n")
+    c.push("    fn(out, a, b, c);\n")
+    c.push("    for (int i = 0; i < w; i++) {\n")
+    c.push("      uint16_t want = CASES[(off + i) % n].want;\n")
+    c.push("      int ok = want == 0xffff ? ((out[i] & 0x7fffu) > 0x7c00u) : (out[i] == want);\n")
+    c.push("      if (!ok) return 1 + ((off + i) % n);\n")
+    c.push("    }\n")
+    c.push("  }\n")
+    c.push("  return 0;\n")
+    c.push("}\n")
+    c.push("int main(void) {\n")
+    c.push("#if defined(REQUIRE_V3) && defined(__x86_64__)\n")
+    c.push("  __builtin_cpu_init();\n")
+    c.push("  if (!__builtin_cpu_supports(\"x86-64-v3\")) return 0;\n")
+    c.push("#endif\n")
+    c.push("  int e;\n")
+    c.push("  if ((e = check(run_fma_2, 2))) return 10 + e;\n")
+    c.push("  if ((e = check(run_fma_4, 4))) return 40 + e;\n")
+    c.push("  if ((e = check(run_fma_8, 8))) return 70 + e;\n")
+    c.push("  return 0;\n")
+    c.push("}\n")
+    c
+}
+
+test "host f16x{2,4,8} FMA links and preserves single rounding across installed clangs" {
+    if std.os.windows() { return }
+    let host = ir_judge_host_target()
+    if host != "x86_64-unknown-linux-gnu" && host != "aarch64-unknown-linux-gnu" && host != "aarch64-apple-darwin" {
         return
     }
-    m.functions[1].function = dem.clone()
-    let (target, triple) = clt_host_target()
-    let def = cst_emit_one(m, target, dem, 0x9191, .Some(req))?
-    assert def.body.contains("cont_resume_1:")
-    assert def.body.contains("call <2 x float> @llvm.fma.v2f32(")
-    assert !def.body.contains("call float @llvm.fma.f32(")
-
-    let memo_s = emit_memo_for(m, target)
-    let leaf_sym = memo_fn_symbol(m, memo_s, d_leaf)?
-    let rc = rt_singleton(.Tls)
-    let ir = "target triple = \"$triple\"\n"
-    ir.push("${rc.sym} = external thread_local global [512 x i8], align 16\n")
-    ir.push("$DECL_TLS_ADDR\n$DECL_TRAP\n$DECL_MEMCPY\n$CONT_DECL_RESERVE\n")
-    ir.push("declare <2 x float> @llvm.fma.v2f32(<2 x float>, <2 x float>, <2 x float>)")
-    ir.push(" nounwind readnone\n")
-    ir.push("declare fastcc i64 $leaf_sym(i64)\n")
-    ir.push(cst_render_fn(def, "float", "float %arg_0"))
-    ir.push(clt_footer())
     provide { std.os.Libc } {
-        let cc = ir_judge_cc()
-        assert cc != ""
-        ir_judge(cc, "splat_fma_cont_split", ir)?
+        let ccs = ir_judge_ccs_with_legacy()
+        assert ccs.len() > 0
+        let dir = std.os.temp_dir("/tmp", "blood-f16-fma-run")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/main.c", f16_fma_host_harness_c())?
+        let modes: Vec<(str, TargetCpuAttrs, str)> = [("base", TargetCpuAttrs {}, "")]
+        if std.os.host_cpu() is .X86_64 {
+            modes.push(("v3", TargetCpuAttrs { cpu: "x86-64-v3", features: "" }, "-DREQUIRE_V3"))
+        } else if host == "aarch64-apple-darwin" {
+            modes.push(("hw", TargetCpuAttrs { cpu: "apple-m1", features: "" }, ""))
+        }
+        let sid: u64 = 0x9600
+        for (mode, attrs, def_flag) in modes {
+            let ll_files: Vec<str> = Vec.new()
+            for w in [2u32, 4u32, 8u32] {
+                let u = ir_probe_unit(fma_probe_wire(.F16, w, host, sid), [])?
+                u.target_attrs = attrs.clone()
+                let raw = emit_fn_unit(u)?
+                let ir = std.text.replace(
+                    raw, " = external hidden constant i8", " = internal constant i8 0",
+                )
+                let al = w * 2
+                let sym = fn_symbol(tsym(sid))
+                let sty: str = ""
+                push_simd_mem_ty(mut sty, .F16, w)
+                let rest = "ptr readonly align $al %a, ptr readonly align $al %b, ptr readonly align $al %c"
+                ir.push("\ndefine void @run_fma_${w}(ptr noalias nonnull align $al %out, ${rest}) nounwind {\nentry:\n")
+                let sret_out = render_sret_arg(sty, al.to_u64(), .Blood, "%out")
+                ir.push("  call fastcc void ${sym}(${sret_out}, ${rest})\n  ret void\n}\n")
+                let path = "$dir/${mode}_w${w}.ll"
+                shard_test_write(path, ir)?
+                ll_files.push(path)
+                sid += 1
+            }
+            for (cc, ctag) in ccs {
+                let main_obj = "$dir/main_${mode}_${ctag}.o"
+                let main_args: Vec<str> = ["-O2", "-c", "$dir/main.c", "-o", main_obj.clone()]
+                if def_flag != "" { main_args.push(def_flag.clone()) }
+                dot_run_cc(cc, main_args, "f16 fma main ($mode/$ctag)")?
+                for opt in ["-O0", "-O3"] {
+                    let bin = "$dir/run_${mode}_${ctag}_${opt}"
+                    let args: Vec<str> = [opt.clone(), "-Wno-override-module", main_obj.clone()]
+                    if attrs.cpu == "x86-64-v3" { args.push("-march=x86-64-v3") }
+                    for f in ll_files { args.push(f.clone()) }
+                    args.push("-o")
+                    args.push(bin.clone())
+                    dot_run_cc(cc, args, "f16 fma link ($mode/$ctag/$opt)")?
+                    let run = provide { std.sys.SystemProcess } {
+                        std.sys.Process.run_status(std.sys.command(bin))?
+                    }
+                    if !(run.status is std.sys.Exit.Code { code: 0 }) {
+                        let rc = blood.drive_core.exit_code(run.status)
+                        std.os.print("f16 fma harness failed ($mode/$ctag/$opt): exit=$rc\n")?
+                        fail std.sys.Nonzero { output: run }
+                    }
+                }
+            }
+        }
     }
 }

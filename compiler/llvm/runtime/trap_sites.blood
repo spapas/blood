@@ -153,11 +153,14 @@ pub const RESTORE_ABNORMAL_ASYNC_IR: str = "call void @blood_restore_abnormal_ex
 pub const DEFINE_STAGE_IDS_PTR: str = "define weak hidden ptr @__b2_stage_ids_ptr() #0 {\nret ptr null\n}\n"
 
 
-/// On ELF, give trap-site records a significant address (`linkonce hidden`) instead of `private
-/// unnamed_addr` so symbol resolution deduplicates identical `@.site_` / `@.lsite_` records across
-/// shards (and LLD's safe ICF does not compare their PC-relative relocations quadratically).
-priv fn site_row_linkage(target: LlvmTarget) -> (str, bool) {
-    let local = !(target_profile(target).obj_format is .Elf)
+/// Linkage for a trap-site record with section suffix `sec_suf` (empty for the default section).
+/// Any record with an explicit `section` uses `linkonce hidden` instead of `private unnamed_addr`
+/// because LLVM ThinLTO marks local-linkage globals in explicit sections (and every function that
+/// directly references them) ineligible for cross-module import. ELF also uses `linkonce hidden`
+/// for unsectioned records so symbol resolution deduplicates them across shards and LLD's safe ICF
+/// does not compare their PC-relative relocations quadratically.
+priv fn site_row_linkage(target: LlvmTarget, sec_suf: str) -> (str, bool) {
+    let local = sec_suf.len() == 0 && !(target_profile(target).obj_format is .Elf)
     let link = if local { "private unnamed_addr" } else { "linkonce hidden" }
     (link, local)
 }
@@ -165,10 +168,12 @@ priv fn site_row_linkage(target: LlvmTarget) -> (str, bool) {
 /// Cold mergeable C-string section for `@.loc_*` `"file:line"` globals, separate from
 /// [[target_blame_section]] so Mach-O does not mix `cstring_literals` with regular records and ELF
 /// `.blood_loc` stays pure mergeable strings outside hot `.rodata`. Omitted on COFF and Wasm
-/// (where an explicit section keeps `wasm-ld --gc-sections` from dropping dead strings).
+/// (where an explicit section keeps `wasm-ld --gc-sections` from dropping dead strings), and on
+/// x86-64 Mach-O ([[site_uses_abs_owner]]), where ThinLTO dropping a non-prevailing `linkonce_odr`
+/// `@.loc_*` to an undefined symbol breaks `loc - site` subtraction relocations.
 priv fn loc_section_name(target: LlvmTarget) -> Option<str> {
     let p = target_profile(target)
-    if p.blame_section is .Omitted { return Option.None }
+    if p.blame_section is .Omitted || site_uses_abs_owner(target) { return Option.None }
     match p.obj_format {
         .MachO => Option.Some("__TEXT,__blood_loc,cstring_literals"),
         .Elf => Option.Some(".blood_loc"),
@@ -176,12 +181,17 @@ priv fn loc_section_name(target: LlvmTarget) -> Option<str> {
     }
 }
 
-/// Private `@.loc_*` C-string row placed in [[loc_section_name]], shared by located trap sites and
-/// `TestCheck` so a trap and a check on the same line produce identical shard rows.
+/// Content-addressed `@.loc_*` C-string row placed in [[loc_section_name]], shared by located trap
+/// sites and `TestCheck` so a trap and a check on the same line produce identical shard rows.
+/// Sectioned rows use `linkonce_odr hidden` so direct `TestCheck` references stay eligible for
+/// ThinLTO cross-module import while preserving mergeable string deduplication across shards.
 priv fn loc_cstr_row(sym: str, text: str, target: LlvmTarget) -> EmitRow {
-    let line = str_cap_seed(sym.len() + text.len() + 96u64, "")
-    push_cstr_section(mut line, sym, text, loc_section_name(target))
-    global_row(sym, move line, true)
+    let sec = loc_section_name(target)
+    let local = sec is .None
+    let link = if local { "private " } else { "linkonce_odr hidden " }
+    let line = str_cap_seed(sym.len() + text.len() + 112u64, "")
+    push_cstr_linked(mut line, sym, text, link, sec)
+    global_row(sym, move line, local)
 }
 
 /// Optional `comdat` header and section suffix placing PC-relative `@.site_*` / `@.lsite_*` records
@@ -236,7 +246,7 @@ priv fn intern_anon_site_inner(mut t: TrapSiteTable, target: LlvmTarget) -> str 
         trap_mark_min_len(mut t)
         return ANON_SITE_SYM
     }
-    let (link, local) = site_row_linkage(target)
+    let (link, local) = site_row_linkage(target, "")
     trap_push_site(mut t, global_row(ANON_SITE_SYM, "$ANON_SITE_SYM = $link constant { i32, i32, [2 x i8] } { i32 8, i32 $SITE_EXPR_NONE, [2 x i8] c\"?\\00\" }, align 4\n", local))
     t.idx.has_anon_site = true
     trap_mark_min_len(mut t)
@@ -254,7 +264,7 @@ pub fn intern_anon_fn(mut t: TrapSiteTable, target: LlvmTarget) -> str {
         trap_mark_min_len(mut t)
         return ANON_FN_SYM
     }
-    let (link, local) = site_row_linkage(target)
+    let (link, local) = site_row_linkage(target, "")
     trap_push_site(mut t, global_row(ANON_FN_SYM, "$ANON_FN_SYM = $link constant [2 x i8] c\"?\\00\", align 1\n", local))
     t.idx.has_anon_fn = true
     trap_mark_min_len(mut t)
@@ -273,12 +283,13 @@ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target: 
     let expr_word: i32 = site_expr_word(expr)
     let sym = site_symbol(owner, expr_word)
     if trap_has_site_key(mut t, sym) { return sym }
-    let (link, local) = site_row_linkage(target)
-    let text = if site_uses_abs_owner(target) {
-        "$sym = $link constant { i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $expr_word, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n"
+    let (text, local) = if site_uses_abs_owner(target) {
+        let (link, is_local) = site_row_linkage(target, "")
+        ("$sym = $link constant { i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $expr_word, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n", is_local)
     } else {
         let (c_pre, sec_suf) = site_section_parts(sym, target)
-        "$c_pre$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }$sec_suf, align 4\n"
+        let (link, is_local) = site_row_linkage(target, sec_suf)
+        ("$c_pre$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }$sec_suf, align 4\n", is_local)
     }
     trap_push_site(mut t, global_row(sym, move text, local))
     sym
@@ -305,14 +316,15 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
     }
     let sym = located_site_symbol(owner, loc_hex)
     if !trap_has_site_key(mut t, sym) {
-        let (link, local) = site_row_linkage(target)
         let loc_off = "i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32)"
-        let text = if site_uses_abs_owner(target) {
-            // `$loc_sym` is a private global in this same unit, so only `$owner` needs a pointer.
-            "$sym = $link constant { i32, i32, i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $SITE_LOCATED_EXPR, $loc_off, i32 0, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n"
+        let (text, local) = if site_uses_abs_owner(target) {
+            // `$loc_sym` stays private in the default section here, so only `$owner` needs a ptr.
+            let (link, is_local) = site_row_linkage(target, "")
+            ("$sym = $link constant { i32, i32, i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $SITE_LOCATED_EXPR, $loc_off, i32 0, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n", is_local)
         } else {
             let (c_pre, sec_suf) = site_section_parts(sym, target)
-            "$c_pre$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, $loc_off }$sec_suf, align 4\n"
+            let (link, is_local) = site_row_linkage(target, sec_suf)
+            ("$c_pre$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, $loc_off }$sec_suf, align 4\n", is_local)
         }
         trap_push_site(mut t, global_row(sym, move text, local))
     }

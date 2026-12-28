@@ -605,7 +605,7 @@ priv struct ExportFrameSpec {
 /// `tramp_foreign_ty_tags` validates the root tagged-enum tag directly, so no separate
 /// `tramp_tag_check` is needed (nullable `StructPtr` and `StructVal` keep their existing path for now).
 priv fn export_marshal_struct_ptr_arg(
-    m: BirModule, mut e: Emit, ty: u32, pa: ParamAbi, j: u64, tsa: SizeAlign,
+    m: BirModule, mut e: Emit, ty: u32, pa: ParamAbi, j: u64, tsa: TypeLayout,
     access: CEntryAccess, mut out: str, mut t: Tramp,
 ) -> str fails { BodyGap } {
     let in_ptr = tramp_freeze_struct_ptr(mut out, mut t, m, mut e.memo, ty, "%p$j", j, access)?
@@ -626,7 +626,7 @@ priv fn export_marshal_struct_ptr(
     st.c_params.push(if !sp.writable && !sp.nullable && !has_interior_mut(m, e.memo.abi, ty) { "ptr readonly %p$j" } else { "ptr %p$j" })
     if !sp.nullable {
         tramp_nonnull(mut st.body, t, mut e.traps, j)
-        let tsa: SizeAlign = type_size_align(m, mut e.memo.abi, peel_ref_ty(m, ty))
+        let tsa: TypeLayout = type_size_align(m, mut e.memo.abi, peel_ref_ty(m, ty))
         st.regions.push(c_region("%p$j", "${tsa.size}", pa, CReach.Direct))
         let arg = if sp.writable {
             // Freeze, tag-check, and load after `tramp_disjoint` so union bytes are
@@ -686,9 +686,9 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
     for j in 0..plan.params.len() {
         let pa = abi.params[j]; let ty = f.params[j].ty
         match plan.params[j] {
-            ExportParam.Scalar { scalar } => { st.c_params.push("${c_scalar_param_for(target, scalar)} %p$j"); st.call_args.push("${llvm_scalar(scalar)} %p$j") }
+            ExportParam.Scalar { scalar } => { st.c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j"); st.call_args.push("${llvm_scalar(scalar)} %p$j") }
             ExportParam.Bool => {
-                let bx = c_bool_ext_for(target)
+                let bx = c_incoming_bool_ext_for(target)
                 st.c_params.push(if bx.len() > 0 { "i1 $bx %p$j" } else { "i1 %p$j" })
                 st.call_args.push("i1 %p$j")
             }
@@ -708,7 +708,7 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
             }
             ExportParam.EnumTag { tag } => {
                 let lty = llvm_scalar(tag.scalar); let tsl = scalar_layout(tag.scalar); let sal = tsl.align
-                st.c_params.push("${c_scalar_param_for(target, tag.scalar)} %p$j")
+                st.c_params.push("${c_incoming_scalar_param_for(target, tag.scalar)} %p$j")
                 st.body.push("  ${foreign_tag_bad("%ptbad$j", lty, "%p$j", tag.variants)}\n")
                 tramp_trap_if(mut st.body, t, mut e.traps, "assertion_failed", "%ptbad$j", "ptok$j")
                 match pa {
@@ -783,7 +783,7 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
             }
             ExportParam.TargetInt { kind, signed } => {
                 let scalar = c_target_int_scalar(target, kind, signed)
-                st.c_params.push("${c_scalar_param_for(target, scalar)} %p$j")
+                st.c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j")
                 let word: str = if bit_width(scalar) == 32 {
                     let ext: str = if signed { "sext" } else { "zext" }
                     st.body.push("  %pti64_$j = $ext i32 %p$j to i64\n")
@@ -1046,21 +1046,22 @@ priv fn export_framed_wrapper(
         let release_label: str = if spec.firewall { "release" } else { "do_free" }
         // Match `blood_rt_run_job` and `BirOp.ArenaRestore`: skip the `noinline` restore call (and
         // its second TLS lookup in `--emit cdylib`) when no arena drop nodes are linked, and rewind
-        // the watermark directly. Mark the restore call `cold` (without `!prof`, which standalone
-        // wrapper tests lack) so LLVM keeps `arena_fast` as the fallthrough instead of treating
-        // `ptr == null` as unlikely.
+        // the watermark directly. Attach inline `COLD_PROF_ELSE_WEIGHTS` (no reserved `!0`/`!1`
+        // node, which standalone wrapper tests lack) instead of call-site `cold` so LLVM keeps
+        // `arena_fast` as the fallthrough without marking the `@export` wrapper `cold`.
+        let arena_br = "br i1 %no_drops, label %arena_fast, label %arena_restore"
         blocks.push(("arena_exit", [
             "%drops_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_drops")}",
             "%drops_head = load ptr, ptr %drops_ptr, align $pal",
             "%no_drops = icmp eq ptr %drops_head, null",
-            "br i1 %no_drops, label %arena_fast, label %arena_restore",
+            "${arena_br}, !prof ${COLD_PROF_ELSE_WEIGHTS}",
         ]))
         blocks.push(("arena_fast", [
             "store i64 %wm_in, ptr %wm_ptr, align 8",
             "br label %arena_release_chk",
         ]))
         blocks.push(("arena_restore", [
-            "call void @__blood_arena_restore(i64 %wm_in) cold",
+            "call void @__blood_arena_restore(i64 %wm_in)",
             "br label %arena_release_chk",
         ]))
         blocks.push(("arena_release_chk", [
@@ -1146,14 +1147,13 @@ priv fn export_framed_wrapper(
 /// `signal_safe` returns `Option.None` because `signal_safe` callbacks take their own
 /// hidden-entry path.
 @derive(Copy, Eq)
-pub enum BareRuntimeHook { ScopeUnwind, Atfork, PoolHook, PoolEntry, ContReserve, PreemptPoll }
+pub enum BareRuntimeHook { ScopeUnwind, Atfork, PoolHook, PoolEntry, PreemptPoll }
 
 /// Classifies a runtime hook symbol that emits a bare wrapper ([[BareRuntimeHook]]).
 /// `signal_safe` returns `Option.None` because those callbacks take their own hidden-entry path.
 pub fn bare_runtime_export_hook(c_name: str, mode: RtMode, target: LlvmTarget, signal_safe: bool) -> Option<BareRuntimeHook> {
     if signal_safe { return Option.None }
     if c_name == "blood_rt_scope_unwind" { return Option.Some(BareRuntimeHook.ScopeUnwind) }
-    if c_name == "blood_rt_cont_scratch_reserve" { return Option.Some(BareRuntimeHook.ContReserve) }
     if c_name == "blood_rt_preempt_poll" { return Option.Some(BareRuntimeHook.PreemptPoll) }
     if c_name == "blood_rt_lockdep_atfork_child" { return Option.Some(BareRuntimeHook.Atfork) }
     if c_name == "blood_rt_pool_hook" || c_name == "blood_rt_det_hook" { return Option.Some(BareRuntimeHook.PoolHook) }
@@ -1227,7 +1227,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     if bare_hook is Option.Some(hook) {
         let vis = rt_visibility(ctx.rt_mode)
         let attrs: str = match hook {
-            BareRuntimeHook.ScopeUnwind | BareRuntimeHook.ContReserve | BareRuntimeHook.PreemptPoll => "cold noinline #0"
+            BareRuntimeHook.ScopeUnwind | BareRuntimeHook.PreemptPoll => "cold noinline #0"
             BareRuntimeHook.Atfork => match unit_unwind_for(target, ctx.apple_objc, ctx.rt_mode) {
                 UnitUnwind.Foreign => "nounwind #0"
                 _ => "#0"

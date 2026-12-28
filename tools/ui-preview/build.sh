@@ -17,7 +17,7 @@ sha256() {
     fi
 }
 
-libs=(std pkg/verify pkg/abi pkg/motion pkg/ui)
+libs=(std pkg/verify pkg/abi pkg/color pkg/gpu pkg/motion pkg/ui)
 for lib in "${libs[@]}"; do
     rsync -ac --delete "$root/$lib/" "$stage/$lib/"
 done
@@ -27,8 +27,8 @@ for d in "$stage/pkg"/*; do
     [[ "$base" == "preview" || " ${libs[*]} " == *" pkg/$base "* ]] || rm -rf -- "$d"
 done
 printf 'Workspace { members: [%s, %s, %s] }\n' \
-    '"std", "pkg/verify", "pkg/abi", "pkg/motion", "pkg/ui", "pkg/ui/tokens"' \
-    '"pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
+    '"std", "pkg/verify", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/ui"' \
+    '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
     '"pkg/ui/web", "pkg/preview"' > "$stage/workspace.blood"
 cp "$here/"{frame,package}.blood "$stage/pkg/preview/"
 cp "$view" "$stage/pkg/preview/view.blood"

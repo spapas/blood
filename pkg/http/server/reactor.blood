@@ -193,7 +193,11 @@ priv service SocketTransportOps {
     fn interest(_fd: i32, base: std.sys.Interest) -> std.sys.Interest { base }
     fn flush_pending(_fd: i32) -> Flow { Flow.Moved { n: 0u64 } }
     fn has_buffered_read(_fd: i32) -> bool { false }
+    /// Whether the layered transport has already consumed the peer's clean write-side close
+    /// (such as TLS `close_notify`) with no buffered plaintext left to read.
+    fn peer_closed(_fd: i32) -> bool { false }
     fn deadline(_fd: i32) -> Option<u64> { Option.None }
+    fn pending_write(_fd: i32) -> u64 { 0u64 }
     fn set_now(_ms: u64) {}
 }
 
@@ -380,43 +384,75 @@ priv fn take_buffer(mut rx: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-/// Wipes a `STATE_WIPE_RX` slot's drained receive buffer before it can be pooled or dropped,
-/// without touching live unread (`owed()`) bytes. Clears `STATE_WIPE_RX` once wiped on a
-/// `KIND_HTTP` slot; `KIND_SSE` retains it for subsequent discarded reads until close.
+/// Controls when a drained receive buffer is zeroized and whether `STATE_WIPE_RX` stays set.
+/// HTTP slots clear the flag after wiping; stream slots keep it for later discarded reads.
+@derive(Copy)
+priv enum WipeMode {
+    IfMarkedClear,
+    IfMarkedKeep,
+    AlwaysKeep,
+}
+
+priv fn rx_pool_pop(mut pool: Vec<std.bytes.Bytes>, mut dst: std.bytes.Bytes) {
+    if dst.cap() == 0 && pool.len() > 0 {
+        if (try pool.pop()).ok() is .Some(pooled) {
+            dst = move pooled
+        }
+    }
+}
+
+/// Takes `rx` and returns it to `pool` when `IDLE_CAP < cap <= SERVE_READ` and room remains.
+/// Callers must zeroize buffers marked for wiping before offering them.
+priv fn rx_pool_offer(mut pool: Vec<std.bytes.Bytes>, mut rx: std.bytes.Bytes) {
+    let cap: u64 = rx.cap()
+    let buf: std.bytes.Bytes = take_buffer(mut rx)
+    if cap > IDLE_CAP && cap <= SERVE_READ && pool.len() < RX_POOL_CAP {
+        pool.push(move buf)
+    }
+}
+
+/// Returns a drained (and already-wiped, if required) `rx` above `IDLE_CAP` to `pool` when
+/// `<= SERVE_READ` and room remains, or drops it.
+priv fn rx_pool_offer_drained(mut pool: Vec<std.bytes.Bytes>, mut conn: Conn) {
+    if conn.at == 0 && conn.rx.len() == 0 && conn.rx.cap() > IDLE_CAP {
+        rx_pool_offer(mut pool, mut conn.rx)
+    }
+}
+
+/// Wipes a drained receive buffer per `mode` without touching live unread (`owed()`) bytes.
+priv fn zeroize_drained_rx(mut conn: Conn, mode: WipeMode) {
+    if ((mode is .AlwaysKeep) || wants_wipe_rx(conn)) && !conn.owed() {
+        conn_zeroize_rx(mut conn)
+        conn.at = 0
+        if mode is .IfMarkedClear {
+            clear_wipe_rx(mut conn)
+        }
+    }
+}
+
+/// Wipes a drained `rx` per `mode`, then pools or drops it when above `IDLE_CAP`.
+priv fn rx_pool_recycle_drained(mut pool: Vec<std.bytes.Bytes>, mut conn: Conn, mode: WipeMode) {
+    zeroize_drained_rx(mut conn, mode)
+    rx_pool_offer_drained(mut pool, mut conn)
+}
+
+priv fn rx_pool_recycle_on_close(mut pool: Vec<std.bytes.Bytes>, mut conn: Conn) {
+    if wants_wipe_rx(conn) { conn_zeroize_rx(mut conn) }
+    rx_pool_offer(mut pool, mut conn.rx)
+}
+
+priv fn reactor_wipe_mode(r: Reactor, slot: u64) -> WipeMode {
+    if r.slot_kind[slot] == KIND_HTTP { .IfMarkedClear } else { .IfMarkedKeep }
+}
+
 priv fn reactor_zeroize_drained_rx(mut r: Reactor, slot: u64) {
-    if wants_wipe_rx(r.slots[slot].conn) && !r.slots[slot].conn.owed() {
-        conn_zeroize_rx(mut r.slots[slot].conn)
-        r.slots[slot].conn.at = 0
-        if r.slot_kind[slot] == KIND_HTTP {
-            clear_wipe_rx(mut r.slots[slot].conn)
-        }
-    }
+    let mode = reactor_wipe_mode(r, slot)
+    zeroize_drained_rx(mut r.slots[slot].conn, mode)
 }
 
-/// Returns a drained `rx` above `IDLE_CAP` to `r.rx_pool` when `<= SERVE_READ` and room remains,
-/// or drops it (avoiding retaining oversized or excess pooled slabs).
 priv fn recycle_rx_if_drained(mut r: Reactor, slot: u64) {
-    reactor_zeroize_drained_rx(mut r, slot)
-    if r.slots[slot].conn.at == 0 && r.slots[slot].conn.rx.len() == 0 {
-        let cap: u64 = r.slots[slot].conn.rx.cap()
-        if cap > IDLE_CAP {
-            if cap <= SERVE_READ && r.rx_pool.len() < RX_POOL_CAP {
-                let buf: std.bytes.Bytes = take_buffer(mut r.slots[slot].conn.rx)
-                r.rx_pool.push(move buf)
-            } else {
-                r.slots[slot].conn.rx = std.bytes.Bytes.new()
-            }
-        }
-    }
-}
-
-priv fn recycle_rx_on_close(mut r: Reactor, slot: u64) {
-    if wants_wipe_rx(r.slots[slot].conn) { conn_zeroize_rx(mut r.slots[slot].conn) }
-    let cap: u64 = r.slots[slot].conn.rx.cap()
-    if cap > IDLE_CAP && cap <= SERVE_READ && r.rx_pool.len() < RX_POOL_CAP {
-        let buf: std.bytes.Bytes = take_buffer(mut r.slots[slot].conn.rx)
-        r.rx_pool.push(move buf)
-    }
+    let mode = reactor_wipe_mode(r, slot)
+    rx_pool_recycle_drained(mut r.rx_pool, mut r.slots[slot].conn, mode)
 }
 
 /// Number of `<= SERVE_READ` receive buffers currently cached in `r`'s pool.
@@ -862,6 +898,7 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
         }
         let id: ConnId = ConnId { slot: slot.to_u32(), gen }
         let closed_hup: bool = ev.hangup && !ev.readable && r.slots[slot].conn.phase() is Phase.Closing { .. }
+        let write_mark: Option<(u64, u64)> = begin_write_hup_mark(r, slot, i, ev)
         if ready_before(mut r, mut t, slot, ev.error || closed_hup, now) is .Some((before, got)) {
             let draining: bool = r.phase is ReactorPhase.Draining
             if got {
@@ -875,7 +912,9 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
                 apply_drive_result(mut r, slot, outcome, now.ms)
             }
             if draining && r.slot_kind[slot] == KIND_HTTP { r.slots[slot].conn.close_after_write() }
+            let drained_any: bool = false
             while flush_owed(mut r, mut t, slot, ev.hangup, now.ms) {
+                drained_any = true
                 let outcome2: DriveResult = if ConnHandlerOps.is_active() {
                     received_handler_service_core(mut r.slots[slot].conn, cfg, now, draining)
                     DriveResult.None
@@ -886,6 +925,9 @@ priv fn dispatch_core<T: Transport>(mut r: Reactor, mut t: T, now: Now, on_bytes
                 apply_drive_result(mut r, slot, outcome2, now.ms)
                 if draining && r.slot_kind[slot] == KIND_HTTP { r.slots[slot].conn.close_after_write() }
                 if r.slots[slot].conn.tx.len() == 0 { break }
+            }
+            if !got && !drained_any && write_mark is .Some((b_tx, b_tls)) {
+                close_stalled_write_hup(mut r, slot, b_tx, b_tls)
             }
             settle(mut r, mut t, slot, before)
         }
@@ -1082,11 +1124,7 @@ priv fn ready_before<T: Transport>(mut r: Reactor, mut t: T, slot: u64, failed: 
         // Bytes kept behind a worker's reply run first. The socket is read once they are answered.
         got = true
     } else if !skip_read && interest(r.slots[slot].conn) == Interest.Read {
-        if r.slots[slot].conn.rx.cap() == 0 && r.rx_pool.len() > 0 {
-            if (try r.rx_pool.pop()).ok() is .Some(pooled) {
-                r.slots[slot].conn.rx = move pooled
-            }
-        }
+        rx_pool_pop(mut r.rx_pool, mut r.slots[slot].conn.rx)
         if has_body_len_hint(r.slots[slot].conn) && SocketTransportOps.is_live() {
             // Only batch bounded live-socket reads so `RX_BODY_READ_MAX` is strictly enforced per
             // turn; level-triggered polling ensures a budget break re-fires on the next wait.
@@ -1171,6 +1209,55 @@ priv fn flush_owed<T: Transport>(mut r: Reactor, mut t: T, slot: u64, hangup: bo
     if flush(mut r.slots[slot].conn, mut t, fd, cfg, now_ms, mut r.tx_spare) { r.failed = r.failed + 1 }
     recycle_rx_if_drained(mut r, slot)
     r.slots[slot].conn.phase() is Phase.Reading { until_ms: _ } && r.slots[slot].conn.owed()
+}
+
+priv fn http_write_mark(r: Reactor, slot: u64) -> (u64, u64) needs { SocketTransportOps } {
+    let SlotState.Open { fd } = r.slots[slot].state else { return (0, 0) }
+    if r.slot_kind[slot] != KIND_HTTP { return (0, 0) }
+    let tx_rem: u64 = if interest(r.slots[slot].conn) == Interest.Write {
+        std.u64.saturating_sub(r.slots[slot].conn.tx.len(), r.slots[slot].conn.sent)
+    } else {
+        0
+    }
+    (tx_rem, SocketTransportOps.pending_write(fd))
+}
+
+/// On the cold non-writable hangup path, captures `(conn_tx_rem, transport_pending_write)` before
+/// `ready_before` when `slot` watched strictly `.Writable` entering this `r.ready` batch. Skips
+/// when an earlier same-token entry in `r.ready` may have narrowed `r.watched[slot]` (such as
+/// macOS kqueue split read/write filters) and folds later same-token entries before calling
+/// [[write_poll_errno]].
+priv fn begin_write_hup_mark(r: Reactor, slot: u64, ready_idx: u64, ev: std.sys.PollEvent) -> Option<(u64, u64)> needs { SocketTransportOps } {
+    if !ev.hangup || ev.writable || ev.error { return .None }
+    let want: std.sys.Interest = r.watched[slot]
+    if !(write_poll_errno(want, [ev]) is .Some) { return .None }
+    let folded: std.sys.PollEvent = ev
+    for j in 0..r.ready.len() {
+        if j == ready_idx || r.ready[j].token.raw != ev.token.raw { continue }
+        if j < ready_idx { return .None }
+        let other: std.sys.PollEvent = r.ready[j]
+        folded = std.sys.PollEvent {
+            token: ev.token,
+            readable: folded.readable || other.readable,
+            writable: folded.writable || other.writable,
+            hangup: folded.hangup || other.hangup,
+            error: folded.error || other.error,
+        }
+    }
+    if !(write_poll_errno(want, [folded]) is .Some) { return .None }
+    let (b_tx, b_tls) = http_write_mark(r, slot)
+    if b_tx == 0 && b_tls == 0 { .None } else { .Some((b_tx, b_tls)) }
+}
+
+/// Marks a `KIND_HTTP` slot hung up when a strictly write-only poll woke on a non-writable hangup
+/// and neither `conn.tx` nor layered-transport queued bytes shrank during this turn.
+priv fn close_stalled_write_hup(mut r: Reactor, slot: u64, before_tx: u64, before_tls: u64) needs { SocketTransportOps } {
+    if r.slot_kind[slot] != KIND_HTTP || !(r.slots[slot].state is SlotState.Open { .. }) { return }
+    if r.slots[slot].conn.phase() is Phase.Closed | Phase.Upgraded { return }
+    let (after_tx, after_tls) = http_write_mark(r, slot)
+    if after_tx >= before_tx && after_tls >= before_tls {
+        r.slots[slot].conn.hung_up()
+    }
 }
 
 /// Largest `tx` allocation kept in `Reactor.tx_spare` across flushes and slot releases.
@@ -1295,7 +1382,7 @@ priv fn release_with_reason<T: Transport>(mut r: Reactor, mut t: T, slot: u64, r
         r.closed_streams.push(ClosedStream { id, reason })
         if get_sse_slot(r, slot) is .Some(ss) {
             if ss.pause_reads { mark_wipe_rx(mut r.slots[slot].conn) }
-            if reason is .Closed && !(ss.finish is .Open) {
+            if stream_closes_cleanly(ss, reason) && r.slots[slot].conn.tx.len() <= r.slots[slot].conn.sent {
                 clean_sse = true
             }
         }
@@ -1307,7 +1394,7 @@ priv fn release_with_reason<T: Transport>(mut r: Reactor, mut t: T, slot: u64, r
     std.sys.Poll.deregister(mut r.poll, fd) ?? ()
     transport_close(mut t, fd)
     r.timers.set(slot, Option.None)
-    recycle_rx_on_close(mut r, slot)
+    rx_pool_recycle_on_close(mut r.rx_pool, mut r.slots[slot].conn)
     offer_tx_spare(mut r.slots[slot].conn.tx, mut r.tx_spare)
     r.slots[slot] = ConnSlot { state: SlotState.Free, conn: Conn.open(cfg, 0) }
     r.slot_kind[slot] = KIND_HTTP

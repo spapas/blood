@@ -134,29 +134,31 @@ priv fn NodeStack.push_slice(
     leaves
 }
 
-priv fn NodeStack.push_n48(
-    mut stack: NodeStack, slot: Node48, nodes: [RadixNode], mode: ChildMode,
-) -> u64 {
-    let leaves: u64 = 0
-    for w in 0..BITMAP_WORDS {
-        let bits = slot.present[w]
-        while bits != 0 {
-            let child = slot.children[slot.index[(w << 6) | bits.trailing_zeros()].to_u64()]
-            leaves += stack.push_child(nodes, child, mode)
-            bits &= bits - 1
-        }
-    }
-    leaves
+/// Shared bitmap-indexed child access for `Node48` and `Node256` (monomorphized per slab kind).
+priv trait BitmapNode {
+    fn present_word(s: Self, w: u64) -> u64
+    fn child_at(s: Self, kb: u64) -> u32
 }
 
-priv fn NodeStack.push_n256(
-    mut stack: NodeStack, slot: Node256, nodes: [RadixNode], mode: ChildMode,
+priv impl BitmapNode for Node48 {
+    @inline(always) fn present_word(s: Self, w: u64) -> u64 { s.present[w] }
+    @inline(always) fn child_at(s: Self, kb: u64) -> u32 { s.children[s.index[kb].to_u64()] }
+}
+
+priv impl BitmapNode for Node256 {
+    @inline(always) fn present_word(s: Self, w: u64) -> u64 { s.present[w] }
+    @inline(always) fn child_at(s: Self, kb: u64) -> u32 { s.children[kb] }
+}
+
+priv fn NodeStack.push_bitmap<S: BitmapNode>(
+    mut stack: NodeStack, slot: S, nodes: [RadixNode], mode: ChildMode,
 ) -> u64 {
     let leaves: u64 = 0
     for w in 0..BITMAP_WORDS {
-        let bits = slot.present[w]
+        let bits = slot.present_word(w)
         while bits != 0 {
-            leaves += stack.push_child(nodes, slot.children[(w << 6) | bits.trailing_zeros()], mode)
+            let child = slot.child_at((w << 6) | bits.trailing_zeros())
+            leaves += stack.push_child(nodes, child, mode)
             bits &= bits - 1
         }
     }
@@ -184,8 +186,8 @@ priv fn NodeStack.push_children<V>(
     if kind == KIND_N16 {
         return stack.push_slice(m.n16[idx].children[0..node.count.to_u64()], nodes, mode)
     }
-    if kind == KIND_N48 { return stack.push_n48(m.n48[idx], nodes, mode) }
-    if kind == KIND_N256 { return stack.push_n256(m.n256[idx], nodes, mode) }
+    if kind == KIND_N48 { return stack.push_bitmap(m.n48[idx], nodes, mode) }
+    if kind == KIND_N256 { return stack.push_bitmap(m.n256[idx], nodes, mode) }
     0
 }
 
@@ -194,11 +196,6 @@ priv fn inline_edge(node: RadixNode, slot: u64) -> (u8, u32) {
     if slot == 0 { return (node.one_byte, node.child_idx) }
     if slot == 1 { return (inline_byte1(node), inline_child1(node)) }
     (inline_byte2(node), inline_child2(node))
-}
-
-@inline
-priv fn node48_child(slot: Node48, edge: u8) -> u32 {
-    slot.children[slot.index[edge.to_u64()].to_u64()]
 }
 
 /// Returns the lowest set bit index in `present` at or above `start`, or `.None` if none.
@@ -249,7 +246,7 @@ priv fn step_child(slabs: Slabs, node: RadixNode, cursor: u64) -> (u8, u32, u16)
     }
     if kind == KIND_N48 {
         if next_set_bit(slabs.n48[idx].present, cursor) is .Some(edge) {
-            return (edge, node48_child(slabs.n48[idx], edge), edge.to_u16() + 1)
+            return (edge, slabs.n48[idx].child_at(edge.to_u64()), edge.to_u16() + 1)
         }
     } else if kind == KIND_N256 {
         if next_set_bit(slabs.n256[idx].present, cursor) is .Some(edge) {
@@ -275,7 +272,7 @@ priv fn max_child(slabs: Slabs, node: RadixNode) -> (u8, u32) {
     }
     if kind == KIND_N48 {
         if last_set_bit(slabs.n48[idx].present) is .Some(edge) {
-            return (edge, node48_child(slabs.n48[idx], edge))
+            return (edge, slabs.n48[idx].child_at(edge.to_u64()))
         }
     } else if kind == KIND_N256 {
         if last_set_bit(slabs.n256[idx].present) is .Some(edge) {
@@ -319,26 +316,22 @@ priv fn RadixMap.seek_prefix<V>(m: RadixMap<V>, prefix: [u8]) -> (u32, u32) {
             if plen == rem { return (nid, rem.to_u32()) }
             pos += plen
         }
-        nid = node_find_child(
-            node,
-            m.n4.slice(0, m.n4.len()),
-            m.n16.slice(0, m.n16.len()),
-            m.n48.slice(0, m.n48.len()),
-            m.n256.slice(0, m.n256.len()),
-            prefix[pos],
-        )
+        nid = radix_find_child(m, node, prefix[pos])
         pos += 1
     }
     (NO_NODE, 0)
 }
 
-/// Copies `node`'s prefix bytes `skip..prefix_len` into `out[base..]`.
-priv fn write_prefix_tail(mut out: [u8; 128], base: u64, node: RadixNode, pool: [u8], skip: u64) {
+/// Copies `node`'s prefix bytes `skip..prefix_len` into `out[base..]`. When `skip == 0` and
+/// `out` has at least `INLINE_MAX` bytes from `base`, full-word inline stores may overwrite up to
+/// 7 bytes past `base + prefix_len` within `out[base..base + INLINE_MAX]`.
+@inline
+priv fn write_prefix_tail(mut out: [u8], base: u64, node: RadixNode, pool: [u8], skip: u64) {
     let plen = node.prefix_len.to_u64()
     if skip >= plen { return }
     let tail = plen - skip
     if plen <= INLINE_MAX {
-        if skip == 0 && base <= WALK_FAST_KEY_CAP - INLINE_MAX {
+        if skip == 0 && out.len() >= INLINE_MAX && base <= out.len() - INLINE_MAX {
             std.bytes.store_u64_le_slice(mut out, base, node.prefix_lo)
             if plen > INLINE8_MAX {
                 std.bytes.store_u64_le_slice(mut out, base + 8, node.prefix_hi)
@@ -355,12 +348,8 @@ priv fn write_prefix_tail(mut out: [u8; 128], base: u64, node: RadixNode, pool: 
 }
 
 /// Appends `node`'s prefix bytes `skip..prefix_len` onto `out`.
-@cold
+@inline
 priv fn push_prefix_tail(mut out: Vec<u8>, node: RadixNode, pool: [u8], skip: u64) {
-    if skip == 0 {
-        node_append_prefix(node, pool, mut out)
-        return
-    }
     let plen = node.prefix_len.to_u64()
     if skip >= plen { return }
     if plen <= INLINE_MAX {
@@ -391,19 +380,19 @@ priv fn write_inline_leaf(
     .Some(kbase + 1 + cplen)
 }
 
-/// Scans consecutive inline-prefix leaves in a `Node48` from `cur`, returning the first
-/// non-inline-leaf edge or `PendingEdge.empty()` when exhausted.
-priv fn scan_n48_leaves(
+/// Scans consecutive inline-prefix leaves in a `Node48` or `Node256` from `cur`, returning the
+/// first non-inline-leaf edge or `PendingEdge.empty()` when exhausted.
+priv fn scan_bitmap_leaves<S: BitmapNode>(
     nodes: [RadixNode], mut key: [u8; 128], kbase: u64,
-    slot: Node48, cur: u64, f: ([u8], u32) -> () fails E,
+    slot: S, cur: u64, f: ([u8], u32) -> () fails E,
 ) -> PendingEdge fails E {
     if cur >= 256 { return PendingEdge.empty() }
     let w = cur >> 6
-    let bits = slot.present[w] & (std.u64.MAX << (cur & 63))
+    let bits = slot.present_word(w) & (std.u64.MAX << (cur & 63))
     while w < BITMAP_WORDS {
         while bits != 0 {
             let kb = (w << 6) | bits.trailing_zeros()
-            let child = slot.children[slot.index[kb].to_u64()]
+            let child = slot.child_at(kb)
             let edge = kb.to_u8()
             let cnode = nodes[child.to_u64()]
             let .Some(klen) = write_inline_leaf(mut key, kbase, edge, cnode) else {
@@ -413,34 +402,7 @@ priv fn scan_n48_leaves(
             bits &= bits - 1
         }
         w += 1
-        if w < BITMAP_WORDS { bits = slot.present[w] }
-    }
-    PendingEdge.empty()
-}
-
-/// Scans consecutive inline-prefix leaves in a `Node256` from `cur`, returning the first
-/// non-inline-leaf edge or `PendingEdge.empty()` when exhausted.
-priv fn scan_n256_leaves(
-    nodes: [RadixNode], mut key: [u8; 128], kbase: u64,
-    slot: Node256, cur: u64, f: ([u8], u32) -> () fails E,
-) -> PendingEdge fails E {
-    if cur >= 256 { return PendingEdge.empty() }
-    let w = cur >> 6
-    let bits = slot.present[w] & (std.u64.MAX << (cur & 63))
-    while w < BITMAP_WORDS {
-        while bits != 0 {
-            let kb = (w << 6) | bits.trailing_zeros()
-            let child = slot.children[kb]
-            let edge = kb.to_u8()
-            let cnode = nodes[child.to_u64()]
-            let .Some(klen) = write_inline_leaf(mut key, kbase, edge, cnode) else {
-                return PendingEdge { child, cur: kb.to_u16(), next_cur: (kb + 1).to_u16(), edge }
-            }
-            if cnode.val_id != NO_VAL { f(key[0..klen], cnode.val_id)? }
-            bits &= bits - 1
-        }
-        w += 1
-        if w < BITMAP_WORDS { bits = slot.present[w] }
+        if w < BITMAP_WORDS { bits = slot.present_word(w) }
     }
     PendingEdge.empty()
 }
@@ -496,9 +458,9 @@ priv fn drive_fast(
                     cur += 1
                 }
             } else if kind == KIND_N48 {
-                pending = scan_n48_leaves(nodes, mut fw.key, kbase, slabs.n48[idx], cur, f)?
+                pending = scan_bitmap_leaves(nodes, mut fw.key, kbase, slabs.n48[idx], cur, f)?
             } else if kind == KIND_N256 {
-                pending = scan_n256_leaves(nodes, mut fw.key, kbase, slabs.n256[idx], cur, f)?
+                pending = scan_bitmap_leaves(nodes, mut fw.key, kbase, slabs.n256[idx], cur, f)?
             }
         } else {
             let (edge, child, next_cur) = step_child(slabs, node, cur)
@@ -551,7 +513,7 @@ priv fn drive_heap(slabs: Slabs, mut hw: HeapWalk, f: ([u8], u32) -> () fails E)
         })
         hw.key.truncate(frame.key_base)
         hw.key.push(edge)
-        node_append_prefix(cnode, slabs.pool, mut hw.key)
+        push_prefix_tail(mut hw.key, cnode, slabs.pool, 0)
         if cnode.kind != KIND_LEAF {
             hw.frames.push(HeapWalkFrame { key_base: hw.key.len(), nid: child, next_byte: 0 })
         }
@@ -636,12 +598,7 @@ priv fn walk_subtree(
 priv fn RadixMap.for_each_prefix_value_id<V>(
     m: RadixMap<V>, prefix: [u8], f: ([u8], u32) -> () fails E,
 ) fails E {
-    if m.root == NO_NODE { return }
-    let (start, matched): (u32, u32) = if prefix.len() == 0 {
-        (m.root, 0)
-    } else {
-        m.seek_prefix(prefix)
-    }
+    let (start, matched) = m.seek_prefix(prefix)
     if start == NO_NODE { return }
     walk_subtree(m.slabs(), prefix, start, matched.to_u64(), f)?
 }
@@ -666,7 +623,7 @@ priv fn extremum_entry(slabs: Slabs, root: u32, side: Extremum) -> Option<(Vec<u
     let nid = root
     while nid != NO_NODE {
         let node = slabs.nodes[nid.to_u64()]
-        node_append_prefix(node, slabs.pool, mut key)
+        push_prefix_tail(mut key, node, slabs.pool, 0)
         let (edge, child) = match side {
             .Min => {
                 if node.val_id != NO_VAL { return .Some((move key, node.val_id)) }
@@ -812,14 +769,7 @@ pub fn RadixMap.remove_prefix<V>(mut m: RadixMap<V>, prefix: [u8]) -> u64 {
             pos += plen
         }
         let edge = prefix[pos]
-        let child = node_find_child(
-            node,
-            m.n4.slice(0, m.n4.len()),
-            m.n16.slice(0, m.n16.len()),
-            m.n48.slice(0, m.n48.len()),
-            m.n256.slice(0, m.n256.len()),
-            edge,
-        )
+        let child = radix_find_child(m, node, edge)
         if child == NO_NODE { return 0 }
         grandparent_id = parent_id
         grandparent_byte = parent_byte

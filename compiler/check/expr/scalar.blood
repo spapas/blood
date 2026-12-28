@@ -41,10 +41,35 @@ pub fn literal_hint(types: blood.Types, hint: Option<blood.TyId>, at: blood.Site
 pub fn scalar_arg(types: blood.Types, t: blood.TyId) -> blood.DiagArg { blood.DiagArg.Ty { ty: blood.detach_ty(types, t) } }
 
 /// A literal written where `want`, a type no literal of its kind can be, is expected: both sides
-/// named, the literal by the widest type of its kind (`u64`, `f64`, a `u32` code point).
+/// named, the literal by the widest type of its kind (`u64` or `i64`, `f64`, a `u32` code point).
 pub fn literal_mismatch(mut s: State, want: blood.TyId, kind: blood.TyNode, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
     let found = ty(mut s, kind, at)?
     reject_mismatch(s.b.g.types, at, want, found)
+}
+
+/// An unsuffixed integer literal cannot take `.to_f*()` directly; lead with a float-literal fix
+/// word (read by `blood.diag_fix`) and keep both `Ty` args for the mismatch clause.
+priv fn int_lit_float_mismatch(
+    mut s: State,
+    want: blood.TyId,
+    bits: u8,
+    high: i64,
+    low: u64,
+    at: blood.Site,
+) -> blood.Rejected fails { blood.Unsupported } {
+    let found = ty(mut s, .Int { signed: high < 0, bits: 64 }, at)?
+    let text = if high == 0 && (bits != 16 || low <= 65504) {
+        "write a float literal such as `${low}.0`"
+    } else if high == -1 && low != 0 && (bits != 16 || ~low + 1 <= 65504) {
+        "write a float literal such as `-${~low + 1}.0`"
+    } else {
+        "write a float literal instead (such as `0.0`)"
+    }
+    reject(at, .TypeMismatch, [
+        .Word { text },
+        scalar_arg(s.b.g.types, want),
+        scalar_arg(s.b.g.types, found),
+    ])
 }
 
 /// A float literal narrows to `f16`/`f32`/`f64` with IEEE-754 rounding: underflow to a
@@ -82,16 +107,20 @@ pub fn literal(env: Env, mut s: State, v: std.meta.Literal, hint: Option<blood.T
     let n: blood.TyNode = match v {
         std.meta.Literal.Int { high, low } => {
             let t = scalar_literal_hint(s.b.g.types, hint, v, at)?
+            let found = blood.TyNode.Int { signed: high < 0, bits: 64 }
             match s.b.g.types.nodes[blood.Ordinal.index(t)] {
                 blood.TyNode.Int { signed, bits } => {
                     if !fits_integer(high, low, if signed { IntSign.Signed } else { IntSign.Unsigned }, bits, at)? { fail reject(at, blood.Code.LiteralOutOfRange, [scalar_arg(s.b.g.types, t), blood.DiagArg.Num { n: high.to_u64() }, blood.DiagArg.Num { n: low }]) }
                     blood.TyNode.Int { signed, bits }
                 }
+                blood.TyNode.Float { bits } => {
+                    fail int_lit_float_mismatch(mut s, t, bits, high, low, at)?
+                }
                 blood.TyNode.Named { .. } => {
                     if literal_is_refined(env, s, t, at)? { fail missing(at, blood.Construct.Refinement) }
-                    fail literal_mismatch(mut s, t, blood.TyNode.Int { signed: false, bits: 64 }, at)?
+                    fail literal_mismatch(mut s, t, found, at)?
                 }
-                _ => fail literal_mismatch(mut s, t, blood.TyNode.Int { signed: false, bits: 64 }, at)?
+                _ => fail literal_mismatch(mut s, t, found, at)?
             }
         }
         std.meta.Literal.Float { bits } => {
@@ -160,9 +189,35 @@ pub fn literal_bits(v: std.meta.Literal, at: blood.Site) -> u64 fails { blood.Un
     }
 }
 
+/// Peel one `view` layer for an eager bare literal whose inner type matches its scalar family,
+/// keeping `literal` exact-typed for deferred obligations and mismatches on the outer `t`.
+priv fn scalar_lit_hint(
+    mut s: State,
+    v: std.meta.Literal,
+    expected: Option<blood.TyId>,
+    at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
+    if !(v is .Int || v is .Float || v is .Char) { return expected }
+    let .Some(t) = expected else { return .None }
+    let .Some(inner) = v_view_elem(s, t) else { return expected }
+    let idx = blood.Ordinal.index(inner)
+    if idx >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    let bits = match s.b.g.types.nodes[idx] {
+        .Int if v is .Int || v is .Char => return .Some(inner)
+        .Float { bits } => bits
+        _ => return expected
+    }
+    match v {
+        .Int { high, low } => fail int_lit_float_mismatch(mut s, t, bits, high, low, at)?
+        .Float if bits == 16 || bits == 32 || bits == 64 => .Some(inner)
+        _ => expected
+    }
+}
+
 pub fn scalar_lit(env: Env, mut s: State, v: std.meta.Literal, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
-    let expected = Mode.closed(mut s, r.ctx.elab)?
+    let closed = Mode.closed(mut s, r.ctx.elab)?
+    let expected = scalar_lit_hint(mut s, v, closed, at)?
     let t = literal(env, mut s, v, expected, at)?
     match v {
         std.meta.Literal.Str { value } => v_text(mut s, value, t, r.expr)?
@@ -616,7 +671,26 @@ pub fn scalar_closed_binary(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32
     let left = refine_operand(env, mut s, lhs, left_at)?
     let right = refine_operand(env, mut s, rhs, right_at)?
     let (lt, rt) = (node_ty(mut s, left)?, node_ty(mut s, right)?)
-    if !ty_open(mut s, lt) && !ty_open(mut s, rt) {
+    let (l_open, r_open) = (ty_open(mut s, lt), ty_open(mut s, rt))
+    if l_open != r_open {
+        let (vec_ty, open_node, open_t, open_at) = if l_open {
+            (rt, left, lt, left_at)
+        } else {
+            (lt, right, rt, right_at)
+        }
+        if scalar_lane(s.b.g.types, vec_ty, at)? is .Some(lane)
+            && scalar_ty_is_open_lit(mut s, open_t)
+        {
+            let _ = elab_expect(
+                env, mut s, open_node, lane, .Read, .Branch { site: at }, .TypeMismatch,
+            )?
+            let settled_t = node_ty(mut s, open_node)?
+            let peeled = scalar_peel_view(mut s, open_node, settled_t, open_at)
+            if l_open { left = peeled } else { right = peeled }
+            return .Done { node: scalar_lane_binary(env, mut s, origin, op, f, left, right)? }
+        }
+    }
+    if !l_open && !r_open {
         if scalar_lane(s.b.g.types, lt, at)? is Option.Some || scalar_lane(s.b.g.types, rt, at)? is Option.Some {
             return ClosedOp.Done { node: scalar_lane_binary(env, mut s, origin, op, f, left, right)? }
         }
@@ -915,7 +989,7 @@ priv fn ord_op_plain(o: blood.SigOp, arity: u64) -> bool { o.params.len() == ari
 pub struct OrdCall { path: blood.SlotPath, op: u64, form: blood.SigOp, t: blood.TyId, reach: Wiring, origin: std.meta.Expr, at: blood.Site }
 
 priv fn ord_op_call(env: Env, mut s: State, c: OrdCall, locals: Vec<u32>, ret: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let e = evidence_wired(env, mut s, c.path, c.t, wiring_op(c.reach, c.op), c.at)?
+    let e = evidence_depth_with(env, mut s, c.path, [], c.t, .Some(wiring_op(c.reach, c.op)), c.at, 0, .Allow)?
     let args: Vec<CArg> = []
     for k in 0..locals.len() { args.push(v_carg(s, v_local_use(mut s, locals[k], [], s.b.g.locals.rows[locals[k].to_u64()].ty, c.origin), c.form.params[k].binder)) }
     v_call(env, mut s, blood.Callee.Op { slot: c.path.slots[0], op: c.op.to_u32() }, args, [], [c.t], [e], ret, c.origin)?
@@ -2022,15 +2096,20 @@ priv fn scalar_open_lit_edges(
     }
 }
 
-/// Whether local `local_id` holds an unbound scalar literal inference variable (`IntLit` or `FloatLit`).
+/// Whether `t` resolves to an unbound scalar literal inference variable (`IntLit` or `FloatLit`).
+priv fn scalar_ty_is_open_lit(mut s: State, t: blood.TyId) -> bool {
+    let .Some(root) = elab_open_head_var(mut s, t) else { return false }
+    let ri = blood.Ordinal.index(root)
+    ri < s.elab.inf.slots.len()
+        && s.elab.inf.slots[ri] is .Unbound { kind: .IntLit | .FloatLit, .. }
+}
+
+/// Whether local `local_id` holds an unbound scalar literal inference variable (`IntLit` or
+/// `FloatLit`).
 priv fn scalar_local_id_is_open_lit(mut s: State, local_id: u32) -> bool {
     let lid = local_id.to_u64()
     if lid >= s.b.g.locals.rows.len() { return false }
-    let lt = s.b.g.locals.rows[lid].ty
-    let .Some(root) = elab_open_head_var(mut s, lt) else { return false }
-    let ri = blood.Ordinal.index(root)
-    ri < s.elab.inf.slots.len()
-        && s.elab.inf.slots[ri] is .Unbound { kind: .IntLit { .. } | .FloatLit { .. }, .. }
+    scalar_ty_is_open_lit(mut s, s.b.g.locals.rows[lid].ty)
 }
 
 /// Whether local `name` resolves (respecting inner bindings in `inner_binds` before falling back to
@@ -2891,7 +2970,8 @@ pub fn scalar(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected,
             } else { annotation(env, mut s, expected_type, at)? }
             s.holes.push(HoleContext { name: name.clone(), ty: t, expr: r.expr.id.to_u32(), scope: r.scope.clone() })
             // A body with a hole is never built: the hole stands for a value of its type.
-            let n = v_lit(mut s, 0, t, r.expr)?
+            // Emit via `v_pure` (not `v_lit`) so `VInfo.Lit` never treats a hole as literal 0.
+            let n = v_pure(mut s, .Lit { bits: 0 }, [], t, r.expr)?
             v_typed(mut s, n, t)
         }
         std.meta.ExprNode.Unary { op, operand } => {

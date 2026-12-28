@@ -18,19 +18,53 @@ priv fn win_kill_open_errno(err: u32) -> i32 {
     }
 }
 
-/// Map a Win32 `TerminateProcess` failure code on an already-opened handle (`EPERM` on
-/// `ERROR_ACCESS_DENIED`, `EIO` otherwise).
-priv fn win_kill_terminate_errno(err: u32) -> i32 {
-    if err == WINP_ERROR_ACCESS_DENIED {
-        std.os.EPERM
-    } else {
-        std.os.EIO
+/// Access rights held on a process handle opened for `win_kill(pid, sig)` (`sig != 0`).
+@derive(Copy)
+priv enum WinKillAccess {
+    TerminateAndSync,
+    TerminateOnly,
+}
+
+/// Opens a target process with `PROCESS_TERMINATE | SYNCHRONIZE` via `open` so a subsequent
+/// `ERROR_ACCESS_DENIED` from `TerminateProcess` can probe the same pinned handle without a
+/// PID-reuse race. Falls back to `PROCESS_TERMINATE` alone on `ERROR_ACCESS_DENIED` so targets
+/// whose DACL grants only `PROCESS_TERMINATE` remain terminable.
+priv fn win_kill_open_for_terminate(
+    open: u32 -> Result<u64, u32>,
+) -> (u64, WinKillAccess) fails { std.os.Errno } {
+    match open(WINP_PROCESS_TERMINATE | WINP_SYNCHRONIZE) {
+        .Ok(h) => (h, .TerminateAndSync),
+        .Err(err) if err == WINP_ERROR_ACCESS_DENIED => match open(WINP_PROCESS_TERMINATE) {
+            .Ok(h) => (h, .TerminateOnly),
+            .Err(fallback_err) => {
+                fail std.os.Errno { code: win_kill_open_errno(fallback_err) }
+            },
+        },
+        .Err(err) => fail std.os.Errno { code: win_kill_open_errno(err) },
     }
 }
 
-/// Classify a `WaitForSingleObject(h, 0)` probe for `win_kill(pid, 0)`: `WAIT_TIMEOUT` means
-/// live (`None`), `WAIT_OBJECT_0` means confirmed exited (`Some(ESRCH)`), and `WAIT_FAILED` or
-/// any other indeterminate result fails closed (`Some(EIO)`).
+/// Map a Win32 `TerminateProcess` failure code on an already-opened handle. When `err` is
+/// `ERROR_ACCESS_DENIED` and `waited` is a `WaitForSingleObject(h, 0)` probe returning
+/// `WAIT_OBJECT_0`, the target had already exited while another handle kept its PID alive, so
+/// report `ESRCH` to match `win_kill(pid, 0)`. Otherwise keep `EPERM` on `ERROR_ACCESS_DENIED`
+/// (unprobed, `WAIT_TIMEOUT` while still live or during in-flight `STATUS_PROCESS_IS_TERMINATING`
+/// teardown before the last thread exits, or an indeterminate probe such as `WAIT_FAILED` after a
+/// callback stripped `SYNCHRONIZE`) and fail closed with `EIO` for all other codes.
+priv fn win_kill_terminate_errno(err: u32, waited: Option<u32>) -> i32 {
+    if err != WINP_ERROR_ACCESS_DENIED {
+        return std.os.EIO
+    }
+    if waited is .Some(code) && win_kill_wait_errno(code) == .Some(std.os.ESRCH) {
+        std.os.ESRCH
+    } else {
+        std.os.EPERM
+    }
+}
+
+/// Classify a `WaitForSingleObject(h, 0)` probe for `win_kill`: `WAIT_TIMEOUT` means live
+/// (`None`), `WAIT_OBJECT_0` means confirmed exited (`Some(ESRCH)`), and `WAIT_FAILED` or any
+/// other indeterminate result fails closed (`Some(EIO)`).
 priv fn win_kill_wait_errno(waited: u32) -> Option<i32> {
     if waited == WINP_WAIT_TIMEOUT {
         .None
@@ -65,15 +99,23 @@ priv fn win_kill(pid: u64, sig: i32) fails { std.os.Errno } {
         let .Some(term_code) = win_kill_exit_code(sig) else {
             fail std.os.Errno { code: std.os.EINVAL }
         }
-        let h: u64 = winp_open_process(WINP_PROCESS_TERMINATE, pid32)
-        if h == 0u64 {
-            fail std.os.Errno { code: win_kill_open_errno(winp_get_last_error()) }
-        }
+        let (h, access) = win_kill_open_for_terminate({ desired =>
+            let raw = winp_open_process(desired, pid32)
+            if raw != 0 { .Ok(raw) } else { .Err(winp_get_last_error()) }
+        })?
         let ok: i32 = winp_terminate_process(h, term_code)
-        let err: u32 = if ok == 0 { winp_get_last_error() } else { 0u32 }
+        let err: u32 = if ok == 0 { winp_get_last_error() } else { 0 }
+        let waited: Option<u32> = if ok == 0
+            && err == WINP_ERROR_ACCESS_DENIED
+            && (access is .TerminateAndSync)
+        {
+            .Some(winp_wait_single(h, 0))
+        } else {
+            .None
+        }
         winp_close_handle(h)
         if ok == 0 {
-            fail std.os.Errno { code: win_kill_terminate_errno(err) }
+            fail std.os.Errno { code: win_kill_terminate_errno(err, waited) }
         }
     }
 }
@@ -356,13 +398,22 @@ priv fn winp_open_nul(access: u32, program: str) -> u64 fails { std.sys.IoError 
     h
 }
 
+/// Encodes a `Stream.File` path after rejecting embedded NULs and non-verbatim trailing-dot,
+/// space, and stream-colon aliases with `IoKind.Invalid`.
+priv fn winp_stream_wide_path(path: str) -> Vec<u16> fails { std.sys.IoError } {
+    win_require_literal_path(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    std.sys.to_win32_wide_path(path)
+}
+
 /// Non-truncating probe matching POSIX `check_stream`: verifies `Stream.File` can be opened
 /// for writing without truncating existing contents, non-inheritable.
 priv fn winp_check_stream(s: std.sys.Stream) fails { std.sys.IoError } {
     match s {
         std.sys.Stream.File { path, append } => {
             let (access, _): (u32, u32) = win_open_output_mode(append)
-            let wpath: Vec<u16> = std.sys.to_win32_wide_path(path)
+            let wpath = winp_stream_wide_path(path)?
             let h: u64 = winp_create_file(
                 winp_slice_u16_ptr(wpath.view_of()),
                 access,
@@ -387,8 +438,8 @@ priv fn winp_check_stream(s: std.sys.Stream) fails { std.sys.IoError } {
 /// non-append disk handles via `winp_truncate_output_file` once spawn setup succeeds).
 priv fn winp_open_output_file(path: str, append: bool) -> u64 fails { std.sys.IoError } {
     let (access, disp): (u32, u32) = win_open_output_mode(append)
+    let wpath = winp_stream_wide_path(path)?
     let sa: u64 = winp_alloc_inherit_sa()?
-    let wpath: Vec<u16> = std.sys.to_win32_wide_path(path)
     let h: u64 = winp_create_file(
         winp_slice_u16_ptr(wpath.view_of()),
         access,
@@ -481,6 +532,51 @@ priv fn winp_validate_env_wtf8(entries: Vec<str>, label: str) fails { std.sys.Io
     }
 }
 
+/// Probes non-empty `cwd` on Windows, returning the errno explaining why it cannot serve as a
+/// working directory or `.None` when it opens as a disk directory. Normalizes non-verbatim `.`/`..`
+/// and separators first (matching Win32 lexical resolution) and probes prefixes on
+/// `ENOENT`/`ENOTDIR` so paths beneath a regular file report `ENOTDIR`.
+priv fn winp_cwd_errno(cwd: str) -> Option<i32> {
+    if !(std.os.target() is .Windows) || cwd.len() == 0 {
+        return .None
+    }
+    if has_nul(cwd) {
+        return .Some(std.os.EINVAL)
+    }
+    // `normalize_in` leaves `.Device` (`\\.\`, `//./`, `//?/`) untouched, while Win32 folds `/`
+    // and `.`/`..` there and `win_probe_dotdot_prefix` scans only `\`.
+    let norm = if std.path.parse_win_prefix(cwd).kind is .Device {
+        winp_full_path(cwd) ?? cwd.clone()
+    } else {
+        std.path.normalize_in(.Windows, cwd)
+    }
+    let wide = std.sys.to_win32_wide_path(norm)
+    match win_open_traverse_dir(wide.view_of()) {
+        .Dir(h) => {
+            winp_close_handle(h)
+            .None
+        },
+        .OpenFailed(code) if code == std.os.ENOENT || code == std.os.ENOTDIR => {
+            let path_len = if wide.len() > 0 { wide.len() - 1 } else { 0 }
+            let root_len = win_wide_slice_root_len(wide.view_of(), path_len)
+            .Some(win_probe_dotdot_prefix(mut wide, root_len, code))
+        },
+        .OpenFailed(code) | .Rejected(code) => .Some(code),
+    }
+}
+
+/// Maps a failed `CreateProcessW` error to `IoError`, naming `cwd` with its concrete kind when
+/// `cwd` is non-empty and explains the failure (including `ERROR_DIRECTORY` for a missing or
+/// non-directory working directory).
+priv fn winp_create_process_error(create_err: u32, program: str, cwd: str) -> std.sys.IoError {
+    if cwd.len() > 0 && winp_can_be_cwd_error(create_err) {
+        if winp_select_cwd_errno(create_err, winp_cwd_errno(cwd)) is .Some(code) {
+            return winp_cwd_io_error(code, cwd)
+        }
+    }
+    std.sys.win_error_to_io(create_err, program)
+}
+
 /// Spawns `cmd` suspended with an explicit resolved `lpApplicationName` (no CWD hijack, no
 /// `.bat`/`.cmd` implicit `cmd.exe`), a filtered+deduplicated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`,
 /// a Win32 Job Object (with `KILL_ON_JOB_CLOSE` when `group == KillTree` and IOCP exit
@@ -509,8 +605,20 @@ priv fn winp_spawn_child(
     winp_check_stream(cmd.stdout)?
     winp_check_stream(cmd.stderr)?
 
-    // Resolve executable explicitly (rebasing relative separator paths onto cmd.cwd) and reject .bat/.cmd before touching pipes/handles.
-    let resolved_app: str = winp_resolve_program(cmd.program, cmd.cwd, cmd.env)?
+    // Resolve executable explicitly (rebasing relative separator paths onto cmd.cwd) and reject
+    // .bat/.cmd before touching pipes/handles.
+    let resolved_app = try {
+        winp_resolve_program(cmd.program, cmd.cwd, cmd.env)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if has_cwd && (kind is .NotFound) && win_program_uses_cwd(cmd.program) {
+                if winp_cwd_errno(cmd.cwd) is .Some(code) && spawn_is_cwd_errno(code) {
+                    fail winp_cwd_io_error(code, cmd.cwd)
+                }
+            }
+            fail std.sys.io(kind, path)
+        }
+    }
     let app_u16: Vec<u16> = std.sys.to_win32_wide_path(resolved_app)
 
     let cmd_line: str = std.sys.win_command_line_for(cmd)
@@ -766,7 +874,7 @@ priv fn winp_spawn_child(
     if created == 0 {
         winp_release_idle_read_pipe(mut out_pipe)
         winp_release_idle_read_pipe(mut err_pipe)
-        fail std.sys.win_error_to_io(create_err, cmd.program)
+        fail winp_create_process_error(create_err, cmd.program, cmd.cwd)
     }
 
     // Attach Win32 Job Object BEFORE ResumeThread (skipped for `WinGroupMode.Detached` so

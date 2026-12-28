@@ -93,11 +93,12 @@ priv enum AcFoldTwins {
 }
 
 /// Outcome of a wide Aho-Corasick search when Unicode fold twins may require PikeVM verification.
-/// `NeedsPike` carries the earliest byte offset not yet cleared of matches.
+/// `NeedsPike` carries the earliest byte offset not yet cleared of matches and a fold twin
+/// offset (`resume <= twin < d.len`) whose bounded PikeVM window must be checked.
 @derive(Copy)
 priv enum WideHit {
     Exact(Option<Span>),
-    NeedsPike(u64),
+    NeedsPike { resume: u64, twin: u64 },
 }
 
 /// Result of `extract_aho`: the automaton and its outer `\b` word-set index (or `WB_NONE`).
@@ -394,12 +395,12 @@ priv fn AhoCorasick.step_tagged(a: AhoCorasick, dense: [u32], dmask: u64, st: u3
     }
 }
 
-/// Record all outputs ending at `at` in state `start_s` into `(best_lo, best_hi, best_idx)`
-/// without word-boundary checks.
+/// Record all outputs ending at `at` in state `start_s` into `(best_lo, best_hi, best_idx)`,
+/// checking word/boundary edges when `edges` is `.Some`.
 @cold
 @overflow(wrap)
-priv fn AhoCorasick.record_hits_bare(
-    a: AhoCorasick, start_s: u32, at: u64, tie: AcTie,
+priv fn AhoCorasick.record_hits(
+    a: AhoCorasick, edges: Option<view Matcher>, d: [u8], start_s: u32, at: u64, tie: AcTie,
     mut best_lo: u64, mut best_hi: u64, mut best_idx: u64,
 ) {
     let s: u32 = start_s
@@ -412,37 +413,13 @@ priv fn AhoCorasick.record_hits_bare(
             let idx: u64 = out.idx.to_u64()
             let tie_ok: bool = if tie is .Longest { at > best_hi || (at == best_hi && idx < best_idx) } else { idx < best_idx }
             if lo < best_lo || (lo == best_lo && tie_ok) {
-                best_lo = lo; best_hi = at; best_idx = idx
-            }
-            o = out.next
-        }
-        if nd.out_link == AC_NONE { break }
-        s = nd.out_link
-    }
-}
-
-/// Record all outputs ending at `at` in state `start_s`, checking `m.wrap_word` when enabled.
-@cold
-@overflow(wrap)
-priv fn AhoCorasick.record_hits_mode(
-    a: AhoCorasick, m: Matcher, d: [u8], start_s: u32, at: u64, tie: AcTie,
-    mut best_lo: u64, mut best_hi: u64, mut best_idx: u64,
-) {
-    if !ac_has_edge_check(a, m) {
-        a.record_hits_bare(start_s, at, tie, mut best_lo, mut best_hi, mut best_idx)
-        return
-    }
-    let s: u32 = start_s
-    loop {
-        let nd: AcNode = a.nodes.get(s.to_u64())
-        let o: u32 = nd.out
-        while o != AC_NONE {
-            let out: AcOut = a.outs.get(o.to_u64())
-            let lo: u64 = at - out.len.to_u64()
-            let idx: u64 = out.idx.to_u64()
-            let tie_ok: bool = if tie is .Longest { at > best_hi || (at == best_hi && idx < best_idx) } else { idx < best_idx }
-            if (lo < best_lo || (lo == best_lo && tie_ok)) && ac_edges_ok(a, m, d, lo, at) {
-                best_lo = lo; best_hi = at; best_idx = idx
+                let ok = match edges {
+                    .None => true,
+                    .Some(m) => ac_edges_ok(a, m, d, lo, at),
+                }
+                if ok {
+                    best_lo = lo; best_hi = at; best_idx = idx
+                }
             }
             o = out.next
         }
@@ -464,7 +441,7 @@ priv fn AhoCorasick.settle_bare(
     let best_lo: u64 = std.u64.MAX
     let best_hi: u64 = 0u64
     let best_idx: u64 = std.u64.MAX
-    a.record_hits_bare(node, at, tie, mut best_lo, mut best_hi, mut best_idx)
+    a.record_hits(.None, d, node, at, tie, mut best_lo, mut best_hi, mut best_idx)
     while at < d.len() {
         if best_lo != std.u64.MAX && at - best_lo > a.depth.get(node.to_u64()).to_u64() { break }
         let e2: u32 = a.step_tagged(dense, dmask, cur, d[at])
@@ -472,7 +449,7 @@ priv fn AhoCorasick.settle_bare(
         cur = e2 & AC_STATE_MASK
         node = a.entry_node(cur)
         if e2 >= AC_MATCH_BIT {
-            a.record_hits_bare(node, at, tie, mut best_lo, mut best_hi, mut best_idx)
+            a.record_hits(.None, d, node, at, tie, mut best_lo, mut best_hi, mut best_idx)
         }
     }
     if best_lo == std.u64.MAX { .None } else { .Some(Span { lo: best_lo, hi: best_hi }) }
@@ -542,9 +519,11 @@ priv fn AhoCorasick.find_plain(a: AhoCorasick, d: [u8], from: u64, tie: AcTie) -
     .None
 }
 
-/// Tagged dense-table scan supporting `first_n` SIMD skip, `fold`, and `m.wrap_word`.
+/// Tagged dense-table scan supporting `first_n` SIMD skip, `fold`, and optional edge checks.
 @overflow(wrap)
-priv fn AhoCorasick.find_general(a: AhoCorasick, m: Matcher, d: [u8], from: u64, tie: AcTie) -> Option<Span> {
+priv fn AhoCorasick.find_general(
+    a: AhoCorasick, edges: Option<view Matcher>, d: [u8], from: u64, tie: AcTie,
+) -> Option<Span> {
     let dense: [u32] = a.dense.slice(0, a.dense.len())
     let dmask: u64 = dense.len - 1u64
     if dense.len < 256u64 || (dense.len & dmask) != 0u64 { return .None }
@@ -569,7 +548,7 @@ priv fn AhoCorasick.find_general(a: AhoCorasick, m: Matcher, d: [u8], from: u64,
         at = at + 1u64
         st = e & AC_STATE_MASK
         if e >= AC_MATCH_BIT {
-            a.record_hits_mode(m, d, a.entry_node(st), at, tie, mut best_lo, mut best_hi, mut best_idx)
+            a.record_hits(edges, d, a.entry_node(st), at, tie, mut best_lo, mut best_hi, mut best_idx)
         }
         if best_lo != std.u64.MAX && at - best_lo > a.depth.get(a.entry_node(st).to_u64()).to_u64() { break }
     }
@@ -596,44 +575,11 @@ pub fn AhoCorasick.find_at_mode(a: AhoCorasick, m: Matcher, d: [u8], from: u64, 
     if from > d.len() { return .None }
     if d.len() - from < a.min_len { return .None }
     let tie: AcTie = if longest { .Longest } else { .First }
-    if a.first_n == 0u8 && !ac_has_edge_check(a, m) {
+    let edges: Option<view Matcher> = if ac_has_edge_check(a, m) { .Some(m) } else { .None }
+    if a.first_n == 0 && edges is .None {
         return a.find_plain(d, from, tie)
     }
-    a.find_general(m, d, from, tie)
-}
-
-/// Tagged dense-table byte scan supporting `first_n` SIMD skip and `fold` without a `Matcher`.
-@overflow(wrap)
-priv fn AhoCorasick.find_bytes_general(a: AhoCorasick, d: [u8], from: u64) -> Option<Span> {
-    let dense: [u32] = a.dense.slice(0, a.dense.len())
-    let dmask: u64 = dense.len - 1u64
-    if dense.len < 256u64 || (dense.len & dmask) != 0u64 { return .None }
-    let has_skip: bool = !a.fold && a.first_n > 0u8; let nib_ok: bool = !has_skip && a.first_nib_ok
-    let lv: simd<u8, 32> = std.simd.u8x32.from_array(a.first_nib_lo); let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI)
-    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8); let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
-    let st: u32 = 0u32; let at: u64 = from
-    let best_lo: u64 = std.u64.MAX; let best_hi: u64 = 0u64; let best_idx: u64 = std.u64.MAX
-    while at < d.len {
-        if st == 0u32 {
-            if has_skip && d.len - at >= 64u64 {
-                let skip: u64 = ac_first_mask(a, d, at)
-                if skip == 0u64 { at += 64u64; continue }
-                at += skip.trailing_zeros()
-            } else if nib_ok && d.len - at >= 32u64 {
-                let v: simd<u8, 32> = std.simd.u8x32.load(d, at); let pm: u32 = ((lv.swizzle(v & m0f) & hv.swizzle(v >> sh4)) != z).bitmask()
-                if pm == 0u32 { at += 32u64; continue }
-                at += pm.to_u64().trailing_zeros()
-            }
-        }
-        let e: u32 = a.step_tagged(dense, dmask, st, d[at])
-        at = at + 1u64
-        st = e & AC_STATE_MASK
-        if e >= AC_MATCH_BIT {
-            a.record_hits_bare(a.entry_node(st), at, .First, mut best_lo, mut best_hi, mut best_idx)
-        }
-        if best_lo != std.u64.MAX && at - best_lo > a.depth.get(a.entry_node(st).to_u64()).to_u64() { break }
-    }
-    if best_lo == std.u64.MAX { .None } else { .Some(Span { lo: best_lo, hi: best_hi }) }
+    a.find_general(edges, d, from, tie)
 }
 
 /// Leftmost-first match at or after byte `from` over plain byte haystacks: the smallest start
@@ -647,7 +593,7 @@ pub fn AhoCorasick.find_bytes_at(a: AhoCorasick, d: [u8], from: u64) -> Option<S
     if a.first_n == 0u8 {
         return a.find_plain(d, from, .First)
     }
-    a.find_bytes_general(d, from)
+    a.find_general(.None, d, from, .First)
 }
 
 /// Earliest byte offset `>= from` where a match starts, or `d.len` when none does. A `-w` answer
@@ -667,10 +613,16 @@ priv const AC_TWIN_CHUNK_MAX: u64 = 65_536
 /// bytes, so trailing-byte order matches start-byte order).
 @inline
 priv fn ac_first_fold_twin(a: AhoCorasick, d: [u8], from: u64, to: u64) -> u64 {
+    first_fold_twin(a.fold_twins, d, from, to)
+}
+
+/// Shared trailing-byte scanner for [[ac_first_fold_twin]] and PCRE's folded literal prefilter.
+@inline
+priv fn first_fold_twin(twins: AcFoldTwins, d: [u8], from: u64, to: u64) -> u64 {
     if from >= to { return to }
     let p = from + 1
     while p < to {
-        let hit = match a.fold_twins {
+        let hit = match twins {
             .AsciiOnly => return to,
             .LongS => std.bytes.find_byte(d, p, to, 0xbf),
             .Kelvin => std.bytes.find_byte(d, p, to, 0xaa),
@@ -689,8 +641,8 @@ priv fn ac_first_fold_twin(a: AhoCorasick, d: [u8], from: u64, to: u64) -> u64 {
 
 /// Runs `a` from `start` in growing chunks so work stays proportional to the distance to the
 /// first ASCII match or Unicode fold twin (avoiding quadratic rescans under repeated `find_at`).
-/// Returns `.NeedsPike(resume)` with the earliest uncleared offset only when a twin can beat or
-/// precede any ASCII hit.
+/// Returns `.NeedsPike { resume, twin }` with the earliest uncleared offset and twin offset only
+/// when a twin can beat or precede any ASCII hit.
 priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> WideHit {
     if a.fold_twins is .AsciiOnly {
         return .Exact(a.find_at_mode(m, d, start, m.longest))
@@ -718,7 +670,7 @@ priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Wide
                 }
                 resume = tp - a.max_twin_len + 1
             }
-            return .NeedsPike(resume)
+            return .NeedsPike { resume, twin: tp }
         }
         if end == n {
             return .Exact(a.find_at_mode(m, d, scan_from, m.longest))
@@ -738,6 +690,50 @@ priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Wide
         }
     }
     .Exact(.None)
+}
+
+/// Resumes the bounded-window PikeVM around a fold twin at `twin` and then returns to
+/// [[ac_find_checked]] past each cleared window, reusing `w` across calls (`resume <= twin`).
+priv fn ac_find_pike_resume(
+    ac: AhoCorasick, m: Matcher, d: [u8], resume: u64, twin: u64, mut w: PikeWork,
+) -> Option<Span> {
+    let n = d.len()
+    let overlap = std.u64.saturating_add(ac.max_twin_len, 4)
+    let r: u64 = resume
+    let tp: u64 = twin
+    while true {
+        let safe_lo: u64 = std.u64.saturating_add(tp, ac.max_twin_len)
+        let win_end: u64 = std.num.min<u64>(n, std.u64.saturating_add(safe_lo, overlap))
+        let hit: Option<Span> = pike_search_with(m, d[0..win_end], r, mut w)
+        if win_end == n { return hit }
+        if hit is .Some(sp) && sp.lo <= safe_lo { return .Some(sp) }
+        let next: u64 = std.u64.saturating_add(safe_lo, 1)
+        if next > n { return .None }
+        match ac_find_checked(ac, m, d, next) {
+            .Exact(sp) => return sp,
+            .NeedsPike { resume: nr, twin: nt } => {
+                r = nr
+                tp = nt
+            },
+        }
+    }
+    .None
+}
+
+/// Bounded-window PikeVM search for twin-bearing `ac`, allocating `PikeWork` only on a twin hit.
+priv fn ac_find_pike(ac: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Option<Span> {
+    let w: PikeWork = pike_work_empty()
+    ac_find_pike_scratch(ac, m, d, start, mut w)
+}
+
+/// Like [[ac_find_pike]], reusing the caller's `w` across twin windows.
+priv fn ac_find_pike_scratch(
+    ac: AhoCorasick, m: Matcher, d: [u8], start: u64, mut w: PikeWork,
+) -> Option<Span> {
+    match ac_find_checked(ac, m, d, start) {
+        .Exact(sp) => sp,
+        .NeedsPike { resume, twin } => ac_find_pike_resume(ac, m, d, resume, twin, mut w),
+    }
 }
 
 /// Candidate byte offset in `from..to` (or `to` when none exists) for `Matcher.next_candidate`.

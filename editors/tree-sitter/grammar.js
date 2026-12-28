@@ -73,8 +73,8 @@ module.exports = grammar({
   ],
 
   // Scanned in src/scanner.c: plain and raw string tokens, line-break guards
-  // for `[`, `(`, closure-header `{`, `.`, and `view`, plus contextual-keyword
-  // and error-recovery sentinels.
+  // for `[`, `(`, closure-header `{`, `.`, `view`, and standalone `applied_expr`
+  // closers, plus contextual-keyword and error-recovery sentinels.
   externals: $ => [
     $.string_content,
     $.raw_string,
@@ -83,6 +83,9 @@ module.exports = grammar({
     $._no_nl_closure_lbrace,
     $._member_dot,
     $._view_eol,
+    $._applied_end,
+    $._applied_lbrace,
+    $._type_arg_nl,
     $._no_postfix_open,
     $._no_postfix_brace,
     $._no_detached_dot,
@@ -100,9 +103,12 @@ module.exports = grammar({
     [$._postfix, $.construct_expr],
     // The `<` fork: after a postfix expression, `<` can start a binary
     // comparison or type arguments (generic call / applied member / construct
-    // head). Positive prec.dynamic on the type-args rules breaks ties only when both
-    // parses complete (e.g. `a<b>(c)` vs `(a<b)>(c)`).
-    [$._expr, $.generic_call_expr, $.applied_member_expr, $.applied_head],
+    // head). `prec.dynamic(1)` on `type_arguments` breaks ties only when both
+    // parses complete (e.g. `a<b>(c)` vs `(a<b)>(c)`), scaling as `k + 1` vs `k`
+    // for `k` nested generic arguments.
+    [$._expr, $.generic_call_expr, $.applied_member_expr, $.applied_head, $.applied_expr],
+    [$.applied_head, $.applied_expr],
+    [$._postfix, $._call_closure_expr],
     // `[x for y in z]`: the element comma is optional, so `for` can continue
     // the list or start the comprehension clause.
     [$.list_expr, $.comprehension],
@@ -115,6 +121,7 @@ module.exports = grammar({
     [$.with_timeout_expr, $._ident],
     // Additional contextual words allowed in `_ident` (compiler/syntax/parse_words.blood).
     [$.assert_expr, $._ident],
+    [$.let_statement, $.assert_expr, $._ident],
     [$.view_type, $._binder, $._ident],
     [$.path_segment, $.block_params],
     [$.quote_open, $._ident],
@@ -645,6 +652,8 @@ module.exports = grammar({
       $.cast_expr,
       $.catch_expr,
       $._postfix,
+      $.applied_expr,
+      alias($._call_closure_expr, $.call_block_expr),
       $.if_expr,
       $.match_expr,
       $.loop_expr,
@@ -739,21 +748,22 @@ module.exports = grammar({
       $._call_arg_list,
     )),
 
-    generic_call_expr: $ => prec.dynamic(1, seq(
+    generic_call_expr: $ => seq(
       field('function', $._postfix),
       optional('::'),
       $.type_arguments,
       $._call_arg_list,
-    )),
+    ),
 
     _call_arg_list: $ => seq(alias($._no_nl_lparen, '('), repeat(seq($.argument, optional(','))), ')'),
 
     _arg_list: $ => seq('(', repeat(seq($.argument, optional(','))), ')'),
 
-    // Dynamic precedence 2 so `Mod<T>.run { x => x }` (2 + -1 = +1) still beats
-    // `((Mod < T) > .run)` plus a separate block (0), while an enclosing header
-    // block keeps priority (+2 > +1).
-    applied_member_expr: $ => prec.dynamic(2, seq(
+    // Dynamic precedence 1 (+1 from `type_arguments` = 2) so
+    // `Mod<T>.run { x => x }` (2 + -1 = +1) still beats `((Mod < T) > .run)`
+    // plus a separate block (0), while an enclosing header block keeps priority
+    // (+2 > +1) and `k` nested generics score `k + 2` against `k`.
+    applied_member_expr: $ => prec.dynamic(1, seq(
       field('object', $._postfix),
       $.type_arguments,
       alias($._member_dot, '.'),
@@ -774,7 +784,10 @@ module.exports = grammar({
       $._block_tail,
     ),
 
-    // Explicit calls (`f(...) { ... }`, `f<T>(...) { ... }`) take any block.
+    // Explicit calls (`f(...) { ... }`, `f<T>(...) { ... }`) take any block;
+    // trailing typed pipe closures (`f(a) |x: T| ...`) live in `_call_closure_expr`
+    // under `_expr` (aliased to `call_block_expr`) so their expression body does
+    // not create a postfix cycle.
     // Paren-less calls (`x.with { b => ... }`, `Mod<T>.run { ... }`,
     // `xs.map<T> { ... }`, `f { ... }`, `f<T> { ... }`) require a same-line
     // `{` opening a brace-closure header (matching `parse/expr.blood`).
@@ -871,12 +884,24 @@ module.exports = grammar({
 
     _bare_path: $ => seq($._name, repeat(seq('.', $._name))),
 
-    type_arguments: $ => seq(
+    _type_argument: $ => choice($._type, $.number),
+
+    // Dynamic precedence 1 lives on `type_arguments` itself so an outer generic
+    // containing `k` nested `type_arguments` sums to `k + 1` and strictly beats
+    // a `binary_expr` fork containing `k` `applied_expr` children (`k`).
+    // Items require a comma or newline separator (`parse_expr_type_args` in
+    // `compiler/syntax/parse/closure.blood`) so same-line expressions such as
+    // `foo(x < f<T>(), g<U>(), y > (z))` cannot merge into one type-arg list.
+    type_arguments: $ => prec.dynamic(1, seq(
       '<',
-      repeat(seq(choice($._type, $.number), optional(','))),
+      optional(seq(
+        $._type_argument,
+        repeat(seq(choice(',', $._type_arg_nl), $._type_argument)),
+        optional(','),
+      )),
       // Dedicated closer token so nested `Vec<Vec<u64>>` lexes as two `>`s.
       alias(token(prec(1, '>')), '>'),
-    ),
+    )),
 
     implicit_variant: $ => seq('.', $._member_name),
 
@@ -903,26 +928,12 @@ module.exports = grammar({
       '[',
       choice(
         $.comprehension,
-        $.map_literal,
         repeat(seq(choice($.spread, $._expr), optional(','))),
       ),
       ']',
     ),
 
-    map_literal: $ => seq(
-      $.map_entry,
-      repeat(seq(',', $.map_entry)),
-      optional(','),
-    ),
-
-    map_entry: $ => seq(
-      field('key', $._expr),
-      ':',
-      field('value', $._expr),
-    ),
-
     comprehension: $ => prec.dynamic(1, seq(
-      optional(seq(field('key', $._expr), ':')),
       field('item', $._expr),
       $._comp_for,
       $._comp_in,
@@ -945,7 +956,30 @@ module.exports = grammar({
 
     spread: $ => prec.right(seq('..', optional($._expr))),
 
-    applied_head: $ => prec.dynamic(1, seq($._postfix, optional('::'), $.type_arguments)),
+    applied_head: $ => seq($._postfix, optional('::'), $.type_arguments, optional($._applied_lbrace)),
+
+    // Standalone generic-applied value (e.g. `Option.None<u64>`, `worker<u64>`).
+    // Kept out of `_postfix`. `_applied_end` mirrors `type_scan_close_step`
+    // (`compiler/syntax/parse/expr/type_args.blood`), inheriting `+1` from
+    // `type_arguments` (so `k` nested generics score `k + 1` vs `k`) before
+    // `)`, `]`, `}`, `,`, `;`, EOF, or a non-member newline. The
+    // `prec.dynamic(-2)` branch (net `k - 1`) is guarded by `_applied_lbrace`
+    // for same-line `{` headers (`if f<T> { a }`, `match f<T> { ... }`), so
+    // `T<U> { ... }` and `f<T> { x => ... }` (`applied_head`, `k + 1`) win and
+    // nested `type_arguments` cannot flip same-line comparisons such as
+    // `foo(i < n, a < b, c > d, x < y >> 1)`.
+    applied_expr: $ => choice(
+      seq(
+        field('value', $._postfix),
+        $.type_arguments,
+        $._applied_end,
+      ),
+      prec.dynamic(-2, seq(
+        field('value', $._postfix),
+        $.type_arguments,
+        $._applied_lbrace,
+      )),
+    ),
 
     construct_expr: $ => seq(
       choice(
@@ -997,14 +1031,28 @@ module.exports = grammar({
     ),
 
     // Canonical `let`: a binding is mutable until borrowed.
-    let_statement: $ => seq(
-      'let',
-      field('pattern', $._expr),
-      optional($._type_ann),
-      '=',
-      field('value', $._expr),
-      optional(seq('else', field('otherwise', $.block))),
-      optional(';'),
+    // `let assert <pat> = <expr>` traps on mismatch and cannot carry `else`;
+    // `let assert = ...` and `let assert: T = ...` stay local bindings named
+    // `assert` (`let_assert_marker_follows` in `compiler/syntax/parse/control.blood`).
+    let_statement: $ => choice(
+      seq(
+        'let',
+        field('pattern', $._expr),
+        optional($._type_ann),
+        '=',
+        field('value', $._expr),
+        optional(seq('else', field('otherwise', $.block))),
+        optional(';'),
+      ),
+      prec.dynamic(2, seq(
+        'let',
+        'assert',
+        field('pattern', choice($._no_postfix_open, $._no_postfix_brace, $._no_member_dot, $._expr)),
+        optional($._type_ann),
+        '=',
+        field('value', $._expr),
+        optional(';'),
+      )),
     ),
 
     defer_statement: $ => seq(choice('defer', 'errdefer'), choice($._no_postfix_open, $._no_postfix_brace, $._expr), optional(';')),
@@ -1151,6 +1199,33 @@ module.exports = grammar({
       repeat(seq($.closure_parameter, optional(','))),
       '|',
       optional(seq('->', field('return', $._type))),
+    ),
+
+    // Trailing pipe closure after an explicit call (`f(a) |x: T| ...`).
+    // Mirrors `trailing_closure_follows` (`compiler/syntax/parse/closure.blood`):
+    // the first parameter must carry a type annotation so `f(a) | x | y` stays
+    // bitwise OR. Like other line-leading `|` forms, newlines before `|` remain
+    // lenient, and `if`/`while`/`for`/`match` headers are not restricted to
+    // direct prefer-fields `if` conditions.
+    _call_closure_expr: $ => seq(
+      field('function', choice($.call_expr, $.generic_call_expr)),
+      field('body', alias($._trailing_closure, $.closure)),
+    ),
+
+    _trailing_closure: $ => prec.right(PREC.PREFIX, seq(
+      '|',
+      alias($._typed_closure_parameter, $.closure_parameter),
+      optional(','),
+      repeat(seq($.closure_parameter, optional(','))),
+      '|',
+      optional(seq('->', field('return', $._type))),
+      field('body', $._expr),
+    )),
+
+    _typed_closure_parameter: $ => seq(
+      optional($._binder),
+      field('name', $._name),
+      $._type_ann,
     ),
 
     closure_parameter: $ => seq(

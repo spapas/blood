@@ -82,7 +82,7 @@ priv struct ReceiptVerifyMismatch {
 }
 
 priv fn verify_display_text(text: str) -> str {
-    blood.diag.sanitize_terminal_text(text, false, 0)
+    blood.drive_core.sanitize_terminal_text(text, false, 0)
 }
 
 priv fn verify_shard_kind_label(kind: ShardKind) -> str {
@@ -297,6 +297,7 @@ priv fn verify_write_held_glue_frames(
     receipts: ObjectReceipts,
     mismatches: [ReceiptVerifyMismatch],
     mut written: Vec<str>,
+    host_rcpts: Option<ObjectReceipts> = .None,
 ) -> Result<Vec<GlueFrameEvidence>, str> needs { std.os.Libc } {
     let states: Vec<GlueFrameEvidence> = Vec.with_capacity(mismatches.len())
     let need_dir = false
@@ -312,13 +313,22 @@ priv fn verify_write_held_glue_frames(
         states.push(initial)
     }
     if !need_dir { return .Ok(states) }
-    let .Some(receipt_fd) = obj_receipt_open_dir(receipts) else { return .Ok(states) }
-    defer std.os.DirFd.close_quiet(move receipt_fd)
+    let seed_rcpts: Option<ObjectReceipts> = match receipts.seed_objs {
+        .Some(sd) => .Some(ObjectReceipts.at(sd))
+        .None => .None
+    }
     for position in 0..mismatches.len() {
         if !(states[position] is .Unavailable) { continue }
         let entry = mismatches[position]
         let .Some(held_key) = entry.held.glue_blob else { continue }
-        if obj_receipt_glue_read_frame_at(receipt_fd, held_key) is .Some(frame) {
+        let found: Option<Vec<u8>> = obj_receipt_glue_read_frame(receipts, held_key, .Local)
+        if found is .None && seed_rcpts is .Some(sr) {
+            found = obj_receipt_glue_read_frame(sr, held_key, .Local)
+        }
+        if found is .None && host_rcpts is .Some(hr) {
+            found = obj_receipt_glue_read_frame(hr, held_key, .Host)
+        }
+        if found is .Some(frame) {
             if verify_write_quarantine_file(bundle_fd, "shard-${entry.index}.held.k2g", frame.view_of(), mut written) is .Err(reason) {
                 return .Err(reason)
             }
@@ -336,6 +346,7 @@ priv fn verify_populate_quarantine(
     verified: u64,
     mismatches: [ReceiptVerifyMismatch],
     mut written: Vec<str>,
+    host_rcpts: Option<ObjectReceipts> = .None,
 ) -> Result<(), str> needs { std.os.Libc } {
     for entry in mismatches {
         if !(entry.payload is .Saved) { continue }
@@ -354,7 +365,9 @@ priv fn verify_populate_quarantine(
             }
         }
     }
-    let held_glue_states = match verify_write_held_glue_frames(bundle_fd, receipts, mismatches, mut written) {
+    let held_glue_states = match verify_write_held_glue_frames(
+        bundle_fd, receipts, mismatches, mut written, host_rcpts,
+    ) {
         .Ok(states) => states
         .Err(reason) => return .Err(reason)
     }
@@ -375,6 +388,7 @@ priv fn verify_write_quarantine(
     target: str,
     verified: u64,
     mismatches: [ReceiptVerifyMismatch],
+    host_rcpts: Option<ObjectReceipts> = .None,
 ) -> Result<str, str> needs { std.os.Libc } {
     match std.os.target() {
         .Linux | .MacOs => ()
@@ -415,7 +429,9 @@ priv fn verify_write_quarantine(
         return .Err("$leaf is not an owner-private 0700 directory")
     }
     let written: Vec<str> = []
-    let populated = verify_populate_quarantine(bundle_fd, receipts, scope, target, verified, mismatches, mut written)
+    let populated = verify_populate_quarantine(
+        bundle_fd, receipts, scope, target, verified, mismatches, mut written, host_rcpts,
+    )
     if populated is .Err(reason) {
         for name in written {
             bundle_fd.unlink_at(name, 0) ?? ()
@@ -446,6 +462,7 @@ priv fn emit_receipt_verify_hits(
     hit_glues: [Option<blood.Hash>],
     glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
     mut pool: GluePool,
+    host_rcpts: Option<ObjectReceipts> = .None,
 ) -> u64 needs { std.os.Libc } fails { EmitFault } {
     let count = folded.shards.len()
     if answered.len() != count || hit_glues.len() != count {
@@ -582,7 +599,9 @@ priv fn emit_receipt_verify_hits(
     if mismatches.len() > shown {
         std.os.write_stderr("blood: verify-incremental ... and ${mismatches.len() - shown} more mismatch(es)\n")
     }
-    let raw_bundle_label = match verify_write_quarantine(inp.objs_dir, receipts, scope, folded.target, verified, mismatches.view_of()) {
+    let raw_bundle_label = match verify_write_quarantine(
+        inp.objs_dir, receipts, scope, folded.target, verified, mismatches.view_of(), host_rcpts,
+    ) {
         .Ok(bundle_path) => bundle_path
         .Err(reason) => "unavailable ($reason)"
     }
@@ -593,5 +612,60 @@ priv fn emit_receipt_verify_hits(
         unit: first.fault_detail(bundle_label),
         held_len: first.held.obj_len,
         offered_len: first.fresh_ir_len,
+    }
+}
+
+priv fn emit_receipt_verify_glue_set_one(
+    tier: str,
+    receipts: ObjectReceipts,
+    key: blood.Hash,
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+    mut checked: u64,
+) needs { std.os.Libc } fails { EmitFault } {
+    let .Some(buckets) = obj_receipt_read_glue_set(receipts, key) else { return }
+    let first_unit = ""
+    let bad: u64 = 0
+    let fresh_entries: Vec<ObjGlueSetEntry> = Vec.with_capacity(buckets.len())
+    let khex = key.hex()
+    for entry in buckets {
+        if glue_specs.get_view(entry.bucket) is .Some(fresh) {
+            fresh_entries.push(ObjGlueSetEntry { bucket: entry.bucket, spec: fresh.0 })
+            if entry.spec.eq(fresh.0) {
+                checked += 1
+            } else {
+                bad += 1
+                if first_unit == "" { first_unit = "glueset:$tier:$khex:bucket=${entry.bucket}" }
+                std.os.write_stderr(
+                    "blood: verify-incremental mismatch glueset:$tier key=$khex bucket=${entry.bucket} held=${entry.spec.hex()} fresh=${fresh.0.hex()}\n",
+                )
+            }
+        }
+    }
+    if bad > 0 {
+        let (_, held_frame) = obj_receipt_glue_set_frame(key, buckets.view_of())
+        let (_, fresh_frame) = obj_receipt_glue_set_frame(key, fresh_entries.view_of())
+        std.os.write_stderr("blood: verify-incremental verified=$checked mismatched=$bad quarantine=none\n")
+        fail .ReuseConflict {
+            unit: first_unit,
+            held_len: held_frame.len(),
+            offered_len: fresh_frame.len(),
+        }
+    }
+}
+
+/// Under `BLOOD_VERIFY_INCREMENTAL=1`, confirm any existing local or seed `.glueset` memo for `key`
+/// agrees with the freshly merged `glue_specs`, emitting the `verify-incremental` mismatch and
+/// summary lines and failing with `EmitFault.ReuseConflict` (using the sealed `.glueset` frame byte
+/// lengths for `held_len` and `offered_len`) on disagreement.
+priv fn emit_receipt_verify_glue_set(
+    receipts: ObjectReceipts,
+    seed_rcpts: Option<ObjectReceipts>,
+    key: blood.Hash,
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+) needs { std.os.Libc } fails { EmitFault } {
+    let checked: u64 = 0
+    emit_receipt_verify_glue_set_one("local", receipts, key, glue_specs, mut checked)?
+    if seed_rcpts is .Some(sr) {
+        emit_receipt_verify_glue_set_one("seed", sr, key, glue_specs, mut checked)?
     }
 }

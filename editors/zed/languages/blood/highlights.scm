@@ -94,7 +94,13 @@
   (#any-of? @type.builtin "simd" "buf"))
 
 ;;; Functions
-(fn_item name: [(identifier) (raw_identifier)] @function)
+;;; `field('name', $._bare_path)` repeats `name` on every dotted segment, and a
+;;; `name:` query only matches the first; anchor on the trailing header node so
+;;; `fn Type.method` captures `method`.
+(fn_item
+  [(identifier) (raw_identifier)] @function
+  .
+  [(type_parameters) (parameters)])
 (call_expr
   function: (primary (path (path_segment (identifier) @function.call))))
 (call_expr

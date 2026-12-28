@@ -164,7 +164,7 @@ let migrations: Vec<sql.Migration> = [
 let applied = sql.migrate(migrations)?
 ```
 
-`sql.migrate` runs each new version in its own transaction and returns how many it applied. It records each version with a checksum in `schema_migrations`. Changing an applied migration fails with `MigrationMismatch`.
+`sql.migrate` runs each new version in its own transaction and returns how many it applied. It records each version with a checksum in `schema_migrations`. Changing an applied migration fails with `MigrationMismatch`. On SQLite, a pending migration may start with a leading `PRAGMA foreign_keys = OFF` or `ON` (plus an optional stripped trailing `ON` after a leading `OFF`); `sql.migrate` runs it via `Db.begin_with_foreign_keys` (restoring the writer's prior setting before releasing the writer lease) and runs `PRAGMA foreign_key_check` before commit when turning `ON` to `OFF`. Other `PRAGMA foreign_keys` setters on pending migrations fail with `Usage`; see `sql.migrate` and `Db.begin_with_foreign_keys` docs for the full contract.
 
 ## Batches and middleware
 

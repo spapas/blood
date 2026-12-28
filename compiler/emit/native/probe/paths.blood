@@ -7,19 +7,10 @@ priv const NP_XCODE_DEV_DIR: str = "/Applications/Xcode.app/Contents/Developer"
 priv const NP_CLT_DEV_DIR: str = "/Library/Developer/CommandLineTools"
 priv const NP_XCODE_MACOS_SDKS_REL: str = "Platforms/MacOSX.platform/Developer/SDKs"
 
-/// Direct Darwin toolchain paths for `tool_name` under an already-resolved developer directory
-/// `root` (no `Contents/Developer` expansion, matching `xcode_select_link` semantics).
-priv fn darwin_direct_tool_candidates(root: str, tool_name: str) -> Vec<str> {
-    [
-        "$root/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool_name",
-        "$root/usr/bin/$tool_name",
-    ]
-}
-
 /// Default Darwin fallback paths for `tool_name` under `xcode_dev` and `clt_dev` when neither
 /// `DEVELOPER_DIR` nor `xcode_select_link` selects a developer directory.
 priv fn darwin_fallback_candidates(xcode_dev: str, clt_dev: str, tool_name: str) -> Vec<str> {
-    let out = darwin_direct_tool_candidates(xcode_dev, tool_name)
+    let out = blood.drive_core.darwin_direct_tool_candidates(xcode_dev, tool_name)
     out.push("$clt_dev/usr/bin/$tool_name")
     out
 }
@@ -40,7 +31,7 @@ priv fn np_darwin_tool_candidates(developer_dir: str, tool_name: str) -> Vec<str
             "$developer_dir/Contents/Developer/usr/bin/$tool_name",
         ]
     } else {
-        let out = darwin_direct_tool_candidates(DARWIN_XCODE_SELECT_LINK, tool_name)
+        let out = blood.drive_core.darwin_direct_tool_candidates(DARWIN_XCODE_SELECT_LINK, tool_name)
         out.append_move(darwin_fallback_candidates(NP_XCODE_DEV_DIR, NP_CLT_DEV_DIR, tool_name))
         out
     }
@@ -280,7 +271,7 @@ priv fn darwin_exec_present(path: str) -> bool needs { std.os.Libc } {
 /// by [[parse_darwin_developer_dir]]; when `DEVELOPER_DIR` is unset or empty, a present or
 /// unstatable `/var/db/xcode_select_link` (anything other than `ENOENT`/`ENOTDIR`, including a
 /// dangling symlink, non-directory, incomplete tree, or unexpanded `.app` bundle) is probed alone
-/// via [[darwin_direct_tool_candidates]] (no `Contents/Developer` expansion) without falling
+/// via [[blood.drive_core.darwin_direct_tool_candidates]] (no `Contents/Developer` expansion) without falling
 /// through to `Xcode.app` or `CommandLineTools`; only an absent `xcode_select_link` probes those
 /// fixed fallback paths.
 /// Each candidate in probe order is skipped only when absent: a present candidate that is not an
@@ -342,7 +333,7 @@ priv fn resolve_darwin_shim_tool_in(
     let cands = if dev != "" {
         np_darwin_tool_candidates(dev, tool)
     } else if roots.select_link != "" && !cc_entry_absent(roots.select_link) {
-        darwin_direct_tool_candidates(roots.select_link, tool)
+        blood.drive_core.darwin_direct_tool_candidates(roots.select_link, tool)
     } else {
         darwin_fallback_candidates(roots.xcode_dev, roots.clt_dev, tool)
     }
@@ -463,6 +454,39 @@ priv fn c_driver_absent_cfg_tag(cc: CcIdentity, cc_path: str) -> str needs { std
     if blood.drive_core.clang_default_config_disabled() { "disabled" } else { "absent" }
 }
 
+/// Fixed-shape `cfg:` / `clang-cfg:` label for a verified [[ClangTargetConfig]].
+priv fn c_driver_clang_config_label(cfg: ClangTargetConfig) -> str {
+    match cfg {
+        .NonClang => "non-clang"
+        .Disabled => "disabled"
+        .Absent => "absent"
+        .Hashed { digest } => digest.hex()
+    }
+}
+
+/// Classify a resolved driver's default Clang config state, returning `.None` when the config probe
+/// is `.Unverified` or when a Clang-named alias resolves to a non-Clang target (such as a
+/// forwarding wrapper like `ccache`). Alias rejection stays fail-closed without spawning even when
+/// `CLANG_NO_DEFAULT_CONFIG` is set, because disabling default configs does not identify a
+/// delegated compiler.
+priv fn c_driver_clang_config(
+    cache_dir: str,
+    raw_prog: str,
+    resolved_prog: str,
+    content: blood.Hash,
+    target_flag: str,
+) -> Option<ClangTargetConfig> needs { std.os.Libc } {
+    if !blood.drive_core.link_cc_is_clang(resolved_prog) {
+        if blood.drive_core.link_cc_is_clang(raw_prog) { return .None }
+        return .Some(.NonClang)
+    }
+    if blood.drive_core.clang_default_config_disabled() {
+        return .Some(.Disabled)
+    }
+    let probe_prog = c_driver_probe_program(raw_prog, resolved_prog)
+    clang_target_config_of(probe_cc_clang_config_cached(cache_dir, probe_prog, content, target_flag))
+}
+
 /// Classify `plan`'s C driver identity from a prior zero-spawn `lookup`. A `.Unverified`
 /// `plan.cc.trust` fails closed as `unverified:<path>`. A resolved binary that cannot be hashed
 /// fails closed as `unreadable:<path>` even for `.Clang` (instead of assuming the unreadable binary
@@ -482,25 +506,10 @@ priv fn c_driver_id_from_lookup(plan: NativePlan, lookup: CcLookup) -> CDriverId
             let cache_dir = emit_toolchain_cache_dir()
             if tool_content(cache_dir, resolved_cc, "clang") is .Some(ch) {
                 if c_driver_id_for(plan.cc, plan.cc_path, ch) is .Some(id) {
-                    let tag = if blood.drive_core.link_cc_is_clang(resolved_cc) {
-                        if blood.drive_core.clang_default_config_disabled() {
-                            "disabled"
-                        } else {
-                            let probe_prog = c_driver_probe_program(plan.cc_path, resolved_cc)
-                            match probe_cc_clang_config_cached(cache_dir, probe_prog, ch, plan.target_flag) {
-                                .Absent => "absent",
-                                .Hashed { digest, .. } => digest.hex(),
-                                .Unverified => return CDriverId { id: "unverified:${plan.cc_path}", trust: .Unverified },
-                            }
-                        }
-                    } else if blood.drive_core.link_cc_is_clang(plan.cc_path) {
-                        // A Clang-named symlink to a non-Clang target (e.g. gcc or a multicall
-                        // wrapper) fails closed without spawning the target as Clang.
+                    let .Some(cfg) = c_driver_clang_config(cache_dir, plan.cc_path, resolved_cc, ch, plan.target_flag) else {
                         return CDriverId { id: "unverified:${plan.cc_path}", trust: .Unverified }
-                    } else {
-                        "non-clang"
                     }
-                    return CDriverId { id: "cfg:$tag:$id", trust: .Verified }
+                    return CDriverId { id: "cfg:${c_driver_clang_config_label(cfg)}:$id", trust: .Verified }
                 }
                 return CDriverId { id: "missing:${plan.cc_path}", trust: .Unverified }
             }
@@ -598,24 +607,27 @@ priv fn np_lexical_abs_cmp_key(path: str) -> str {
 }
 
 priv fn np_path_has_dotdot_seg_in(flavor: std.path.PathFlavor, path: str) -> bool {
-    let s = blood.drive_core.path_to_slashes(path)
+    let n = path.len()
+    if n < 2u64 || !path.contains("..") { return false }
     let start: u64 = if flavor is .Windows {
-        let pfx: u64 = if s.starts_with("//?/") || s.starts_with("//./") { 4u64 } else { 0u64 }
-        if s.len() >= pfx + 2u64 && s.byte(pfx + 1u64) == ':' {
-            let b0 = s.byte(pfx)
-            if (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') { pfx + 2u64 } else { pfx }
+        let pfx: u64 = if n >= 4u64
+            && blood.drive_core.path_is_sep(path.byte(0))
+            && blood.drive_core.path_is_sep(path.byte(1))
+            && (path.byte(2) == '?' || path.byte(2) == '.')
+            && blood.drive_core.path_is_sep(path.byte(3)) { 4u64 } else { 0u64 }
+        if n >= pfx + 2u64 && path.byte(pfx + 1u64) == ':' && blood.drive_core.ascii_is_alpha(path.byte(pfx)) {
+            pfx + 2u64
         } else {
             pfx
         }
     } else {
         0u64
     }
-    let n = s.len()
     let i = start
     while i < n {
         let seg_start = i
-        while i < n && s.byte(i) != '/' { i += 1u64 }
-        if i - seg_start == 2u64 && s.byte(seg_start) == '.' && s.byte(seg_start + 1u64) == '.' { return true }
+        while i < n && !blood.drive_core.path_is_sep(path.byte(i)) { i += 1u64 }
+        if i - seg_start == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' { return true }
         if i < n { i += 1u64 }
     }
     false

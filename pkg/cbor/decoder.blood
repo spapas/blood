@@ -134,6 +134,12 @@ priv fn is_plain_policy(opts: Options) -> bool {
     !opts.require_canonical && !opts.require_sorted_keys && !opts.reject_duplicate_keys
 }
 
+@inline(always)
+priv fn needs_dup_tracking(opts: Options) -> bool {
+    opts.reject_duplicate_keys
+        && !(opts.require_canonical && !opts.allow_indefinite && opts.require_sorted_keys)
+}
+
 @cold
 priv fn decode_indef(at: u64, major: u8, opts: Options) -> Event fails { Error } {
     if major < MAJOR_BYTES || major > MAJOR_MAP { fail err_invalid_indef(at, major) }
@@ -619,8 +625,8 @@ priv fn Decoder.next_indef_chunk(
 
 priv fn Decoder.read_indef_string(
     mut d: Decoder, data: [u8], kind: StringKind,
-) -> std.bytes.Bytes fails { Error } {
-    let out = std.bytes.Bytes.new()
+) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
     loop {
         let .Some((start, len)) = d.next_indef_chunk(data, kind, out.len())? else { break }
         if len != 0 {
@@ -650,25 +656,17 @@ pub fn Decoder.bytes_slice(mut d: Decoder, data: [u8]) -> [u8] from { data } fai
 pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
     let saved = d.cursor()
     let ev = d.next(data)?
+    errdefer d.restore(saved)
     match ev {
         .Bytes { start, len } => {
             if len == 0 { return Vec.new<u8>() }
-            let .Some(raw) = span_slice(data, start, len) else {
-                d.restore(saved)
-                fail err_eof(start)
-            }
-            let out = std.bytes.Bytes.with_capacity(len)
+            let .Some(raw) = span_slice(data, start, len) else { fail err_eof(start) }
+            let out = Vec.with_capacity<u8>(len)
             out.push_bytes(raw)
-            out.into_vec()
+            out
         },
-        .BytesIndef => match try d.read_indef_string(data, .Bytes) {
-            .Ok(out) => out.into_vec(),
-            .Err(err) => {
-                d.restore(saved)
-                fail err
-            },
-        },
-        _ => fail d.reject_type(saved, .Bytes, ev),
+        .BytesIndef => d.read_indef_string(data, .Bytes)?,
+        _ => fail err_unexpected_type(saved.at, .Bytes, ev.kind()),
     }
 }
 
@@ -683,35 +681,21 @@ pub fn Decoder.str_slice(mut d: Decoder, data: [u8]) -> [u8] from { data } fails
 pub fn Decoder.text(mut d: Decoder, data: [u8]) -> str fails { Error } {
     let saved = d.cursor()
     let ev = d.next(data)?
+    errdefer d.restore(saved)
     match ev {
         .Text { start, len } => {
-            let .Some(raw) = span_slice(data, start, len) else {
-                d.restore(saved)
-                fail err_eof(start)
-            }
+            let .Some(raw) = span_slice(data, start, len) else { fail err_eof(start) }
             try { std.bytes.to_str(raw)? } catch {
-                std.Malformed { at } => {
-                    d.restore(saved)
-                    fail err_invalid_utf8(start.saturating_add(at))
-                },
+                std.Malformed { at } => fail err_invalid_utf8(start.saturating_add(at)),
             }
         },
         .TextIndef => {
-            let out = match try d.read_indef_string(data, .Text) {
-                .Ok(buf) => buf,
-                .Err(err) => {
-                    d.restore(saved)
-                    fail err
-                },
-            }
+            let out = d.read_indef_string(data, .Text)?
             try { out.into_str()? } catch {
-                std.Malformed { at } => {
-                    d.restore(saved)
-                    fail err_invalid_utf8(saved.at.saturating_add(at))
-                },
+                std.Malformed { at } => fail err_invalid_utf8(saved.at.saturating_add(at)),
             }
         },
-        _ => fail d.reject_type(saved, .Text, ev),
+        _ => fail err_unexpected_type(saved.at, .Text, ev.kind()),
     }
 }
 
@@ -768,12 +752,7 @@ priv fn record_wire_key(
     canonicalize_key_wire_with(wire, opts, mut dups.scratch, mut dups.tracker.keys.out)?
     let end = dups.tracker.keys.len()
     if end > dups.peak { dups.peak = end }
-    let .Some(new_root) = dup_insert(
-        mut dups.tracker.nodes, dups.tracker.active.root, dups.tracker.keys.view_of(), off, end,
-    ) else {
-        fail err_duplicate_key(key_start)
-    }
-    dups.tracker.active.root = new_root
+    key_tracker_insert(mut dups.tracker, key_start, off, end)?
 }
 
 /// Full-policy iterative skip loop over `slice` (already bounded to `d.limit`). Owns no drop-heavy
@@ -794,15 +773,13 @@ priv fn skip_general_loop(
     // Under plain options every handed-off definite frame is purely an undeducted item count.
     let count = if parents.len() < FAST_STACK_CAP { parents.len() } else { FAST_STACK_CAP }
     for i in 0..count {
-        frame_stack_push(mut frames, ParseFrame {
-            kind: FRAME_ARRAY_DEF, rem: parents[i], ..EMPTY_PARSE_FRAME
-        })
+        frame_stack_push(mut frames, ParseFrame { kind: FRAME_ARRAY_DEF, rem: parents[i] })
     }
     let depth: u64 = 0
     let cur = EMPTY_PARSE_FRAME
     if active_rem is .Some(rem) {
         depth = count + 1
-        cur = ParseFrame { kind: FRAME_ARRAY_DEF, rem, ..EMPTY_PARSE_FRAME }
+        cur = ParseFrame { kind: FRAME_ARRAY_DEF, rem }
     }
 
     loop {
@@ -823,7 +800,7 @@ priv fn skip_general_loop(
             if track_keys && depth > 0 && !cur.expect_val
                 && (cur.kind == FRAME_MAP_DEF || cur.kind == FRAME_MAP_INDEF)
             {
-                if req_sorted { sorted_tracker_begin_key(mut sorted, item_at) }
+                if req_sorted { sorted.active.key_start = item_at }
                 if cur.track_dups && dups.len() > 0 {
                     key_tracker_begin_key(mut dups[0].tracker, item_at, 0)
                 }
@@ -846,7 +823,7 @@ priv fn skip_general_loop(
                         if is_map && req_sorted {
                             sorted_tracker_enter_map(mut sorted, mut sorted_buf, max_depth)
                         }
-                        cur = ParseFrame { kind, track_dups: want_dups, rem, ..EMPTY_PARSE_FRAME }
+                        cur = ParseFrame { kind, track_dups: want_dups, rem }
                         depth += 1
                         continue
                     }
@@ -854,7 +831,7 @@ priv fn skip_general_loop(
                 .Tag => {
                     if depth >= max_depth { fail err_depth_limit(item_at, max_depth) }
                     if depth > 0 { frame_stack_push(mut frames, cur) }
-                    cur = ParseFrame { kind: FRAME_TAG, rem: 1, ..EMPTY_PARSE_FRAME }
+                    cur = ParseFrame { kind: FRAME_TAG, rem: 1 }
                     depth += 1
                     continue
                 },
@@ -921,17 +898,21 @@ priv fn skip_sorted(mut d: Decoder, slice: [u8], mut dups: [WireDups]) fails { E
     skip_general_run(mut d, slice, [], .None, mut sorted_buf, mut dups)?
 }
 
-@inline(never)
-priv fn skip_with_dups(mut d: Decoder, slice: [u8]) -> (u64, u64) fails { Error } {
-    let dups = [WireDups {
-        tracker: key_tracker_new(), scratch: key_canon_scratch_empty(), peak: 0,
-    }]
+priv fn skip_root(mut d: Decoder, slice: [u8], mut dups: [WireDups]) fails { Error } {
     if d.opts.require_sorted_keys {
         skip_sorted(mut d, slice, mut dups)?
     } else {
         let empty_sorted: [SortedKey; 0] = []
         skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut dups)?
     }
+}
+
+@inline(never)
+priv fn skip_with_dups(mut d: Decoder, slice: [u8]) -> (u64, u64) fails { Error } {
+    let dups = [WireDups {
+        tracker: key_tracker_new(), scratch: key_canon_scratch_empty(), peak: 0,
+    }]
+    skip_root(mut d, slice, mut dups)?
     (dups[0].peak, dups[0].tracker.keys.len())
 }
 
@@ -950,30 +931,11 @@ priv fn skip_full(mut d: Decoder, slice: [u8]) -> (u64, u64) fails { Error } {
         return (0, 0)
     }
     let saved = d.cursor()
-    let opts = d.opts
-    let track_dups = opts.reject_duplicate_keys
-        && !(opts.require_canonical && !opts.allow_indefinite && opts.require_sorted_keys)
-    let outcome: Result<(u64, u64), Error> = try {
-        if track_dups {
-            skip_with_dups(mut d, slice)?
-        } else {
-            let empty_dups: [WireDups; 0] = []
-            if opts.require_sorted_keys {
-                skip_sorted(mut d, slice, mut empty_dups)?
-            } else {
-                let empty_sorted: [SortedKey; 0] = []
-                skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut empty_dups)?
-            }
-            (0, 0)
-        }
-    }
-    match outcome {
-        .Ok(counts) => counts,
-        .Err(err) => {
-            d.restore(saved)
-            fail err
-        },
-    }
+    errdefer d.restore(saved)
+    if needs_dup_tracking(d.opts) { return skip_with_dups(mut d, slice)? }
+    let empty_dups: [WireDups; 0] = []
+    skip_root(mut d, slice, mut empty_dups)?
+    (0, 0)
 }
 
 /// Fast zero-allocation skipper for definite-length CBOR items (`depth <= 16`, plain policy).
@@ -1034,30 +996,18 @@ priv fn skip_fast(mut d: Decoder, slice: [u8], on_break: BreakAtLimit) fails { E
                     check_utf8_slice(slice, next, arg)?
                     at = next + arg
                 },
-                MAJOR_ARRAY => {
-                    if arg > n - next { fail err_eof(at) }
-                    if arg > max_items - next_items { fail err_item_limit(at, max_items) }
-                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
-                    if arg > 0 {
-                        if depth >= FAST_STACK_CAP { break }
-                        stack[depth] = cur_rem
-                        depth += 1
-                        cur_rem = arg
-                        at = next
-                        items = next_items
-                        continue
+                MAJOR_ARRAY | MAJOR_MAP => {
+                    let shift: u64 = if major == MAJOR_MAP { 1 } else { 0 }
+                    if arg > ((n - next) >> shift) { fail err_eof(at) }
+                    if arg > ((max_items - next_items) >> shift) {
+                        fail err_item_limit(at, max_items)
                     }
-                    at = next
-                },
-                MAJOR_MAP => {
-                    if arg > ((n - next) >> 1) { fail err_eof(at) }
-                    if arg > ((max_items - next_items) >> 1) { fail err_item_limit(at, max_items) }
                     if depth >= max_depth { fail err_depth_limit(at, max_depth) }
                     if arg > 0 {
                         if depth >= FAST_STACK_CAP { break }
                         stack[depth] = cur_rem
                         depth += 1
-                        cur_rem = arg << 1
+                        cur_rem = arg << shift
                         at = next
                         items = next_items
                         continue
@@ -1115,20 +1065,13 @@ priv fn skip_fast(mut d: Decoder, slice: [u8], on_break: BreakAtLimit) fails { E
     let saved = d.cursor()
     d.at = at
     d.items = items
+    errdefer d.restore(saved)
     let empty_sorted: [SortedKey; 0] = []
     let empty_dups: [WireDups; 0] = []
-    let outcome = if depth == 0 {
-        try skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut empty_dups)
-    } else {
-        let cap = if depth <= FAST_STACK_CAP { depth } else { FAST_STACK_CAP }
-        try skip_general_run(
-            mut d, slice, stack[1..cap], .Some(cur_rem), mut empty_sorted, mut empty_dups,
-        )
-    }
-    if outcome is .Err(err) {
-        d.restore(saved)
-        fail err
-    }
+    let cap = if depth <= FAST_STACK_CAP { depth } else { FAST_STACK_CAP }
+    let parents: [u64] = if cap == 0 { [] } else { stack[1..cap] }
+    let active: Option<u64> = if depth == 0 { .None } else { .Some(cur_rem) }
+    skip_general_run(mut d, slice, parents, active, mut empty_sorted, mut empty_dups)?
 }
 
 priv fn skip_one(mut d: Decoder, data: [u8], on_break: BreakAtLimit) -> (u64, u64) fails { Error } {

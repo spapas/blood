@@ -54,6 +54,63 @@ test "lint SilentTryDiscard: propagates discard across break, race, and all" {
     assert LintReport.count_rule(lint(snippet_parsed_subject(reset_ctx, 7)?, cfg), RuleId.SilentTryDiscard) == 0
 }
 
+test "lint DiscardedAllocatingCall: shares discard propagation across loops, break, cleanup, wrappers, race, and all" {
+    let r = RuleId.DiscardedAllocatingCall
+    let alloc = "std.Vec.with_capacity<u64>(8)"
+    // `for` body tail is always discarded; `for ... else` and `loop` propagate discard to `break` and tail.
+    assert perf_draft_count("${PERF_STD_SRC}fn probe(n: u64) -> u64 { for _i: u64 in 0..n { ${alloc} }; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe(n: u64) -> u64 { for i: u64 in 0..n { if i == 1u64 { break ${alloc} } } else { std.Vec.new<u64>() }; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe(n: u64) -> std.Vec<u64> { for i: u64 in 0..n { if i == 1u64 { break ${alloc} } } else { std.Vec.new<u64>() } }\n", PERF_PROBE, r)? == 0
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { loop (i: u64 = 0u64) { if i == 0u64 { continue(1u64) } else { ${alloc} } }; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { loop (i: u64 = 0u64) { if i >= 1u64 { break ${alloc} }; continue(i + 1u64) }; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> std.Vec<u64> { loop (i: u64 = 0u64) { if i >= 1u64 { break ${alloc} }; continue(i + 1u64) } }\n", PERF_PROBE, r)? == 0
+    // Nested loops bind `break` to the innermost loop.
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { loop { let v = loop { break ${alloc} }; if v.len() > 0u64 { break () } }; 0u64 }\n", PERF_PROBE, r)? == 0
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { loop { loop { break ${alloc} }; break 1u64 } }\n", PERF_PROBE, r)? == 1
+    // `defer`, `errdefer`, and layer `defer` cleanup actions discard their result; used locals stay quiet.
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { defer ${alloc}; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 fails { std.ProbeErr } { errdefer ${alloc}; 0u64 }\n", PERF_PROBE, r)? == 1
+    assert perf_draft_count("${PERF_STD_SRC}fn probe() -> u64 { defer { let v = ${alloc}; let _n = v.len() }; 0u64 }\n", PERF_PROBE, r)? == 0
+    let layer_src = "${PERF_STD_SRC}namespace demo;\nfn init_n() -> u64 { 8u64 }\nfn finish_n(n: u64) { () }\nservice S { fn get() -> u64; }\nlayer Bad: S {\n    let n: u64 = init_n();\n    defer std.bytes.Bytes.with_capacity(n);\n    fn get() -> u64 { n }\n}\nlayer Good: S {\n    let n: u64 = init_n();\n    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n);\n    defer finish_n(n);\n    fn get() -> u64 { b.len() }\n}\n"
+    assert perf_draft_count(layer_src, PERF_PROBE + 3u32, r)? == 1
+    assert perf_draft_count(layer_src, PERF_PROBE + 4u32, r)? == 0
+    // `provide` and `move` propagate discard; used results stay quiet.
+    let prov_src = "${PERF_STD_SRC}namespace demo;\nservice S { fn get() -> u64 }\nlayer L: S { fn get() -> u64 { 0u64 } }\nfn bad() -> u64 { provide { L } { ${alloc} }; let _ = move ${alloc}; 0u64 }\nfn good() -> u64 { let a = provide { L } { ${alloc} }; let b = move ${alloc}; a.len() + b.len() }\n"
+    assert perf_draft_count(prov_src, PERF_PROBE + 2u32, r)? == 2
+    assert perf_draft_count(prov_src, PERF_PROBE + 3u32, r)? == 0
+    // `race`, `all`, and `scope` propagate discard and reset enclosing `loop_exit`.
+    let conc_pre = "${PERF_STD_SRC}${SC_CONC}"
+    let conc_idx = PERF_PROBE + 13u32
+    assert perf_draft_count("${conc_pre}fn probe() needs { std.tasks.Tasks } { race { ${alloc}, ${alloc} }; all { ${alloc}, ${alloc} }; scope { ${alloc} }; () }\n", conc_idx, r)? == 5
+    assert perf_draft_count("${conc_pre}fn probe() -> u64 needs { std.tasks.Tasks } { let a = race { ${alloc}, ${alloc} }; let (b, c) = all { ${alloc}, ${alloc} }; let d = scope { ${alloc} }; a.len() + b.len() + c.len() + d.len() }\n", conc_idx, r)? == 0
+    let reset_pos = "${conc_pre}fn probe() { loop { break ${alloc} }; () }\n"
+    assert LintReport.count_rule(lint(snippet_parsed_subject(reset_pos, conc_idx)?, LintConfig.empty()), r) == 1
+    let reset_src = "${conc_pre}fn probe(d: std.time.Duration) { loop { let _g = || { break ${alloc} }; race { break ${alloc}, 0u64 }; with_timeout(d) { break ${alloc} }; break () }; () }\n"
+    assert LintReport.count_rule(lint(snippet_parsed_subject(reset_src, conc_idx)?, LintConfig.empty()), r) == 0
+    // Synthetic `Region` and `Provide` wrappers propagate discard (and stay quiet when used).
+    let sub = snippet_draft_subject("${PERF_STD_SRC}fn probe() -> std.Vec<u64> { ${alloc} }\n", PERF_PROBE)?
+    let reg_id = sub.def.exprs.len()
+    let prov_id = reg_id + 1u64
+    let blk_id = reg_id + 2u64
+    let (orig_body, fn_used, fn_disc) = match sub.def.kind {
+        blood.DefKind.Fn { func } => (
+            func.body,
+            blood.DefFn { body: std.meta.Expr { id: prov_id }, ..func.clone() },
+            blood.DefFn { body: std.meta.Expr { id: blk_id }, ..func.clone() },
+        )
+        _ => { assert false; return }
+    }
+    sub.def.exprs.push(std.meta.ExprNode.Region { body: orig_body })
+    sub.def.exprs.push(std.meta.ExprNode.Provide { services: [], body: std.meta.Expr { id: reg_id } })
+    sub.def.exprs.push(std.meta.ExprNode.Block { stmts: [std.meta.Expr { id: prov_id }], has_tail: false, tail: std.meta.Expr { id: 0u64 } })
+    sub.def.kind = blood.DefKind.Fn { func: fn_used }
+    assert LintReport.count_rule(lint(sub, LintConfig.empty()), r) == 0
+    sub.def.kind = blood.DefKind.Fn { func: fn_disc }
+    assert LintReport.count_rule(lint(sub, LintConfig.empty()), r) == 1
+    // List-comprehension body still increments loop_depth for `LoopTransientBuffer`.
+    assert perf_draft_count("${PERF_STD_SRC}fn probe(n: u64) -> std.Vec<u64> { [ { let b = ${alloc}; b.len() } for _i: u64 in 0..n ] }\n", PERF_PROBE, RuleId.LoopTransientBuffer)? == 1
+}
+
 test "lint SwappableStrParams: flags 4+ consecutive read str params and skips mut sinks or 3" {
     let bad = lint(snippet_subject("namespace demo;\nfn f(a: str, b: str, c: str, d: str) {}", 0)?, LintConfig.empty())
     assert LintReport.count_rule(bad, RuleId.SwappableStrParams) == 1
@@ -112,10 +169,7 @@ priv fn id_cfg_has_intr(g: blood.cfg.Cfg, want: blood.intrinsics.IntrinsicId, de
 }
 
 priv fn id_checked_has_intr(c: blood.Checked, want: blood.intrinsics.IntrinsicId) -> bool {
-    if id_cfg_has_intr(c.cfg, want, 0u64) { return true }
-    for op in c.ops { if id_cfg_has_intr(op, want, 0u64) { return true } }
-    if c.step_cfg is Option.Some(sc) && id_cfg_has_intr(sc, want, 0u64) { return true }
-    false
+    any_checked_cfg(c, { g => id_cfg_has_intr(g, want, 0u64) })
 }
 
 test "lint CloneThenClear: flags clone followed by empty list or clear as advice and skips unsafe or unrelated pairs" {
@@ -960,7 +1014,7 @@ test "lint IndexedForMut: retired rule emits nothing while keeping wire ordinal 
     assert bit.lo == (1u64 << 54u64) && bit.hi == 0u64
     assert rule_on(RULE_MASK_EMPTY, rule) && !rule_on(bit, rule)
     assert !rule_on(cfg_allowed_mask(LintConfig.with_allowed([rule])), rule)
-    assert rule_fix(rule) is Option.None && !rule_has_fix(rule)
+    assert rule_fix(rule) is .None
     assert RuleId.ordinal(RuleId.UnusedFails) == 55u32
 
     let vec_src = "namespace std\nstruct std.Vec<T> { items: buf<T> }\nfn std.Vec.len<T>(v: std.Vec<T>) -> u64 { 0u64 }\nnamespace demo\nfn probe(mut v: std.Vec<u64>) {\n    let unused = 0u64\n    for i in 0u64..v.len() { v[i] = 1u64 }\n}\n"
@@ -1065,4 +1119,72 @@ ${base}fn probe() -> bool {
 }
 """
     assert perf_draft_count(manual_let_else, 2, RuleId.ManualForElse)? == 1
+}
+
+test "lint idiom helpers: reuse shared open_dot and fail closed on oversized child or bad pattern" {
+    let sub = arena_subject([std.meta.ExprNode.Unit], [])
+    sub.open = [blood.Open.DotCall { expr: 1u32, member: "from_open" }]
+    let seeded = perf_index(sub)
+    seeded.open_dot.insert(1u32, "from_shared")
+    let ctx = PerfIdiomCtx {
+        check_clone_clear: false,
+        check_reverse_pop: false,
+        check_while_push: false,
+        check_map_double_probe: false,
+        check_manual_for_else: false,
+        has_synthetic: false,
+        perf_idx: .Some(seeded),
+    }
+    assert id_call_dot_leaf(sub, mut ctx, 1u32, false, "") == .Some("from_shared")
+    assert id_dot_member_eq(sub, mut ctx, 1u32, "from_shared")
+    assert !id_dot_member_eq(sub, mut ctx, 1u32, "from_open")
+    assert ctx.dot_members is .None
+    ctx.perf_idx = .None
+    assert id_dot_member_eq(sub, mut ctx, 1u32, "from_open")
+    assert ctx.dot_members is .Some
+    assert id_call_dot_leaf(sub, mut ctx, 1u32, false, "") == .Some("from_open")
+
+    let ok_e = std.meta.Expr { id: 0u64 }
+    let big_e = std.meta.Expr { id: std.u32.MAX.to_u64() + 1u64 }
+    let pats: Vec<std.meta.PatNode> = [
+        std.meta.PatNode.Bind { name: "other" },
+        std.meta.PatNode.Tuple { items: [std.meta.Pat { id: 1u64 }] },
+    ]
+    let exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Return { value: big_e },
+        std.meta.ExprNode.If { cond: ok_e, then_branch: ok_e, else_branch: big_e },
+        std.meta.ExprNode.Is { base: ok_e, pattern: std.meta.Pat { id: 1u64 } },
+        std.meta.ExprNode.Is { base: ok_e, pattern: std.meta.Pat { id: 9u64 } },
+        std.meta.ExprNode.Is { base: ok_e, pattern: std.meta.Pat { id: 0u64 } },
+    ]
+    let stack: Vec<(u32, u8)> = []
+    let kids: Vec<u32> = []
+    assert !id_push_scoped_children(pats, exprs, 1u64, 0u8, "found", mut stack, mut kids)
+    assert !id_push_scoped_children(pats, exprs, 2u64, 0u8, "found", mut stack, mut kids)
+    assert !id_push_scoped_children(pats, exprs, 3u64, 0u8, "found", mut stack, mut kids)
+    assert !id_push_scoped_children(pats, exprs, 4u64, 0u8, "found", mut stack, mut kids)
+    assert id_push_scoped_children(pats, exprs, 5u64, 0u8, "found", mut stack, mut kids)
+    assert stack.len() == 1u64 && stack[0].0 == 0u32 && stack[0].1 == 0u8
+
+    let ov_sub = arena_subject([
+        std.meta.ExprNode.Unit,
+        std.meta.ExprNode.Local { name: "v" },
+        std.meta.ExprNode.Return { value: big_e },
+        std.meta.ExprNode.Block { stmts: [ok_e, ok_e, ok_e, ok_e], has_tail: false, tail: ok_e },
+        std.meta.ExprNode.Block { stmts: [ok_e, std.meta.Expr { id: 1u64 }], has_tail: false, tail: ok_e },
+    ], [])
+    let target = std.meta.Expr { id: 1u64 }
+    let wide = std.meta.Expr { id: 3u64 }
+    let b0 = 0u64
+    assert id_expr_mentions_overlap(ov_sub, ok_e, target, mut b0) && b0 == 0u64
+    let b_big = 10u64
+    assert id_expr_mentions_overlap(ov_sub, big_e, target, mut b_big)
+    assert id_expr_mentions_overlap(ov_sub, std.meta.Expr { id: 2u64 }, target, mut b_big)
+    let b_short = 4u64
+    assert id_expr_mentions_overlap(ov_sub, wide, target, mut b_short) && b_short == 0u64
+    let b_exact = 5u64
+    assert !id_expr_mentions_overlap(ov_sub, wide, target, mut b_exact) && b_exact == 0u64
+    let b_hit = 10u64
+    assert id_expr_mentions_overlap(ov_sub, std.meta.Expr { id: 4u64 }, target, mut b_hit)
 }

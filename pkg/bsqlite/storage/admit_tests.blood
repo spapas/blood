@@ -723,6 +723,11 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         true, 1, mut c0a.view_of_mut(), true, 2, mut c1a.view_of_mut(), r1)
     assert run1.idx == 1 && run1.end == 32 && run1.rem == 32 && run1.last == 1
     assert c0a[4245] == 0u16 && c1a[77] == std.u16.MAX
+    let empty_c1: [u16; 0] = []
+    let run1_lazy = packed_rows_multi(page1, 8, 64, 0, 2, 1, 32, 32, 1,
+        true, 1, mut c0a.view_of_mut(), true, 2, mut empty_c1, r1)
+    assert run1_lazy.idx == 1
+    assert c0a[4245] == 0
 
     // Row 1 has a cached shape whose b serial is 13 (empty TEXT): stop
     // before committing a=55 while plan 0 is still active.
@@ -955,6 +960,7 @@ test "copy-on-write class histograms keep siblings inherited across DDL and over
         let _ = db.exec("BEGIN")?
         for i in 0..40 {
             let _ = db.exec("CREATE TABLE t_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+            if i >= 2 { let _ = db.exec("INSERT INTO t_${i} VALUES(1, 1, 2)")? }
         }
         let (b_idx, c_idx) = (std.perf.heap_bytes(), std.perf.buffer_copies())
         let _ = db.exec("CREATE INDEX ix_0 ON t_0(a)")?
@@ -1020,5 +1026,65 @@ test "copy-on-write class histograms keep siblings inherited across DDL and over
             let _ = db.exec("ROLLBACK")?
             assert db.session.facts.current is .Same
         }
+    }
+}
+
+test "empty and all-NULL integer columns stay ClassCounts.Zero until first integer" {
+    assert std.mem.size_of<ClassCounts>() == 32
+    let d = ClassDelta {}
+    assert !class_delta_record(mut d, .Zero, 0, 7, .Sub)
+    assert class_delta_record(mut d, .Zero, 0, 7, .Add)
+    assert class_delta_record(mut d, .Zero, 0, 7, .Sub)
+    assert d.len == 0
+    let dec: ClassCounts = .Zero
+    class_counts_dec(mut dec, 0)
+    assert dec is .Unavailable
+    provide { std.sys.MemFs } {
+        {
+            let setup = Database.open_writer("/zero.db", "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("BEGIN")?
+            for i in 0..40 {
+                let _ = setup.exec("CREATE TABLE e_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+            }
+            let _ = setup.exec("INSERT INTO e_1 VALUES(1,NULL,NULL),(2,NULL,NULL),(3,NULL,NULL)")?
+            let _ = setup.exec("INSERT INTO e_2 VALUES(1,10,NULL),(2,10,NULL),(3,11,99),(4,10,99)")?
+            let _ = setup.exec("COMMIT")?
+        }
+
+        let before = std.perf.heap_bytes()
+        let db = Database.open_writer("/zero.db", "")?
+        defer Database.close(move db)
+        // 78 unallocated 32 KiB histograms save ~2.5 MiB on open (only e_2's 2 allocate).
+        assert std.perf.heap_bytes() - before < 2_000_000
+        let (t0, t1, t2) = (TableId { raw: 0 }, TableId { raw: 1 }, TableId { raw: 2 })
+        let (ca, cb) = (ColumnId { raw: 1 }, ColumnId { raw: 2 })
+        for i in 0..4 { assert db.session.facts.committed[i].state is .Zero }
+        for i in 4..6 { assert db.session.facts.committed[i].state is .Ready }
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(0)
+        assert class_bound(db.session.facts, t1, cb, 0) == .Some(0)
+        assert class_bound(db.session.facts, t2, ca, 10) == .Some(3)
+        assert class_bound(db.session.facts, t2, ca, 11) == .Some(1)
+        assert class_bound(db.session.facts, t2, cb, 99) == .Some(2)
+
+        // NULL commit, cancelled delta, and rolled-back insert keep e_0.a as .Zero.
+        let _ = db.exec("INSERT INTO e_0 VALUES(1, NULL, NULL)")?
+        assert db.session.facts.committed[0].state is .Zero
+        let _ = db.exec("BEGIN; INSERT INTO e_0 VALUES(2, 42, NULL)")?
+        assert db.session.facts.current is .Delta
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(1)
+        let _ = db.exec("DELETE FROM e_0 WHERE id = 2; COMMIT")?
+        assert db.session.facts.committed[0].state is .Zero
+        let _ = db.exec("BEGIN; INSERT INTO e_0 VALUES(2, 42, NULL); ROLLBACK")?
+        assert db.session.facts.committed[0].state is .Zero
+
+        // Committing an integer promotes only that column; TEXT retires directly.
+        let _ = db.exec("INSERT INTO e_0 VALUES(2, 42, NULL)")?
+        assert db.session.facts.committed[0].state is .Ready
+        assert db.session.facts.committed[1].state is .Zero
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(1)
+        let _ = db.exec("INSERT INTO e_0 VALUES(3, NULL, 'txt')")?
+        assert db.session.facts.committed[1].state is .Unavailable
+        assert class_bound(db.session.facts, t0, cb, 0) is .None
     }
 }

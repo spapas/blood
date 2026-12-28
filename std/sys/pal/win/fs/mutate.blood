@@ -107,10 +107,20 @@ priv fn win_clear_readonly_handle(
     win_set_handle_attrs(h, final_attrs)
 }
 
-/// Strips `FILE_ATTRIBUTE_READONLY` on `path_ptr` if permitted by `scope` and single-link
-/// (`nlink == 1`), performing both the link-count check and `FileBasicInfo` update on the same
-/// opened handle without re-resolving the pathname. Returns `true` if the attribute changed.
-priv fn win_strip_readonly_wide(path_ptr: u64, scope: ReadonlyStripScope) -> bool {
+/// Outcome of [[win_strip_readonly_wide]], carrying the cleared entry's verified `FileId` so a
+/// failed caller can restore `FILE_ATTRIBUTE_READONLY` without altering a swapped-in entry.
+@derive(Copy)
+priv enum WinStrippedReadonly {
+    Unchanged,
+    Cleared { id: std.sys.FileId },
+}
+
+/// Strips `FILE_ATTRIBUTE_READONLY` on `path_ptr` if permitted by `scope`, single-link
+/// (`nlink == 1`), and backed by a `FileIdInfo` identity, performing every check and the
+/// `FileBasicInfo` update on the same opened handle without re-resolving the pathname. Fails
+/// closed with `.Unchanged` when `FileIdInfo` is unavailable so callers never clear an attribute
+/// they cannot safely restore to the same object.
+priv fn win_strip_readonly_wide(path_ptr: u64, scope: ReadonlyStripScope) -> WinStrippedReadonly {
     if std.os.target() is .Windows {
         let h: u64 = provide { std.rt.WinKernelSys } {
             std.rt.WinKernelSys.create_file_w(
@@ -123,16 +133,61 @@ priv fn win_strip_readonly_wide(path_ptr: u64, scope: ReadonlyStripScope) -> boo
                 0,
             )
         }
-        if h == std.os.WIN_INVALID_HANDLE { return false }
+        if h == std.os.WIN_INVALID_HANDLE { return .Unchanged }
         let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
         let iok: i32 = provide { std.rt.WinKernelSys } {
             std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
         }
-        let changed = iok != 0 && win_clear_readonly_handle(h, info.attrs, info.nlink, scope)
+        let out: WinStrippedReadonly =
+            if iok != 0 && win_can_clear_readonly(info.attrs, info.nlink, scope) {
+                if win_query_file_id_info(h) is .Some(id)
+                    && win_clear_readonly_handle(h, info.attrs, info.nlink, scope)
+                {
+                    .Cleared(id)
+                } else {
+                    .Unchanged
+                }
+            } else {
+                .Unchanged
+            }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
-        changed
+        out
     } else {
-        false
+        .Unchanged
+    }
+}
+
+/// Best-effort restoration of `FILE_ATTRIBUTE_READONLY` on already-open handle `h` when `scope`
+/// permits, preserving all other current attributes and leaving timestamps untouched.
+priv fn win_restore_readonly_handle(h: u64, scope: ReadonlyStripScope) {
+    if std.os.target() is .Windows {
+        let cur = win_zero_bhfi()
+        let ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut cur)
+        }
+        if ok == 0 || (cur.attrs & WIN_ATTR_READONLY) != 0 { return }
+        if scope is .NonDirectoryOnly && (cur.attrs & WIN_ATTR_DIRECTORY) != 0 { return }
+        let restore = (cur.attrs & ~WIN_ATTR_NORMAL) | WIN_ATTR_READONLY
+        let _ = win_set_handle_attrs(h, restore)
+    }
+}
+
+/// Best-effort restoration of `FILE_ATTRIBUTE_READONLY` on `path_ptr` without following reparse
+/// points, skipping the update unless the entry's `FileId` is available and equals `expected_id`.
+priv fn win_restore_readonly_wide(
+    path_ptr: u64,
+    expected_id: std.sys.FileId,
+    scope: ReadonlyStripScope,
+) {
+    if std.os.target() is .Windows {
+        let (h, _) = win_rename_open_nofollow(
+            path_ptr, WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES,
+        )
+        if h == std.os.WIN_INVALID_HANDLE { return }
+        defer win_rename_close(h)
+        let .Some(got) = win_query_file_id_info(h) else { return }
+        if got != expected_id { return }
+        win_restore_readonly_handle(h, scope)
     }
 }
 
@@ -239,14 +294,7 @@ priv fn win_delete_open_handle(h: u64, scope: ReadonlyStripScope) fails { std.os
         )
         if failed is .Some(gle) {
             if stripped {
-                let cur = win_zero_bhfi()
-                let ok = provide { std.rt.WinKernelSys } {
-                    std.rt.WinKernelSys.get_file_information_by_handle(h, mut cur)
-                }
-                if ok != 0 {
-                    let restore = (cur.attrs & ~WIN_ATTR_NORMAL) | WIN_ATTR_READONLY
-                    let _ = win_set_handle_attrs(h, restore)
-                }
+                win_restore_readonly_handle(h, scope)
             }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
         }
@@ -459,7 +507,7 @@ priv fn win_rmdir_wide_vec(wide: Vec<u16>) fails { std.os.Errno } {
 /// Unlinks `path` on Windows using caller-owned `WinWideScratch` (zero heap allocs `<= 271` units).
 /// Fails `ENOENT` on empty input and `EINVAL` on embedded NULs, roots, incomplete prefixes, exact
 /// `.`/`..` leaves, or non-verbatim paths with any non-`.` / non-`..` component ending in ASCII
-/// `'.'` or `' '`.
+/// `'.'` or `' '` or `':'` past the prefix.
 pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
     win_require_remove_path(path)?
     let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
@@ -482,16 +530,21 @@ pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
 /// Handle-relative `unlinkat` on Windows: opens the child strictly relative to `raw_dir`'s kernel
 /// handle via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` and deletes THAT opened
 /// handle via `FileDispositionInfoEx` (never re-resolving pathnames, immune to CVE-2022-21658).
-/// Standalone paths (matching `win_rel_ignores_base`) ignore `raw_dir` (matching POSIX `unlinkat`)
-/// and delegate straight to `win_unlink` / `win_rmdir`. Fails `EINVAL` when `rel_bytes` has no
-/// final component (roots, `.`, `..`, `sub\.`, `sub\..`), keeps clean relative `NtCreateFile`
-/// opens literal, and enforces the same `EINVAL` guard as `win_unlink` on fallback paths.
+/// Standalone paths (`WinRelBase.Standalone`) ignore `raw_dir` (matching POSIX `unlinkat`) and
+/// delegate straight to `win_unlink` / `win_rmdir`. Fails `EINVAL` on drive-relative paths against
+/// a directory descriptor or when `rel_bytes` has no final component (roots, `.`, `..`, `sub\.`,
+/// `sub\..`), keeps clean relative `NtCreateFile` opens literal, and enforces the same `EINVAL`
+/// guard as `win_unlink` on fallback paths.
 pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { std.os.Errno } {
     if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
     let remove_dir: bool = (flags & std.os.AT_REMOVEDIR) != 0
-    if raw_dir == std.os.AT_FDCWD || win_rel_ignores_base(rel) {
+    let rel_base = win_classify_rel_base(rel)
+    if raw_dir == std.os.AT_FDCWD || rel_base is .Standalone {
         return if remove_dir { std.rt.win_rmdir(rel)? } else { std.rt.win_unlink(rel)? }
+    }
+    if rel_base is .DriveRel {
+        fail std.os.Errno { code: std.os.EINVAL }
     }
     if std.path.file_name_view_in(.Windows, rel) is .None {
         fail std.os.Errno { code: std.os.EINVAL }

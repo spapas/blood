@@ -208,13 +208,64 @@ priv fn pike_add_raw_not(mut b: PikeBuild, s: Set, reject_ill: bool, to: u32) ->
 
 /// Compile literal bytes or a large scalar alphabet into a byte-stepping `PikeProg`.
 priv fn pike_compile_raw_prog(
-    parsed: Parsed, wrap_word: bool, wrap_unicode: bool, raw_inner: InnerSkip,
-    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+    parsed: Parsed, wrap_word: bool, wrap_unicode: bool, raw_inner: InnerSkip, max_ops: u64,
 ) -> PikeProg fails { Refused } {
     if parsed.raw_bytes && !wrap_word {
         if counted_program(parsed, std.buf.new<u64>()) is .Some(prog) { return move prog }
     }
-    pike_compile_prog(parsed, .Raw, std.buf.new<u64>(), wrap_word, wrap_unicode, raw_inner, move teddy_opt, teddy_full, max_ops)?
+    pike_compile_prog(parsed, .Raw, std.buf.new<u64>(), wrap_word, wrap_unicode, raw_inner, [], max_ops)?
+}
+
+@derive(Copy)
+priv enum EmptyWb { Blocked, Empty, ByteWb }
+
+/// Classifies whether part `i` can accept empty at an interior UTF-8 continuation byte, and
+/// whether any such path visits an ASCII `\B`, `\b{start-half}`, or `\b{end-half}`.
+priv fn pat_empty_wb(parts: buf<Part>, sets: buf<Set>, strict_not: bool, i: u64) -> EmptyWb {
+    match parts.get(i) {
+        .Nothing => .Empty,
+        .WordBound { set, kind } => {
+            if (kind is .NotBoundary | .StartHalf | .EndHalf) && !wb_unicode(sets.get(set)) {
+                .ByteWb
+            } else {
+                .Blocked
+            }
+        },
+        .Not { set, unicode } => {
+            if strict_not && unicode && sets.get(set).ranges.len() > 0 { .Blocked } else { .Empty }
+        },
+        .Capture { body, .. } => pat_empty_wb(parts, sets, strict_not, body),
+        .Series { kids } => {
+            let state = EmptyWb.Empty
+            for k in 0..kids.len() {
+                match pat_empty_wb(parts, sets, strict_not, kids.get(k)) {
+                    .Blocked => return .Blocked,
+                    .ByteWb => state = .ByteWb,
+                    .Empty => (),
+                }
+            }
+            state
+        },
+        .Choice { kids } => {
+            let state = EmptyWb.Blocked
+            for k in 0..kids.len() {
+                match pat_empty_wb(parts, sets, strict_not, kids.get(k)) {
+                    .ByteWb => return .ByteWb,
+                    .Empty => state = .Empty,
+                    .Blocked => (),
+                }
+            }
+            state
+        },
+        .Repeat { body, min, max, .. } => {
+            if max == 0 { return .Empty }
+            let inner = pat_empty_wb(parts, sets, strict_not, body)
+            if inner is .ByteWb { .ByteWb } else if min == 0 { .Empty } else { inner }
+        },
+        .Sym | .AtStart | .AtEnd | .LineStart | .LineEnd
+        | .StartSearch | .EndTextOptNl | .Atomic | .Look | .Backref
+        | .ResetStart | .Grapheme => .Blocked,
+    }
 }
 
 priv fn pike_has_names(names: buf<str>) -> bool {
@@ -377,7 +428,7 @@ priv fn pike_lower(
 
 priv fn pike_compile_prog(
     parsed: Parsed, mode: PikeMode, masks: buf<u64>, wrap_word: bool, wrap_uni: bool, raw_inner: InnerSkip,
-    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+    ascii: [u8], max_ops: u64,
 ) -> PikeProg fails { Refused } {
     let (is_raw, eof_cls, all_mask): (bool, u64, u64) = match mode {
         .Raw => (true, 0u64, 0u64),
@@ -419,14 +470,26 @@ priv fn pike_compile_prog(
     let has_names = pike_has_names(parsed.capture_names)
     let lex: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } }
     let skip: SkipKind = if !parsed.anchored { extract_ast_skip(parsed) } else { SkipKind.None }
-    let inner: InnerSkip = if !parsed.anchored && prefer_inner(lex.lead, raw_inner) { raw_inner } else { InnerSkip.None }
+    let (inner, rev_inner) = resolve_inner(parsed, is_raw, masks, eof_cls, ascii, lex.lead, raw_inner)
+    // Keep raw_inner so a stronger LeadSkip that dropped it stays preferred over twin-only Teddy.
+    let suppress_twin: bool = !(inner is .None) || !(raw_inner is .None)
+    let tex: TeddyExtract = extract_teddy(parsed, wrap_word, suppress_twin)
     let min_b: u64 = pf_bounds_mode(parsed.parts, parsed.sets, parsed.root, 0, parsed.raw_ill).min
+    // ASCII `word: true` wraps nullable bodies in byte-level half-word boundaries; Unicode wrap blocks it.
+    let byte_empty_wb = !(wrap_word && wrap_uni)
+        && parsed.builtin && !parsed.raw_ill && !parsed.anchored
+        && match pat_empty_wb(parsed.parts, parsed.sets, b.strict_not, parsed.root) {
+            .ByteWb => true,
+            .Empty => wrap_word,
+            .Blocked => false,
+        }
     PikeProg {
         ops: move b.ops,
         byte_sets: move b.byte_sets,
         raw_not_sets: move b.raw_not_sets,
         raw_bytes: is_raw,
-        byte_mode: parsed.byte_mode || (is_raw && parsed.raw_bytes),
+        byte_mode: parsed.byte_mode || (is_raw && parsed.raw_bytes) || byte_empty_wb,
+        byte_empty_wb,
         min_bytes: min_b,
         start,
         eof_cls,
@@ -439,8 +502,9 @@ priv fn pike_compile_prog(
         lead_lit: move lex.lit,
         skip,
         inner,
-        teddy: move teddy_opt,
-        teddy_full,
+        rev_inner: move rev_inner,
+        teddy: move tex.teddy,
+        teddy_full: tex.full,
         raw_ill,
     }
 }
@@ -448,8 +512,8 @@ priv fn pike_compile_prog(
 /// Compile `parsed` into a `PikeProg` reusing an already-computed alphabet partition.
 priv fn pike_compile_prog_with_cap(
     parsed: Parsed, masks: buf<u64>, count: u64, word_mask: u64, wrap_word: bool, wrap_uni: bool, raw_inner: InnerSkip,
-    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+    ascii: [u8], max_ops: u64,
 ) -> PikeProg fails { Refused } {
     let all: u64 = if count + 1 >= 64 { std.u64.MAX } else { (1u64 << (count + 1)) - 1 }
-    pike_compile_prog(parsed, .Class { count, all, word_mask }, masks, wrap_word, wrap_uni, raw_inner, move teddy_opt, teddy_full, max_ops)?
+    pike_compile_prog(parsed, .Class { count, all, word_mask }, masks, wrap_word, wrap_uni, raw_inner, ascii, max_ops)?
 }

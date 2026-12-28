@@ -39,13 +39,43 @@ pub struct FindDef {
     eol: str = "\n"
 }
 
-/// A complete pinned catalog and its display-name index.
+/// A pinned catalog (or partial subset via `Scope.with_catalog`) and its display-name index.
 pub struct Scope {
     defs: Vec<FindDef>
     by_id: Map<blood_core.DefId, u64> = Map.new()
     by_stem: Set<blood.Hash> = Set.new()
     static_owners: Set<blood_core.DefId> = Set.new()
+    priv display_by_id: Map<blood_core.DefId, str> = Map.new()
     names: NameSpace
+}
+
+/// Append `display` (marked `NameEntry.Kind.Const` for `const` definitions) and any
+/// `Trait`/`Service`/`Impl` `NameEntry.Kind.MemberOp` entries for one definition to `entries`, and
+/// insert `id` into `static_owners` when `kind` is a static owner.
+pub fn push_def_names(
+    mut entries: Vec<NameEntry>,
+    mut static_owners: Set<blood_core.DefId>,
+    display: str,
+    id: blood_core.DefId,
+    stem: blood.Hash,
+    kind: blood.DefKind,
+) {
+    let entry_kind: NameEntry.Kind = if kind is .Const { .Const } else { .Item }
+    entries.push(NameEntry { display: display.clone(), id, stem, kind: entry_kind })
+    if blood.check.is_static_owner_kind(kind) { let _ = static_owners.insert(id) }
+    match kind {
+        blood.DefKind.Trait { ops, .. } | blood.DefKind.Service { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, kind: .MemberOp })
+            }
+        }
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, kind: .MemberOp })
+            }
+        }
+        _ => ()
+    }
 }
 
 pub fn Scope.of(move defs: Vec<FindDef>) -> Scope {
@@ -55,25 +85,31 @@ pub fn Scope.of(move defs: Vec<FindDef>) -> Scope {
     let static_owners = Set.new<blood_core.DefId>()
     for i in 0..defs.len() {
         let d = defs[i]
-        entries.push(NameEntry { display: d.display.clone(), id: d.id, stem: d.stem })
-        if blood.check.is_static_owner_kind(d.def.kind) { let _ = static_owners.insert(d.id) }
-        match d.def.kind {
-            blood.DefKind.Trait { ops, .. } | blood.DefKind.Service { ops, .. } => {
-                for op in ops {
-                    entries.push(NameEntry { display: "${d.display}.${op.name}", id: d.id, stem: d.stem, member_op: true })
-                }
-            }
-            blood.DefKind.Impl { ops, .. } => {
-                for op in ops {
-                    entries.push(NameEntry { display: "${d.display}.${op.name}", id: d.id, stem: d.stem, member_op: true })
-                }
-            }
-            _ => ()
-        }
+        push_def_names(mut entries, mut static_owners, d.display, d.id, d.stem, d.def.kind)
         by_id.insert(d.id, i)
         let _ = by_stem.insert(d.stem)
     }
     Scope { defs, by_id, by_stem, static_owners, names: NameSpace.of(entries) }
+}
+
+/// Build a partial `Scope` whose `defs` are a subset of a pinned catalog, keeping the caller's
+/// `names`, `static_owners`, and catalog-wide `display_by_id` for out-of-subset `DefId` lookups
+/// without rebuilding `names`.
+pub fn Scope.with_catalog(
+    move defs: Vec<FindDef>,
+    move names: NameSpace,
+    move static_owners: Set<blood_core.DefId>,
+    move display_by_id: Map<blood_core.DefId, str>,
+) -> Scope {
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(defs.len())
+    let by_stem = Set.new<blood.Hash>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if blood.check.is_static_owner_kind(d.def.kind) { let _ = static_owners.insert(d.id) }
+        by_id.insert(d.id, i)
+        let _ = by_stem.insert(d.stem)
+    }
+    Scope { defs, by_id, by_stem, static_owners, display_by_id, names }
 }
 
 /// Compile one pattern against `scope`'s name table.
@@ -89,8 +125,8 @@ pub struct CaptureVal { name: str, code: str }
 /// when `Pat.Call.type_args` is empty, and hits inside `quote`), whereas `Rewrite` requires one
 /// unambiguous open dot target, empty resolved call type arguments (including resolver-synthesized
 /// `[self_ty]` on `T.op(..)` / `Self.op(..)`) when `Pat.Call.type_args` is empty, and (in
-/// `scan_with` / `plan`) skips hits inside, equal to, or straddling `quote` expressions (failing
-/// closed when a `Quote` or hit span is missing).
+/// `scan_with_rows` / `plan`) skips hits inside, equal to, or straddling `quote` expressions
+/// (failing closed when a `Quote` or hit span is missing).
 @derive(Copy)
 pub enum ScanMode {
     Query
@@ -127,6 +163,9 @@ pub struct Capture {
 
 /// A match over expressions `first` to `last`, and its holes.
 pub struct Hit { first: u64, last: u64, caps: Vec<Capture> }
+
+/// One structural match paired with the first `ScanMode.Rewrite` guard that declined it, if any.
+priv struct MatchedHit { priv hit: Hit, priv skip: Option<Plan.SkipKind> }
 
 /// One definition's matches: its identity, printed form and each hit whose holes agree.
 pub struct Found { id: blood_core.DefId, symbol: str, path: str, source: str, spans: Vec<blood.ingest.ExprSpan>, prefix: u32, printed: blood.Printed, hits: Vec<Hit>, vals: Vec<Vec<CaptureVal>> }
@@ -318,16 +357,21 @@ fn dot_site_unambiguous(s: Subject, e: u64, cands: Vec<blood.DotCandidate>, memb
     dot_site_target(s, e, cands, member) is .Some(_)
 }
 
-fn callee_is(s: Subject, e: u64, callee: std.meta.Def, call_has_member: bool, call_member: str, targets: Vec<RefTarget>, member: str, mode: ScanMode) -> bool {
-    if callee.id >= s.refs.len() { return false }
+@derive(Copy, Eq)
+priv enum CalleeMatch { Match, Ambiguous, Mismatch }
+
+priv fn callee_is(s: Subject, e: u64, callee: std.meta.Def, call_has_member: bool, call_member: str, targets: Vec<RefTarget>, member: str, mode: ScanMode) -> CalleeMatch {
+    if callee.id >= s.refs.len() { return .Mismatch }
     if s.refs[callee.id] is Option.Some {
-        if call_has_member && (call_member != member || (callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.SelfRef && blood.builtin_self_member(call_member))) { return false }
-        return has(targets, s.refs[callee.id])
+        if call_has_member && (call_member != member || (callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.SelfRef && blood.builtin_self_member(call_member))) { return .Mismatch }
+        return if has(targets, s.refs[callee.id]) { .Match } else { .Mismatch }
     }
-    if callee.id >= s.d.refs.len() || !(s.d.refs[callee.id] is blood.DefRef.Open) || open_member(s, e) != member { return false }
+    if callee.id >= s.d.refs.len() || !(s.d.refs[callee.id] is blood.DefRef.Open) || open_member(s, e) != member { return .Mismatch }
     let cands = dots_at(s, e, member)
-    if mode is .Rewrite && !dot_site_unambiguous(s, e, cands, member) { return false }
-    for c in cands { if c.member == member && has_dot(targets, c.target) { break true } } else { false }
+    let has_target = for c in cands { if c.member == member && has_dot(targets, c.target) { break true } } else { false }
+    if !has_target { return .Mismatch }
+    if mode is .Rewrite && !dot_site_unambiguous(s, e, cands, member) { return .Ambiguous }
+    .Match
 }
 
 fn copy_operand(s: Subject, e: u64) -> Option<std.meta.Expr> {
@@ -358,11 +402,7 @@ enum ArgList {
     TupleItems
 }
 
-fn match_args(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std.meta.CallArg>, kind: ArgList, mode: ScanMode, mut caps: Vec<Capture>) -> bool {
-    match_args_depth(p, want, s, got, kind, mode, mut caps, 0u64)
-}
-
-priv fn match_args_depth(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std.meta.CallArg>, kind: ArgList, mode: ScanMode, mut caps: Vec<Capture>, depth: u64) -> bool {
+priv fn match_args_depth(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std.meta.CallArg>, kind: ArgList, mode: ScanMode, mut caps: Vec<Capture>, depth: u64, mut skip_kind: Option<Plan.SkipKind>) -> bool {
     if depth > MAX_PATTERN_DEPTH { return false }
     for i in 0..want.len() { if want[i].pat.raw.to_u64() >= p.nodes.len() { return false } }
     let rest: u64 = for i in 0..want.len() { if p.nodes[want[i].pat.raw.to_u64()] is Pat.Rest { break i } } else { want.len() }
@@ -387,7 +427,7 @@ priv fn match_args_depth(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std
         let k = if i < rest { i } else { i - 1 + skip }
         if want[i].access is .Some(value) && !((kind is .OpenRecvCall) && k == 0) && !conv_eq(value, got[k].convention) { break false }
         let before = caps.len()
-        if !match_expr_depth(p, want[i].pat, s, got[k].value, mode, mut caps, depth + 1u64) { break false }
+        if !match_expr_depth(p, want[i].pat, s, got[k].value, mode, mut caps, depth + 1u64, mut skip_kind) { break false }
         if p.nodes[want[i].pat.raw.to_u64()] is Pat.Hole && caps.len() > before && want[i].access is .None {
             match kind {
                 .TupleItems => ()
@@ -508,8 +548,11 @@ priv fn is_standalone_literal_cached(body: str, lit: std.meta.Literal, llo: u64,
     ok
 }
 
-priv fn match_call_type_args(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, mode: ScanMode, depth: u64) -> bool {
-    if want.len() == 0 { return (mode is .Query) || got.len() == 0 }
+priv fn match_call_type_args(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, mode: ScanMode, depth: u64, mut skip: Option<Plan.SkipKind>) -> bool {
+    if want.len() == 0 {
+        if mode is .Rewrite && got.len() > 0 && skip is .None { skip = .Some(.TypeArgs) }
+        return true
+    }
     match_type_arg_list(p, want, s, got, depth)
 }
 
@@ -552,11 +595,10 @@ priv fn match_type_arg(p: Pattern, id: PatTyId, s: Subject, t: std.meta.Ty, dept
     }
 }
 
-fn match_expr(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>) -> bool {
-    match_expr_depth(p, id, s, e, mode, mut caps, 0u64)
-}
-
-priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>, depth: u64) -> bool {
+/// Match `p` at `id` against `e`. Every combinator is a strict conjunction (no backtracking), so
+/// `skip` is set to the first `ScanMode.Rewrite` guard that declined an otherwise-matching call
+/// and is only kept by callers when this function returns `true`.
+priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>, depth: u64, mut skip: Option<Plan.SkipKind>) -> bool {
     if depth > MAX_PATTERN_DEPTH || e.id >= s.d.exprs.len() || id.raw.to_u64() >= p.nodes.len() { return false }
     match p.nodes[id.raw.to_u64()] {
         Pat.Hole { name, .. } => { caps.push(Capture { name: name.clone(), exprs: [e.id] }); true }
@@ -573,38 +615,32 @@ priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mo
                 } else {
                     .PositionalCall
                 }
-                !(recv_dot && is_open && has_member)
-                    && callee_is(s, e.id, callee, has_member, call_member, targets, member, mode)
-                    && match_call_type_args(p, type_args, s, got_targs, mode, depth + 1)
-                    && (if depth == 0u64 {
-                        // Depth 0 keeps the bare `match_args` compatibility-preserving wrapper wired.
-                        match_args(p, args, s, got, arg_list, mode, mut caps)
-                    } else {
-                        match_args_depth(p, args, s, got, arg_list, mode, mut caps, depth)
-                    })
+                if recv_dot && is_open && has_member { return false }
+                match callee_is(s, e.id, callee, has_member, call_member, targets, member, mode) {
+                    .Mismatch => return false
+                    .Ambiguous => if skip is .None { skip = .Some(.AmbiguousDot) }
+                    .Match => ()
+                }
+                match_call_type_args(p, type_args, s, got_targs, mode, depth + 1, mut skip)
+                    && match_args_depth(p, args, s, got, arg_list, mode, mut caps, depth, mut skip)
             } else {
                 false
             }
         }
-        Pat.Field { base, name } => s.d.exprs[e.id] is std.meta.ExprNode.Field { field, base: b } && field == name && match_expr_depth(p, base, s, b, mode, mut caps, depth + 1u64)
+        Pat.Field { base, name } => s.d.exprs[e.id] is std.meta.ExprNode.Field { field, base: b } && field == name && match_expr_depth(p, base, s, b, mode, mut caps, depth + 1u64, mut skip)
         Pat.Assign { place, value } => s.d.exprs[e.id] is std.meta.ExprNode.Assign { place: pl, value: va }
             && (!(mode is ScanMode.Rewrite) || !spans_overlap(s.spans, pl.id, va.id))
-            && match_expr_depth(p, place, s, pl, mode, mut caps, depth + 1u64) && match_expr_depth(p, value, s, va, mode, mut caps, depth + 1u64)
-        Pat.Propagate { operand } => s.d.exprs[e.id] is std.meta.ExprNode.Propagate { value } && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64)
-        Pat.Copy { operand } => copy_operand(s, e.id) is .Some(value) && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64)
-        Pat.Region { body } => s.d.exprs[e.id] is std.meta.ExprNode.Region { body: b } && !(b.id < s.d.exprs.len() && s.d.exprs[b.id] is std.meta.ExprNode.ProvideItems) && match_expr_depth(p, body, s, b, mode, mut caps, depth + 1u64)
+            && match_expr_depth(p, place, s, pl, mode, mut caps, depth + 1u64, mut skip) && match_expr_depth(p, value, s, va, mode, mut caps, depth + 1u64, mut skip)
+        Pat.Propagate { operand } => s.d.exprs[e.id] is std.meta.ExprNode.Propagate { value } && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64, mut skip)
+        Pat.Copy { operand } => copy_operand(s, e.id) is .Some(value) && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64, mut skip)
+        Pat.Region { body } => s.d.exprs[e.id] is std.meta.ExprNode.Region { body: b } && !(b.id < s.d.exprs.len() && s.d.exprs[b.id] is std.meta.ExprNode.ProvideItems) && match_expr_depth(p, body, s, b, mode, mut caps, depth + 1u64, mut skip)
         Pat.Tuple { items } => s.d.exprs[e.id] is std.meta.ExprNode.Tuple { items: got }
-            && (if depth == 0u64 {
-                // Depth 0 keeps the bare `match_args` compatibility-preserving wrapper wired.
-                match_args(p, items, s, [std.meta.CallArg { convention: std.meta.Convention.Read, value: x } for x in got], .TupleItems, mode, mut caps)
-            } else {
-                match_args_depth(p, items, s, [std.meta.CallArg { convention: std.meta.Convention.Read, value: x } for x in got], .TupleItems, mode, mut caps, depth)
-            })
+            && match_args_depth(p, items, s, [std.meta.CallArg { convention: std.meta.Convention.Read, value: x } for x in got], .TupleItems, mode, mut caps, depth, mut skip)
     }
 }
 
-fn hits_mode(p: Pattern, s: Subject, mode: ScanMode) -> Vec<Hit> {
-    let out: Vec<Hit> = []
+priv fn hits_mode_tracked(p: Pattern, s: Subject, mode: ScanMode) -> Vec<MatchedHit> {
+    let out: Vec<MatchedHit> = []
     if p.root.raw.to_u64() >= p.nodes.len() { return out }
     for e in 0..s.d.exprs.len() {
         match p.nodes[p.root.raw.to_u64()] {
@@ -614,26 +650,37 @@ fn hits_mode(p: Pattern, s: Subject, mode: ScanMode) -> Vec<Hit> {
                 for i in 0..seq.len() {
                     if i + stmts.len() > seq.len() { break }
                     let caps: Vec<Capture> = []
-                    let ok = for j in 0..stmts.len() { if !match_expr(p, stmts[j], s, seq[i + j], mode, mut caps) { break false } } else { true }
-                    if ok { out.push(Hit { first: seq[i].id, last: seq[i + stmts.len() - 1].id, caps }) }
+                    let skip: Option<Plan.SkipKind> = .None
+                    let ok = for j in 0..stmts.len() {
+                        if !match_expr_depth(p, stmts[j], s, seq[i + j], mode, mut caps, 0u64, mut skip) { break false }
+                    } else { true }
+                    if ok {
+                        out.push(MatchedHit { hit: Hit { first: seq[i].id, last: seq[i + stmts.len() - 1].id, caps }, skip })
+                    }
                 }
             }
             _ => {
                 let caps: Vec<Capture> = []
-                if match_expr(p, p.root, s, std.meta.Expr { id: e }, mode, mut caps) { out.push(Hit { first: e, last: e, caps }) }
+                let skip: Option<Plan.SkipKind> = .None
+                if match_expr_depth(p, p.root, s, std.meta.Expr { id: e }, mode, mut caps, 0u64, mut skip) {
+                    out.push(MatchedHit { hit: Hit { first: e, last: e, caps }, skip })
+                }
             }
         }
     }
     out
 }
 
-/// Display name for `id` in `scope`, looked up via `scope.by_id` without cloning a catalog-wide
-/// name map. Falls back to a reverse scan of `scope.defs` (last-wins) when the index entry is
-/// absent, out of bounds, or points to a different `DefId` (such as unindexed/manual `Scope`
-/// literals or stale `by_id` maps).
+/// Display name for `id` in `scope`, looked up via `scope.by_id` and then `scope.display_by_id`
+/// (for partial `Scope.with_catalog` scopes) without cloning a catalog-wide name map. Falls back
+/// to a reverse scan of `scope.defs` (last-wins) when the index entry is absent, out of bounds,
+/// or points to a different `DefId` (such as manual `Scope` literals or stale `by_id` maps).
 priv fn scope_def_name(scope: Scope, id: blood_core.DefId) -> str {
     if scope.by_id.lookup(id) is .Some(row) && row < scope.defs.len() && scope.defs[row].id == id {
         return scope.defs[row].display.clone()
+    }
+    if scope.display_by_id.get_cloned(id) is .Some(name) {
+        return name
     }
     let n = scope.defs.len()
     for k in 0u64..n {
@@ -909,16 +956,27 @@ priv fn expr_ty_at(scope: Scope, s: Subject, e: u64, depth: u64) -> str {
     }
 }
 
-fn hole_types_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>) -> bool {
+@derive(Copy, Eq)
+priv enum HoleCheck { Match, UnknownType, Mismatch }
+
+/// Check every typed hole capture. A known mismatched type wins over an unknown (`""`) sibling
+/// type so `ScanMode.Rewrite` does not report a skip on a call that definitely cannot match.
+priv fn hole_types_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>) -> HoleCheck {
+    let unknown = false
     for c in caps {
         if c.exprs.len() != 1 { continue }
         for n in p.nodes {
-            if n is Pat.Hole { name, ty } && name == c.name && ty.len() > 0 && !ty.contains(expr_ty(scope, s, c.exprs[0])) {
-                return false
+            if n is Pat.Hole { name, ty } && name == c.name && ty.len() > 0 {
+                let got = expr_ty(scope, s, c.exprs[0])
+                if got == "" {
+                    unknown = true
+                } else if !ty.contains(got) {
+                    return .Mismatch
+                }
             }
         }
     }
-    true
+    if unknown { .UnknownType } else { .Match }
 }
 
 fn matched_convs_agree(a: Option<std.meta.Convention>, b: Option<std.meta.Convention>) -> bool {
@@ -931,13 +989,13 @@ fn matched_convs_agree(a: Option<std.meta.Convention>, b: Option<std.meta.Conven
 /// typed holes the named types. Two captures of one hole compare by their canonical printed form, so
 /// `a + 1` and `a+1` agree; the raw captured bytes are the fallback only when either capture has no
 /// printed span, and missing spans fail closed instead of matching `"" == ""`.
-fn holes_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>, printed: blood.Printed, vals: Vec<CaptureVal>) -> bool {
+priv fn holes_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>, printed: blood.Printed, vals: Vec<CaptureVal>) -> HoleCheck {
     for i in 0..caps.len() {
         for j in (i + 1)..caps.len() {
             if caps[i].name != caps[j].name { continue }
-            if !matched_convs_agree(caps[i].matched_conv, caps[j].matched_conv) || !convs_eq(caps[i].convs, caps[j].convs) { return false }
+            if !matched_convs_agree(caps[i].matched_conv, caps[j].matched_conv) || !convs_eq(caps[i].convs, caps[j].convs) { return .Mismatch }
             if caps[i].exprs.len() == 0 || caps[j].exprs.len() == 0 {
-                if caps[i].exprs.len() != caps[j].exprs.len() { return false }
+                if caps[i].exprs.len() != caps[j].exprs.len() { return .Mismatch }
                 continue
             }
             let a = code_of(printed, caps[i].exprs)
@@ -947,7 +1005,7 @@ fn holes_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>, printed
             } else {
                 vals.len() == caps.len() && vals[i].code != "" && vals[j].code != "" && vals[i].code == vals[j].code
             }
-            if !same { return false }
+            if !same { return .Mismatch }
         }
     }
     hole_types_agree(scope, p, s, caps)

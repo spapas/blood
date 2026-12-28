@@ -5,9 +5,13 @@ namespace blood.emit;
 priv const IMAGE_PROVIDER_DOMAIN: str = "b2.query.image-provider.v4"
 priv const IMAGE_PROVIDER_CV: [u32; 8] = std.hash.derive_key_cv_short(IMAGE_PROVIDER_DOMAIN)
 
-/// The provider fingerprint also names every unit's resolved step-cone membership: a counted
-/// unit changes the frozen declarations the provider emits, and clearing a direct callee's
-/// effects happens after unit stamps are packed, so a cone change must invalidate the image.
+/// The provider fingerprint also names every unit's step-effect clearing bit
+/// (`counted || step_impure`): counted units and uncounted bodies that can reach counted code
+/// change the frozen declarations the provider emits, and clearing a direct callee's effects
+/// happens after unit stamps are packed. A `(counted, step_impure)` transition between
+/// `(true, true)` and `(false, true)` keeps the same provider fingerprint because both clear
+/// the callee's declaration; `row.stamp` seals `counted` itself via `stage_unit`, and
+/// [[selection_diff_with]] checks every member's stamp before reusing a body.
 pub fn selection_provider(link: blood.query.LinkInputs) -> blood.Hash {
     let hasher = std.hash.Blake3.derive_key_from_cv(IMAGE_PROVIDER_CV)
     let cover: Vec<u8> = Vec.with_capacity_u8(EMIT_SHARD_STREAM_FLUSH + 256u64)
@@ -27,7 +31,7 @@ pub fn selection_provider(link: blood.query.LinkInputs) -> blood.Hash {
     }
     bind.Pack.pack(0u8, mut cover.items)
     let cone = Map.with_capacity<blood.Hash, bool>(link.units.len())
-    for row in link.units { cone.insert(row.memo, row.counted) }
+    for row in link.units { cone.insert(row.memo, row.counted || row.step_impure) }
     let cone_keys = cone.keys_view()
     let cone_vals = cone.values_view()
     let order: Vec<u64> = [i for i in 0u64..cone.len()]
@@ -50,7 +54,8 @@ pub fn selection_provider(link: blood.query.LinkInputs) -> blood.Hash {
     blood.hash_from_bytes(hasher.finish())
 }
 
-/// `row.counted` is already sealed into `selection_provider` (and `row.stamp` via `stage_unit`),
+/// `row.counted` is sealed into `row.stamp` via `stage_unit` (while `selection_provider` seals
+/// `row.counted || row.step_impure` for frozen callee declarations),
 /// while `row.process` is folded into `uses` during direct lowering. The trailing `(true, true)`
 /// export-cone flags match [[selection_full_export_cones]] so K2 provider `@export` wrappers stay
 /// conservative (`ExportFrameNeed.Full`) across direct-callee edits without rebuilding the image.
@@ -108,7 +113,7 @@ priv fn selection_inputs(
     if rows.len() == 0u64 { return inputs }
     let cone_names = Set.new<str>()
     for row in all_rows {
-        if row.counted {
+        if row.counted || row.step_impure {
             let name = dev_step_cone_unit_name(row.id)
             if name.len > 0 { let _ = cone_names.insert(name); () }
         }
@@ -221,18 +226,16 @@ pub layer NoDevProviderProbe: DevProviderProbe {
 /// match `seal.x64_tools`, the live `CcIdentity` must match `idx.cc`, and the driver must not
 /// drift mid-probe so an older provider (including one cached across a `B -> A -> B` symlink
 /// retarget) cannot be reused under a newer seal.
-priv fn selection_hot_cc_matches(contract: DevContract, seal: DevSeal, idx: DevSnapshot) -> bool needs { std.os.Libc } {
-    let .Some(tool) = dev_tool_file(contract.clang) else { return false }
-    if tool != seal.tool { return false }
-    if idx.image is .X64 {
-        let .Some(want) = seal.x64_tools else { return false }
-        let .Some(live) = dev_x64_tool_probe(contract.clang, contract.target, []) else { return false }
-        if live != want { return false }
-    }
-    let live_cc = (try dev_provider_cc(contract.clang, contract.target)).ok() ?? return false
-    if live_cc.trust is .Unverified || live_cc != idx.cc { return false }
-    let .Some(after) = dev_tool_file(contract.clang) else { return false }
-    after == seal.tool && dev_generation(seal.tool) == .Some(seal.generation)
+priv fn selection_hot_cc_matches(
+    contract: DevContract,
+    seal: DevSeal,
+    idx: DevSnapshot,
+) -> bool needs { std.os.Libc } {
+    let x64_check: DevX64ToolCheck = if idx.image is .X64 { .LiveProbe } else { .NonX64 }
+    let .Some(live_cc) = dev_hot_verify_cc(
+        contract.clang, contract.target, seal.tool, seal.generation, seal.x64_tools, x64_check,
+    ) else { return false }
+    live_cc == idx.cc
 }
 
 priv fn dev_strict(opts_strict: bool) -> bool needs { std.os.Libc } {
@@ -1098,7 +1101,7 @@ priv fn selection_publish_arm64_provider(
 }
 
 priv struct SelectionDeclinePin {
-    priv tool: Option<DevProviderTool> = .None
+    priv cc: Option<DevDeclineCc> = .None
     priv layer1_ref: bool = false
 }
 
@@ -1156,8 +1159,14 @@ priv fn selection_cold(
     DevProviderProbe.before_provider()
     let raw_pre_tool = dev_capture_provider_tool(c.backend is .X64, c.clang, c.target)
     let cc = dev_provider_cc(c.clang, c.target)?
+    if cc.trust is .Unverified {
+        fail DevColdDecline { kind: .Transient, reason: "unverified compiler default config" }
+    }
     let pre_tool = selection_same_provider_tool(c.backend is .X64, c.clang, c.target, move raw_pre_tool)
-    decline_pin.tool = pre_tool.clone()
+    decline_pin.cc = match pre_tool {
+        .Some(pin) => .Some(DevDeclineCc { tool: pin.clone(), cc_digest: cc_identity_digest(cc) })
+        .None => .None
+    }
     decline_pin.layer1_ref = layer1_eligible && c.std_dev_runtime is .Some(_)
     let layer1_opt: Option<(ResolvedLayer1, Layer1Index)> = match move fast_l1 {
         .Some(pair) => .Some(pair)
@@ -1221,12 +1230,12 @@ priv fn selection_cached_decline(
     }
     // Match `selection_hot_eligible`: under strict standalone, re-run so the caller gets the
     // standalone-specific decline rather than a cached provider-path decline.
-    if stream.standalone && decline.cc_bound && dev_strict(strict) { return .None }
+    if stream.standalone && decline.cc_digest is .Some && dev_strict(strict) { return .None }
+    if decline.key.units != selection_decline_units_digest(rows, sources) { return .None }
     let is_x64 = contract.backend is .X64
     if !dev_hot_decline_current(stream, decline, is_x64, contract.clang, contract.target) {
         return .None
     }
-    if decline.key.units != selection_decline_units_digest(rows, sources) { return .None }
     .Some(decline.reason)
 }
 
@@ -1242,15 +1251,15 @@ priv fn selection_record_decline(
     move pin_ctx: SelectionDeclinePin,
 ) -> bool needs { std.os.Libc } {
     let .Some(held) = stream else { return false }
-    let pinned: Option<DevProviderTool> = match kind {
+    let pinned: Option<DevDeclineCc> = match kind {
         .Closure => .None
         .Partition => {
             if pin_ctx.layer1_ref { return false }
-            let .Some(pin) = move pin_ctx.tool else { return false }
+            let .Some(pin) = move pin_ctx.cc else { return false }
             .Some(pin)
         }
         .Layout => {
-            let .Some(pin) = move pin_ctx.tool else { return false }
+            let .Some(pin) = move pin_ctx.cc else { return false }
             .Some(pin)
         }
         .Transient => return false
@@ -1307,7 +1316,9 @@ priv fn dev_image_for(mut cs: blood.query.QuerySession, move contract: DevContra
     if contract.backend is .Arm64 && !package.proved {
         return selection_decline_published("unprovable package link inputs", strict)?
     }
-    let fd: Option<std.os.Fd> = if stream is .Some(held) { .Some(dev_lock(held) ?? return selection_decline_published("image lock", strict)?) } else { .None }
+    let fd: Option<blood.host.Lock> = if stream is .Some(held) {
+        .Some(dev_lock(held) ?? return selection_decline_published("image lock", strict)?)
+    } else { .None }
     defer { dev_unlock(move fd) }
     let cache_decline = package.native_pin is .None
         && package.dependencies.len() == 0u64 && package.args.len() == 0u64
