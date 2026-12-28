@@ -17,14 +17,15 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   units, uses only supported type glue, and the entry function is a simple `main` (`()` or `u8`,
   no parameters/caller site), a Windows fallible `main` (unit or `u8` Ok result) whose Result
   ABI is scalar, word-pair, or sret (alignment <= 16, size <= 64 KiB), or a Windows test batch
-  dispatch unit `(idx: u64, words: u64...) -> Unit`. The fallible or test entry ABI rides in a
-  reserved `__blood_entry_abi` const so warm snapshots invalidate with the consts; the PE entry
-  stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok, loads the `u8` Ok
-  payload when present, and exits `0` on Ok, the Ok code, or `1` on failure. For a test batch the
-  stub parses decimal `argv[1..]` into the Win64 argument slots (`rcx, rdx, r8, r9` plus stack
-  words), supports `-r <dispatch> <start> <count>` seed ranges, calls the dispatch unit, writes
-  the `BLOOD_TEST_DONE1` sentinel through UCRT `getenv`/`_open`/`_write`/`_close` on exit `0`,
-  and maps `__blood_dev_check` to the trap stub (exit `101`). Windows K2 tests route standalone
+  dispatch unit `(idx: u64, words: u64...) -> u64` (0 pass, else error tag). The fallible or test
+  entry ABI rides in a reserved `__blood_entry_abi` const so warm snapshots invalidate with the
+  consts; the PE entry stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok,
+  loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure. For
+  a test batch the stub parses decimal `argv[1..]` into the Win64 argument slots (`rcx, rdx,
+  r8, r9` plus stack words), supports `-r <dispatch> <start> <count>` seed ranges, calls the
+  dispatch unit, exits `1` on a nonzero returned error tag, writes the `BLOOD_TEST_DONE1`
+  sentinel through UCRT `getenv`/`_open`/`_write`/`_close` on exit `0`, and maps
+  `__blood_dev_check` to the trap stub (exit `101`). Windows K2 tests route standalone
   publications directly to `K2Exec.Binary(dest)`; the default Windows x86-64 test backend is
   direct `x64`.
 - Runtime state needs no external provider module.
@@ -37,7 +38,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
   plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
   arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
-  shared-offset, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
+  shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
+  `wsa_err_to_errno`, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
   `Eq_for_HotCellHeader` and `Eq_for_WinFlockState` impls). Only units reachable from the
   entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
   refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
@@ -79,8 +81,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, `rt_host_alloc_aligned` /
   `block_fresh` with `_aligned_malloc`, `arena_block_free` with `_aligned_free`, guard/scrub/
   profiler calls as no-ops, `rt_sanitize_flags` as `0`, `hot_cell_wipe` with `memset`, treats
-  futex park/wake calls as single-threaded no-ops, and computes `std.rt.root_at` from
-  `blood_dev_rt_root_address`.
+  inline park/wake ops and futex park/wake calls as single-threaded no-ops, and computes
+  `std.rt.root_at` from `blood_dev_rt_root_address`.
   `std.rt.cpu_count` calls `GetActiveProcessorCount(0xffff)` and falls back to `1`.
   `std.rt.win_fls_io_event` and `win_fls_waitable_timer` cache handles in state slots 18/19 via
   `CreateEventW` / `CreateWaitableTimerExW`, and `win_fls_discard_timer` closes and clears the
@@ -157,6 +159,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `bd39bdbe` Lower Win64 cell and Shared offset helpers
 - `537373f0` Lower Win64 buffer free and regrow helpers
 - `6d7583aa` Accept Win64 slice drop glue stubs
+- `83efc09a` Merge upstream `dev` into fork `dev`
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -183,8 +186,11 @@ Standalone `blood test` runs plain, multi-test cohort, failing (exit `101`), and
 tests without Clang/LLVM (`testprobe`, `hello`, and multiprobe/failtest/seedprobe fixtures);
 `obj_coff64_tests` covers the test batch entry ABI/stub imports and `native_dev_tests` covers
 the Windows default direct test backend. Strict standalone `obj_coff64_tests` passes 35/35,
-`native_dev_tests` passes 24/24, and `native_zst_buf_tests` passes 3/3 on Windows without
-Clang/LLVM provider symbols.
+`native_dev_tests` passes 24/24, `native_zst_buf_tests` 3/3, `native_fast_tests` 17/17,
+`native_unwind_tests` 3/3, and `elf_tests` 8/8 on Windows without Clang/LLVM provider symbols.
+After merging upstream `dev` the compiler and sealed `std-store` (388 source files) rebuild on
+Windows, and standalone probes (`hello`, `miscprobe`, `fsops`, `strslice`, `encprobe`,
+`crcprobe`, `cryptoprobe`) and `blood test` (`hello`, `testprobe`) pass.
 
 ## Open work
 
