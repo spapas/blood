@@ -17,10 +17,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   units, uses only supported type glue, and the entry function is a simple `main` (`()` or `u8`,
   no parameters/caller site), a Windows fallible `main` (unit or `u8` Ok result) whose Result
   ABI is scalar, word-pair, or sret (alignment <= 16, size <= 64 KiB), or a Windows test batch
-  dispatch unit `(idx: u64, words: u64...) -> u64` (0 pass, else error tag). The fallible or test
-  entry ABI rides in a reserved `__blood_entry_abi` const so warm snapshots invalidate with the
-  consts; the PE entry stub calls `main` with `rcx = result` when sret, checks tag `0` for Ok,
-  loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok code, or `1` on failure.
+  dispatch unit `(idx: u64, words: u64..., [mut std.Tape]) -> u64` (0 pass, else error tag). The
+  fallible or test entry ABI rides in a reserved `__blood_entry_abi` const so warm snapshots
+  invalidate with the consts; the PE entry stub calls `main` with `rcx = result` when sret,
+  checks tag `0` for Ok, loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok
+  code, or `1` on failure.
   A fallible `main` failure prints `blood failure: <error type>\n` to stderr via UCRT `_write`
   using the reserved `__blood_entry_errors` name table (`error_count` in the entry ABI), then
   exits `1`. For a test batch the stub parses strict decimal u64 `argv[1..]` into the Win64
@@ -30,8 +31,14 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   trailing words, and stop on the first nonzero returned tag. The stub exits `1` on a nonzero
   error tag, writes the `BLOOD_TEST_DONE1` sentinel through UCRT
   `getenv`/`_open`/`_write`/`_close` on exit `0`, and maps `__blood_dev_check` to the trap stub
-  (exit `101`). Windows K2 tests route standalone publications directly to
-  `K2Exec.Binary(dest)`; the default Windows x86-64 test backend is direct `x64`.
+  (exit `101`). A taped Win64 batch records the optional trailing parameter in
+  `__blood_entry_abi` and the five property helper pointers in `__blood_entry_prop_rt`. Its `-p`
+  mode accepts `-p <dispatch> <seed> <target> <max> <mode> <zero_probe> <nonce> <slot> [token]`,
+  runs zero-probe/live/strict-replay trials, writes 64-byte checksum progress slots through the
+  helpers, exits `2` on harness/argument or replay-drift errors and `125` when a terminal slot
+  write fails, and jumps to the completion sentinel only on a clean exit `0`. Windows K2 tests
+  route standalone publications directly to `K2Exec.Binary(dest)`; the default Windows x86-64
+  test backend is direct `x64`, including taped and property tests.
 - Runtime state needs no external provider module.
 - Runtime helpers are staged through SysV-style `.A0..A5` lanes. On Win64 `call_sym` remaps them
   into Win64 argument registers and stack slots, and `RtAlloc`/`RtFree` use the same staged call
@@ -44,8 +51,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
   shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
   `wsa_err_to_errno`, `std.rt.splitmix_mix`, `std.rt.net_wait_slice_ns`, `std.rt.cancel_poll_node`,
-  pure wake-cell helpers, and hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived
-  `Eq_for_HotCellHeader` and `Eq_for_WinFlockState` impls). Only units reachable from the
+  property-test helpers (`std.rt.prop_*`, `std.rt.PropSlot.encode`), pure wake-cell helpers, and
+  hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived `Eq_for_HotCellHeader` and
+  `Eq_for_WinFlockState` impls). Only units reachable from the
   entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
   refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
   pulled into the closed graph by a provider body do not enter the direct cut and do not require
@@ -207,19 +215,23 @@ Windows, and standalone probes (`hello`, `miscprobe`, `fsops`, `strslice`, `encp
 A five-test probe verifies `-b` runs selected indices in order in one process, writes the
 sentinel only on success, stops after a failing case, and exits `2` for malformed or overflowing
 indices without running any test; normal and `-r` modes share the same strict parsing.
+Standalone taped and property tests run through `blood test --engine native --dev` without
+Clang/LLVM, including mixed plain/taped cohorts, seed spans, prop trials, deliberate failures and
+all-rejected campaigns. Manual `-p` checks cover live modes, zero probe, strict replay token and
+drift, 64-byte slot records with nonce/trial/seed/counters and matching checksums, sentinel
+behavior, and exits `0/1/2/125`; `test_entry_tests` covers taped dispatch and trailing
+`std.Tape` report-parameter validation, and `obj_coff64_tests` covers the taped entry ABI/stub.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: free/allocator counters, remaining
    string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32 file I/O
    paths still stubbed for unsupported operations.
-2. Standalone test batches cover plain, `-r` seeded, and `-b` multi-dispatch tests; `-p`
-   property iterations and `std.Tape` test parameter dispatch still need entry-stub support.
-3. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
+2. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
    reserve leak old blocks and do not update heap counters).
-4. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
+3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
-5. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
+4. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
 
 ## Checks
 

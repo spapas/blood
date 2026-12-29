@@ -6,6 +6,12 @@ pub fn dispatch_hash(tests: Vec<blood.Hash>) -> blood.Hash {
     blood.digest("blood.test-dispatch.v2", bytes.view_of())
 }
 
+priv fn dispatch_hash_taped(tests: Vec<blood.Hash>) -> blood.Hash {
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(tests, mut bytes)
+    blood.digest("blood.test-dispatch-taped.v1", bytes.view_of())
+}
+
 pub fn dispatch_quiet() -> compiler.InstOwnership { compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] } }
 
 pub fn dispatch_inst(move op: compiler.BirOp) -> compiler.BirInst { compiler.BirInst { op, origin: Option.None, body_start: 0, body_len: 0 } }
@@ -463,10 +469,27 @@ priv fn db_const_scalar(mut b: DispatchBuilder, mut insts: Vec<compiler.BirInst>
 /// result tag directly (`0` on pass, or the 1-based error variant tag for a fallible test).
 /// Native and dev emitters skip this body and emit their own dispatcher.
 pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) -> blood.Unit fails { blood.Unsupported } {
+    dispatch_solved_unit_with(tests, cases, false)?
+}
+
+/// Windows direct test-batch dispatch: taped cases receive the harness `std.Tape` through a
+/// trailing `mut std.Tape` parameter instead of an empty placeholder slot.
+pub fn dispatch_solved_unit_taped(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) -> blood.Unit fails { blood.Unsupported } {
+    dispatch_solved_unit_with(tests, cases, true)?
+}
+
+priv fn dispatch_solved_unit_with(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>, want_tape_param: bool) -> blood.Unit fails { blood.Unsupported } {
     let n = tests.len()
     if cases.len() != n { fail link_stop(LinkStop.BadFrame) }
     for c in cases { dispatch_check_case_args(c.args)? }
     let words = dispatch_words(cases)
+    let has_tape_arg = false
+    for c in cases {
+        for a in c.args {
+            if a is DispatchArg.Tape { has_tape_arg = true }
+        }
+    }
+    let native_tape = want_tape_param && has_tape_arg
     let b = DispatchBuilder { types: [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Unit], refs: Vec.filled(n + 1, blood.UnitRef.Here) }
     let idx_reg = db_plain(mut b, 0)
     for i in 0..n {
@@ -477,12 +500,24 @@ pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) ->
         } else { let _ = db_plain(mut b, 1) }
     }
     let tape_refs = Map.new<blood.Hash, u32>()
+    let first_tape_ref: Option<u32> = Option.None
     for c in cases {
         for a in c.args {
-            if a is DispatchArg.Tape { tape_hash, .. } && !tape_refs.contains(tape_hash) {
-                let r = b.refs.len().to_u32()
-                b.refs.push(blood.UnitRef.Here)
-                tape_refs.insert(tape_hash, r)
+            if a is DispatchArg.Tape { tape_hash, .. } {
+                match tape_refs.lookup(tape_hash) {
+                    .Some(existing) => if native_tape {
+                        match first_tape_ref {
+                            .Some(first) => if first != existing { fail link_stop(LinkStop.BadTestArg) }
+                            .None => ()
+                        }
+                    },
+                    .None => {
+                        let r = b.refs.len().to_u32()
+                        b.refs.push(blood.UnitRef.Here)
+                        tape_refs.insert(tape_hash, r)
+                        if first_tape_ref is .None { first_tape_ref = .Some(r) }
+                    }
+                }
             }
         }
     }
@@ -491,6 +526,15 @@ pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) ->
     let trap = (n + 2).to_u32()
     b.slots.push(compiler.BirSlot { id: 0, name: "idx", ty: 0, kind: compiler.BirSlotKind.ParamValue })
     for j in 0..words.to_u64() { b.slots.push(compiler.BirSlot { id: (1 + j).to_u32(), name: "w$j", ty: 0, kind: compiler.BirSlotKind.ParamValue }) }
+    let tape_ty: u32 = 0u32
+    let tape_slot: u32 = 0u32
+    if native_tape {
+        let .Some(tref) = first_tape_ref else { fail link_stop(LinkStop.BadTestArg) }
+        tape_ty = db_ty_intern(mut b, compiler.BirTypeNode.Struct { def: tref })
+        tape_slot = b.slots.len().to_u32()
+        b.slots.push(compiler.BirSlot { id: tape_slot, name: "tape", ty: tape_ty, kind: compiler.BirSlotKind.ParamInout })
+    }
+    let param_count: u32 = if native_tape { tape_slot + 1u32 } else { 1u32 + words }
     let switch = [compiler.BirSwitchCase { case: i, block: (i + 1).to_u32() } for i in 0..n]
     let case_slots: Vec<Vec<u32>> = []
     let blocks: Vec<compiler.BirBlock> = [compiler.BirBlock { id: 0, label: "entry", insts: [dispatch_load_inst(idx_reg, 0)], term: compiler.BirTerminator.Switch { discr: idx_reg, discr_ty: compiler.BirScalar.U64, cases: switch, default_bb: trap }, loop_origin: Option.None }]
@@ -548,21 +592,26 @@ pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) ->
                     w = w + count; args.push(compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: s, projections: [] }, convention: compiler.ParamConvention.Read })
                 }
                 DispatchArg.Tape { mutable, tape_hash } => {
-                    // Harness-supplied `std.Tape` parameter: allocate a local slot typed with the
-                    // real `BirTypeNode.Struct` for `std.Tape`, seed it with an empty struct record
-                    // placeholder (which the BIR VM replaces on entering the test frame via
-                    // `tape_bind_frame`), and drop the slot immediately after the call so every exit
-                    // path sees the owning slot cleanly uninitialized.
-                    let tape_ref = tape_refs.lookup(tape_hash) ?? fail link_stop(LinkStop.BadTestArg)
-                    let sty = db_ty_intern(mut b, compiler.BirTypeNode.Struct { def: tape_ref })
-                    let tr = db_reg(mut b, sty, compiler.BirRegOwn.Owned)
-                    insts.push(dispatch_inst(move compiler.BirOp.MakeStruct { dst: tr, struct_hash: tape_ref, fields: [] }))
-                    let s = b.slots.len().to_u32()
-                    b.slots.push(compiler.BirSlot { id: s, name: "case$i a$arg_no", ty: sty, kind: compiler.BirSlotKind.Local })
-                    drop_slots.push(s)
-                    insts.push(dispatch_inst(move compiler.BirOp.StorePlace { place: compiler.BirPlace { root: s, projections: [] }, src: tr }))
-                    let conv = if mutable { compiler.ParamConvention.Inout } else { compiler.ParamConvention.Read }
-                    args.push(compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: s, projections: [] }, convention: conv })
+                    if native_tape {
+                        let conv = if mutable { compiler.ParamConvention.Inout } else { compiler.ParamConvention.Read }
+                        args.push(compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: tape_slot, projections: [] }, convention: conv })
+                    } else {
+                        // Harness-supplied `std.Tape` parameter: allocate a local slot typed with the
+                        // real `BirTypeNode.Struct` for `std.Tape`, seed it with an empty struct record
+                        // placeholder (which the BIR VM replaces on entering the test frame via
+                        // `tape_bind_frame`), and drop the slot immediately after the call so every exit
+                        // path sees the owning slot cleanly uninitialized.
+                        let tape_ref = tape_refs.lookup(tape_hash) ?? fail link_stop(LinkStop.BadTestArg)
+                        let sty = db_ty_intern(mut b, compiler.BirTypeNode.Struct { def: tape_ref })
+                        let tr = db_reg(mut b, sty, compiler.BirRegOwn.Owned)
+                        insts.push(dispatch_inst(move compiler.BirOp.MakeStruct { dst: tr, struct_hash: tape_ref, fields: [] }))
+                        let s = b.slots.len().to_u32()
+                        b.slots.push(compiler.BirSlot { id: s, name: "case$i a$arg_no", ty: sty, kind: compiler.BirSlotKind.Local })
+                        drop_slots.push(s)
+                        insts.push(dispatch_inst(move compiler.BirOp.StorePlace { place: compiler.BirPlace { root: s, projections: [] }, src: tr }))
+                        let conv = if mutable { compiler.ParamConvention.Inout } else { compiler.ParamConvention.Read }
+                        args.push(compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: s, projections: [] }, convention: conv })
+                    }
                 }
             }
             arg_no = arg_no + 1
@@ -612,13 +661,16 @@ pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) ->
     blocks.push(compiler.BirBlock { id: trap, label: "no_test", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.BoundsCheck, origin: Option.None }, loop_origin: Option.None })
     let flags = compiler.RcFlags { needs_zero: false, borrowed: false }
     let live = Vec.filled(b.regs.len(), false)
-    let entries = dispatch_entries(case_slots, [c.result is Option.Some for c in cases], 1 + words, b.slots.len().to_u32())
+    let entries = dispatch_entries(case_slots, [c.result is Option.Some for c in cases], param_count, b.slots.len().to_u32())
     let owned: Vec<compiler.BlockOwnership> = []
     for k in 0..blocks.len() { owned.push(dispatch_counts(blocks[k], b.modes, mut live, entries[k].clone())) }
     let effects = [dispatch_effects(bl) for bl in blocks]
     let counted = compiler.FnOwnership { regs: Vec.filled(b.regs.len(), flags), slots: Vec.filled(b.slots.len(), flags), blocks: owned }
     let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "idx", slot: 0, ty: 0, convention: compiler.ParamConvention.Read }]
     for j in 0..words.to_u64() { params.push(compiler.BirParam { name: "w$j", slot: (1 + j).to_u32(), ty: 0, convention: compiler.ParamConvention.Read }) }
+    if native_tape {
+        params.push(compiler.BirParam { name: "tape", slot: tape_slot, ty: tape_ty, convention: compiler.ParamConvention.Inout })
+    }
     let f = compiler.BirFunction {
         counted: .Some(counted),
         def: 0,
@@ -640,7 +692,8 @@ pub fn dispatch_solved_unit(tests: Vec<blood.Hash>, cases: Vec<DispatchCase>) ->
     let strings: Vec<str> = Vec.new()
     let frames = compiler.BirFrames { slots: Vec.filled(f.slots.len(), compiler.BirSlotOwn.Ordinary), regs: b.modes, loans: 0, flags: [], pairs: 0, tokens: 0, blocks: effects }
     let body = try { write_exact(f, frames, mut strings)? } catch { std.Malformed {} => fail link_stop(LinkStop.BadFrame) }
-    blood.Unit { hash: dispatch_hash(tests), strings, types: b.types, refs: b.refs, body, type_args: [] }
+    let unit_hash = if native_tape { dispatch_hash_taped(tests) } else { dispatch_hash(tests) }
+    blood.Unit { hash: unit_hash, strings, types: b.types, refs: b.refs, body, type_args: [] }
 }
 
 /// The dispatch body passes the ownership verifier every planned body passes, so a slot state
@@ -667,7 +720,14 @@ pub fn dispatch_verified(types: Vec<compiler.BirTypeNode>, f: compiler.BirFuncti
         }
     } }
     let refs = Vec.filled(max_ref, compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 0, b: 0, c: 0, d: 0 } })
-    let m = compiler.BirModule { types: types.clone(), refs, ..compiler.empty_module() }
+    let structs: Vec<compiler.BirStructDef> = []
+    let seen = Set.new<u32>()
+    for t in types {
+        if t is compiler.BirTypeNode.Struct { def } && seen.insert(def) {
+            structs.push(compiler.BirStructDef { def, fields: [], field_ranges: [] })
+        }
+    }
+    let m = compiler.BirModule { types: types.clone(), refs, structs, ..compiler.empty_module() }
     try {
         let vm = blood.prove.VerifiedModule.new_prepack(m)?
         vm.check_unit(f)?
