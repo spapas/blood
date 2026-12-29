@@ -21,7 +21,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   fallible or test entry ABI rides in a reserved `__blood_entry_abi` const so warm snapshots
   invalidate with the consts; the PE entry stub calls `main` with `rcx = result` when sret,
   checks tag `0` for Ok, loads the `u8` Ok payload when present, and exits `0` on Ok, the Ok
-  code, or `1` on failure.
+  code, or `1` on failure. Unsupported fallible result ABIs (niche, single/three-word coerced,
+  invalid tag width, invalid sret size/alignment, or scalar with `u8` payload) and unsupported
+  test batch report shapes fail with a specific `entry` error before provider probing; Windows
+  standalone declines report their underlying reason.
   A fallible `main` failure prints `blood failure: <error type>\n` to stderr via UCRT `_write`
   using the reserved `__blood_entry_errors` name table (`error_count` in the entry ABI), then
   exits `1`. For a test batch the stub parses strict decimal u64 `argv[1..]` into the Win64
@@ -183,6 +186,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `d0f480913` Report fallible main errors in Win64 PE
 - `6ad096e25` Support Win64 test batch multi-dispatch
 - `f4dbe0bda` Charge Win64 heap counters and free old blocks
+- `42a722ca9` Reject unsupported Win64 entry ABIs cleanly
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -228,7 +232,9 @@ behavior, and exits `0/1/2/125`; `test_entry_tests` covers taped dispatch and tr
 After rebuilding compiler `#099a4d46` and the sealed `std-store`, a standalone `heapcounter` probe
 checks `with_capacity`/`reserve`/`push` allocation and byte deltas across repeated growth,
 `budgettrap` (`@budget(max_heap_allocs: 1)` with two allocations) exits `101`, and `budgetok` (one
-allocation) exits `0`.
+allocation) exits `0`. Compiler `#4205aca2` rejects niche, single-word, and three-word fallible
+main results with `entry` errors while `failprobe` and supported fallible mains still build and
+run; `dev_x64_tests` covers the rejection reasons.
 
 ## Open work
 
@@ -239,7 +245,6 @@ allocation) exits `0`.
    dispose stubs remain no-ops, and arena release/teardown stays stubbed).
 3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
-4. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
 
 ## Checks
 
