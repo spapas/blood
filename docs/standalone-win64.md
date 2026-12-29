@@ -123,8 +123,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
     `str_with_capacity`, `str_clear`, `str_zeroize`, `str_copy_bytes`, and the `str_spare_*`
     and `str_slot_addr`/`str_place_parts` spare-buffer helpers; allocation uses
-    `_aligned_malloc` with the 8-byte guard word, copies use `memcpy`, and old blocks are
-    intentionally leaked until drop/free glue exists
+    `_aligned_malloc` with the 8-byte guard word and copies use `memcpy`
+  - every Win64 inline allocation (strings, buffers, `BufFilled`, aligned cells) checks the
+    `STATE_HEAP_ALLOCS` deadline before allocating and charges `STATE_HEAP_ALLOCS` /
+    `STATE_HEAP_BYTES` on success; replaced owned string and buffer blocks are freed with
+    `_aligned_free`
   - `std.rt.read_map_*` and `std.rt.ReadMap.close` lower directly using the Windows mapping
     helpers
   - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str`, `std.text.with_capacity`
@@ -179,6 +182,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `1e552034` Restore Win64 standalone hot and net probes
 - `d0f480913` Report fallible main errors in Win64 PE
 - `6ad096e25` Support Win64 test batch multi-dispatch
+- `f4dbe0bda` Charge Win64 heap counters and free old blocks
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -221,14 +225,18 @@ all-rejected campaigns. Manual `-p` checks cover live modes, zero probe, strict 
 drift, 64-byte slot records with nonce/trial/seed/counters and matching checksums, sentinel
 behavior, and exits `0/1/2/125`; `test_entry_tests` covers taped dispatch and trailing
 `std.Tape` report-parameter validation, and `obj_coff64_tests` covers the taped entry ABI/stub.
+After rebuilding compiler `#099a4d46` and the sealed `std-store`, a standalone `heapcounter` probe
+checks `with_capacity`/`reserve`/`push` allocation and byte deltas across repeated growth,
+`budgettrap` (`@budget(max_heap_allocs: 1)` with two allocations) exits `101`, and `budgetok` (one
+allocation) exits `0`.
 
 ## Open work
 
-1. Native lowering or stubs for the remaining `std.rt` helpers: free/allocator counters, remaining
-   string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32 file I/O
-   paths still stubbed for unsupported operations.
-2. Proper deallocation/retain/copy semantics and arena teardown (current stubs and inline
-   reserve leak old blocks and do not update heap counters).
+1. Native lowering or stubs for the remaining `std.rt` helpers: raw host/arena allocator paths,
+   remaining string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32
+   file I/O paths still stubbed for unsupported operations.
+2. Proper deallocation/retain/copy semantics and arena teardown (static type glue drop/retain/
+   dispose stubs remain no-ops, and arena release/teardown stays stubbed).
 3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
 4. Reject unsupported entry/result ABIs cleanly instead of falling back to LLVM.
