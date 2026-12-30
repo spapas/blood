@@ -84,8 +84,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     calling `main`
 - Standalone stubs:
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
-    `dispose_cell_t`) and `__blood_blame` are no-ops, except raw Win64 `t_Str_` drop/retain which
-    lowers inline
+    `dispose_cell_t`) and `__blood_blame` are no-ops, except raw Win64 `t_Str_` and `t_Buf_`
+    drop/retain which lower inline
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -143,6 +143,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     a positive-cap heap block with `_aligned_free` (static, SSO, and borrowed caps skip); retain
     deep-copies owned or borrowed non-empty strings into a class-sized guarded `_aligned_malloc`
     block with heap gating/charging, and zeroes empty ones; composite type glue still uses stubs
+  - Win64 raw `t_Buf_` drop/retain glue lowers inline for any element layout: drop walks owned
+    elements through element glue, then frees a nonzero-capacity block; retain leaves static cap 0
+    shared, zeroes empty owned headers, otherwise allocates a class-rounded guarded block with
+    heap gating/charging, copies it, and retains elements; ZST buffers use a class-0 guard block
 
 ## Completed commits
 
@@ -197,6 +201,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `353016266` Close standalone Win64 sockets with closesocket
 - `1982b34db` Support std.text.into_bytes in standalone Win64
 - `ede75fa92` Lower Win64 string drop and retain glue
+- `0b0130135` Lower Win64 buffer drop and retain glue
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -258,15 +263,22 @@ one-allocation budget and `budretain2` exits `101` on a second clone allocation.
 `urlprobe`, `bigprobe`, `broadprobe`, `compprobe`, `mathprobe`, `minwin`, `closureprobe`,
 `hotprobe`, `arenaprobe`, `slabprobe`, `netprobe`, `processprobe`, `mmapprobe`, `mutexprobe`,
 and `perfprobe` still build and exit `0`. Strict `obj_coff64_tests` is now 38/38.
+Compiler `#eb8547e2` inlines raw Win64 `t_Buf_` drop/retain glue: a `bufglue2` probe clones
+`buf<u8>` (one heap allocation) and `buf<str>` (block plus two element copies), checks copied
+contents, and stress-drops retained and source buffers across 300 iterations; rebuilding the
+same probes (`hello`, `strslice`, `miscprobe`, `fsops`, `encprobe`, `crypto2probe`, `crcprobe`,
+`fmtprobe`, `urlprobe`, `bigprobe`, `broadprobe`, `compprobe`, `mathprobe`, `minwin`,
+`closureprobe`, `hotprobe`, `arenaprobe`, `slabprobe`, `netprobe`, `processprobe`,
+`mmapprobe`, `mutexprobe`, `perfprobe`) still exits `0`. Strict `obj_coff64_tests` is 39/39.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: raw host/arena allocator paths,
    remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
    file I/O paths still stubbed for unsupported operations.
-2. Proper deallocation/retain/copy semantics and arena teardown (raw Win64 `str` drop/retain is
-   inline, while remaining type glue drop/retain/dispose stubs stay no-ops and arena
-   release/teardown stays stubbed).
+2. Proper deallocation/retain/copy semantics and arena teardown (raw Win64 `str` and `buf`
+   drop/retain is inline; remaining composite type glue drop/retain/dispose stubs stay no-ops and
+   arena release/teardown stays stubbed).
 3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
 
