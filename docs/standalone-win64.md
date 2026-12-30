@@ -135,8 +135,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - `std.rt.read_map_*` and `std.rt.ReadMap.close` lower directly using the Windows mapping
     helpers
   - `std.text.trim` / `contains`, `std.bytes.to_str` / `into_str`, `std.text.with_capacity`
-    / `reserve` / `clear` / `zeroize` / `push_utf8` work standalone when their budgeted
-    runtime state is available
+    / `reserve` / `clear` / `zeroize` / `push_utf8` / `into_bytes` work standalone when their
+    budgeted runtime state is available; `std.rt.str_into_buf` and its
+    `priv.std_rt.str_buf_from_parts` intrinsic lower in the direct cut
 
 ## Completed commits
 
@@ -189,6 +190,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `f4dbe0bda` Charge Win64 heap counters and free old blocks
 - `42a722ca9` Reject unsupported Win64 entry ABIs cleanly
 - `353016266` Close standalone Win64 sockets with closesocket
+- `1982b34db` Support std.text.into_bytes in standalone Win64
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -238,13 +240,15 @@ allocation) exits `0`. Compiler `#4205aca2` rejects niche, single-word, and thre
 main results with `entry` errors while `failprobe` and supported fallible mains still build and
 run; `dev_x64_tests` covers the rejection reasons. Compiler `#ba349c26` lowers
 `std.rt.win_closesocket` to the Winsock `closesocket` import; a `closebind` probe rebinds the
-same ephemeral TCP port immediately after close, and `netprobe` and `hello` still pass. Strict
+same ephemeral TCP port immediately after close, and `netprobe` and `hello` still pass. Compiler
+`#119003c8` lowers `std.rt.str_into_buf` and `priv.std_rt.str_buf_from_parts`; a `bytesprobe`
+checks `std.text.into_bytes` for owned, static, empty, long, and short strings. Strict
 `obj_coff64_tests` (37/37), `native_dev_tests` (24/24), and `native_fast_tests` (17/17) pass.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: raw host/arena allocator paths,
-   remaining string helpers beyond reserve/with_capacity/clear/zeroize/copy_bytes, and real Win32
+   remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
    file I/O paths still stubbed for unsupported operations.
 2. Proper deallocation/retain/copy semantics and arena teardown (static type glue drop/retain/
    dispose stubs remain no-ops, and arena release/teardown stays stubbed).
