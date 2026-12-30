@@ -49,7 +49,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   FP allocation is limited to volatile `xmm2..xmm5`.
 - On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
   `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
-  the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`,
+  the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`
+  (both intercepted by native lowering),
   plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
   arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
   shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
@@ -85,8 +86,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
-    `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, `std.rt.lockdep_*`, and
-    `std.rt.win_closesocket` return zero tokens
+    `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
+    zero tokens
   - `std.rt.exit_blocking`, `std.rt.pool_block_hint`, `std.rt.poll_cancel_wake`,
     `std.rt.park_point`, `std.rt.cancel_wait_unregister`, `std.rt.net_wake_discard_mode`,
     `std.rt.net_wake_tls_install`, `std.rt.wake_cell_dec`, `std.rt.wake_check_live`,
@@ -104,8 +105,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   `std.rt.root_at` from `blood_dev_rt_root_address`.
   `std.rt.cpu_count` calls `GetActiveProcessorCount(0xffff)` and falls back to `1`.
   `std.rt.win_fls_io_event` and `win_fls_waitable_timer` cache handles in state slots 18/19 via
-  `CreateEventW` / `CreateWaitableTimerExW`, and `win_fls_discard_timer` closes and clears the
-  timer handle.
+  `CreateEventW` / `CreateWaitableTimerExW`, `win_fls_discard_timer` closes and clears the timer
+  handle, and `win_closesocket` calls the Winsock `closesocket` C import.
 - Native Win64 lowering accepts `try_crypto_sha512_blocks`, `try_crypto_sha1_blocks`,
   `try_crypto_aes_ctr_xor`, and `try_crypto_ghash_blocks` after checking their bounds, returning
   false so `std.crypto` takes its pure-Blood fallback paths; `crc32_ieee_update` lowers to a
@@ -187,6 +188,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `6ad096e25` Support Win64 test batch multi-dispatch
 - `f4dbe0bda` Charge Win64 heap counters and free old blocks
 - `42a722ca9` Reject unsupported Win64 entry ABIs cleanly
+- `353016266` Close standalone Win64 sockets with closesocket
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -234,7 +236,10 @@ checks `with_capacity`/`reserve`/`push` allocation and byte deltas across repeat
 `budgettrap` (`@budget(max_heap_allocs: 1)` with two allocations) exits `101`, and `budgetok` (one
 allocation) exits `0`. Compiler `#4205aca2` rejects niche, single-word, and three-word fallible
 main results with `entry` errors while `failprobe` and supported fallible mains still build and
-run; `dev_x64_tests` covers the rejection reasons.
+run; `dev_x64_tests` covers the rejection reasons. Compiler `#ba349c26` lowers
+`std.rt.win_closesocket` to the Winsock `closesocket` import; a `closebind` probe rebinds the
+same ephemeral TCP port immediately after close, and `netprobe` and `hello` still pass. Strict
+`obj_coff64_tests` (37/37), `native_dev_tests` (24/24), and `native_fast_tests` (17/17) pass.
 
 ## Open work
 
