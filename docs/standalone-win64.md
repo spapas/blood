@@ -86,9 +86,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Standalone stubs:
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops, except Win64 `drop`/`retain` for `str`,
-    `buf`, fixed arrays, tuples, structs, non-cell tagged enums, and payload-wide niche enums,
-    `rehome` for inline-string holders, and `buf_cow` for `buf<T>` (composite recursion is
-    capped at depth 8; union structs, cell enums, slice/dispose glue stay stubbed)
+    `buf`, fixed arrays, tuples, structs, tagged enums, payload-wide niche enums, and recursive
+    cell enums, `rehome` for inline-string holders, and `buf_cow` for `buf<T>` (composite
+    recursion is capped at depth 8; union structs, slice/dispose glue stay stubbed)
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -158,10 +158,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     run element glue over a constant stride, tuples and structs run owned field glue at their
     layout offsets from a saved base pointer; composite recursion is depth-capped at 8, and
     unions fall back to the glue stub
-  - Win64 enum drop/retain glue lowers inline for tagged non-cell enums by reading the tag and
-    running owned variant-field glue, and for payload-wide niche enums by testing the niche word
-    and running payload or single-field unit-variant glue; cell enums and unsupported niche forms
-    fall back to the stub
+  - Win64 enum drop/retain glue lowers inline for tagged enums by reading the tag and running
+    owned variant-field glue, for payload-wide niche enums by testing the niche word and running
+    payload or single-field unit-variant glue, and for recursive cell variants by heap-allocating
+    or freeing a headerless cell and recursively handling its owned fields; cell allocation uses
+    `_aligned_malloc` with heap gating/charging; unsupported niche forms fall back to the stub
   - Win64 rehome glue lowers inline for `str`, fixed arrays, tuples, structs, tagged non-cell
     enums, and payload-wide niche enums, rewriting copied inline-string headers to borrow their
     source bytes; buffers, cells, and closures are left unchanged
@@ -225,6 +226,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `e69de9509` Lower Win64 buffer copy-on-write glue
 - `917dcf972` Lower Win64 rehome glue
 - `70455ebf6` Let Win64 closure adapters pass caller site
+- `fcc42f779` Lower Win64 recursive cell enum glue
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -309,6 +311,9 @@ still builds and exits `0`, and strict `obj_coff64_tests` is 43/43.
 Compiler `#0dfc5eda` routes Win64 `requires`-checking closures through the native adapter; a
 `reqclos` probe calls a `requires` function from captureless and captured closures and exits `0`,
 and `closureprobe` still exits `0`.
+Compiler `#3ab5bff8` allocates Win64 cells inline and lowers recursive cell enum drop/retain; a
+`cellprobe` clones and drops recursive `List` enum chains of depth 6 and 20 over repeated loops,
+and builds and exits `0`; the same probe set still exits `0`.
 
 ## Open work
 
@@ -319,8 +324,8 @@ and `closureprobe` still exits `0`.
    tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain, rehome for
    inline-string holders, and `buf_cow` are inline; cell-enum/union/slice/dispose stubs and arena
    release/teardown stay stubbed).
-3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, task packets,
-   and recursive cell-enum glue.
+3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, and task
+   packets.
 
 ## Checks
 
