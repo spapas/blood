@@ -64,10 +64,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   their provider symbols.
   `std.rt` otherwise stays optimized for the `qfnthunk_*` glue that still needs LLVM.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
-  captured closures without `requires` or task-packet shape, including failing-forwarding closures
-  (whose trailing publish bool and `CallbackResult` return use the ordinary parameter and return
-  ABI), emit local native `qfnthunk_*` adapters. Requires checks and task packets keep using
-  LLVM glue.
+  captured closures without a task-packet shape, including failing-forwarding closures (whose
+  trailing publish bool and `CallbackResult` return use the ordinary parameter and return ABI)
+  and `requires`-checking closures, emit local native `qfnthunk_*` adapters. A `requires`-checking
+  body receives the host caller name and sentinel `-1` site lanes from the adapter. Task packets
+  keep using LLVM glue.
 - The PE image has four sections: `.text`, `.rdata`, `.data`, `.idata`. Writable runtime state
   lives in `.data`:
   - compiler step counter at offset 32
@@ -86,8 +87,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops, except Win64 `drop`/`retain` for `str`,
     `buf`, fixed arrays, tuples, structs, non-cell tagged enums, and payload-wide niche enums,
-    plus `buf_cow` for `buf<T>` (composite recursion is capped at depth 8; union structs, cell
-    enums, `rehome`, and dispose glue stay stubbed)
+    `rehome` for inline-string holders, and `buf_cow` for `buf<T>` (composite recursion is
+    capped at depth 8; union structs, cell enums, slice/dispose glue stay stubbed)
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -161,6 +162,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     running owned variant-field glue, and for payload-wide niche enums by testing the niche word
     and running payload or single-field unit-variant glue; cell enums and unsupported niche forms
     fall back to the stub
+  - Win64 rehome glue lowers inline for `str`, fixed arrays, tuples, structs, tagged non-cell
+    enums, and payload-wide niche enums, rewriting copied inline-string headers to borrow their
+    source bytes; buffers, cells, and closures are left unchanged
 
 ## Completed commits
 
@@ -219,6 +223,8 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `32fa4b0c8` Lower Win64 array, tuple, and struct glue
 - `cbe5289e3` Lower Win64 enum drop and retain glue
 - `e69de9509` Lower Win64 buffer copy-on-write glue
+- `917dcf972` Lower Win64 rehome glue
+- `70455ebf6` Let Win64 closure adapters pass caller site
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -298,6 +304,11 @@ drops `Option.None`, and stress-drops both across 200 iterations; the same probe
 and exits `0`. Strict `obj_coff64_tests` is 41/41.
 Compiler `#4848efba` inlines Win64 `buf_cow` glue for `buf<T>`; the same probe set still builds
 and exits `0`, and strict `obj_coff64_tests` is 42/42.
+Compiler `#f2487ff3` inlines Win64 rehome glue for strings and composites; the same probe set
+still builds and exits `0`, and strict `obj_coff64_tests` is 43/43.
+Compiler `#0dfc5eda` routes Win64 `requires`-checking closures through the native adapter; a
+`reqclos` probe calls a `requires` function from captureless and captured closures and exits `0`,
+and `closureprobe` still exits `0`.
 
 ## Open work
 
@@ -305,10 +316,11 @@ and exits `0`, and strict `obj_coff64_tests` is 42/42.
    remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
    file I/O paths still stubbed for unsupported operations.
 2. Proper deallocation/retain/copy semantics and arena teardown (Win64 `str`, `buf`, array,
-   tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain plus `buf_cow`
-   are inline; cell-enum/union/rehome/dispose stubs and arena release/teardown stay stubbed).
-3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
-   `requires`, and task packets.
+   tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain, rehome for
+   inline-string holders, and `buf_cow` are inline; cell-enum/union/slice/dispose stubs and arena
+   release/teardown stay stubbed).
+3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, task packets,
+   and recursive cell-enum glue.
 
 ## Checks
 
