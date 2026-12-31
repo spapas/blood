@@ -87,8 +87,120 @@ fn NativeCode.win64_struct_glue(mut c: NativeCode, b: NativeBody, ty: u32, def: 
         .None => return false,
     }
     let sd = b.m.structs[row.to_u64()]
-    if sd.repr is BirRepr.Union { return false }
+    // Union members must be plain, so retain/drop never visits their bytes.
+    if sd.repr is BirRepr.Union { return true }
     c.win64_fields_glue(b, ty, [q.ty for q in sd.fields], verb)
+}
+
+priv fn win64_runtime_symbol(syms: Vec<AsmSymbol>, prefix: str) -> Option<str> {
+    for s in syms {
+        if s.symbol.starts_with(prefix) { return .Some(s.symbol.clone()) }
+    }
+    .None
+}
+
+/// Win64 `RuntimeCell` glue: atomic refcount retain/drop, payload/buffer teardown on the last
+/// reference, and slab-chain release for `SlabArena`.
+fn NativeCode.win64_runtime_cell_glue(mut c: NativeCode, b: NativeBody, kind: RuntimeCellKind, elem: u32, verb: str) -> bool {
+    if verb == "retain" {
+        if kind is RuntimeCellKind.SlabArena {
+            c.imm(.A0, 101)
+            c.call_c_staged(b, "ExitProcess")
+            return true
+        }
+        let done = c.label()
+        c.ld(.Ptr, .A0, 0)
+        c.zero_flags(.Ptr)
+        c.branch(.Eq, done)
+        c.imm(.A2, 1)
+        c.rmw(.Add, 8)
+        c.bind(done)
+        return true
+    }
+    if verb != "drop" { return false }
+    if kind is RuntimeCellKind.SlabArena {
+        let sym = win64_runtime_symbol(b.syms, "blood$$std.rt.slab_free$$") ?? return false
+        let done = c.label()
+        c.ld(.A0, .A0, 0)
+        c.zero_flags(.A0)
+        c.branch(.Eq, done)
+        c.call_sym(move sym)
+        c.bind(done)
+        return true
+    }
+    let layout = match type_layout(b.m, mut c.memo, elem) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let owned = owns_buf(b.m, elem, mut c.memo)
+    c.reserve(48u64)
+    c.st(.Sp, 0, .A0)
+    c.ld(.Acc, .A0, 0)
+    c.zero_flags(.Acc)
+    let done = c.label()
+    c.branch(.Eq, done)
+    c.st(.Sp, 8, .Acc)
+    c.mov(.Ptr, .Acc)
+    c.imm(.A2, 1)
+    c.rmw(.Sub, 8)
+    c.imm(.Tmp, 1)
+    c.cmp(.Acc, .Tmp)
+    c.branch(.Ne, done)
+    if kind is RuntimeCellKind.Shared {
+        let box_off = std.rt.shared_off_for(layout.align)
+        if owned && layout.size != 0 {
+            c.ld(.A0, .Sp, 8)
+            if box_off != 0 { c.imm(.Tmp, box_off); c.add(.A0, .Tmp) }
+            c.glue(b, elem, "drop")
+        }
+        c.ld(.A0, .Sp, 8)
+        if !std.rt.cell_is_direct(box_off) {
+            c.ld(.A0, .A0, 0u64.wrapping_sub(std.rt.CELL_BASE_WORD).to_i32())
+        }
+        c.call_c_staged(b, "_aligned_free")
+    } else {
+        let in_off = std.rt.SHARED_BOX_COUNT.to_i32()
+        let out_off = in_off + 24i32
+        for off in [in_off, out_off] {
+            let skip = c.label()
+            c.ld(.A0, .Sp, 8)
+            c.ld(.A1, .A0, off)
+            c.st(.Sp, 16, .A1)
+            c.ld(.A2, .A0, off + 8i32)
+            c.st(.Sp, 24, .A2)
+            c.ld(.Acc, .A0, off + 16i32)
+            c.zero_flags(.Acc)
+            c.branch(.Eq, skip)
+            if owned && layout.size != 0 {
+                let loop_lbl = c.label()
+                let loop_done = c.label()
+                c.zero_flags(.A2)
+                c.branch(.Eq, loop_done)
+                c.st(.Sp, 40, .A2)
+                c.bind(loop_lbl)
+                c.ld(.A0, .Sp, 16)
+                c.glue(b, elem, "drop")
+                c.ld(.A0, .Sp, 16)
+                c.imm(.Tmp, layout.size)
+                c.add(.A0, .Tmp)
+                c.st(.Sp, 16, .A0)
+                c.ld(.Tmp, .Sp, 40)
+                c.addr(.Tmp, .Tmp, -1)
+                c.st(.Sp, 40, .Tmp)
+                c.zero_flags(.Tmp)
+                c.branch(.Ne, loop_lbl)
+                c.bind(loop_done)
+            }
+            c.ld(.A0, .Sp, 16)
+            c.call_c_staged(b, "_aligned_free")
+            c.bind(skip)
+        }
+        c.ld(.A0, .Sp, 8)
+        c.call_c_staged(b, "_aligned_free")
+    }
+    c.bind(done)
+    c.release(48u64)
+    true
 }
 fn NativeCode.win64_cell_ready(mut c: NativeCode, b: NativeBody, def: u32, vi: u32) -> bool {
     let plan = match variant_plan(b.m, mut c.memo, def, vi) {
@@ -379,7 +491,7 @@ fn NativeCode.win64_rehome_struct(mut c: NativeCode, b: NativeBody, ty: u32, def
         .None => return false,
     }
     let sd = b.m.structs[row.to_u64()]
-    if sd.repr is BirRepr.Union { return false }
+    if sd.repr is BirRepr.Union { return true }
     c.win64_rehome_fields(b, ty, [q.ty for q in sd.fields])
 }
 fn NativeCode.win64_rehome_enum(mut c: NativeCode, b: NativeBody, ty: u32, def: u32) -> bool {
@@ -621,6 +733,12 @@ fn NativeCode.glue_tag(mut c: NativeCode, b: NativeBody, ty: u32, tag: view str,
             .Enum { def } => {
                 c.glue_depth = c.glue_depth + 1u64
                 let done = c.win64_enum_glue(b, ty, def, verb)
+                c.glue_depth = c.glue_depth - 1u64
+                if done { return }
+            }
+            .RuntimeCell { kind, elem } => {
+                c.glue_depth = c.glue_depth + 1u64
+                let done = c.win64_runtime_cell_glue(b, kind, elem, verb)
                 c.glue_depth = c.glue_depth - 1u64
                 if done { return }
             }
