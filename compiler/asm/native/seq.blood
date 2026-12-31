@@ -3296,6 +3296,307 @@ priv fn NativeCode.win64_str_push_call(mut c: NativeCode, b: NativeBody, dst: u3
     c.release(80u64)
 }
 
+priv const WIN64_WAIT_MAX_MS: u64 = 0x7fff_ffffu64
+priv const WIN64_WAIT_OPTION_VALUE: i32 = 8
+
+@derive(Copy)
+priv enum WinWakeMode { One, All }
+
+priv fn NativeCode.win64_park_u32(mut c: NativeCode, b: NativeBody, args: Vec<BirCallArg>, timed: bool) fails { NativeGap } {
+    let done = c.label()
+    let save = b.frame.saved
+    if timed && args.len() != 3u64 && args.len() != 4u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    if !timed && args.len() != 2u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.st(.Fp, save, .A0)
+    c.win64_runtime_arg(b, .A0, args[1])?
+    c.write(.Fp, save + 8, .A0, 4)
+    if timed {
+        c.win64_runtime_arg(b, .A0, args[2])?
+        c.zero_flags(.A0)
+        c.branch(.Eq, done)
+        c.imm(.Tmp, 999_999u64)
+        c.add(.A0, .Tmp)
+        c.div_const(.A0, .A0, 1_000_000u64)
+        c.imm(.Tmp, WIN64_WAIT_MAX_MS)
+        c.cmp(.A0, .Tmp)
+        let clamp = c.label()
+        c.branch(.Ls, clamp)
+        c.imm(.A0, WIN64_WAIT_MAX_MS)
+        c.bind(clamp)
+        c.st(.Fp, save + 16, .A0)
+    } else {
+        c.imm(.A0, WIN64_WAIT_INFINITE)
+        c.st(.Fp, save + 16, .A0)
+    }
+    c.ld(.A0, .Fp, save)
+    c.addr(.A1, .Fp, save + 8)
+    c.imm(.A2, 4u64)
+    c.ld(.A3, .Fp, save + 16)
+    c.call_c_staged(b, "WaitOnAddress")
+    c.bind(done)
+}
+
+priv fn NativeCode.win64_park_option(mut c: NativeCode, b: NativeBody, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 3u64 && args.len() != 4u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let none = c.label()
+    let clamp = c.label()
+    let mounted = c.label()
+    let done = c.label()
+    let save = b.frame.saved
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.st(.Fp, save, .A0)
+    c.win64_runtime_arg(b, .A0, args[1])?
+    c.write(.Fp, save + 8, .A0, 4)
+    c.arg_addr(b, args[2])?
+    c.read(.Acc, .Ptr, 0, 1)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, none)
+    c.ld(.Acc, .Ptr, WIN64_WAIT_OPTION_VALUE)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, done)
+    c.imm(.Tmp, 999_999u64)
+    c.add(.Acc, .Tmp)
+    c.div_const(.Acc, .Acc, 1_000_000u64)
+    c.imm(.Tmp, WIN64_WAIT_MAX_MS)
+    c.cmp(.Acc, .Tmp)
+    c.branch(.Ls, clamp)
+    c.imm(.Acc, WIN64_WAIT_MAX_MS)
+    c.bind(clamp)
+    c.st(.Fp, save + 16, .Acc)
+    c.jump(mounted)
+    c.bind(none)
+    c.imm(.Acc, WIN64_WAIT_INFINITE)
+    c.st(.Fp, save + 16, .Acc)
+    c.bind(mounted)
+    c.ld(.A0, .Fp, save)
+    c.addr(.A1, .Fp, save + 8)
+    c.imm(.A2, 4u64)
+    c.ld(.A3, .Fp, save + 16)
+    c.call_c_staged(b, "WaitOnAddress")
+    c.bind(done)
+}
+
+priv fn NativeCode.win64_wake_addr(mut c: NativeCode, b: NativeBody, args: Vec<BirCallArg>, mode: WinWakeMode) fails { NativeGap } {
+    if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    c.win64_runtime_arg(b, .A0, args[0])?
+    if mode is .All { c.call_c_staged(b, "WakeByAddressAll") } else { c.call_c_staged(b, "WakeByAddressSingle") }
+}
+
+/// Local Win64 thread control block and start trampoline used by standalone
+/// `std.sys.Thread`. The payload sits at `cb + PAYLOAD`; the word before it is
+/// its byte length so `rt_job_parts_fn` and packet adapters see the same layout.
+priv const WIN64_THREAD_TRAMP: str = "__blood_win64_thread_tramp"
+priv const WIN64_THREAD_CB_HANDLE: i32 = 0
+priv const WIN64_THREAD_CB_SLOT: i32 = 8
+priv const WIN64_THREAD_CB_ALIGN: i32 = 16
+priv const WIN64_THREAD_CB_CODE: i32 = 24
+priv const WIN64_THREAD_CB_DONE: i32 = 32
+priv const WIN64_THREAD_CB_PAYLEN: i32 = 40
+priv const WIN64_THREAD_CB_PAYLOAD: i32 = 48
+priv const WIN64_THREAD_DEFAULT_STACK: u64 = 0u64
+priv const WIN64_WAIT_INFINITE: u64 = 0xffff_ffffu64
+priv const WIN64_THREAD_EAGAIN: u64 = 11u64
+priv const WIN64_THREAD_ENOMEM: u64 = 12u64
+
+/// `DWORD __stdcall trampoline(LPVOID cb)`: invoke the copied task packet with
+/// its payload as the closure environment, then publish the completion flag.
+priv fn win64_thread_tramp(mut c: NativeCode) fails { NativeGap } {
+    c.reserve(40u64)
+    c.st(.Sp, 32, .A3)
+    c.ld(.Acc, .Sp, 32)
+    c.addr(.A3, .Acc, WIN64_THREAD_CB_PAYLOAD)
+    c.imm(.A2, 0)
+    c.imm(.A4, 0)
+    c.imm(.A5, 0)
+    c.ld(.Ptr, .Acc, WIN64_THREAD_CB_CODE)
+    call_r(mut c.x, .R11)
+    c.ld(.Acc, .Sp, 32)
+    c.imm(.Tmp, 1)
+    c.st(.Acc, WIN64_THREAD_CB_DONE, .Tmp)
+    c.imm(.Acc, 0)
+    c.release(40u64)
+    ret(mut c.x)
+}
+
+priv fn NativeCode.win64_thread_spawn_call(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 4u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let save = b.frame.saved
+    let s_code = save
+    let s_env = save + 8
+    let s_parts = save + 16
+    let s_pay = save + 24
+    let s_cb = save + 32
+    let s_dst = save + 40
+    let s_handle = save + 48
+    let oom = c.label()
+    let env_none = c.label()
+    let env_done = c.label()
+    let skip_copy = c.label()
+    let spawn_fail = c.label()
+    let done = c.label()
+
+    // job is `{ code, env }`; the copied payload length lives at `env - 8`.
+    c.arg_addr(b, args[0])?
+    c.ld(.Acc, .Ptr, 0)
+    c.st(.Fp, s_code, .Acc)
+    c.ld(.Acc, .Ptr, 8)
+    c.st(.Fp, s_env, .Acc)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, env_none)
+    c.ld(.Acc, .Acc, -8)
+    c.jump(env_done)
+    c.bind(env_none)
+    c.imm(.Acc, 0)
+    c.bind(env_done)
+    c.st(.Fp, s_pay, .Acc)
+    c.win64_runtime_arg(b, .A0, args[1])?
+    c.st(.Fp, s_parts, .A0)
+    c.reg_addr(b, .Ptr, dst)
+    c.st(.Fp, s_dst, .Ptr)
+
+    // Allocate one aligned block: header, then copied packet bytes.
+    c.ld(.A0, .Fp, s_pay)
+    c.imm(.Tmp, WIN64_THREAD_CB_PAYLOAD.to_u64())
+    c.add(.A0, .Tmp)
+    c.imm(.A1, 16u64)
+    c.call_c_staged(b, "_aligned_malloc")
+    c.st(.Fp, s_cb, .Acc)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, oom)
+
+    c.ld(.Acc, .Fp, s_cb)
+    c.ld(.Tmp, .Fp, s_parts)
+    c.ld(.A0, .Tmp, 0)
+    c.st(.Acc, WIN64_THREAD_CB_SLOT, .A0)
+    c.ld(.A0, .Tmp, 8)
+    c.st(.Acc, WIN64_THREAD_CB_ALIGN, .A0)
+    c.imm(.A0, 0)
+    c.st(.Acc, WIN64_THREAD_CB_HANDLE, .A0)
+    c.st(.Acc, WIN64_THREAD_CB_DONE, .A0)
+    c.ld(.A0, .Fp, s_code)
+    c.st(.Acc, WIN64_THREAD_CB_CODE, .A0)
+    c.ld(.A0, .Fp, s_pay)
+    c.st(.Acc, WIN64_THREAD_CB_PAYLEN, .A0)
+
+    c.zero_flags(.A0)
+    c.branch(.Eq, skip_copy)
+    c.ld(.A0, .Fp, s_cb)
+    c.imm(.Tmp, WIN64_THREAD_CB_PAYLOAD.to_u64())
+    c.add(.A0, .Tmp)
+    c.ld(.A1, .Fp, s_env)
+    c.ld(.A2, .Fp, s_pay)
+    c.call_c_staged(b, "memcpy")
+    c.bind(skip_copy)
+
+    // CreateThread(NULL, stack, trampoline, cb, 0, NULL).
+    c.imm(.A0, 0)
+    c.imm(.A1, WIN64_THREAD_DEFAULT_STACK)
+    let tramp: str = WIN64_THREAD_TRAMP.clone()
+    c.address(.A2, move tramp)
+    c.ld(.A3, .Fp, s_cb)
+    c.imm(.A4, 0)
+    c.imm(.A5, 0)
+    c.call_c_staged(b, "CreateThread")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, spawn_fail)
+
+    // Success: store the OS handle and a process-unique monotonic thread id.
+    c.st(.Fp, s_handle, .Acc)
+    c.ld(.Tmp, .Fp, s_cb)
+    c.st(.Tmp, WIN64_THREAD_CB_HANDLE, .Acc)
+    c.call_sym("blood_dev_thread_id_address")
+    c.mov(.Ptr, .Acc)
+    c.imm(.A2, 1u64)
+    c.rmw(.Add, 4)
+    c.imm(.Tmp, 1u64)
+    c.add(.Acc, .Tmp)
+    c.st(.Fp, s_handle, .Acc)
+    c.ld(.Ptr, .Fp, s_dst)
+    c.ld(.A0, .Fp, s_cb)
+    c.st(.Ptr, 0, .A0)
+    c.ld(.A0, .Fp, s_handle)
+    c.st(.Ptr, 8, .A0)
+    c.imm(.Tmp, 0)
+    c.st(.Ptr, 16, .Tmp)
+    c.jump(done)
+
+    c.bind(spawn_fail)
+    c.ld(.A0, .Fp, s_cb)
+    c.call_c_staged(b, "_aligned_free")
+    c.ld(.Ptr, .Fp, s_dst)
+    c.imm(.Acc, 0)
+    c.st(.Ptr, 0, .Acc)
+    c.st(.Ptr, 8, .Acc)
+    c.imm(.Tmp, WIN64_THREAD_EAGAIN)
+    c.st(.Ptr, 16, .Tmp)
+    c.jump(done)
+
+    c.bind(oom)
+    c.ld(.Ptr, .Fp, s_dst)
+    c.imm(.Acc, 0)
+    c.st(.Ptr, 0, .Acc)
+    c.st(.Ptr, 8, .Acc)
+    c.imm(.Tmp, WIN64_THREAD_ENOMEM)
+    c.st(.Ptr, 16, .Tmp)
+    c.bind(done)
+    c.win64_thread_tramp = true
+}
+
+priv fn NativeCode.win64_thread_join_call(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let save = b.frame.saved
+    let s_cb = save
+    let s_handle = save + 8
+    let s_slot = save + 16
+    let s_align = save + 24
+    let s_parts = save + 32
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.st(.Fp, s_parts, .A0)
+    c.ld(.Ptr, .A0, 0)
+    c.st(.Fp, s_cb, .Ptr)
+    c.ld(.Acc, .Ptr, WIN64_THREAD_CB_HANDLE)
+    c.st(.Fp, s_handle, .Acc)
+    c.mov(.A0, .Acc)
+    c.imm(.A1, WIN64_WAIT_INFINITE)
+    c.call_c_staged(b, "WaitForSingleObject")
+    c.ld(.A0, .Fp, s_handle)
+    c.call_c_staged(b, "CloseHandle")
+    c.ld(.Ptr, .Fp, s_cb)
+    c.ld(.A0, .Ptr, WIN64_THREAD_CB_SLOT)
+    c.st(.Fp, s_slot, .A0)
+    c.ld(.A0, .Ptr, WIN64_THREAD_CB_ALIGN)
+    c.st(.Fp, s_align, .A0)
+    c.ld(.Tmp, .Fp, s_parts)
+    c.ld(.A0, .Fp, s_slot)
+    c.st(.Tmp, 8, .A0)
+    c.ld(.A0, .Fp, s_align)
+    c.st(.Tmp, 16, .A0)
+    c.mov(.A0, .Ptr)
+    c.call_c_staged(b, "_aligned_free")
+    c.reg_addr(b, .Ptr, dst)
+    c.ld(.A0, .Fp, s_slot)
+    c.st(.Ptr, 0, .A0)
+    c.ld(.A0, .Fp, s_align)
+    c.st(.Ptr, 8, .A0)
+}
+
+priv fn NativeCode.win64_thread_finished_call(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let yes = c.label()
+    let done = c.label()
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.ld(.Acc, .A0, WIN64_THREAD_CB_DONE)
+    c.zero_flags(.Acc)
+    c.branch(.Ne, yes)
+    c.imm(.Acc, 0)
+    c.jump(done)
+    c.bind(yes)
+    c.imm(.Acc, 1)
+    c.bind(done)
+    c.put(b, dst, .Acc)?
+}
+
 /// Handle known `std.rt` string runtime calls directly. Returns false when the
 /// call is not one of the inlined symbols and must use the normal ABI path.
 pub fn NativeCode.win64_rt_call(
@@ -3403,6 +3704,18 @@ pub fn NativeCode.win64_rt_call(
         if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
         c.win64_runtime_arg(b, .A0, args[0])?
         c.call_c_staged(b, "free")
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.box_alloc_cell$$") {
+        c.win64_box_alloc_call(b, dst, args)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.box_alloc_16$$") {
+        c.win64_box_alloc16_call(b, dst, args)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.box_free_16$$") {
+        c.win64_box_free16_call(b, args)?
         return true
     }
     if sym.starts_with("blood$$std.rt.buf_free_sized$$") || sym.starts_with("blood$$std.rt.buf_free_bytes$$") {
@@ -3520,12 +3833,24 @@ pub fn NativeCode.win64_rt_call(
         c.put(b, dst, .Acc)?
         return true
     }
-    if sym.starts_with("blood$$std.rt.park_u32$$") || sym.starts_with("blood$$std.rt.park_u32_raw$$")
-        || sym.starts_with("blood$$std.rt.park_u32_timeout$$") || sym.starts_with("blood$$std.rt.park_u32_timeout_raw$$")
-        || sym.starts_with("blood$$std.rt.wake_all_u32$$") || sym.starts_with("blood$$std.rt.wake_all_u32_raw$$")
-        || sym.starts_with("blood$$std.rt.wake_one_u32$$") || sym.starts_with("blood$$std.rt.wake_one_u32_raw$$")
-    {
-        // Single-threaded standalone build: futex waits return immediately and wakes are no-ops.
+    if sym.starts_with("blood$$std.rt.park_u32$$") || sym.starts_with("blood$$std.rt.park_u32_raw$$") {
+        c.win64_park_u32(b, args, false)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.park_u32_timeout$$") || sym.starts_with("blood$$std.rt.park_u32_timeout_raw$$") {
+        c.win64_park_u32(b, args, true)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.wake_all_u32$$") || sym.starts_with("blood$$std.rt.wake_all_u32_raw$$") {
+        c.win64_wake_addr(b, args, WinWakeMode.All)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.wake_one_u32$$") || sym.starts_with("blood$$std.rt.wake_one_u32_raw$$") {
+        c.win64_wake_addr(b, args, WinWakeMode.One)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.park_point$$") {
+        c.win64_park_option(b, args)?
         return true
     }
     if sym.starts_with("blood$$std.rt.root_at$$") {
@@ -3538,90 +3863,199 @@ pub fn NativeCode.win64_rt_call(
         c.put(b, dst, .Acc)?
         return true
     }
+    if sym.starts_with("blood$$std.rt.fibers_active$$") {
+        if args.len() != 0u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        c.imm(.Acc, 0)
+        c.put(b, dst, .Acc)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.thread_spawn_raw$$") {
+        c.win64_thread_spawn_call(b, dst, args)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.thread_join$$") {
+        c.win64_thread_join_call(b, dst, args)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.thread_is_finished$$") {
+        c.win64_thread_finished_call(b, dst, args)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.pool_p_held_relaxed$$") {
+        if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        c.imm(.Acc, 0)
+        c.put(b, dst, .Acc)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.pool_yield_now$$") {
+        if args.len() != 0u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.vm_wait_arm$$") {
+        if args.len() != 2u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        c.imm(.Acc, 0)
+        c.put(b, dst, .Acc)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.vm_wait_park$$") {
+        if args.len() != 3u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        c.imm(.Acc, 0)
+        c.put(b, dst, .Acc)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.vm_wait_disarm$$") {
+        if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.park_cancel$$") {
+        c.win64_park_option(b, args)?
+        c.imm(.Acc, 1)
+        c.put(b, dst, .Acc)?
+        return true
+    }
+    if sym.starts_with("blood$$std.rt.unwind_cleanup_push$$") || sym.starts_with("blood$$std.rt.unwind_cleanup_pop$$")
+        || sym.starts_with("blood$$std.rt.thread_spawn_cleanup$$") || sym.starts_with("blood$$std.rt.thread_join_cleanup$$")
+    {
+        return true
+    }
     false
 }
 
-/// Win64 single-threaded stand-in for the thread-local Win32 I/O event slot.
+/// Win64 per-thread Win32 I/O event handle stored through `TlsGetValue`/`TlsSetValue`.
 priv fn NativeCode.win64_fls_io_event(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
     let done = c.label()
-    let keep = c.label()
-    c.call_sym("blood_dev_rt_fls_io_event_address")
-    c.ld(.Acc, .Acc, 0)
-    c.zero_flags(.Acc)
-    c.branch(.Ne, done)
+    let have_idx = c.label()
+    let create = c.label()
+    let no_idx = c.label()
     c.reserve(16u64)
+    c.imm(.A0, 0)
+    c.st(.Sp, 8, .A0)
+    c.call_sym("blood_dev_rt_fls_io_event_address")
+    c.ld(.A0, .Acc, 0)
+    c.st(.Sp, 0, .A0)
+    c.zero_flags(.A0)
+    c.branch(.Ne, have_idx)
+    c.call_c_staged(b, "TlsAlloc")
+    c.imm(.Tmp, 0xffff_ffffu64)
+    c.cmp(.Acc, .Tmp)
+    c.branch(.Eq, no_idx)
+    c.st(.Sp, 0, .Acc)
+    c.call_sym("blood_dev_rt_fls_io_event_address")
+    c.ld(.A0, .Sp, 0)
+    c.st(.Acc, 0, .A0)
+    c.bind(have_idx)
+    c.ld(.A0, .Sp, 0)
+    c.call_c_staged(b, "TlsGetValue")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, create)
+    c.st(.Sp, 8, .Acc)
+    c.jump(done)
+    c.bind(create)
     c.imm(.A0, 0)
     c.imm(.A1, 1)
     c.imm(.A2, 0)
     c.imm(.A3, 0)
     c.call_c_staged(b, "CreateEventW")
-    c.st(.Sp, 0, .Acc)
     c.zero_flags(.Acc)
-    c.branch(.Eq, keep)
-    c.call_sym("blood_dev_rt_fls_io_event_address")
-    c.ld(.A1, .Sp, 0)
-    c.st(.Acc, 0, .A1)
-    c.bind(keep)
-    c.ld(.Acc, .Sp, 0)
-    c.release(16u64)
+    c.branch(.Eq, done)
+    c.st(.Sp, 8, .Acc)
+    c.ld(.A0, .Sp, 0)
+    c.ld(.A1, .Sp, 8)
+    c.call_c_staged(b, "TlsSetValue")
+    c.jump(done)
+    c.bind(no_idx)
+    c.imm(.Acc, 0)
+    c.st(.Sp, 8, .Acc)
     c.bind(done)
+    c.ld(.Acc, .Sp, 8)
+    c.release(16u64)
     c.put(b, dst, .Acc)?
 }
 
-/// Win64 single-threaded stand-in for the thread-local waitable timer slot.
+/// Win64 per-thread waitable-timer handle stored through `TlsGetValue`/`TlsSetValue`.
 priv fn NativeCode.win64_fls_waitable_timer(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
     let done = c.label()
+    let have_idx = c.label()
+    let create = c.label()
+    let fallback = c.label()
     let keep = c.label()
-    let have = c.label()
-    c.call_sym("blood_dev_rt_fls_waitable_timer_address")
-    c.ld(.Acc, .Acc, 0)
-    c.zero_flags(.Acc)
-    c.branch(.Ne, done)
+    let no_idx = c.label()
     c.reserve(16u64)
+    c.imm(.A0, 0)
+    c.st(.Sp, 8, .A0)
+    c.call_sym("blood_dev_rt_fls_waitable_timer_address")
+    c.ld(.A0, .Acc, 0)
+    c.st(.Sp, 0, .A0)
+    c.zero_flags(.A0)
+    c.branch(.Ne, have_idx)
+    c.call_c_staged(b, "TlsAlloc")
+    c.imm(.Tmp, 0xffff_ffffu64)
+    c.cmp(.Acc, .Tmp)
+    c.branch(.Eq, no_idx)
+    c.st(.Sp, 0, .Acc)
+    c.call_sym("blood_dev_rt_fls_waitable_timer_address")
+    c.ld(.A0, .Sp, 0)
+    c.st(.Acc, 0, .A0)
+    c.bind(have_idx)
+    c.ld(.A0, .Sp, 0)
+    c.call_c_staged(b, "TlsGetValue")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, create)
+    c.st(.Sp, 8, .Acc)
+    c.jump(done)
+    c.bind(create)
     c.imm(.A0, 0)
     c.imm(.A1, 0)
     c.imm(.A2, 2)
     c.imm(.A3, 0x1f0003u64)
     c.call_c_staged(b, "CreateWaitableTimerExW")
-    c.st(.Sp, 0, .Acc)
     c.zero_flags(.Acc)
-    c.branch(.Ne, have)
+    c.branch(.Eq, fallback)
+    c.jump(keep)
+    c.bind(fallback)
     c.imm(.A0, 0)
     c.imm(.A1, 0)
     c.imm(.A2, 0)
     c.imm(.A3, 0x1f0003u64)
     c.call_c_staged(b, "CreateWaitableTimerExW")
-    c.st(.Sp, 0, .Acc)
-    c.bind(have)
-    c.ld(.Acc, .Sp, 0)
-    c.zero_flags(.Acc)
-    c.branch(.Eq, keep)
-    c.call_sym("blood_dev_rt_fls_waitable_timer_address")
-    c.ld(.A1, .Sp, 0)
-    c.st(.Acc, 0, .A1)
     c.bind(keep)
-    c.ld(.Acc, .Sp, 0)
-    c.release(16u64)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, done)
+    c.st(.Sp, 8, .Acc)
+    c.ld(.A0, .Sp, 0)
+    c.ld(.A1, .Sp, 8)
+    c.call_c_staged(b, "TlsSetValue")
+    c.jump(done)
+    c.bind(no_idx)
+    c.imm(.Acc, 0)
+    c.st(.Sp, 8, .Acc)
     c.bind(done)
+    c.ld(.Acc, .Sp, 8)
+    c.release(16u64)
     c.put(b, dst, .Acc)?
 }
 
-/// Win64 single-threaded discard of the cached waitable timer handle.
+/// Win64 discard of the calling thread's cached waitable timer handle.
 priv fn NativeCode.win64_fls_discard_timer(mut c: NativeCode, b: NativeBody) fails { NativeGap } {
     let done = c.label()
+    c.reserve(16u64)
     c.call_sym("blood_dev_rt_fls_waitable_timer_address")
     c.ld(.A0, .Acc, 0)
+    c.st(.Sp, 0, .A0)
     c.zero_flags(.A0)
     c.branch(.Eq, done)
-    c.reserve(16u64)
+    c.ld(.A0, .Sp, 0)
+    c.call_c_staged(b, "TlsGetValue")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, done)
+    c.mov(.A0, .Acc)
     c.call_c_staged(b, "CloseHandle")
-    c.call_sym("blood_dev_rt_fls_waitable_timer_address")
-    c.imm(.Tmp, 0)
-    c.st(.Acc, 0, .Tmp)
-    c.release(16u64)
+    c.ld(.A0, .Sp, 0)
+    c.imm(.A1, 0)
+    c.call_c_staged(b, "TlsSetValue")
     c.bind(done)
+    c.release(16u64)
 }
-
 priv fn NativeCode.win64_cell_alloc_aligned(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
     let wide = c.label()
     let direct = c.label()
@@ -3975,4 +4409,433 @@ priv fn NativeCode.win64_str_reserve(mut c: NativeCode, b: NativeBody, args: Vec
     c.bind(return_ok)
     c.jump(done)
     c.bind(done)
+}
+
+/// Per-thread Win64 arena state: a lazily allocated 64-byte block addressed
+/// through a process-wide `TlsAlloc` index in the state table. Returns the
+/// address of field `off` in `Acc`, preserving `A0`/`A1`.
+fn NativeCode.win64_arena_state_addr(mut c: NativeCode, off: i32) {
+    c.reserve(48u64)
+    c.st(.Sp, 0, .A0)
+    c.st(.Sp, 8, .A1)
+    c.call_sym("blood_dev_arena_state_tls_address")
+    c.st(.Sp, 16, .Acc)
+    let spin = c.label()
+    let alloc_idx = c.label()
+    let got_idx = c.label()
+    let have_block = c.label()
+    let alloc_fail = c.label()
+    c.bind(spin)
+    c.ld(.Ptr, .Sp, 16)
+    c.ld(.Acc, .Ptr, 0)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, alloc_idx)
+    c.imm(.Tmp, 1u64)
+    c.cmp(.Acc, .Tmp)
+    c.branch(.Ne, got_idx)
+    c.jump(spin)
+    c.bind(alloc_idx)
+    c.ld(.Ptr, .Sp, 16)
+    c.imm(.A2, 1u64)
+    x64_locked(mut c.x, .Compare, 8)
+    c.branch(.Ne, spin)
+    c.win64_call("${X64_C_IMPORT}TlsAlloc")
+    c.mask(.Acc, 0xffff_ffffu64)
+    c.addr(.Acc, .Acc, 1)
+    c.ld(.Ptr, .Sp, 16)
+    c.st(.Ptr, 0, .Acc)
+    c.bind(got_idx)
+    c.ld(.Ptr, .Sp, 16)
+    c.ld(.Acc, .Ptr, 0)
+    c.addr(.Acc, .Acc, -1)
+    c.mov(.A0, .Acc)
+    c.win64_call("${X64_C_IMPORT}TlsGetValue")
+    c.zero_flags(.Acc)
+    c.branch(.Ne, have_block)
+    c.imm(.A0, 64u64)
+    c.imm(.A1, 16u64)
+    c.win64_call("${X64_C_IMPORT}_aligned_malloc")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, alloc_fail)
+    c.st(.Sp, 24, .Acc)
+    c.imm(.Tmp, 0u64)
+    for o in [0i32, 8, 16, 24, 32, 40, 48, 56] {
+        c.st(.Acc, o, .Tmp)
+    }
+    c.ld(.Ptr, .Sp, 16)
+    c.ld(.A0, .Ptr, 0)
+    c.addr(.A0, .A0, -1)
+    c.ld(.A1, .Sp, 24)
+    c.win64_call("${X64_C_IMPORT}TlsSetValue")
+    c.ld(.Acc, .Sp, 24)
+    c.jump(have_block)
+    c.bind(alloc_fail)
+    c.imm(.Acc, 0)
+    c.bind(have_block)
+    if off != 0 { c.addr(.Acc, .Acc, off) }
+    c.ld(.A0, .Sp, 0)
+    c.ld(.A1, .Sp, 8)
+    c.release(48u64)
+}
+
+// ---- Win64 tagged-pointer std.Box primitives, runtime hooks, and glue ----
+
+/// Whole-block byte charge for a `std.Box` allocation, matching `box_alloc_cell`.
+fn box_charge_bytes(bytes: u64, align: u64) -> u64 {
+    if bytes <= 16u64 && align <= 16u64 { return 16u64 }
+    let eff = if bytes == 0u64 { 1u64 } else { bytes }
+    for b in [32u64, 64, 72, 104, 136, 200, 264, 392, 520, 776, 1032, 1544, 2056, 3080, 4104] {
+        if eff <= b { return b }
+    }
+    eff
+}
+
+/// Win64 box allocation: one aligned heap block with heap gating and charging;
+/// result in `Acc`.
+fn NativeCode.win64_box_alloc_raw(mut c: NativeCode, b: NativeBody, bytes: u64, align: u64) {
+    let oom = c.failure(b, .Kind(.ArenaOutOfMemory))
+    let charge = box_charge_bytes(bytes, align)
+    c.imm(.A0, charge)
+    c.win64_heap_gate(b)
+    c.imm(.A1, if align <= 16u64 { 16u64 } else { align })
+    c.call_c_staged(b, "_aligned_malloc")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, oom)
+    c.win64_heap_charge(b)
+}
+
+/// `std.rt.box_alloc_cell(source, bytes, align, site)`.
+priv fn NativeCode.win64_box_alloc_call(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 4u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let oom = c.failure(b, .Kind(.ArenaOutOfMemory))
+    let align_ok = c.label()
+    let done = c.label()
+    c.reserve(48u64)
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.st(.Sp, 0, .A0)
+    c.win64_runtime_arg(b, .A0, args[1])?
+    c.st(.Sp, 8, .A0)
+    c.win64_runtime_arg(b, .A0, args[2])?
+    c.st(.Sp, 16, .A0)
+    let general = c.label()
+    let charged = c.label()
+    let eff_ok = c.label()
+    c.ld(.A0, .Sp, 8)
+    c.imm(.Tmp, 16u64)
+    c.cmp(.A0, .Tmp)
+    c.branch(.Hi, general)
+    c.ld(.A0, .Sp, 16)
+    c.cmp(.A0, .Tmp)
+    c.branch(.Hi, general)
+    c.imm(.A0, 16u64)
+    c.jump(charged)
+    c.bind(general)
+    c.ld(.A0, .Sp, 8)
+    c.zero_flags(.A0)
+    c.branch(.Ne, eff_ok)
+    c.imm(.A0, 1u64)
+    c.bind(eff_ok)
+    c.st(.Sp, 40, .A0)
+    c.mov(.A1, .A0)
+    for block in [4104u64, 3080, 2056, 1544, 1032, 776, 520, 392, 264, 200, 136, 104, 72, 64, 32] {
+        let skip = c.label()
+        c.ld(.A0, .Sp, 40)
+        c.imm(.Tmp, block)
+        c.cmp(.A0, .Tmp)
+        c.branch(.Hi, skip)
+        c.imm(.A1, block)
+        c.bind(skip)
+    }
+    c.mov(.A0, .A1)
+    c.bind(charged)
+    c.st(.Sp, 32, .A0)
+    c.win64_heap_gate(b)
+    c.ld(.A1, .Sp, 16)
+    c.imm(.Tmp, 16u64)
+    c.cmp(.A1, .Tmp)
+    c.branch(.Hs, align_ok)
+    c.mov(.A1, .Tmp)
+    c.bind(align_ok)
+    c.call_c_staged(b, "_aligned_malloc")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, oom)
+    c.st(.Sp, 24, .Acc)
+    c.ld(.A0, .Sp, 32)
+    c.ld(.Acc, .Sp, 24)
+    c.win64_heap_charge(b)
+    c.st(.Sp, 24, .Acc)
+    c.ld(.A1, .Sp, 0)
+    c.zero_flags(.A1)
+    c.branch(.Eq, done)
+    c.ld(.A2, .Sp, 8)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.ld(.A0, .Sp, 24)
+    c.ld(.A1, .Sp, 0)
+    c.ld(.A2, .Sp, 8)
+    c.call_c_staged(b, "memcpy")
+    c.bind(done)
+    c.ld(.Acc, .Sp, 24)
+    c.put(b, dst, .Acc)?
+    c.release(48u64)
+}
+
+/// `std.rt.box_alloc_16(site)`.
+priv fn NativeCode.win64_box_alloc16_call(mut c: NativeCode, b: NativeBody, dst: u32, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let oom = c.failure(b, .Kind(.ArenaOutOfMemory))
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.imm(.A0, 16u64)
+    c.win64_heap_gate(b)
+    c.imm(.A1, 16u64)
+    c.call_c_staged(b, "_aligned_malloc")
+    c.zero_flags(.Acc)
+    c.branch(.Eq, oom)
+    c.win64_heap_charge(b)
+    c.put(b, dst, .Acc)?
+}
+
+/// `std.rt.box_free_16(addr)`.
+priv fn NativeCode.win64_box_free16_call(mut c: NativeCode, b: NativeBody, args: Vec<BirCallArg>) fails { NativeGap } {
+    if args.len() != 1u64 { fail NativeGap.Call(.ArgCountMismatch) }
+    let done = c.label()
+    c.win64_runtime_arg(b, .A0, args[0])?
+    c.zero_flags(.A0)
+    c.branch(.Eq, done)
+    c.call_c_staged(b, "_aligned_free")
+    c.bind(done)
+}
+
+@derive(Copy)
+priv enum BoxReadMode { Get, Take }
+
+fn box_scratch_bytes(sz: u64, eal: u64) -> u64 {
+    if sz == 0u64 { return 0u64 }
+    let extra = if eal > 16u64 { eal - 1u64 } else { 0u64 }
+    let need = sz + extra
+    ((need + 15u64) / 16u64) * 16u64
+}
+
+fn NativeCode.box_arg_ptr(mut c: NativeCode, b: NativeBody, idx: u64) {
+    let slot = b.f.params[idx].slot
+    c.slot_addr(b, .A0, slot)
+}
+
+fn NativeCode.box_copy_param(mut c: NativeCode, b: NativeBody, idx: u64, dst_at: i32, size: u64) {
+    if size == 0u64 { return }
+    c.box_arg_ptr(b, idx)
+    c.mov(.A1, .A0)
+    c.ld(.A0, .Sp, dst_at)
+    c.imm(.A2, size)
+    c.call_c_staged(b, "memcpy")
+}
+
+fn NativeCode.box_read_prim(
+    mut c: NativeCode,
+    b: NativeBody,
+    sig: NativeSig,
+    elem_ty: u32,
+    owns: bool,
+    sz: u64,
+    eal: u64,
+    mode: BoxReadMode,
+) {
+    c.box_arg_ptr(b, 0u64)
+    c.st(.Sp, 16, .A0)
+    c.ld(.Acc, .A0, 0)
+    c.st(.Sp, 0, .Acc)
+    c.imm(.Tmp, 1u64)
+    c.and_bits(.Acc, .Tmp)
+    c.zero_flags(.Acc)
+    c.guard(b, .Ne, .Kind(.BoundsCheck))
+    c.ld(.Acc, .Sp, 0)
+    c.imm(.Tmp, 0xffff_ffff_ffff_fffeu64)
+    c.and_bits(.Acc, .Tmp)
+    c.st(.Sp, 8, .Acc)
+    if sig.ret.sret {
+        c.ld(.A3, .Fp, b.frame.sret)
+        c.st(.Sp, 24, .A3)
+        if sz != 0u64 {
+            c.mov(.A0, .A3)
+            c.ld(.A1, .Sp, 8)
+            c.imm(.A2, sz)
+            c.call_c_staged(b, "memcpy")
+        }
+        if mode is BoxReadMode.Get && owns && sz != 0u64 {
+            c.ld(.A0, .Sp, 24)
+            c.glue(b, elem_ty, "retain")
+        }
+        if mode is BoxReadMode.Take {
+            c.ld(.Acc, .Sp, 0)
+            c.imm(.Tmp, 1u64)
+            c.or_bits(.Acc, .Tmp)
+            c.ld(.A0, .Sp, 16)
+            c.st(.A0, 0, .Acc)
+        }
+        c.ld(.Acc, .Sp, 24)
+        return
+    }
+
+    let use_scratch = mode is BoxReadMode.Get && owns && sz != 0u64
+    if use_scratch {
+        c.home(.A0, .Sp, 64i32, eal)
+        c.st(.Sp, 24, .A0)
+        c.ld(.A1, .Sp, 8)
+        c.imm(.A2, sz)
+        c.call_c_staged(b, "memcpy")
+        c.ld(.A0, .Sp, 24)
+        c.glue(b, elem_ty, "retain")
+        c.ld(.Ptr, .Sp, 24)
+    } else {
+        c.ld(.Ptr, .Sp, 8)
+    }
+    if mode is BoxReadMode.Take {
+        c.ld(.Acc, .Sp, 0)
+        c.imm(.Tmp, 1u64)
+        c.or_bits(.Acc, .Tmp)
+        c.ld(.A0, .Sp, 16)
+        c.st(.A0, 0, .Acc)
+    }
+    c.reply_mem(sig.ret, .Ptr, 0)
+}
+
+/// Direct Win64 lowering of the eight `std.Box<T>` primitives.
+fn NativeCode.box_primitive(mut c: NativeCode, b: NativeBody, sig: NativeSig, prim: StdBoxPrimitive) fails { NativeGap } {
+    let elem_ty: u32 = match prim {
+        .New { elem_ty, .. } => elem_ty,
+        .IsEmpty { elem_ty, .. } => elem_ty,
+        .ViewOf { elem_ty, .. } => elem_ty,
+        .ViewOfMut { elem_ty, .. } => elem_ty,
+        .Get { elem_ty, .. } => elem_ty,
+        .View { elem_ty, .. } => elem_ty,
+        .Set { elem_ty, .. } => elem_ty,
+        .Take { elem_ty, .. } => elem_ty,
+    }
+    let esa = type_layout(b.m, mut c.memo, elem_ty) ?? fail NativeGap.Layout(elem_ty)
+    let sz = esa.size
+    let eal = if esa.align == 0u64 { 1u64 } else { esa.align }
+    let owns = owns_buf(b.m, elem_ty, mut c.memo)
+    let scratch = match prim {
+        .Get { .. } => if owns && sz != 0u64 && !sig.ret.sret { box_scratch_bytes(sz, eal) } else { 0u64 },
+        .Set { .. } => if owns && sz != 0u64 { box_scratch_bytes(sz, eal) } else { 0u64 },
+        _ => 0u64,
+    }
+    c.trap = c.label()
+    c.bi = 0u64
+    c.ii = 0u64
+    c.origin = Option<u32>.None
+    c.site_idx = 0u32
+    c.prologue(b, sig)
+    c.reserve(64u64 + scratch)
+
+    match prim {
+        .New { .. } => {
+            c.win64_box_alloc_raw(b, sz, eal)
+            c.st(.Sp, 0, .Acc)
+            c.box_copy_param(b, 0u64, 0i32, sz)
+            c.ld(.Acc, .Sp, 0)
+            c.box_finish(b)
+        }
+        .IsEmpty { .. } => {
+            c.box_arg_ptr(b, 0u64)
+            c.ld(.Acc, .A0, 0)
+            c.imm(.Tmp, 1u64)
+            c.and_bits(.Acc, .Tmp)
+            c.box_finish(b)
+        }
+        .ViewOf { .. } | .ViewOfMut { .. } => {
+            c.box_arg_ptr(b, 0u64)
+            c.ld(.Acc, .A0, 0)
+            c.mov(.Ptr, .Acc)
+            c.imm(.Tmp, 0xffff_ffff_ffff_fffeu64)
+            c.and_bits(.Ptr, .Tmp)
+            c.imm(.Tmp, 1u64)
+            c.and_bits(.Acc, .Tmp)
+            c.imm(.A2, 1u64)
+            c.sub(.A2, .Acc)
+            c.mov(.Acc, .Ptr)
+            c.box_finish(b)
+        }
+        .View { .. } => {
+            c.box_arg_ptr(b, 0u64)
+            c.ld(.Acc, .A0, 0)
+            c.mov(.Tmp, .Acc)
+            c.imm(.Ptr, 1u64)
+            c.and_bits(.Tmp, .Ptr)
+            c.zero_flags(.Tmp)
+            c.guard(b, .Ne, .Kind(.BoundsCheck))
+            c.imm(.Tmp, 0xffff_ffff_ffff_fffeu64)
+            c.and_bits(.Acc, .Tmp)
+            c.mov(.Ptr, .Acc)
+            if !view_is_pair(b.m, elem_ty) {
+                c.mov(.Acc, .Ptr)
+            } else if b.m.types[elem_ty.to_u64()] is .Slice {
+                c.ld(.Acc, .Ptr, 0)
+                c.ld(.A2, .Ptr, 8)
+            } else {
+                c.win64_str_decode()
+                c.mov(.Acc, .A0)
+                c.mov(.A2, .A1)
+            }
+            c.box_finish(b)
+        }
+        .Get { .. } => {
+            c.box_read_prim(b, sig, elem_ty, owns, sz, eal, BoxReadMode.Get)
+            c.box_finish(b)
+        }
+        .Take { .. } => {
+            c.box_read_prim(b, sig, elem_ty, owns, sz, eal, BoxReadMode.Take)
+            c.box_finish(b)
+        }
+        .Set { .. } => {
+            c.box_arg_ptr(b, 0u64)
+            c.st(.Sp, 16, .A0)
+            c.ld(.Acc, .A0, 0)
+            c.mov(.Ptr, .Acc)
+            c.imm(.Tmp, 0xffff_ffff_ffff_fffeu64)
+            c.and_bits(.Ptr, .Tmp)
+            c.st(.Sp, 8, .Ptr)
+            c.imm(.Tmp, 1u64)
+            c.and_bits(.Acc, .Tmp)
+            c.st(.Sp, 0, .Acc)
+            if !owns || sz == 0u64 {
+                if sz != 0u64 { c.box_copy_param(b, 1u64, 8i32, sz) }
+                c.ld(.Acc, .Sp, 8)
+                c.ld(.A0, .Sp, 16)
+                c.st(.A0, 0, .Acc)
+                c.imm(.Acc, 0)
+                c.box_finish(b)
+            } else {
+                let empty = c.label()
+                let done_set = c.label()
+                c.ld(.Tmp, .Sp, 0)
+                c.zero_flags(.Tmp)
+                c.branch(.Ne, empty)
+                c.home(.A0, .Sp, 64i32, eal)
+                c.st(.Sp, 24, .A0)
+                c.ld(.A1, .Sp, 8)
+                c.imm(.A2, sz)
+                c.call_c_staged(b, "memcpy")
+                c.box_copy_param(b, 1u64, 8i32, sz)
+                c.ld(.Acc, .Sp, 8)
+                c.ld(.A0, .Sp, 16)
+                c.st(.A0, 0, .Acc)
+                c.ld(.A0, .Sp, 24)
+                c.glue(b, elem_ty, "drop")
+                c.jump(done_set)
+                c.bind(empty)
+                c.box_copy_param(b, 1u64, 8i32, sz)
+                c.ld(.Acc, .Sp, 8)
+                c.ld(.A0, .Sp, 16)
+                c.st(.A0, 0, .Acc)
+                c.bind(done_set)
+                c.imm(.Acc, 0)
+                c.box_finish(b)
+            }
+        }
+    }
+
+    c.bind(c.trap)
+    ud2(mut c.x)
+    c.traps(b.sites)
 }

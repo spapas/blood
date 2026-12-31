@@ -350,13 +350,26 @@ standalone runtime-helper test covering equal/join/slice/char/utf8/clone/cap/fre
 11/11 (and `std.rt.str_tests` runs 10 native tests with 0 failures, the rest blocked by
 test-internal provider symbols). Strict `obj_coff64_tests` is 45/45, `native_dev_tests` 24/24,
 and `native_fast_tests` 17/17.
+Standalone Win64 now lowers all eight tagged-pointer `std.Box<T>` primitives directly and emits
+inline `std.Box` drop/retain glue; `std.rt.box_alloc_cell`, `box_alloc_16`, and `box_free_16` are
+intercepted with class-rounded heap accounting, and `std.mem.box_tests` passes 22/22 native
+tests (the cross-thread `PoolTasks` test is the only refusal). Per-thread arena state is backed
+by a `TlsAlloc` block and a new state slot 20 (`blood_dev_arena_state_tls_address`, state bytes
+1784), removing cross-thread arena corruption; `std.sys.thread_tests` passes 10/10, while
+`fs_io_tests` 3/3, `rename_tests` 13/13, `io_tests` 25/25, `paths_tests` 25/25, `fs_tests` 2/2,
+`tls_roots_tests` 17/17, `net_tests` 5/6 (one `OffPoolTasks` refusal), and the strict compiler
+tests remain green. Standalone `std.sync` suites run their non-task tests without failures but
+refuse tests whose `std.tasks` `PoolTasks`/cancel/exchange provider symbols have no standalone
+runtime.
 
 ## Open work
 
 1. Remaining `std.rt` / Win32 file I/O helper gaps reachable from the Windows PAL (for example
    `std.rt.push_base36_u64` and derived flock equality impls).
-2. Task packets / `Fork` remain unsupported by the single-threaded standalone runtime (the direct
-   path has no scheduler or thread pool). Direct-path type glue stubs left for path-unused
+2. `std.tasks` (`PoolTasks`/`OffPoolTasks`), `std.rt` task/cancel/sync provider symbols
+   (`alloc_unique_id`, `exchange_scope`, `cancel_coop_arm`, `wait_flag_notify_commit_uc`,
+   `sink_from_raw`, `buf_alloc_zeroed_buf`), and `BirOp.Fork` remain unsupported by the
+   standalone runtime. Direct-path type glue stubs left for path-unused
    `dispose`/`dispose_cell` symbols have no callers.
 
 ## Checks
