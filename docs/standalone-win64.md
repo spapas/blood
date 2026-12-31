@@ -85,9 +85,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Standalone stubs:
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops, except Win64 `drop`/`retain` for `str`,
-    `buf`, fixed arrays, tuples, structs, non-cell tagged enums, and payload-wide niche enums
-    (composite recursion is capped at depth 8; union structs, cell enums, and other glue verbs
-    stay stubbed)
+    `buf`, fixed arrays, tuples, structs, non-cell tagged enums, and payload-wide niche enums,
+    plus `buf_cow` for `buf<T>` (composite recursion is capped at depth 8; union structs, cell
+    enums, `rehome`, and dispose glue stay stubbed)
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -149,6 +149,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     elements through element glue, then frees a nonzero-capacity block; retain leaves static cap 0
     shared, zeroes empty owned headers, otherwise allocates a class-rounded guarded block with
     heap gating/charging, copies it, and retains elements; ZST buffers use a class-0 guard block
+  - Win64 `Buf` copy-on-write glue lowers inline for any element layout: it allocates a
+    class-rounded guarded block for `alloc_len`, copies the clamped `copy_len` prefix, retains
+    copied elements, updates the handle, and returns the fresh data pointer; ZST buffers take a
+    class-0 guard block
   - Win64 fixed-array, tuple, and struct drop/retain glue lowers inline from BIR layouts: arrays
     run element glue over a constant stride, tuples and structs run owned field glue at their
     layout offsets from a saved base pointer; composite recursion is depth-capped at 8, and
@@ -214,6 +218,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `0b0130135` Lower Win64 buffer drop and retain glue
 - `32fa4b0c8` Lower Win64 array, tuple, and struct glue
 - `cbe5289e3` Lower Win64 enum drop and retain glue
+- `e69de9509` Lower Win64 buffer copy-on-write glue
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -291,6 +296,8 @@ Compiler `#370ad5f9` inlines Win64 enum drop/retain glue: an `enumglue2` probe c
 `Option<str>` (one extra allocation) and a tagged `Wrap.Text` enum (one extra), checks contents,
 drops `Option.None`, and stress-drops both across 200 iterations; the same probe set still builds
 and exits `0`. Strict `obj_coff64_tests` is 41/41.
+Compiler `#4848efba` inlines Win64 `buf_cow` glue for `buf<T>`; the same probe set still builds
+and exits `0`, and strict `obj_coff64_tests` is 42/42.
 
 ## Open work
 
@@ -298,8 +305,8 @@ and exits `0`. Strict `obj_coff64_tests` is 41/41.
    remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
    file I/O paths still stubbed for unsupported operations.
 2. Proper deallocation/retain/copy semantics and arena teardown (Win64 `str`, `buf`, array,
-   tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain is inline;
-   cell-enum/union/rehome/buf_cow/dispose stubs and arena release/teardown stay stubbed).
+   tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain plus `buf_cow`
+   are inline; cell-enum/union/rehome/dispose stubs and arena release/teardown stay stubbed).
 3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, closures with
    `requires`, and task packets.
 
