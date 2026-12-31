@@ -55,9 +55,12 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
   shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
   `wsa_err_to_errno`, `std.rt.splitmix_mix`, `std.rt.net_wait_slice_ns`, `std.rt.cancel_poll_node`,
-  property-test helpers (`std.rt.prop_*`, `std.rt.PropSlot.encode`), pure wake-cell helpers, and
+  property-test helpers (`std.rt.prop_*`, `std.rt.PropSlot.encode`), pure wake-cell helpers,
+  `std.rt.AtomicCell.*` / `BorrowBacking.*` / `vec_backing` / `empty_backing` /
+  `borrow_backing_at` and `std.rt.shared_*` raw/borrow bridges, and
   hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived `Eq_for_HotCellHeader` and
-  `Eq_for_WinFlockState` impls). Only units reachable from the
+  `Eq_for_WinFlockState` impls). `std.rt.buf_flush` is a native no-op because standalone buffers
+  are not thread-cached. Only units reachable from the
   entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
   refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
   pulled into the closed graph by a provider body do not enter the direct cut and do not require
@@ -86,10 +89,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - Standalone stubs:
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops, except Win64 `drop`/`retain` for `str`,
-    `buf`, fixed arrays, tuples, structs, tagged enums, payload-wide niche enums, and recursive
-    cell enums, `rehome` for inline-string holders, local arena `drop_slice` helpers, and
-    `buf_cow` for `buf<T>` (composite recursion is capped at depth 8; union structs and
-    dispose glue stay stubbed)
+    `buf`, fixed arrays, tuples, structs, tagged enums, payload-wide niche enums, recursive
+    cell enums, and `RuntimeCell` (`Shared`, `Channel`, `Sink`, `SlabArena`), `rehome` for
+    inline-string holders, local arena `drop_slice` helpers, and `buf_cow` for `buf<T>`
+    (composite recursion is capped at depth 8; union structs are a no-op because their members
+    are plain; dispose glue stays unused by the direct path)
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -107,8 +111,10 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     local `__blood_drop_slice_<tag>` helpers that drop elements at restore
   - synthetic aligned zero blob `__blood_buf_empty`
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
-  `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, `rt_host_alloc_aligned` /
-  `block_fresh` with `_aligned_malloc`, `arena_block_free` with `_aligned_free`, guard/scrub/
+  `cell_free_aligned` with `_aligned_malloc` / `_aligned_free` (wide alignments store the base
+  word eight bytes before the returned cell and charge `bytes + align + 8`, matching the runtime
+  byte accounting), `rt_host_alloc_aligned` / `block_fresh` with `_aligned_malloc`,
+  `arena_block_free` with `_aligned_free`, `RtFreeGuarded` with `_aligned_free`, guard/scrub/
   profiler calls as no-ops, `rt_sanitize_flags` as `0`, `hot_cell_wipe` with `memset`, treats
   inline park/wake ops and futex park/wake calls as single-threaded no-ops, and computes
   `std.rt.root_at` from `blood_dev_rt_root_address`.
@@ -162,12 +168,16 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - Win64 fixed-array, tuple, and struct drop/retain glue lowers inline from BIR layouts: arrays
     run element glue over a constant stride, tuples and structs run owned field glue at their
     layout offsets from a saved base pointer; composite recursion is depth-capped at 8, and
-    unions fall back to the glue stub
+    union structs are a no-op because their members are plain
   - Win64 enum drop/retain glue lowers inline for tagged enums by reading the tag and running
     owned variant-field glue, for payload-wide niche enums by testing the niche word and running
     payload or single-field unit-variant glue, and for recursive cell variants by heap-allocating
     or freeing a headerless cell and recursively handling its owned fields; cell allocation uses
     `_aligned_malloc` with heap gating/charging; unsupported niche forms fall back to the stub
+  - Win64 `RuntimeCell` glue lowers inline: `Shared`/`Channel`/`Sink` use an atomic refcount,
+    drop owned payloads or channel buffers on the last reference (freeing buffers and cells with
+    `_aligned_free`, honoring wide base words), and `SlabArena` drops through
+    `std.rt.slab_free` while retaining traps
   - Win64 rehome glue lowers inline for `str`, fixed arrays, tuples, structs, tagged non-cell
     enums, and payload-wide niche enums, rewriting copied inline-string headers to borrow their
     source bytes; buffers, cells, and closures are left unchanged
@@ -233,6 +243,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `70455ebf6` Let Win64 closure adapters pass caller site
 - `fcc42f779` Lower Win64 recursive cell enum glue
 - `4a2de2aa2` Lower Win64 arena allocation and slice drops
+- `e849c0023` Lower Win64 RuntimeCell glue and cell allocation
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -322,17 +333,25 @@ Compiler `#3ab5bff8` allocates Win64 cells inline and lowers recursive cell enum
 and builds and exits `0`; the same probe set still exits `0`.
 Compiler `#58fe259e` lowers Win64 arena allocation/teardown inline and emits local arena slice-drop
 helpers; an `arenaprobe2` probe allocates `[u64]` and `[str]` slices in `provide { std.mem.Arena }`
-blocks across 200 restores and exits `0`. Strict `obj_coff64_tests` is 43/43, `native_dev_tests`
-24/24, and `native_fast_tests` 17/17.
+blocks across 200 restores and exits `0`. Compiler `#211cdda3` adds inline Win64 `RuntimeCell`
+glue, fixes aligned cell layout/heap accounting and `RtFreeGuarded`, and directly lowers shared
+sync, poll/backing, and wake accessors; standalone `std.sync.shared_tests` runs 25 native tests
+(0 failures, only thread/task tests refused), and the full standalone probe batch
+(`arenaprobe`, `assertprobe`, `batchprobe`, `bigprobe`, `broadprobe`, `compprobe`, `crcprobe`,
+`crypto2probe`, `cryptoprobe`, `encprobe`, `fmtprobe`, `fsops`, `fsprobe2`, `hello`, `hotprobe`,
+`ioprobe`, `mathprobe`, `minwin`, `miscprobe`, `mmapprobe`, `mutexprobe`, `netprobe`, `perfprobe`,
+`processprobe`, `slabprobe`, `sleep`, `sleeponly`, `strslice`, `testprobe`, `urlprobe`) exits `0`.
+Strict `obj_coff64_tests` is 44/44, `native_dev_tests` 24/24, and `native_fast_tests` 17/17.
 
 ## Open work
 
-1. Native lowering or stubs for the remaining `std.rt` helpers: raw host/arena allocator paths,
-   remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
-   file I/O paths still stubbed for unsupported operations.
-2. Remaining deallocation/glue edge cases: union structs, dispose/schedule glue (unused by the
-   direct path's depth-capped inline recursion), and remaining `std.rt` or Win32 file paths still
-   stubbed for unsupported operations.
+1. Remaining `std.rt` string helpers beyond the inline reserve/clear/copy/into_buf set
+   (`str_clone_val`, `str_free_val`, `str_equal`, `str_cap`, `str_join`, `str_push_bytes`,
+   `str_slice_v2`, `str_char`, `str_utf8_valid`) and any Win32 file I/O paths that still refuse
+   unsupported operations.
+2. Remaining deallocation edge cases: disposal of cells whose ownership the direct path leaves
+   to the depth-capped recursion; union structs and dispose/schedule glue are stubs only on
+   paths the direct backend never emits.
 3. Task packets / `Fork` remain unsupported by the single-threaded standalone runtime (the direct
    path has no scheduler or thread pool).
 
