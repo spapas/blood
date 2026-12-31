@@ -140,9 +140,12 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     (class-0 32-byte blocks for ZST), copies the kept prefix, frees owned old blocks, and writes
     `(data, len, cap)`
   - Win64 inline lowering of the public `std.rt` string helpers `str_reserve`,
-    `str_with_capacity`, `str_clear`, `str_zeroize`, `str_copy_bytes`, and the `str_spare_*`
-    and `str_slot_addr`/`str_place_parts` spare-buffer helpers; allocation uses
-    `_aligned_malloc` with the 8-byte guard word and copies use `memcpy`
+    `str_with_capacity`, `str_clear`, `str_zeroize`, `str_copy_bytes`,
+    `str_clone_val`, `str_free_val`, `str_cap`, `str_equal`, `str_join`,
+    `str_slice_v2`, `str_char`, `str_utf8_valid`, `str_push_bytes`, and
+    `str_push_slow_place`, plus the `str_spare_*` and
+    `str_slot_addr`/`str_place_parts` spare-buffer helpers; allocation uses
+    `_aligned_malloc` with the 8-byte guard word and copies use `memmove`/`memcpy`
   - every Win64 inline allocation (strings, buffers, `BufFilled`, aligned cells) checks the
     `STATE_HEAP_ALLOCS` deadline before allocating and charges `STATE_HEAP_ALLOCS` /
     `STATE_HEAP_BYTES` on success; replaced owned string and buffer blocks are freed with
@@ -244,6 +247,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `fcc42f779` Lower Win64 recursive cell enum glue
 - `4a2de2aa2` Lower Win64 arena allocation and slice drops
 - `e849c0023` Lower Win64 RuntimeCell glue and cell allocation
+- `60f1904e6` Lower Win64 runtime string helpers inline
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -341,19 +345,19 @@ sync, poll/backing, and wake accessors; standalone `std.sync.shared_tests` runs 
 `crypto2probe`, `cryptoprobe`, `encprobe`, `fmtprobe`, `fsops`, `fsprobe2`, `hello`, `hotprobe`,
 `ioprobe`, `mathprobe`, `minwin`, `miscprobe`, `mmapprobe`, `mutexprobe`, `netprobe`, `perfprobe`,
 `processprobe`, `slabprobe`, `sleep`, `sleeponly`, `strslice`, `testprobe`, `urlprobe`) exits `0`.
-Strict `obj_coff64_tests` is 44/44, `native_dev_tests` 24/24, and `native_fast_tests` 17/17.
+Compiler `#2ccbdc21` lowers the remaining public Win64 `std.rt` string helpers inline; a temporary
+standalone runtime-helper test covering equal/join/slice/char/utf8/clone/cap/free/push passes
+11/11 (and `std.rt.str_tests` runs 10 native tests with 0 failures, the rest blocked by
+test-internal provider symbols). Strict `obj_coff64_tests` is 45/45, `native_dev_tests` 24/24,
+and `native_fast_tests` 17/17.
 
 ## Open work
 
-1. Remaining `std.rt` string helpers beyond the inline reserve/clear/copy/into_buf set
-   (`str_clone_val`, `str_free_val`, `str_equal`, `str_cap`, `str_join`, `str_push_bytes`,
-   `str_slice_v2`, `str_char`, `str_utf8_valid`) and any Win32 file I/O paths that still refuse
-   unsupported operations.
-2. Remaining deallocation edge cases: disposal of cells whose ownership the direct path leaves
-   to the depth-capped recursion; union structs and dispose/schedule glue are stubs only on
-   paths the direct backend never emits.
-3. Task packets / `Fork` remain unsupported by the single-threaded standalone runtime (the direct
-   path has no scheduler or thread pool).
+1. Remaining `std.rt` / Win32 file I/O helper gaps reachable from the Windows PAL (for example
+   `std.rt.push_base36_u64` and derived flock equality impls).
+2. Task packets / `Fork` remain unsupported by the single-threaded standalone runtime (the direct
+   path has no scheduler or thread pool). Direct-path type glue stubs left for path-unused
+   `dispose`/`dispose_cell` symbols have no callers.
 
 ## Checks
 
