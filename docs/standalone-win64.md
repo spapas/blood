@@ -78,10 +78,11 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - TLS block at offset 64 (512 bytes), initialized with `TLS_FLAG_EXT_512`
   - `RtRoot` at offset 576
   - `tid` at offset 1600
-  - contiguous 20-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1776`),
+  - contiguous 22-slot runtime state table at offset 1616 (`standalone_state_bytes() == 1792`),
     shared by address getters and `__blood_rt_state_get`/`__blood_rt_state_set`; heap and copy
     deadlines initialize to `u64.MAX`; slots 18 and 19 cache the standalone Win32 I/O event and
-    waitable timer handles
+    waitable timer handles; slot 20 holds the per-thread runtime block TLS index and slot 21 the
+    unique-id counter
   - the PE entry stub runs UCRT `_set_app_type(_crt_console_app)`, `_configure_narrow_argv(1)`,
     `_initialize_narrow_environment`, then mirrors `__p___argc`, `__p___argv`, and
     `_get_initial_narrow_environment` into state slots `ARGC`, `ARGV`, and `ENVIRON` before
@@ -361,13 +362,15 @@ by a `TlsAlloc` block and a new state slot 20 (`blood_dev_arena_state_tls_addres
 tests remain green. Standalone `std.sync` suites run their non-task tests without failures but
 refuse tests whose `std.tasks` `PoolTasks`/cancel/exchange provider symbols have no standalone
 runtime.
+Per-thread `RtTls` now lives in the same lazily allocated 576-byte Win64 block (512-byte `RtTls`
+plus 64-byte arena state) addressed via state slot 20 (`blood_dev_rt_tls_address`), and state
+slot 21 (`blood_dev_unique_id_address`, state bytes 1792) backs an intercepted
+`std.rt.alloc_unique_id`; `std.mem.box_tests` stays 22/22 and strict `obj_coff64_tests` 45/45.
 
 ## Open work
 
-1. Remaining `std.rt` / Win32 file I/O helper gaps reachable from the Windows PAL (for example
-   `std.rt.push_base36_u64` and derived flock equality impls).
-2. `std.tasks` (`PoolTasks`/`OffPoolTasks`), `std.rt` task/cancel/sync provider symbols
-   (`alloc_unique_id`, `exchange_scope`, `cancel_coop_arm`, `wait_flag_notify_commit_uc`,
+1. `std.tasks` (`PoolTasks`/`OffPoolTasks`), `std.rt` task/cancel/sync provider symbols
+   (`blocking_runs_job_on`, `exchange_scope`, `cancel_coop_arm`, `wait_flag_notify_commit_uc`,
    `sink_from_raw`, `buf_alloc_zeroed_buf`), and `BirOp.Fork` remain unsupported by the
    standalone runtime. Direct-path type glue stubs left for path-unused
    `dispose`/`dispose_cell` symbols have no callers.
