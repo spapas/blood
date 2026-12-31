@@ -87,8 +87,9 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   - static type glue (`drop_t`, `drop_slice`, `retain_t`, `rehome_t`, `buf_cow_t`, `dispose_t`,
     `dispose_cell_t`) and `__blood_blame` are no-ops, except Win64 `drop`/`retain` for `str`,
     `buf`, fixed arrays, tuples, structs, tagged enums, payload-wide niche enums, and recursive
-    cell enums, `rehome` for inline-string holders, and `buf_cow` for `buf<T>` (composite
-    recursion is capped at depth 8; union structs, slice/dispose glue stay stubbed)
+    cell enums, `rehome` for inline-string holders, local arena `drop_slice` helpers, and
+    `buf_cow` for `buf<T>` (composite recursion is capped at depth 8; union structs and
+    dispose glue stay stubbed)
   - `std.rt.block_token_none`, `std.rt.enter_blocking`, `std.rt.affinity_cpus`,
     `std.rt.pool_host_wait_slice_ns`, `std.rt.cancel_scope_state`, and `std.rt.lockdep_*` return
     zero tokens
@@ -98,8 +99,12 @@ SDK, Clang, LLVM-C.dll, or an external linker.
     `blood_dev_arena_restore`, `blood_dev_arena_link_drop`, and `blood_dev_arena_release` return
   - `std.rt.cancel_poll_arm`, `std.rt.cancel_wait_register`, and `std.rt.cancel_poll_trackable`
     return `true` (no task cancellation scope in standalone)
-  - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; `blood_dev_arena_alloc`
-    calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
+  - `std.rt.temp_nonce` uses `rdtsc | 1`; `__blood_rt_trap` exits 101; the legacy
+    `blood_dev_arena_alloc` stub still calls `_aligned_malloc(max(bytes, 1), max(align, 16))`
+  - Win64 native lowering replaces the arena runtime hooks with an inline linked-block arena:
+    allocations carry a 32-byte header and chain through state slot 6, restore/release walks drop
+    nodes through state slot 3 and frees reached blocks, and owned arena slice element types get
+    local `__blood_drop_slice_<tag>` helpers that drop elements at restore
   - synthetic aligned zero blob `__blood_buf_empty`
 - Native Win64 runtime lowering intercepts `std.rt.cell_alloc_aligned` /
   `cell_free_aligned` with `_aligned_malloc` / `_aligned_free`, `rt_host_alloc_aligned` /
@@ -227,6 +232,7 @@ SDK, Clang, LLVM-C.dll, or an external linker.
 - `917dcf972` Lower Win64 rehome glue
 - `70455ebf6` Let Win64 closure adapters pass caller site
 - `fcc42f779` Lower Win64 recursive cell enum glue
+- `4a2de2aa2` Lower Win64 arena allocation and slice drops
 
 Verified manually without `LLVM-C.dll` (renamed): string interpolation (including `u64`, `i64`,
 `f64`, `bool` holes), `str.push`/`show`, `std.text.trim`/`contains`, `std.text.split`/`join`/
@@ -314,18 +320,21 @@ and `closureprobe` still exits `0`.
 Compiler `#3ab5bff8` allocates Win64 cells inline and lowers recursive cell enum drop/retain; a
 `cellprobe` clones and drops recursive `List` enum chains of depth 6 and 20 over repeated loops,
 and builds and exits `0`; the same probe set still exits `0`.
+Compiler `#58fe259e` lowers Win64 arena allocation/teardown inline and emits local arena slice-drop
+helpers; an `arenaprobe2` probe allocates `[u64]` and `[str]` slices in `provide { std.mem.Arena }`
+blocks across 200 restores and exits `0`. Strict `obj_coff64_tests` is 43/43, `native_dev_tests`
+24/24, and `native_fast_tests` 17/17.
 
 ## Open work
 
 1. Native lowering or stubs for the remaining `std.rt` helpers: raw host/arena allocator paths,
    remaining string helpers beyond the inline reserve/clear/copy/into_buf set, and real Win32
    file I/O paths still stubbed for unsupported operations.
-2. Proper deallocation/retain/copy semantics and arena teardown (Win64 `str`, `buf`, array,
-   tuple, struct, tagged non-cell enum, and payload-wide niche enum drop/retain, rehome for
-   inline-string holders, and `buf_cow` are inline; cell-enum/union/slice/dispose stubs and arena
-   release/teardown stay stubbed).
-3. Remaining type glue families: real slice drop/dispose semantics, disposed cells, and task
-   packets.
+2. Remaining deallocation/glue edge cases: union structs, dispose/schedule glue (unused by the
+   direct path's depth-capped inline recursion), and remaining `std.rt` or Win32 file paths still
+   stubbed for unsupported operations.
+3. Task packets / `Fork` remain unsupported by the single-threaded standalone runtime (the direct
+   path has no scheduler or thread pool).
 
 ## Checks
 
