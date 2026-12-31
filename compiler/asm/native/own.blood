@@ -90,6 +90,67 @@ fn NativeCode.win64_struct_glue(mut c: NativeCode, b: NativeBody, ty: u32, def: 
     if sd.repr is BirRepr.Union { return false }
     c.win64_fields_glue(b, ty, [q.ty for q in sd.fields], verb)
 }
+fn NativeCode.win64_cell_ready(mut c: NativeCode, b: NativeBody, def: u32, vi: u32) -> bool {
+    let plan = match variant_plan(b.m, mut c.memo, def, vi) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let row = match memo_enum_row(c.memo, def) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let fs = b.m.enums[row.to_u64()].variants[vi.to_u64()].fields
+    if fs.len() != plan.offsets.len() { return false }
+    for f in fs {
+        if !b.sites.glue.contains(f.ty) { continue }
+        if type_layout(b.m, mut c.memo, f.ty) is .None { return false }
+    }
+    true
+}
+fn NativeCode.win64_cell_op(mut c: NativeCode, b: NativeBody, def: u32, vi: u32, verb: str, cell_slot: i32, new_slot: i32) {
+    let plan = match variant_plan(b.m, mut c.memo, def, vi) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let row = match memo_enum_row(c.memo, def) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let fs = b.m.enums[row.to_u64()].variants[vi.to_u64()].fields
+    if verb == "drop" {
+        for fi in 0..fs.len() {
+            let ft = fs[fi].ty
+            if !b.sites.glue.contains(ft) { continue }
+            let fl = match type_layout(b.m, mut c.memo, ft) { .Some(v) => v, .None => continue }
+            if fl.size == 0 { continue }
+            let off = plan.offsets[fi]
+            c.ld(.A0, .Sp, cell_slot)
+            if off != 0 { c.imm(.Tmp, off); c.add(.A0, .Tmp) }
+            c.glue(b, ft, "drop")
+        }
+        c.ld(.A0, .Sp, cell_slot)
+        c.call_c_staged(b, "_aligned_free")
+        return
+    }
+    c.win64_cell_alloc_block(b, plan.total.size, plan.total.align)
+    c.st(.Sp, new_slot, .Acc)
+    if plan.total.size != 0 {
+        c.ld(.A0, .Sp, new_slot)
+        c.ld(.A1, .Sp, cell_slot)
+        c.imm(.A2, plan.total.size)
+        c.call_c_staged(b, "memcpy")
+    }
+    for fi in 0..fs.len() {
+        let ft = fs[fi].ty
+        if !b.sites.glue.contains(ft) { continue }
+        let fl = match type_layout(b.m, mut c.memo, ft) { .Some(v) => v, .None => continue }
+        if fl.size == 0 { continue }
+        let off = plan.offsets[fi]
+        c.ld(.A0, .Sp, new_slot)
+        if off != 0 { c.imm(.Tmp, off); c.add(.A0, .Tmp) }
+        c.glue(b, ft, "retain")
+    }
+}
 priv fn NativeCode.win64_enum_glue(mut c: NativeCode, b: NativeBody, ty: u32, def: u32, verb: str) -> bool {
     let layout = match enum_layout(b.m, mut c.memo, def) {
         .Some(v) => v,
@@ -104,7 +165,11 @@ priv fn NativeCode.win64_enum_glue(mut c: NativeCode, b: NativeBody, ty: u32, de
     if layout.encoding is EnumEncoding.Tagged {
         let any = false
         for vi in 0..e.variants.len() {
-            if is_cell(e, b.m, vi.to_u32()) { return false }
+            if is_cell(e, b.m, vi.to_u32()) {
+                if !c.win64_cell_ready(b, def, vi.to_u32()) { return false }
+                any = true
+                continue
+            }
             for fi in 0..e.variants[vi].fields.len() {
                 let ft = e.variants[vi].fields[fi].ty
                 if !b.sites.glue.contains(ft) { continue }
@@ -118,45 +183,86 @@ priv fn NativeCode.win64_enum_glue(mut c: NativeCode, b: NativeBody, ty: u32, de
             }
         }
         if !any { return true }
-        c.reserve(16u64)
+        c.reserve(48u64)
         c.st(.Sp, 0, .A0)
         let done = c.label()
         c.ld(.A0, .Sp, 0)
         c.read(.Acc, .A0, 0, layout.tag_size)
         for vi in 0..e.variants.len() {
-            let needed = false
-            for fi in 0..e.variants[vi].fields.len() {
-                let ft = e.variants[vi].fields[fi].ty
-                if !b.sites.glue.contains(ft) { continue }
-                if type_layout(b.m, mut c.memo, ft) is .Some(fl) && fl.size != 0 { needed = true }
+            let cell = is_cell(e, b.m, vi.to_u32())
+            let needed = cell
+            if !cell {
+                for fi in 0..e.variants[vi].fields.len() {
+                    let ft = e.variants[vi].fields[fi].ty
+                    if !b.sites.glue.contains(ft) { continue }
+                    if type_layout(b.m, mut c.memo, ft) is .Some(fl) && fl.size != 0 { needed = true }
+                }
             }
             if !needed { continue }
             let next = c.label()
             c.imm(.Tmp, vi)
             c.cmp(.Acc, .Tmp)
             c.branch(.Ne, next)
-            for fi in 0..e.variants[vi].fields.len() {
-                let ft = e.variants[vi].fields[fi].ty
-                if !b.sites.glue.contains(ft) { continue }
-                let fl = match type_layout(b.m, mut c.memo, ft) { .Some(v) => v, .None => continue }
-                if fl.size == 0 { continue }
-                let off = match variant_field_offset(b.m, mut c.memo, ty, vi.to_u32(), fi) { .Some(v) => v, .None => 0u64 }
+            if cell {
+                let voff = match enum_variant_payload_offset(b.m, mut c.memo, def, vi.to_u32()) { .Some(v) => v, .None => 0u64 }
                 c.ld(.A0, .Sp, 0)
-                if off != 0 {
-                    c.imm(.Tmp, off)
-                    c.add(.A0, .Tmp)
+                if voff != 0 { c.imm(.Tmp, voff); c.add(.A0, .Tmp) }
+                c.ld(.Acc, .A0, 0)
+                c.zero_flags(.Acc)
+                c.branch(.Eq, done)
+                c.st(.Sp, 8, .Acc)
+                c.win64_cell_op(b, def, vi.to_u32(), verb, 8, 16)
+                if verb == "retain" {
+                    c.ld(.A0, .Sp, 0)
+                    if voff != 0 { c.imm(.Tmp, voff); c.add(.A0, .Tmp) }
+                    c.ld(.A1, .Sp, 16)
+                    c.st(.A0, 0, .A1)
                 }
-                c.glue(b, ft, verb)
+            } else {
+                for fi in 0..e.variants[vi].fields.len() {
+                    let ft = e.variants[vi].fields[fi].ty
+                    if !b.sites.glue.contains(ft) { continue }
+                    let fl = match type_layout(b.m, mut c.memo, ft) { .Some(v) => v, .None => continue }
+                    if fl.size == 0 { continue }
+                    let off = match variant_field_offset(b.m, mut c.memo, ty, vi.to_u32(), fi) { .Some(v) => v, .None => 0u64 }
+                    c.ld(.A0, .Sp, 0)
+                    if off != 0 {
+                        c.imm(.Tmp, off)
+                        c.add(.A0, .Tmp)
+                    }
+                    c.glue(b, ft, verb)
+                }
             }
             c.jump(done)
             c.bind(next)
         }
         c.bind(done)
-        c.release(16u64)
+        c.release(48u64)
         return true
     }
     let EnumEncoding.Niche { niche } = layout.encoding else { return false }
-    if is_cell_niche(b.m, c.memo, def, layout) || !niche_uses_payload_cell(b.m, mut c.memo, def, layout) { return false }
+    if is_cell_niche(b.m, c.memo, def, layout) {
+        let dv = niche.dataful_variant
+        if !c.win64_cell_ready(b, def, dv) { return false }
+        c.reserve(32u64)
+        c.st(.Sp, 0, .A0)
+        c.ld(.A0, .Sp, 0)
+        c.ld(.Acc, .A0, 0)
+        c.zero_flags(.Acc)
+        let done = c.label()
+        c.branch(.Eq, done)
+        c.st(.Sp, 8, .Acc)
+        c.win64_cell_op(b, def, dv, verb, 8, 16)
+        if verb == "retain" {
+            c.ld(.A0, .Sp, 0)
+            c.ld(.A1, .Sp, 16)
+            c.st(.A0, 0, .A1)
+        }
+        c.bind(done)
+        c.release(32u64)
+        return true
+    }
+    if !niche_uses_payload_cell(b.m, mut c.memo, def, layout) { return false }
     let pay = match niche_payload_ty(b.m, c.memo, def, layout) {
         .Some(v) => v,
         .None => return false,
