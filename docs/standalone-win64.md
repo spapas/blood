@@ -42,30 +42,22 @@ SDK, Clang, LLVM-C.dll, or an external linker.
   write fails, and jumps to the completion sentinel only on a clean exit `0`. Windows K2 tests
   route standalone publications directly to `K2Exec.Binary(dest)`; the default Windows x86-64
   test backend is direct `x64`, including taped and property tests.
-- Runtime state needs no external provider module.
+- Runtime state needs no external provider module: per-thread `RtTls` plus 18 state slots live in
+  a lazily allocated 656-byte `TlsAlloc` block, process-wide slot 2 (`ARENA_CAP`) is 1 MiB in PE
+  `.data`, and the first thread block seeds the entry arena block.
 - Runtime helpers are staged through SysV-style `.A0..A5` lanes. On Win64 `call_sym` remaps them
   into Win64 argument registers and stack slots, and `RtAlloc`/`RtFree` use the same staged call
   path before `malloc`/`free`. The callee-saved GP mask includes `rdi`/`rsi`;
   FP allocation is limited to volatile `xmm2..xmm5`.
-- On Windows the dev projection lowers non-`std.rt` std units directly and selectively lowers
-  `std.rt.win_opt_ptr*`, `std.rt.win_u32_out*`, `std.rt.wfd_*`, `std.rt.win_fd_*`, `std.rt.win_nt_*`,
-  the other `std.rt.win_*` PAL helpers except `std.rt.win_fls_*` and `std.rt.win_closesocket`
-  (both intercepted by native lowering),
-  plus clock, wipe, mutex, TLS, `divmod_u128`, argument, string spare, saturating
-  arithmetic, DNS read, host CPU word, slab/arena, buffer capacity, temp-leaf, cell-direct and
-  shared-offset, `std.rt.mem_replace`, `std.rt.uname_arch_word`, `std.rt.win32_error_to_errno` /
-  `wsa_err_to_errno`, `std.rt.splitmix_mix`, `std.rt.net_wait_slice_ns`, `std.rt.cancel_poll_node`,
-  property-test helpers (`std.rt.prop_*`, `std.rt.PropSlot.encode`), pure wake-cell helpers,
-  `std.rt.AtomicCell.*` / `BorrowBacking.*` / `vec_backing` / `empty_backing` /
-  `borrow_backing_at` and `std.rt.shared_*` raw/borrow bridges, and
-  hot-cell helpers (`hot_*` except `hot_cell_wipe`, plus the derived `Eq_for_HotCellHeader` and
-  `Eq_for_WinFlockState` impls). `std.rt.buf_flush` is a native no-op because standalone buffers
-  are not thread-cached. Only units reachable from the
-  entry through direct bodies, explicit runtime units seeded from the bundle, and resolved unit
-  refs are lowered; traversal stops at provider boundaries, so unreachable `std.tasks` helpers
-  pulled into the closed graph by a provider body do not enter the direct cut and do not require
-  their provider symbols.
-  `std.rt` otherwise stays optimized for the `qfnthunk_*` glue that still needs LLVM.
+- On Windows the dev projection lowers non-`std.rt` std units and every `std.rt` unit directly,
+  except `std.rt.print_*` (`printf`/`putchar` are not bridged in the standalone PE). Direct
+  runtime bodies include allocator/slab/arena, strings, buffers, sync/task, and thread state.
+  Only units reachable from the entry through direct bodies, explicit runtime units seeded from
+  the bundle, and resolved unit refs are lowered; traversal stops at provider boundaries, so
+  unreachable `std.tasks` helpers pulled into the closed graph by a provider body do not enter the
+  direct cut and do not require their provider symbols. Win64 direct units whose type table has
+  `str` or `buf` also bind `std.rt.buf_alloc_exact_buf` so inline string/buffer operations can
+  allocate through the runtime store.
 - On Win64, captureless closures with no `requires` checks become direct `.Tail` function pointers;
   captured closures without a task-packet shape, including failing-forwarding closures (whose
   trailing publish bool and `CallbackResult` return use the ordinary parameter and return ABI)
@@ -367,13 +359,38 @@ plus 64-byte arena state) addressed via state slot 20 (`blood_dev_rt_tls_address
 slot 21 (`blood_dev_unique_id_address`, state bytes 1792) backs an intercepted
 `std.rt.alloc_unique_id`; `std.mem.box_tests` stays 22/22 and strict `obj_coff64_tests` 45/45.
 
+Latest standalone Win64 slice (compiler `#55453e2a`, rebuilt 388-source sealed `std-store`):
+- Win64 string language operations allocate through direct `std.rt.buf_alloc_exact_buf` and release
+  through `std.rt.str_free_val` (slice, concat, push, unchecked conversion, clone/retain and drop
+  glue); `prepare_direct` injects the allocator binding into Windows units carrying `str`/`buf`.
+  Hand-built native object probes with empty `m.runtime` and no source sites keep the old inline
+  lowering path used by `obj_coff64_tests`; tests that asserted old heap-state symbol relocations
+  were updated because heap state is now inlined into each thread block.
+- The first Win64 per-thread state block creates the entry arena block (`_aligned_malloc(cap, 64)`,
+  zero tail words, `STATE_ARENA_BASE` slot 0), matching the LLVM Windows entry; later threads skip
+  it through the process-wide state-table flag. `thread_spawn_raw`, `thread_join`,
+  `thread_is_finished`, `thread_spawn_cleanup`, and `thread_join_cleanup` are no longer intercepted,
+  so the full direct `std.rt` thread bodies run (including `PoolTasks` join yield and blocking
+  tokens).
+- Verified native counts with the rebuilt compiler/store: `std.rt.arena_tests` 27/27,
+  `str_tests` 30/30, `buf_tests` 140/140, `slab_tests` 38/38, `sync_tests` 167/167,
+  `lockdep_tests` 30/30, `guard_tests` 33/33, `det_tests` 26/26, `io_tests` 7/7, `cstr_tests` 2/2,
+  `buf_realloc_tests` 12/12, `thread_tests` 7/7, `term_exit/host_tests` 13/13,
+  `bytes_tests` 38/38, `std.mem.box_tests` 23/23, plus blocking 16/16, futex 21/21, interrupt 24/24,
+  wait_line 24/24, width_ctl 58/58, lent_token 10/10, args 14/14, scratch 4/4, inj_grow 5/5,
+  slab_torture 5/5, lockdep_waker 7/7. Compiler native suites: `obj_coff64_tests` 45/45,
+  `native_dev_tests` 24/24, `native_fast_tests` 17/17, `native_zst_buf_tests` 3/3,
+  `native_unwind_tests` 3/3, `elf_tests` 8/8; one Windows arm64 Mach-O fixture in
+  `dev_x64_tests` still exits 1 independently of this slice. Standalone probes `slabprobe`,
+  `hotprobe`, `hello`, `encprobe`, `broadprobe`, `miscprobe`, `fmtprobe`, `arenaprobe`, and
+  `strslice` build and exit 0 (the stale `strprobe` fixture names an unbound
+  `std.probe_copy_str`).
+
 ## Open work
 
-1. `std.tasks` (`PoolTasks`/`OffPoolTasks`), `std.rt` task/cancel/sync provider symbols
-   (`blocking_runs_job_on`, `exchange_scope`, `cancel_coop_arm`, `wait_flag_notify_commit_uc`,
-   `sink_from_raw`, `buf_alloc_zeroed_buf`), and `BirOp.Fork` remain unsupported by the
-   standalone runtime. Direct-path type glue stubs left for path-unused
-   `dispose`/`dispose_cell` symbols have no callers.
+1. `std.rt.print_*` stays a provider boundary because standalone PE has no `printf`/`putchar`
+   bridge; direct-path type glue stubs left for path-unused `dispose`/`dispose_cell` symbols have
+   no callers.
 
 ## Checks
 
